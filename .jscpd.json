@@ -1,0 +1,24 @@
+{
+  "threshold": 3.91,
+  "minTokens": 50,
+  "minLines": 5,
+  "maxSize": "2mb",
+  "maxLines": 100000,
+  "format": [
+    "swift",
+    "json",
+    "bash",
+    "python"
+  ],
+  "gitignore": true,
+  "ignore": [
+    "**/.worktrees/**",
+    "**/.build/**",
+    "**/DerivedData/**",
+    "prototype/**",
+    "Rules/**"
+  ],
+  "reporters": ["console"],
+  "absolute": false,
+  "silent": false
+}

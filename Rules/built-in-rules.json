@@ -1,0 +1,73 @@
+{
+  "packVersion": "v2026.12.08",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "dev.rust.target.stale",
+      "schemaVersion": 1,
+      "title_i18n": {
+        "zh-Hans": "过期 Rust target 构建产物",
+        "en": "Stale Rust target/ Build Artifacts"
+      },
+      "match": {
+        "dirName": "target",
+        "requiresSibling": "Cargo.toml"
+      },
+      "owner": "org.rust-lang.cargo",
+      "regenerable": true,
+      "risk": "R1",
+      "preconditions": ["no_active_cargo_process", "stale_days >= 14"],
+      "action": "cargo_sweep_or_trash",
+      "defaultSelected": false,
+      "evidence": ["Cargo.toml sibling", ".fingerprint mtime"],
+      "notes_i18n": {
+        "zh-Hans": "仅清理超过 14 天未命中的旧构建指纹或移入废纸篓，保留热编译缓存",
+        "en": "Only sweeps stale fingerprints >14 days or moves to Trash, preserving hot build cache"
+      }
+    },
+    {
+      "id": "dev.xcode.derived-data",
+      "schemaVersion": 1,
+      "title_i18n": {
+        "zh-Hans": "Xcode DerivedData 索引缓存",
+        "en": "Xcode DerivedData Build Index"
+      },
+      "match": {
+        "path": "~/Library/Developer/Xcode/DerivedData/*"
+      },
+      "owner": "com.apple.dt.Xcode",
+      "regenerable": true,
+      "risk": "R1",
+      "preconditions": ["no_active_xcode_process"],
+      "action": "trash",
+      "defaultSelected": false,
+      "evidence": ["known developer path"],
+      "notes_i18n": {
+        "zh-Hans": "可完全再生，重新打开项目后会重建索引",
+        "en": "Fully regenerable; Xcode rebuilds index when reopening projects"
+      }
+    },
+    {
+      "id": "app.wechat.media-cache",
+      "schemaVersion": 1,
+      "title_i18n": {
+        "zh-Hans": "微信图片与视频缓存（不含聊天数据库）",
+        "en": "WeChat Media Cache (Chat DB Excluded)"
+      },
+      "match": {
+        "path": "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/*/*/Message/MessageTemp/*"
+      },
+      "owner": "com.tencent.xinWeChat",
+      "regenerable": true,
+      "risk": "R1",
+      "preconditions": [],
+      "action": "trash",
+      "defaultSelected": false,
+      "evidence": ["split media temp directory"],
+      "notes_i18n": {
+        "zh-Hans": "仅清理可重下临时媒体缓存，绝不触碰聊天记录数据库",
+        "en": "Clears re-downloadable temp media cache only; never touches chat databases"
+      }
+    }
+  ]
+}

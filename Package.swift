@@ -1,0 +1,77 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "SpaceGuard",
+    defaultLocalization: "zh-Hans",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .executable(name: "SpaceGuardApp", targets: ["SpaceGuardApp"]),
+        .library(name: "SpaceGuardCore", targets: ["SpaceGuardCore"]),
+        .library(name: "SpaceGuardStorage", targets: ["SpaceGuardStorage"]),
+        .library(name: "SpaceGuardScanner", targets: ["SpaceGuardScanner"]),
+        .library(name: "SpaceGuardRadar", targets: ["SpaceGuardRadar"]),
+        .library(name: "SpaceGuardRules", targets: ["SpaceGuardRules"]),
+        .library(name: "SpaceGuardDeletion", targets: ["SpaceGuardDeletion"]),
+        .library(name: "SpaceGuardUninstaller", targets: ["SpaceGuardUninstaller"]),
+        .library(name: "SpaceGuardDedupe", targets: ["SpaceGuardDedupe"]),
+        .library(name: "SpaceGuardAI", targets: ["SpaceGuardAI"])
+    ],
+    targets: [
+        .target(
+            name: "SpaceGuardCore"
+        ),
+        .target(
+            name: "SpaceGuardStorage",
+            dependencies: ["SpaceGuardCore"]
+        ),
+        .target(
+            name: "SpaceGuardScanner",
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .target(
+            name: "SpaceGuardRadar",
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .target(
+            name: "SpaceGuardRules",
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .target(
+            name: "SpaceGuardDeletion",
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .target(
+            name: "SpaceGuardUninstaller",
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage", "SpaceGuardScanner"]
+        ),
+        .target(
+            name: "SpaceGuardDedupe",
+            dependencies: ["SpaceGuardCore", "SpaceGuardScanner"]
+        ),
+        .target(
+            name: "SpaceGuardAI",
+            dependencies: ["SpaceGuardCore", "SpaceGuardRules"]
+        ),
+        .executableTarget(
+            name: "SpaceGuardApp",
+            dependencies: [
+                "SpaceGuardCore",
+                "SpaceGuardStorage",
+                "SpaceGuardScanner",
+                "SpaceGuardRadar",
+                "SpaceGuardRules",
+                "SpaceGuardDeletion",
+                "SpaceGuardUninstaller",
+                "SpaceGuardDedupe",
+                "SpaceGuardAI"
+            ]
+        ),
+        .testTarget(
+            name: "SpaceGuardCoreTests",
+            dependencies: ["SpaceGuardCore"]
+        )
+    ]
+)

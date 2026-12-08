@@ -1,0 +1,29 @@
+name: SpaceGuard CI 基础门禁
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-package-check:
+    name: Swift 6 构建与测试 (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 显示 Swift 版本
+        run: swift --version
+
+      - name: 构建工作区 (swift build)
+        run: swift build
+
+      - name: 运行全部单元测试 (swift test)
+        run: swift test
