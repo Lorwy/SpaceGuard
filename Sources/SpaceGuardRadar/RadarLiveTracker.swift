@@ -1,0 +1,239 @@
+import Foundation
+
+/// 显式调用才工作。FSEvents 提供待复查路径，调用方提供已确认的目录样本；没有监听、采集或通知的默认副作用。
+public actor RadarLiveTracker {
+    let scope: RadarVolumeScope
+    private let journal: RadarPrivateJournal
+    private let settings: RadarWindowConfiguration
+    private var state: RadarJournalState
+    private var window: RadarGrowthWindow
+
+    public init(
+        scope: RadarVolumeScope, journalDirectory: URL, configuration: RadarWindowConfiguration = .standard,
+        expectExistingCheckpoint: Bool = false
+    ) throws {
+        self.scope = scope
+        let storage = try RadarPrivateJournal(directoryURL: journalDirectory)
+        var loaded = try storage.load(scope: scope, expectExisting: expectExistingCheckpoint)
+        if loaded.captureOpen {
+            loaded.loss = loaded.loss ?? .unexpectedStop
+            loaded.captureOpen = false
+            try storage.commit(loaded)
+        } else if expectExistingCheckpoint, loaded.loss == .checkpointMissing {
+            try storage.commit(loaded)
+        }
+        journal = storage
+        settings = configuration
+        state = loaded
+        window = RadarGrowthWindow(configuration)
+    }
+
+    public func progress() -> RadarProgress { state.progress }
+
+    /// 打开原生监听前必须持久记录采集开始。若上次未留正常停止证据，初始化会要求重扫。
+    @discardableResult
+    public func beginCapture() throws -> RadarProgress {
+        guard state.loss == nil, !state.captureOpen else { throw radarFailure("radar capture is blocked or already open") }
+        var next = state
+        next.captureOpen = true
+        try persist(next)
+        return state.progress
+    }
+
+    /// 原生订阅和消费任务收束后，把 cancelAndWait 返回的缺口与停止标记一并保存。
+    public func finishCapture(terminalLoss: RadarLossReason? = nil) throws {
+        guard state.captureOpen else { return }
+        var next = state
+        next.captureOpen = false
+        next.loss = next.loss ?? terminalLoss
+        try persist(next)
+        if next.loss != nil { window = RadarGrowthWindow(settings) }
+    }
+
+    /// 绑定显式测量作为本进程增长窗口的起点，不推进游标、不声明已有扫描覆盖。
+    public func seedGrowthBaseline(_ samples: [RadarDirectorySample]) throws {
+        guard state.loss == nil else { throw radarFailure("radar baseline requires a scope rescan") }
+        try validateSamples(samples)
+        window = freshWindow(samples)
+    }
+
+    /// 只有待复查路径和新增突发记录同一次写入成功，才会向调用方发布新的事件游标。
+    public func ingest(
+        _ signal: RadarSignal, samples: [RadarDirectorySample] = [], processHints: [String: RadarProcessHint] = [:]
+    ) throws -> RadarIngestResult {
+        guard state.loss == nil else { return result() }
+        guard state.captureOpen else { throw radarFailure("radar capture has not started") }
+        do {
+            switch signal {
+            case let .historyLost(reason):
+                return try markLoss(reason)
+            case let .changes(batch):
+                return try ingest(batch, samples: samples, processHints: processHints)
+            }
+        } catch {
+            // 未保存的信号不能被后来批次跨过。写盘失败会由 persist 直接关闸。
+            if state.loss == nil { _ = try? markLoss(.invalidEvent) }
+            throw error
+        }
+    }
+
+    /// 用完整范围重扫后的已核实边界重建游标。调用方应在取得快照前捕获日志边界，
+    /// 重扫完整且一致才允许提交；再以返回的 resumeMode 开新监听，不能把失败或局部结果当基线。
+    public func installVerifiedRetainedBaseline(through eventID: UInt64, samples: [RadarDirectorySample]) throws {
+        guard eventID > 0, eventID < UInt64.max, !state.captureOpen, state.loss != nil || state.cursor == nil else {
+            throw radarFailure("invalid radar scope rescan checkpoint")
+        }
+        if let old = state.cursor, state.loss != .eventIDsWrapped, eventID < old.eventID {
+            throw radarFailure("radar rescan checkpoint would go backwards")
+        }
+        try validateSamples(samples)
+        var next = state
+        next.generation = UUID()
+        next.loss = nil
+        next.cursor = RadarCheckpoint(eventID: eventID, sealedByScan: true, frontierPaths: [])
+        next.pending.removeAll()
+        try persist(next)
+        window = freshWindow(samples)
+    }
+
+    /// 正式扫描/账本未来须先持久保存复查结果，再按世代、路径和事件 ID 确认。
+    /// 迟到或重复回执不能删除更新的待复查记录，也不影响游标。
+    @discardableResult
+    public func acknowledgeVerifiedChanges(generation: UUID, changes: [RadarChange]) throws -> Int {
+        guard state.generation == generation, state.loss == nil, changes.count <= RadarJournalState.maximumPending else {
+            return 0
+        }
+        let receipts = Set(changes.map(EventKey.init))
+        var next = state
+        next.pending.removeAll { receipts.contains(EventKey($0)) }
+        let removed = state.pending.count - next.pending.count
+        if removed > 0 {
+            try persist(next)
+        }
+        return removed
+    }
+
+    /// 正式账本将来按 UUID 幂等落盘并确认后，才可移除暂存突发记录；未确认的记录不会被新事件挤掉。
+    @discardableResult
+    public func acknowledgePersistedBursts(ids: [UUID]) throws -> Int {
+        guard ids.count <= RadarJournalState.maximumBursts else { return 0 }
+        let saved = Set(ids)
+        var next = state
+        next.bursts.removeAll { saved.contains($0.id) }
+        let removed = state.bursts.count - next.bursts.count
+        if removed > 0 {
+            try persist(next)
+        }
+        return removed
+    }
+
+    private struct EventKey: Hashable {
+        let path: Data
+        let id: UInt64
+
+        init(_ change: RadarChange) {
+            path = Data(change.path.utf8)
+            id = change.eventID
+        }
+    }
+
+    private func ingest(
+        _ batch: [RadarChange], samples: [RadarDirectorySample], processHints: [String: RadarProcessHint]
+    ) throws -> RadarIngestResult {
+        guard !batch.isEmpty else { return result() }
+        guard batch.count <= 1_024 else { return try markLoss(.consumerBackpressure) }
+        var next = state
+        var pending = Dictionary(uniqueKeysWithValues: next.pending.map { (Data($0.path.utf8), $0) })
+        var accepted: [String] = []
+        var previousID: UInt64 = 0
+        for event in batch {
+            guard event.eventID > 0, event.eventID < UInt64.max, event.eventID >= previousID,
+                  scope.contains(event.path) else {
+                return try markLoss(.invalidEvent)
+            }
+            previousID = event.eventID
+            if let cursor = next.cursor {
+                if event.eventID < cursor.eventID { continue }
+                if event.eventID == cursor.eventID {
+                    if cursor.sealedByScan || cursor.frontierPaths.contains(where: { $0.utf8.elementsEqual(event.path.utf8) }) {
+                        continue
+                    }
+                    next.cursor?.frontierPaths.append(event.path)
+                } else {
+                    next.cursor = RadarCheckpoint(eventID: event.eventID, sealedByScan: false, frontierPaths: [event.path])
+                }
+            } else {
+                next.cursor = RadarCheckpoint(eventID: event.eventID, sealedByScan: false, frontierPaths: [event.path])
+            }
+            pending[Data(event.path.utf8)] = event
+            accepted.append(event.path)
+            guard pending.count <= RadarJournalState.maximumPending,
+                  (next.cursor?.frontierPaths.count ?? 0) <= RadarJournalState.maximumFrontier else {
+                return try markLoss(.consumerBackpressure)
+            }
+        }
+        guard !accepted.isEmpty else { return result() }
+
+        try validateSamples(samples)
+        let samplePaths = Set(samples.map { Data($0.path.utf8) })
+        guard processHints.count <= samplePaths.count,
+              processHints.allSatisfy({ samplePaths.contains(Data($0.key.utf8)) && $0.value.isValid }) else {
+            throw radarFailure("radar process evidence does not match measured paths")
+        }
+        var nextWindow = window
+        var bursts: [RadarBurstWrite] = []
+        for sample in samples where accepted.contains(where: { RadarPath.contains($0, under: sample.path) }) {
+            let attribution = processHints[sample.path].map(RadarAttribution.openHandleObserved) ?? .unknown
+            if let burst = nextWindow.add(sample, attribution: attribution) { bursts.append(burst) }
+        }
+        next.pending = pending.values.sorted { lhs, rhs in
+            lhs.eventID == rhs.eventID ? lhs.path.utf8.lexicographicallyPrecedes(rhs.path.utf8) : lhs.eventID < rhs.eventID
+        }
+        guard next.bursts.count + bursts.count <= RadarJournalState.maximumBursts else {
+            return try markLoss(.consumerBackpressure)
+        }
+        next.bursts += bursts
+        try persist(next)
+        window = nextWindow
+        return RadarIngestResult(progress: next.progress, newBursts: bursts)
+    }
+
+    private func markLoss(_ reason: RadarLossReason) throws -> RadarIngestResult {
+        var next = state
+        next.loss = reason
+        try persist(next)
+        window = RadarGrowthWindow(settings)
+        return result()
+    }
+
+    private func persist(_ next: RadarJournalState) throws {
+        do {
+            try journal.commit(next)
+        } catch {
+            // 仍报告旧的已提交游标。已落盘的采集标记在异常重启时触发重扫，不冒充丢失已写入。
+            state.loss = state.loss ?? .checkpointUnwritable
+            window = RadarGrowthWindow(settings)
+            throw error
+        }
+        state = next
+    }
+
+    private func validateSamples(_ samples: [RadarDirectorySample]) throws {
+        guard samples.count <= settings.maximumPaths,
+              Set(samples.map { Data($0.path.utf8) }).count == samples.count,
+              samples.allSatisfy({ scope.contains($0.path) && $0.allocatedBytes >= 0
+                  && $0.time.timeIntervalSinceReferenceDate.isFinite }) else {
+            throw radarFailure("invalid scoped radar measurements")
+        }
+    }
+
+    private func freshWindow(_ samples: [RadarDirectorySample]) -> RadarGrowthWindow {
+        var newWindow = RadarGrowthWindow(settings)
+        for sample in samples { _ = newWindow.add(sample, attribution: .unknown) }
+        return newWindow
+    }
+
+    private func result() -> RadarIngestResult {
+        RadarIngestResult(progress: state.progress, newBursts: [])
+    }
+}
