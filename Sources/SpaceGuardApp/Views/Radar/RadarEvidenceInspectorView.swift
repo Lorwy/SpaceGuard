@@ -1,0 +1,159 @@
+import SwiftUI
+
+/// 右侧空间证据检视器：展示身份、双口径大小、四时间明细、安全状态与 Quick Look 门禁。
+public struct RadarEvidenceInspectorView: View {
+    /// 当前选中的节点（未选中时显示引导空态）
+    public let selectedNode: RadarTreeNode?
+
+    /// 最近一次 Quick Look 门禁裁决结果
+    public let quickLookDecision: QuickLookPreviewDecision?
+
+    /// 触发 Quick Look 预览动作回调
+    public let onTriggerQuickLook: () -> Void
+
+    /// 若选中节点为目录，触发下钻回调
+    public let onDrillDown: (String) -> Void
+
+    /// 创建右侧证据检视器视图。
+    public init(
+        selectedNode: RadarTreeNode?,
+        quickLookDecision: QuickLookPreviewDecision?,
+        onTriggerQuickLook: @escaping () -> Void,
+        onDrillDown: @escaping (String) -> Void
+    ) {
+        self.selectedNode = selectedNode
+        self.quickLookDecision = quickLookDecision
+        self.onTriggerQuickLook = onTriggerQuickLook
+        self.onDrillDown = onDrillDown
+    }
+
+    public var body: some View {
+        ScrollView {
+            if let node = selectedNode {
+                let policyDecision = QuickLookPreviewPolicy.evaluate(node)
+                VStack(alignment: .leading, spacing: 14) {
+                    headerSection(for: node)
+                    Divider()
+                    keyValueSection(title: "空间占用口径", rows: RadarFormatting.sizeSummaryRows(for: node.size))
+                    Divider()
+                    keyValueSection(title: "四时间维度（严格分离）", rows: RadarFormatting.fourTimestampRows(for: node.timestamps))
+                    Divider()
+                    safetyEvidenceSection(for: node)
+                    Divider()
+                    quickLookSection(for: node, policyDecision: policyDecision)
+                }
+                .padding(14)
+            } else {
+                ContentUnavailableView(
+                    "未选择文件或目录",
+                    systemImage: "sidebar.right",
+                    description: Text("在左侧 Treemap 或目录树中点击任意节点，查看四时间证据与空间占用口径。")
+                )
+                .frame(maxWidth: .infinity, minHeight: 260)
+            }
+        }
+        .background(.background)
+    }
+
+    private func headerSection(for node: RadarTreeNode) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: node.isDirectory ? "folder.fill" : "doc.fill")
+                    .foregroundStyle(.tint)
+                Text(node.name)
+                    .font(.headline)
+                    .lineLimit(2)
+            }
+
+            Text(node.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            HStack(spacing: 12) {
+                Text("volumeID: \(node.identity.volumeID)")
+                Text("fileID: \(node.identity.fileID)")
+            }
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+
+            if node.isDirectory {
+                Button {
+                    onDrillDown(node.id)
+                } label: {
+                    Label("下钻进入此目录", systemImage: "arrow.down.right.square")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func keyValueSection(title: String, rows: [(label: String, value: String)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+
+            ForEach(rows, id: \.label) { row in
+                HStack {
+                    Text(row.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(row.value)
+                        .font(.caption.monospacedDigit())
+                }
+            }
+        }
+    }
+
+    private func safetyEvidenceSection(for node: RadarTreeNode) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("只读状态证据")
+                .font(.subheadline.weight(.semibold))
+
+            evidenceRow(label: "权限状态", value: RadarFormatting.permissionDescription(node.permissionState))
+            evidenceRow(label: "云占位状态", value: RadarFormatting.datalessDescription(node.datalessState))
+            evidenceRow(label: "APFS Clone", value: RadarFormatting.cloneStatusDescription(node.cloneStatus))
+            evidenceRow(label: "路径解析确认", value: node.isResolvedFileURLConfirmed ? "已确认" : "未确认")
+        }
+    }
+
+    private func quickLookSection(for node: RadarTreeNode, policyDecision: QuickLookPreviewDecision) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Quick Look 只读预览")
+                .font(.subheadline.weight(.semibold))
+
+            Button(action: onTriggerQuickLook) {
+                Label("Quick Look 预览", systemImage: "eye")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!policyDecision.isAllowed)
+
+            if let denial = policyDecision.denialMessage ?? quickLookDecision?.denialMessage {
+                Label(denial, systemImage: "lock.shield")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text("已通过安全门禁：仅对已确认可访问且本地驻留的普通文件执行只读预览。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func evidenceRow(label: String, value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
