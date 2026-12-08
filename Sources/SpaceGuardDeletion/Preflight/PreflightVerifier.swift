@@ -178,6 +178,12 @@ public struct PreflightVerifier: Sendable {
         var seenPaths = Set<String>()
 
         for item in manifest.items {
+            guard item.identity.isConfirmed else {
+                throw SpaceGuardError.toctouMismatch(
+                    path: item.canonicalPath,
+                    reason: "清单条目的卷或文件节点身份未确认（零身份占位），静态预检拒绝"
+                )
+            }
             guard let normalizedPath = denylist.normalizePath(item.canonicalPath) else {
                 throw SpaceGuardError.invalidPath(
                     path: item.canonicalPath,
@@ -273,6 +279,13 @@ public struct PreflightVerifier: Sendable {
             throw SpaceGuardError.toctouMismatch(
                 path: item.canonicalPath,
                 reason: "实时观测核心字段缺失，拒绝通过预检"
+            )
+        }
+
+        guard item.identity.isConfirmed, observedIdentity.isConfirmed else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "卷或文件节点身份未确认（零身份占位），拒绝通过预检"
             )
         }
 

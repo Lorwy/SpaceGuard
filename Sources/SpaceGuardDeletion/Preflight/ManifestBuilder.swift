@@ -46,6 +46,13 @@ public extension OperationManifest {
     }
 }
 
+extension FileIdentity {
+    /// 当前身份是否已被真实文件系统确认（`volumeID` 与 `fileID` 均非零，拒绝零身份占位）。
+    var isConfirmed: Bool {
+        volumeID != 0 && fileID != 0
+    }
+}
+
 /// 不可变删除清单构建器。
 ///
 /// 仅绑定已明确选中的候选条目，并在构建阶段强制执行 `R0`/`R4`、`HardcodedDenylist`、路径规范化与身份唯一性门禁。
@@ -126,6 +133,13 @@ public enum ManifestBuilder {
                 resolvedPath: candidate.resolvedPath,
                 isDirectory: candidate.fileType == .directory
             )
+
+            guard candidate.identity.isConfirmed else {
+                throw SpaceGuardError.toctouMismatch(
+                    path: candidate.canonicalPath,
+                    reason: "候选条目的卷或文件节点身份未确认（零身份占位），拒绝进入清单"
+                )
+            }
 
             guard seenIDs.insert(candidate.id).inserted else {
                 throw SpaceGuardError.toctouMismatch(

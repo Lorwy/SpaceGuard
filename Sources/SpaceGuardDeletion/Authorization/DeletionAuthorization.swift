@@ -99,6 +99,12 @@ public actor AuthorizationAuthority {
 
         var seenIdentities = Set<FileIdentity>()
         for item in manifest.items {
+            guard item.identity.isConfirmed else {
+                throw SpaceGuardError.toctouMismatch(
+                    path: item.canonicalPath,
+                    reason: "清单条目的卷或文件节点身份未确认（零身份占位），拒绝签发授权"
+                )
+            }
             guard seenIdentities.insert(item.identity).inserted else {
                 throw SpaceGuardError.toctouMismatch(
                     path: item.canonicalPath,
@@ -243,6 +249,13 @@ public actor AuthorizationAuthority {
             throw SpaceGuardError.toctouMismatch(
                 path: fallbackPath,
                 reason: matched.isEmpty ? "目标条目未在当前不可变清单中登记" : "当前清单存在重复条目 ID: \(itemID.uuidString)"
+            )
+        }
+
+        guard item.identity.isConfirmed else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "清单条目的卷或文件节点身份未确认（零身份占位），拒绝放行"
             )
         }
 

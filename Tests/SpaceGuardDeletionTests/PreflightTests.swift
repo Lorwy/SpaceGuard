@@ -684,6 +684,119 @@ final class PreflightTests: XCTestCase {
         XCTAssertEqual(evidence.observedModifiedAt, mtime)
     }
 
+    func testRejectsZeroPlaceholderIdentityAcrossManifestAuthorizationAndPreflight() async throws {
+        let authority = AuthorizationAuthority()
+        let fixedNow = baseDate
+        let verifier = PreflightVerifier(clock: { fixedNow })
+        let mtime = baseDate.addingTimeInterval(-60)
+
+        let zeroCases: [(volumeID: UInt64, fileID: UInt64)] = [
+            (0, 901),
+            (16_777_220, 0)
+        ]
+
+        for (volumeID, fileID) in zeroCases {
+            let zeroCandidate = makeCandidate(
+                volumeID: volumeID,
+                fileID: fileID,
+                path: "/Users/alice/Library/Caches/zero-identity.bin",
+                modifiedAt: mtime,
+                riskLevel: .r1,
+                isSelected: true
+            )
+
+            // 1. 清单构建层拒绝零身份占位
+            assertThrowsSpaceGuardError(
+                try ManifestBuilder.build(from: [zeroCandidate], denylist: denylist, createdAt: baseDate)
+            ) { error in
+                guard case .toctouMismatch = error else {
+                    XCTFail("期望 ManifestBuilder 拒绝零身份占位，实际为: \(error)")
+                    return
+                }
+            }
+
+            // 2. 手工构造绕过构建器的零身份清单，静态预检与授权签发均必须拒绝
+            let manualItem = OperationManifestItem(
+                id: zeroCandidate.id,
+                identity: FileIdentity(volumeID: volumeID, fileID: fileID),
+                canonicalPath: zeroCandidate.canonicalPath,
+                fileType: .regularFile,
+                logicalBytes: 1024,
+                modifiedAt: mtime,
+                riskLevel: .r1
+            )
+            let manualManifest = OperationManifest(
+                createdAt: baseDate,
+                operationType: .cleanup,
+                items: [manualItem]
+            )
+
+            assertThrowsSpaceGuardError(
+                try verifier.staticPreflight(manifest: manualManifest, denylist: denylist)
+            ) { error in
+                guard case .toctouMismatch = error else {
+                    XCTFail("期望 staticPreflight 拒绝零身份占位，实际为: \(error)")
+                    return
+                }
+            }
+
+            await assertThrowsSpaceGuardErrorAsync {
+                _ = try await authority.issue(
+                    manifest: manualManifest,
+                    confirmation: RiskConfirmation(manifest: manualManifest, isR1Confirmed: true),
+                    now: baseDate,
+                    denylist: denylist
+                )
+            } verify: { error in
+                guard case .toctouMismatch = error else {
+                    XCTFail("期望 AuthorizationAuthority 拒绝零身份占位，实际为: \(error)")
+                    return
+                }
+            }
+        }
+
+        // 3. 实时探针返回零身份占位时，verifyBeforeExecution 必须拒绝
+        let validCandidate = makeCandidate(
+            fileID: 902,
+            path: "/Users/alice/Library/Caches/valid-item.bin",
+            modifiedAt: mtime,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let validManifest = try ManifestBuilder.build(from: [validCandidate], denylist: denylist, createdAt: baseDate)
+        let validAuth = try await authority.issue(
+            manifest: validManifest,
+            confirmation: RiskConfirmation(manifest: validManifest, isR1Confirmed: true),
+            now: baseDate,
+            denylist: denylist
+        )
+
+        let zeroProbe = SpyReadOnlyProbe { item in
+            LiveTargetObservation(
+                resolvedPath: item.canonicalPath,
+                observedIdentity: FileIdentity(volumeID: 0, fileID: 0),
+                observedFileType: item.fileType,
+                observedLogicalBytes: item.logicalBytes,
+                observedModifiedAt: item.modifiedAt
+            )
+        }
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
+                manifest: validManifest,
+                authority: authority,
+                authorization: validAuth,
+                itemID: validCandidate.id,
+                probe: zeroProbe,
+                denylist: denylist
+            )
+        } verify: { error in
+            guard case .toctouMismatch = error else {
+                XCTFail("期望实时探针零身份占位被拒绝，实际为: \(error)")
+                return
+            }
+        }
+    }
+
     // MARK: - 合成夹具辅助
 
     private func makeCandidate(
