@@ -34,8 +34,8 @@ public struct PosixSampledMetadata: Sendable, Hashable {
     /// 云占位状态（TN3150）
     public let datalessState: DatalessState
 
-    /// 是否检测到 APFS Clone / 共享块提示（`EF_MAY_SHARE_BLOCKS`）
-    public let isCloneOrSharedHint: Bool
+    /// APFS Clone / 写时复制共享块探测状态
+    public let cloneStatus: CloneShareStatus
 
     /// 权限状态
     public let permissionState: PermissionState
@@ -52,7 +52,7 @@ public struct PosixSampledMetadata: Sendable, Hashable {
         timestamps: TimestampSet,
         flags: UInt64,
         datalessState: DatalessState,
-        isCloneOrSharedHint: Bool,
+        cloneStatus: CloneShareStatus,
         permissionState: PermissionState
     ) {
         self.path = path
@@ -65,13 +65,16 @@ public struct PosixSampledMetadata: Sendable, Hashable {
         self.timestamps = timestamps
         self.flags = flags
         self.datalessState = datalessState
-        self.isCloneOrSharedHint = isCloneOrSharedHint
+        self.cloneStatus = cloneStatus
         self.permissionState = permissionState
     }
 }
 
 /// 只读文件系统采样器抽象（支持本地 POSIX 实现与测试替身注入）。
 public protocol FileSystemSampling: Sendable {
+    /// 在 TN3150 防实体化护栏内规范化扫描根路径（仅解析父目录别名如 `/var -> /private/var`，绝不跟随目标自身符号链接）。
+    func canonicalizeRootPath(_ path: String) -> String
+
     /// 采集指定路径的只读元数据（绝不跟随符号链接，绝不打开文件内容）。
     func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError>
 
@@ -82,23 +85,55 @@ public protocol FileSystemSampling: Sendable {
     func volumeUUID(for path: String) -> UUID?
 }
 
-/// 基于 Darwin `lstat`、`getattrlist(FSOPT_NOFOLLOW)` 与 `FileManager.contentsOfDirectory` 的只读本地采样器。
+/// 基于 Darwin `lstat`、`getattrlist(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)` 与 `FileManager.contentsOfDirectory` 的只读本地采样器。
 ///
-/// 所有同步 I/O 均在 `DatalessPolicyGuard.withMaterializationDisabled` 区间内执行，
+/// 所有同步 I/O（含初始化阶段父级路径 `realpath` 解析）均在 `DatalessPolicyGuard.withMaterializationDisabled` 区间内执行，
 /// 遵循 Apple TN3150，绝不触发云占位文件隐式下载。
 public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
+    /// 可选扩展标志探测注入钩子（默认调用 Darwin `getattrlist`）。
+    public typealias ExtendedFlagsDetector = @Sendable (_ path: String) -> CloneShareStatus
+
     private let policyObserver: DatalessPolicyGuard.PolicyObserver?
+    private let extendedFlagsDetector: ExtendedFlagsDetector
 
     /// 创建本地 POSIX 采样器。
-    /// - Parameter policyObserver: 可选 TN3150 策略观测回调，主要用于单元测试验证。
-    public init(policyObserver: DatalessPolicyGuard.PolicyObserver? = nil) {
+    /// - Parameters:
+    ///   - policyObserver: 可选 TN3150 策略观测回调，主要用于单元测试验证。
+    ///   - extendedFlagsDetector: 可选扩展标志探测实现，默认调用 `detectSharedBlocksNoFollow(at:)`。
+    public init(
+        policyObserver: DatalessPolicyGuard.PolicyObserver? = nil,
+        extendedFlagsDetector: @escaping ExtendedFlagsDetector = { LocalPosixFileSystemSampler.detectSharedBlocksNoFollow(at: $0) }
+    ) {
         self.policyObserver = policyObserver
+        self.extendedFlagsDetector = extendedFlagsDetector
+    }
+
+    public func canonicalizeRootPath(_ path: String) -> String {
+        let trimmed = (path.count > 1 && path.hasSuffix("/")) ? String(path.dropLast()) : path
+        guard trimmed != "/" else { return trimmed }
+        let url = URL(fileURLWithPath: trimmed)
+        let name = url.lastPathComponent
+        guard !name.isEmpty else { return trimmed }
+
+        let parentPath = url.deletingLastPathComponent().path
+        let resolvedParent = (try? DatalessPolicyGuard.withMaterializationDisabled(observer: policyObserver) {
+            Self.resolveRealPath(parentPath)
+        }) ?? parentPath
+
+        return URL(fileURLWithPath: resolvedParent, isDirectory: true)
+            .appendingPathComponent(name)
+            .path
     }
 
     public func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
         do {
             let metadata = try DatalessPolicyGuard.withMaterializationDisabled(observer: policyObserver) {
-                try Self.readMetadataSync(at: path, preloadedValues: nil, observedAt: observedAt)
+                try Self.readMetadataSync(
+                    at: path,
+                    preloadedValues: nil,
+                    observedAt: observedAt,
+                    extendedFlagsDetector: extendedFlagsDetector
+                )
             }
             return .success(metadata)
         } catch let error as SpaceGuardError {
@@ -111,7 +146,11 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
     public func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
         do {
             let children = try DatalessPolicyGuard.withMaterializationDisabled(observer: policyObserver) {
-                try Self.listDirectorySync(at: path, observedAt: observedAt)
+                try Self.listDirectorySync(
+                    at: path,
+                    observedAt: observedAt,
+                    extendedFlagsDetector: extendedFlagsDetector
+                )
             }
             return .success(children)
         } catch let error as SpaceGuardError {
@@ -136,6 +175,32 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
         }
     }
 
+    /// 通过 `getattrlist(..., FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)` 只读查询 `ATTR_CMNEXT_EXT_FLAGS`。
+    ///
+    /// 若系统调用失败，保守返回 `.unknown`（共享未知），绝不将查询失败当成独占文件。
+    public static func detectSharedBlocksNoFollow(at path: String) -> CloneShareStatus {
+        var attrList = attrlist()
+        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrList.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+
+        // getattrlist 返回紧凑排列的 4 字节 length + 8 字节 uint64_t extendedFlags，共 12 字节
+        var rawBuffer = [UInt8](repeating: 0, count: 12)
+        let options = UInt32(FSOPT_NOFOLLOW) | UInt32(FSOPT_ATTR_CMN_EXTENDED)
+        let result = rawBuffer.withUnsafeMutableBytes { ptr in
+            getattrlist(path, &attrList, ptr.baseAddress, ptr.count, options)
+        }
+        guard result == 0 else {
+            return .unknown
+        }
+        let length = rawBuffer.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        guard length >= 12 else {
+            return .unknown
+        }
+        let extendedFlags = rawBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self) }
+        let shareMask = UInt64(EF_MAY_SHARE_BLOCKS | EF_SHARES_ALL_BLOCKS)
+        return (extendedFlags & shareMask) != 0 ? .sharedClone : .exclusive
+    }
+
     // MARK: - 同步 POSIX 实现（仅限在 DatalessPolicyGuard 内调用）
 
     private static let prefetchedKeys: [URLResourceKey] = [
@@ -143,7 +208,19 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
         .ubiquitousItemDownloadingStatusKey
     ]
 
-    private static func listDirectorySync(at path: String, observedAt: Date) throws -> [PosixSampledMetadata] {
+    private static func resolveRealPath(_ path: String) -> String {
+        guard let cResolved = realpath(path, nil) else {
+            return path
+        }
+        defer { free(cResolved) }
+        return String(cString: cResolved)
+    }
+
+    private static func listDirectorySync(
+        at path: String,
+        observedAt: Date,
+        extendedFlagsDetector: ExtendedFlagsDetector
+    ) throws -> [PosixSampledMetadata] {
         let dirURL = URL(fileURLWithPath: path, isDirectory: true)
         let urls: [URL]
         do {
@@ -167,7 +244,8 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
                 let item = try readMetadataSync(
                     at: childPath,
                     preloadedValues: resourceValues,
-                    observedAt: observedAt
+                    observedAt: observedAt,
+                    extendedFlagsDetector: extendedFlagsDetector
                 )
                 results.append(item)
             } catch let error as SpaceGuardError {
@@ -201,7 +279,8 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
     private static func readMetadataSync(
         at path: String,
         preloadedValues: URLResourceValues?,
-        observedAt: Date
+        observedAt: Date,
+        extendedFlagsDetector: ExtendedFlagsDetector
     ) throws -> PosixSampledMetadata {
         var statBuf = stat()
         errno = 0
@@ -252,10 +331,15 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
             datalessState = .local
         }
 
-        // 对非云占位的普通文件只读探测 APFS 共享块 / Clone 标记（FSOPT_NOFOLLOW）
-        let isCloneOrShared = (fileType == .regularFile && datalessState == .local)
-            ? detectSharedBlocksNoFollow(at: path)
-            : false
+        // 对非云占位的普通文件只读探测 APFS 共享块 / Clone 标记（FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED）
+        let cloneStatus: CloneShareStatus
+        if fileType == .regularFile && datalessState == .local {
+            cloneStatus = extendedFlagsDetector(path)
+        } else if fileType == .regularFile {
+            cloneStatus = .unknown
+        } else {
+            cloneStatus = .exclusive
+        }
 
         let entryName = extractEntryName(from: path)
 
@@ -270,35 +354,9 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
             timestamps: timestamps,
             flags: UInt64(statFlags),
             datalessState: datalessState,
-            isCloneOrSharedHint: isCloneOrShared,
+            cloneStatus: cloneStatus,
             permissionState: .accessible
         )
-    }
-
-    /// 通过 `getattrlist(..., FSOPT_NOFOLLOW)` 只读查询 `ATTR_CMNEXT_EXT_FLAGS` 是否包含 `EF_MAY_SHARE_BLOCKS` 或 `EF_SHARES_ALL_BLOCKS`。
-    private static func detectSharedBlocksNoFollow(at path: String) -> Bool {
-        struct ExtendedFlagsBuffer {
-            var length: UInt32 = 0
-            var extendedFlags: UInt64 = 0
-        }
-
-        var attrList = attrlist()
-        attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
-        attrList.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
-
-        var buffer = ExtendedFlagsBuffer()
-        let result = getattrlist(
-            path,
-            &attrList,
-            &buffer,
-            MemoryLayout<ExtendedFlagsBuffer>.size,
-            UInt32(FSOPT_NOFOLLOW)
-        )
-        guard result == 0 else {
-            return false
-        }
-        let shareMask = UInt64(EF_MAY_SHARE_BLOCKS | EF_SHARES_ALL_BLOCKS)
-        return (buffer.extendedFlags & shareMask) != 0
     }
 
     private static func mapFileType(_ mode: mode_t) -> FileEntryType {
@@ -355,7 +413,7 @@ public struct LocalPosixFileSystemSampler: FileSystemSampling, Sendable {
             timestamps: TimestampSet(firstSeenAt: observedAt),
             flags: 0,
             datalessState: .unknown,
-            isCloneOrSharedHint: false,
+            cloneStatus: .unknown,
             permissionState: permissionState
         )
     }

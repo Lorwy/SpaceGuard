@@ -6,9 +6,10 @@ import SpaceGuardStorage
 ///
 /// 职责：
 /// - 在 TN3150 防实体化策略下只读采集文件元数据，绝不打开文件内容。
-/// - 按 `(volumeID, fileID)` 去重硬链接物理占用，保守处理 APFS Clone 与云占位文件。
-/// - 严格执行符号链接不越界、默认不跨卷、权限缺口分级记录。
-/// - 支持流式 `pause()` / `resume()` / `cancel()` 与局部子树重扫，并可选分批持久化至 `StorageActor`。
+/// - 按 `(volumeID, fileID)` 去重硬链接物理占用，保守处理 APFS Clone、共享未知、多硬链接与云占位文件。
+/// - 严格执行符号链接不越界、云占位目录不入队枚举、默认不跨卷、权限缺口分级记录。
+/// - 支持流式 `pause()` / `resume()` / `cancel()`（含外层 `Task` 取消唤醒）与局部子树重扫。
+/// - 仅在可比对的完整扫描时发布 `DirectorySnapshot` 基线，防止部分/取消/深度截断/子树扫描污染增长基线。
 public actor ScannerActor {
     /// 实时进度回调类型
     public typealias ProgressHandler = @Sendable (ScanProgress) async -> Void
@@ -20,7 +21,7 @@ public actor ScannerActor {
 
     private var cancelRequested = false
     private var pauseRequested = false
-    private var resumeContinuations: [CheckedContinuation<Void, Never>] = []
+    private var resumeContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// 创建扫盘引擎实例。
     /// - Parameter sampler: 文件系统只读采样器，默认使用 `LocalPosixFileSystemSampler`。
@@ -77,7 +78,7 @@ public actor ScannerActor {
     /// 对指定子目录执行局部重扫。
     ///
     /// 输出的 `coverageScope` 明确标记为 `.subtreeOnly` 或 `.subtreeWithGaps`（取消时为 `.partialCancelled`），
-    /// 绝不把未扫到的兄弟目录或父目录当作已被删除。
+    /// 且绝不发布污染完整基线的 `DirectorySnapshot`，绝不把未扫到的兄弟目录或父目录当作已被删除。
     public func rescanSubtree(
         at subtreeURL: URL,
         configuration: ScanConfiguration = ScanConfiguration(),
@@ -109,7 +110,8 @@ public actor ScannerActor {
             )
         }
 
-        let rootPath = Self.normalizePath(rootURL.path)
+        // 所有路径规范化均经由采样器在 TN3150 同步护栏内执行
+        let rootPath = sampler.canonicalizeRootPath(rootURL.path)
         guard rootPath.hasPrefix("/"), !rootPath.utf8.contains(0) else {
             throw SpaceGuardError.invalidPath(path: rootURL.path, reason: "Scan root must be a valid absolute path.")
         }
@@ -149,7 +151,10 @@ public actor ScannerActor {
             )
 
             if let storage, let scanID {
-                try await storage.appendSnapshots(result.snapshots)
+                // 仅可比对的完整扫描才允许发布并持久化为目录增长基线快照
+                if result.isBaselineSnapshotEligible && !result.snapshots.isEmpty {
+                    try await storage.appendSnapshots(result.snapshots)
+                }
                 try await storage.finishScan(
                     id: scanID,
                     status: result.status,
@@ -185,20 +190,21 @@ public actor ScannerActor {
             rootPath: rootPath,
             scanID: scanID,
             startedAt: startedAt,
-            batchSize: configuration.persistBatchSize
+            batchSize: configuration.persistBatchSize,
+            isSubtreeRescan: isSubtreeRescan
         )
 
-        // 先对根目录本身执行 lstat 采样，确认其存在、卷设备号与可读性
+        // 先对根目录本身执行 lstat 采样，确认其存在、卷设备号、云占位与可读性
         switch sampler.sampleMetadata(at: rootPath, observedAt: startedAt) {
         case let .failure(error):
             let gap = Self.classifyGap(for: error, fallbackPath: rootPath)
             accumulator.recordGap(gap)
-            let finishedAt = Date()
             return accumulator.buildResult(
                 rootVolumeID: nil,
                 status: .failed,
-                coverageScope: .failed,
-                finishedAt: finishedAt,
+                cancelled: false,
+                failed: true,
+                finishedAt: Date(),
                 snapshotMinBytes: configuration.snapshotMinAllocatedBytes
             )
 
@@ -216,10 +222,23 @@ public actor ScannerActor {
                 return accumulator.buildResult(
                     rootVolumeID: rootVolumeID,
                     status: .completed,
-                    coverageScope: accumulator.determineCoverageScope(
-                        cancelled: false,
-                        isSubtreeRescan: isSubtreeRescan
-                    ),
+                    cancelled: false,
+                    failed: false,
+                    finishedAt: Date(),
+                    snapshotMinBytes: configuration.snapshotMinAllocatedBytes
+                )
+            }
+
+            // TN3150：若根目录本身已确认为云占位目录，绝不入队枚举
+            if rootMetadata.datalessState == .dataless {
+                accumulator.recordSampledEntry(rootMetadata, parentPath: nil)
+                accumulator.recordDatalessDirectorySkipped(path: rootMetadata.path)
+                try await accumulator.flushIfNeeded(force: true, storage: storage)
+                return accumulator.buildResult(
+                    rootVolumeID: rootVolumeID,
+                    status: .completed,
+                    cancelled: false,
+                    failed: false,
                     finishedAt: Date(),
                     snapshotMinBytes: configuration.snapshotMinAllocatedBytes
                 )
@@ -239,7 +258,8 @@ public actor ScannerActor {
                     return accumulator.buildResult(
                         rootVolumeID: rootVolumeID,
                         status: .cancelled,
-                        coverageScope: .partialCancelled,
+                        cancelled: true,
+                        failed: false,
                         finishedAt: Date(),
                         snapshotMinBytes: configuration.snapshotMinAllocatedBytes
                     )
@@ -249,6 +269,7 @@ public actor ScannerActor {
                 processedDirs += 1
 
                 if let maxDepth = configuration.maxDepth, current.depth >= maxDepth {
+                    accumulator.depthTruncated = true
                     continue
                 }
 
@@ -283,6 +304,13 @@ public actor ScannerActor {
                             continue
                         }
 
+                        // TN3150：确认为云占位的目录直接跳过，绝不入队枚举
+                        if child.fileType == .directory && child.datalessState == .dataless {
+                            accumulator.recordSampledEntry(child, parentPath: current.path)
+                            accumulator.recordDatalessDirectorySkipped(path: child.path)
+                            continue
+                        }
+
                         // 默认不跨卷：遇到不同 st_dev 的目录标记为卷边界，绝不递归进入
                         if child.fileType == .directory,
                            !configuration.followMountPoints,
@@ -299,7 +327,7 @@ public actor ScannerActor {
                                 timestamps: child.timestamps,
                                 flags: child.flags,
                                 datalessState: child.datalessState,
-                                isCloneOrSharedHint: child.isCloneOrSharedHint,
+                                cloneStatus: child.cloneStatus,
                                 permissionState: .volumeUnavailable
                             )
                             accumulator.recordSampledEntry(boundaryChild, parentPath: current.path)
@@ -347,17 +375,15 @@ public actor ScannerActor {
             return accumulator.buildResult(
                 rootVolumeID: rootVolumeID,
                 status: .completed,
-                coverageScope: accumulator.determineCoverageScope(
-                    cancelled: false,
-                    isSubtreeRescan: isSubtreeRescan
-                ),
+                cancelled: false,
+                failed: false,
                 finishedAt: Date(),
                 snapshotMinBytes: configuration.snapshotMinAllocatedBytes
             )
         }
     }
 
-    // MARK: - 暂停与取消控制
+    // MARK: - 暂停与取消控制（含外层 Task 取消安全单次唤醒）
 
     private func isCancelledOrTaskCancelled() -> Bool {
         cancelRequested || Task.isCancelled
@@ -365,43 +391,49 @@ public actor ScannerActor {
 
     private func waitIfPaused() async {
         while pauseRequested && !cancelRequested && !Task.isCancelled {
-            await withCheckedContinuation { continuation in
-                resumeContinuations.append(continuation)
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    self.registerPauseContinuation(id: waiterID, continuation: continuation)
+                }
+            } onCancel: {
+                Task {
+                    await self.cancelPauseWaiter(id: waiterID)
+                }
             }
         }
+    }
+
+    private func registerPauseContinuation(id: UUID, continuation: CheckedContinuation<Void, Never>) {
+        // 若注册瞬间已不再处于暂停态或外层 Task 已取消，立即单次唤醒，避免永久挂起
+        guard pauseRequested && !cancelRequested && !Task.isCancelled else {
+            continuation.resume()
+            return
+        }
+        resumeContinuations[id] = continuation
+    }
+
+    private func cancelPauseWaiter(id: UUID) {
+        cancelRequested = true
+        pauseRequested = false
+        if state == .paused || state == .running {
+            state = .cancelling
+        }
+        if let continuation = resumeContinuations.removeValue(forKey: id) {
+            continuation.resume()
+        }
+        resumeAllWaiters()
     }
 
     private func resumeAllWaiters() {
         let waiters = resumeContinuations
         resumeContinuations.removeAll()
-        for continuation in waiters {
+        for (_, continuation) in waiters {
             continuation.resume()
         }
     }
 
-    // MARK: - 路径与错误归类辅助
-
-    private static func normalizePath(_ path: String) -> String {
-        let trimmed = (path.count > 1 && path.hasSuffix("/")) ? String(path.dropLast()) : path
-        guard trimmed != "/" else { return trimmed }
-        let url = URL(fileURLWithPath: trimmed)
-        let name = url.lastPathComponent
-        guard !name.isEmpty else { return trimmed }
-        // 仅用 realpath 规范化父目录中的系统别名（如 /var -> /private/var），绝不解析目标条目自身的符号链接
-        let parentPath = url.deletingLastPathComponent().path
-        let resolvedParent = resolveRealPath(parentPath)
-        return URL(fileURLWithPath: resolvedParent, isDirectory: true)
-            .appendingPathComponent(name)
-            .path
-    }
-
-    private static func resolveRealPath(_ path: String) -> String {
-        guard let cResolved = realpath(path, nil) else {
-            return path
-        }
-        defer { free(cResolved) }
-        return String(cString: cResolved)
-    }
+    // MARK: - 错误归类辅助
 
     private static func classifyGap(for error: SpaceGuardError, fallbackPath: String) -> ScanGapRecord {
         switch error {
@@ -455,6 +487,7 @@ private struct ScanAccumulator {
     let scanID: Int64?
     let startedAt: Date
     let batchSize: Int
+    let isSubtreeRescan: Bool
 
     var rootVolumeID: UInt64?
     var entries: [ScannedEntry] = []
@@ -471,20 +504,23 @@ private struct ScanAccumulator {
     var deduplicatedAllocatedBytes: Int64 = 0
     var knownReclaimableBytes: Int64 = 0
     var hasUnknownReclaimableItems = false
+    var depthTruncated = false
 
     var inaccessibleCount: Int64 = 0
     var datalessFileCount: Int64 = 0
+    var datalessSkippedCount: Int64 = 0
     var datalessUnknownCount: Int64 = 0
     var volumeBoundaryCount: Int64 = 0
     var symlinkSkippedCount: Int64 = 0
     var zeroByteFileCount: Int64 = 0
     var hardLinkDuplicateCount: Int64 = 0
 
-    init(rootPath: String, scanID: Int64?, startedAt: Date, batchSize: Int) {
+    init(rootPath: String, scanID: Int64?, startedAt: Date, batchSize: Int, isSubtreeRescan: Bool) {
         self.rootPath = rootPath
         self.scanID = scanID
         self.startedAt = startedAt
         self.batchSize = batchSize
+        self.isSubtreeRescan = isSubtreeRescan
     }
 
     mutating func registerDirectory(path: String, identity: FileIdentity) {
@@ -537,6 +573,7 @@ private struct ScanAccumulator {
                     addedPhysicalBytes = metadata.allocatedBytes
                 }
 
+                // 物理去重不等于可释放：仅当本地驻留、独占未共享且 linkCount <= 1 时才可安全估算可释放量
                 switch metadata.datalessState {
                 case .dataless:
                     datalessFileCount += 1
@@ -547,11 +584,9 @@ private struct ScanAccumulator {
                     hasUnknownReclaimableItems = true
                     estimatedReclaimable = nil
                 case .local:
-                    if metadata.isCloneOrSharedHint {
+                    if metadata.cloneStatus != .exclusive || metadata.linkCount > 1 {
                         hasUnknownReclaimableItems = true
                         estimatedReclaimable = nil
-                    } else if isDuplicateHardLink {
-                        estimatedReclaimable = 0
                     } else {
                         estimatedReclaimable = metadata.allocatedBytes
                         knownReclaimableBytes += metadata.allocatedBytes
@@ -601,7 +636,7 @@ private struct ScanAccumulator {
                 linkCount: metadata.linkCount,
                 isDuplicateHardLink: isDuplicateHardLink,
                 datalessState: metadata.datalessState,
-                isCloneOrSharedHint: metadata.isCloneOrSharedHint
+                cloneStatus: metadata.cloneStatus
             )
         )
 
@@ -616,6 +651,20 @@ private struct ScanAccumulator {
         inaccessibleCount += 1
         hasUnknownReclaimableItems = true
         gaps.append(gap)
+    }
+
+    mutating func recordDatalessDirectorySkipped(path: String) {
+        datalessSkippedCount += 1
+        hasUnknownReclaimableItems = true
+        gaps.append(
+            ScanGapRecord(
+                path: path,
+                kind: .datalessSkipped,
+                permissionState: .accessible,
+                errnoCode: nil,
+                message: "云占位目录跳过枚举（TN3150）：\(path)"
+            )
+        )
     }
 
     mutating func recordVolumeBoundary(path: String) {
@@ -653,7 +702,6 @@ private struct ScanAccumulator {
         guard !pendingPersist.isEmpty else { return }
         guard force || pendingPersist.count >= batchSize else { return }
 
-        // 按父子依赖顺序分段写入：若当前批内存在以本批前面条目为父目录的节点，先落盘已就绪前缀拿到 parentID
         var index = 0
         while index < pendingPersist.count {
             var batch: [FileNode] = []
@@ -666,7 +714,6 @@ private struct ScanAccumulator {
                     if let existingID = persistedRowIDs[parentPath] {
                         resolvedParentID = existingID
                     } else if batchPaths.contains(parentPath) {
-                        // 父节点就在当前待提交批内，先提交当前批以获取其数据库 rowID
                         break
                     } else {
                         resolvedParentID = nil
@@ -710,6 +757,7 @@ private struct ScanAccumulator {
             scannedCount: Int64(entries.count),
             inaccessibleCount: inaccessibleCount,
             datalessCount: datalessFileCount,
+            datalessSkippedCount: datalessSkippedCount,
             datalessUnknownCount: datalessUnknownCount,
             volumeBoundaryCount: volumeBoundaryCount,
             symlinkSkippedCount: symlinkSkippedCount,
@@ -719,35 +767,67 @@ private struct ScanAccumulator {
         )
     }
 
-    func determineCoverageScope(cancelled: Bool, isSubtreeRescan: Bool) -> ScanCoverageScope {
-        if cancelled {
+    func collectCoverageReasons(cancelled: Bool, failed: Bool) -> Set<ScanCoverageIncompleteReason> {
+        var reasons: Set<ScanCoverageIncompleteReason> = []
+        if failed { reasons.insert(.failed) }
+        if cancelled { reasons.insert(.cancelled) }
+        if isSubtreeRescan { reasons.insert(.subtreeOnly) }
+        if depthTruncated { reasons.insert(.depthTruncated) }
+        if inaccessibleCount > 0 { reasons.insert(.hasInaccessiblePaths) }
+        if datalessSkippedCount > 0 { reasons.insert(.hasSkippedDataless) }
+        if datalessUnknownCount > 0 { reasons.insert(.hasDatalessUnknown) }
+        if volumeBoundaryCount > 0 { reasons.insert(.hasVolumeBoundary) }
+        return reasons
+    }
+
+    func determineCoverageScope(reasons: Set<ScanCoverageIncompleteReason>) -> ScanCoverageScope {
+        if reasons.contains(.failed) {
+            return .failed
+        }
+        if reasons.contains(.cancelled) {
             return .partialCancelled
         }
-        let hasGaps = inaccessibleCount > 0 || volumeBoundaryCount > 0 || datalessUnknownCount > 0
         if isSubtreeRescan {
-            return hasGaps ? .subtreeWithGaps : .subtreeOnly
+            let nonSubtreeReasons = reasons.subtracting([.subtreeOnly])
+            return nonSubtreeReasons.isEmpty ? .subtreeOnly : .subtreeWithGaps
         }
-        return hasGaps ? .partialWithGaps : .complete
+        if reasons.isEmpty {
+            return .complete
+        }
+        if reasons == [.depthTruncated] {
+            return .depthTruncated
+        }
+        return .partialWithGaps
     }
 
     func buildResult(
         rootVolumeID: UInt64?,
         status: ScanStatus,
-        coverageScope: ScanCoverageScope,
+        cancelled: Bool,
+        failed: Bool,
         finishedAt: Date,
         snapshotMinBytes: Int64
     ) -> ScanResult {
-        let snapshots: [DirectorySnapshot] = directoryOrder.compactMap { path in
-            guard let agg = directoryAggregations[path], agg.allocatedBytes >= snapshotMinBytes else {
-                return nil
+        let reasons = collectCoverageReasons(cancelled: cancelled, failed: failed)
+        let coverageScope = determineCoverageScope(reasons: reasons)
+
+        // 仅可比对的完整扫描才生成目录增长基线快照；部分/取消/深度截断/子树扫描绝不发布污染基线
+        let snapshots: [DirectorySnapshot]
+        if coverageScope.isComplete && reasons.isEmpty {
+            snapshots = directoryOrder.compactMap { path in
+                guard let agg = directoryAggregations[path], agg.allocatedBytes >= snapshotMinBytes else {
+                    return nil
+                }
+                return DirectorySnapshot(
+                    identity: agg.identity,
+                    path: agg.path,
+                    capturedAt: finishedAt,
+                    allocatedBytes: agg.allocatedBytes,
+                    fileCount: agg.fileCount
+                )
             }
-            return DirectorySnapshot(
-                identity: agg.identity,
-                path: agg.path,
-                capturedAt: finishedAt,
-                allocatedBytes: agg.allocatedBytes,
-                fileCount: agg.fileCount
-            )
+        } else {
+            snapshots = []
         }
 
         return ScanResult(
@@ -756,6 +836,7 @@ private struct ScanAccumulator {
             rootVolumeID: rootVolumeID,
             status: status,
             coverageScope: coverageScope,
+            coverageReasons: reasons,
             startedAt: startedAt,
             finishedAt: finishedAt,
             entries: entries,
@@ -768,6 +849,7 @@ private struct ScanAccumulator {
             hasUnknownReclaimableItems: hasUnknownReclaimableItems,
             inaccessibleCount: inaccessibleCount,
             datalessFileCount: datalessFileCount,
+            datalessSkippedCount: datalessSkippedCount,
             datalessUnknownCount: datalessUnknownCount,
             volumeBoundaryCount: volumeBoundaryCount,
             symlinkSkippedCount: symlinkSkippedCount,

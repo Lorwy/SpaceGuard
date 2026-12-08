@@ -14,6 +14,16 @@ public enum ScannerRunState: String, Sendable, Hashable, Codable, CaseIterable {
     case cancelling
 }
 
+/// APFS Clone / 写时复制共享块探测状态。
+public enum CloneShareStatus: String, Sendable, Hashable, Codable, CaseIterable {
+    /// 已通过 `getattrlist(..., FSOPT_ATTR_CMN_EXTENDED)` 明确确认未共享物理块（独占）
+    case exclusive
+    /// 检测到 `EF_MAY_SHARE_BLOCKS` 或 `EF_SHARES_ALL_BLOCKS`，可能存在 APFS Clone 共享块
+    case sharedClone
+    /// 无法查询或未确认共享状态（例如 `getattrlist` 失败或测试替身未提供），保守视为共享未知
+    case unknown
+}
+
 /// 扫描边界或权限缺口分类。
 public enum ScanBoundaryKind: String, Sendable, Hashable, Codable, CaseIterable {
     /// 权限被拒绝（`EACCES` / `EPERM`）
@@ -26,10 +36,32 @@ public enum ScanBoundaryKind: String, Sendable, Hashable, Codable, CaseIterable 
     case volumeUnavailable
     /// 符号链接未跟随（防止越界或循环递归）
     case symbolicLinkSkipped
+    /// 云占位目录跳过未展开（遵循 Apple TN3150）
+    case datalessSkipped
     /// 云占位状态未知
     case datalessUnknown
     /// 其他底层 I/O 错误
     case ioError
+}
+
+/// 导致扫描覆盖范围不完整的具体原因。
+public enum ScanCoverageIncompleteReason: String, Sendable, Hashable, Codable, CaseIterable {
+    /// 达到 `maxDepth` 深度限制，部分子目录被截断未扫描
+    case depthTruncated
+    /// 局部子树重扫（仅覆盖指定子树，不可作为全盘基线）
+    case subtreeOnly
+    /// 扫描被主动取消或外层任务取消
+    case cancelled
+    /// 存在无权限或不可达路径
+    case hasInaccessiblePaths
+    /// 跳过未展开的云占位目录
+    case hasSkippedDataless
+    /// 存在云占位状态未知的条目
+    case hasDatalessUnknown
+    /// 遇到默认未跨越的卷挂载点边界
+    case hasVolumeBoundary
+    /// 扫描因根目录不可达或严重错误失败
+    case failed
 }
 
 /// 扫描过程中观测到的单条权限缺口或边界记录。
@@ -65,11 +97,13 @@ public struct ScanGapRecord: Sendable, Hashable, Codable {
     }
 }
 
-/// 本次扫描的实际覆盖范围声明（严禁把取消、权限缺口或局部重扫伪装为全盘完整覆盖）。
+/// 本次扫描的实际覆盖范围声明（严禁把取消、深度截断、权限缺口或局部重扫伪装为全盘完整覆盖）。
 public enum ScanCoverageScope: String, Sendable, Hashable, Codable, CaseIterable {
-    /// 完整覆盖目标根路径，无取消且无阻断性缺口
+    /// 完整覆盖目标根路径，无取消、无深度截断且无阻断性缺口
     case complete
-    /// 目标根路径已遍历完成，但存在权限缺口、外接卷边界或未知云状态
+    /// 目标根路径遍历完成，但因 `maxDepth` 发生深度截断
+    case depthTruncated
+    /// 目标根路径已遍历完成，但存在权限缺口、云占位跳过、外接卷边界或未知云状态
     case partialWithGaps
     /// 扫描被主动取消，仅覆盖已遍历部分
     case partialCancelled
@@ -77,10 +111,15 @@ public enum ScanCoverageScope: String, Sendable, Hashable, Codable, CaseIterable
     case partialPaused
     /// 局部子树重扫（仅覆盖指定子目录，不代表父级或全盘）
     case subtreeOnly
-    /// 局部子树重扫完成，但子树内仍存在缺口
+    /// 局部子树重扫完成，但子树内仍存在缺口或深度截断
     case subtreeWithGaps
     /// 扫描因根目录不可达或严重错误失败
     case failed
+
+    /// 是否为可比对的完整扫描覆盖范围
+    public var isComplete: Bool {
+        self == .complete
+    }
 }
 
 /// 扫描配置参数。
@@ -130,8 +169,13 @@ public struct ScannedEntry: Sendable, Hashable {
     /// 云占位状态
     public let datalessState: DatalessState
 
-    /// 是否存在 APFS Clone / 写时复制共享块提示（为 `true` 时可释放估算保守置 `nil`）
-    public let isCloneOrSharedHint: Bool
+    /// APFS Clone / 共享块探测状态
+    public let cloneStatus: CloneShareStatus
+
+    /// 是否可能存在共享块或 Clone（`cloneStatus != .exclusive`）
+    public var isCloneOrSharedHint: Bool {
+        cloneStatus != .exclusive
+    }
 
     /// 创建扫描条目事实。
     public init(
@@ -139,13 +183,13 @@ public struct ScannedEntry: Sendable, Hashable {
         linkCount: UInt64,
         isDuplicateHardLink: Bool,
         datalessState: DatalessState,
-        isCloneOrSharedHint: Bool
+        cloneStatus: CloneShareStatus
     ) {
         self.node = node
         self.linkCount = linkCount
         self.isDuplicateHardLink = isDuplicateHardLink
         self.datalessState = datalessState
-        self.isCloneOrSharedHint = isCloneOrSharedHint
+        self.cloneStatus = cloneStatus
     }
 }
 
@@ -159,6 +203,9 @@ public struct ScanProgress: Sendable, Hashable {
 
     /// 确认属于云占位的条目数
     public let datalessCount: Int64
+
+    /// 跳过未展开的云占位目录数
+    public let datalessSkippedCount: Int64
 
     /// 云占位状态未知的条目数
     public let datalessUnknownCount: Int64
@@ -183,6 +230,7 @@ public struct ScanProgress: Sendable, Hashable {
         scannedCount: Int64,
         inaccessibleCount: Int64,
         datalessCount: Int64,
+        datalessSkippedCount: Int64,
         datalessUnknownCount: Int64,
         volumeBoundaryCount: Int64,
         symlinkSkippedCount: Int64,
@@ -193,6 +241,7 @@ public struct ScanProgress: Sendable, Hashable {
         self.scannedCount = scannedCount
         self.inaccessibleCount = inaccessibleCount
         self.datalessCount = datalessCount
+        self.datalessSkippedCount = datalessSkippedCount
         self.datalessUnknownCount = datalessUnknownCount
         self.volumeBoundaryCount = volumeBoundaryCount
         self.symlinkSkippedCount = symlinkSkippedCount
@@ -219,6 +268,14 @@ public struct ScanResult: Sendable, Hashable {
     /// 本次扫描的实际覆盖范围
     public let coverageScope: ScanCoverageScope
 
+    /// 导致扫描不完整的具体原因集合（完整扫描为空）
+    public let coverageReasons: Set<ScanCoverageIncompleteReason>
+
+    /// 是否允许发布为可比对的目录增长基线快照（仅完整扫描为 `true`）
+    public var isBaselineSnapshotEligible: Bool {
+        coverageScope.isComplete && coverageReasons.isEmpty
+    }
+
     /// 扫描开始时间
     public let startedAt: Date
 
@@ -228,7 +285,7 @@ public struct ScanResult: Sendable, Hashable {
     /// 全部观测到的条目事实（含重复硬链接观测路径、云占位及缺口目录自身节点）
     public let entries: [ScannedEntry]
 
-    /// 生成的目录聚合快照
+    /// 生成的目录聚合快照（仅可比完整扫描会生成并持久化，部分/取消/子树扫描为空）
     public let snapshots: [DirectorySnapshot]
 
     /// 扫描过程中记录的所有权限缺口与边界
@@ -240,13 +297,13 @@ public struct ScanResult: Sendable, Hashable {
     /// 按 `(volumeID, fileID)` 去重后的实际物理块总占用（同一硬链接组仅计入 1 次）
     public let deduplicatedAllocatedBytes: Int64
 
-    /// 保守汇总的可估算释放字节数；若存在 Clone、云占位或未知状态项，则为 `nil`（未知）
+    /// 保守汇总的可估算释放字节数；若存在 Clone、共享未知、硬链接(`st_nlink > 1`)、云占位或未知状态项，则为 `nil`（未知）
     public let estimatedReclaimableBytes: Int64?
 
-    /// 已知可安全估算部分的物理字节总和（不含未知项与重复硬链接）
+    /// 已知可安全估算部分的物理字节总和（不含未知项、共享块与硬链接）
     public let knownReclaimableBytes: Int64
 
-    /// 是否存在无法精确估算释放量的条目（如 APFS Clone、云占位或状态未知）
+    /// 是否存在无法精确估算释放量的条目（如 APFS Clone、共享未知、多硬链接、云占位或状态未知）
     public let hasUnknownReclaimableItems: Bool
 
     /// 权限或访问缺口总数（`inaccessibleCount`）
@@ -254,6 +311,9 @@ public struct ScanResult: Sendable, Hashable {
 
     /// 确认云占位（`SF_DATALESS`）文件数
     public let datalessFileCount: Int64
+
+    /// 跳过未展开的云占位目录数
+    public let datalessSkippedCount: Int64
 
     /// 云占位状态未知条目数
     public let datalessUnknownCount: Int64
@@ -277,6 +337,7 @@ public struct ScanResult: Sendable, Hashable {
         rootVolumeID: UInt64?,
         status: ScanStatus,
         coverageScope: ScanCoverageScope,
+        coverageReasons: Set<ScanCoverageIncompleteReason>,
         startedAt: Date,
         finishedAt: Date,
         entries: [ScannedEntry],
@@ -289,6 +350,7 @@ public struct ScanResult: Sendable, Hashable {
         hasUnknownReclaimableItems: Bool,
         inaccessibleCount: Int64,
         datalessFileCount: Int64,
+        datalessSkippedCount: Int64,
         datalessUnknownCount: Int64,
         volumeBoundaryCount: Int64,
         symlinkSkippedCount: Int64,
@@ -300,6 +362,7 @@ public struct ScanResult: Sendable, Hashable {
         self.rootVolumeID = rootVolumeID
         self.status = status
         self.coverageScope = coverageScope
+        self.coverageReasons = coverageReasons
         self.startedAt = startedAt
         self.finishedAt = finishedAt
         self.entries = entries
@@ -312,6 +375,7 @@ public struct ScanResult: Sendable, Hashable {
         self.hasUnknownReclaimableItems = hasUnknownReclaimableItems
         self.inaccessibleCount = inaccessibleCount
         self.datalessFileCount = datalessFileCount
+        self.datalessSkippedCount = datalessSkippedCount
         self.datalessUnknownCount = datalessUnknownCount
         self.volumeBoundaryCount = volumeBoundaryCount
         self.symlinkSkippedCount = symlinkSkippedCount
