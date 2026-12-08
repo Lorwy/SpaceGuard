@@ -76,7 +76,36 @@ public struct OperationManifestItem: Sendable, Hashable, Codable, Identifiable {
     }
 }
 
-/// 不可变删除事务清单（在进入废纸篓执行器前须通过 `validateForDeletion(denylist:)` 门禁）。
+/// 真实删除执行前由 `lstat` 与路径解析确认的条目实测快照。
+///
+/// 清单入队仅做词法预检；真正授权执行删除前，执行器必须提供全部已确认字段，任一字段缺失即按 Fail-Closed 拒绝。
+public struct ConfirmedTargetSnapshot: Sendable, Hashable {
+    /// 经文件系统解析后的真实路径（如 `realpath` 或无符号链接穿透路径）
+    public let resolvedPath: String?
+
+    /// 实时 `lstat` 观测到的卷与 inode 身份
+    public let observedIdentity: FileIdentity?
+
+    /// 实时 `lstat` 观测到的条目类型
+    public let observedFileType: FileEntryType?
+
+    /// 创建实测快照。
+    public init(
+        resolvedPath: String?,
+        observedIdentity: FileIdentity?,
+        observedFileType: FileEntryType?
+    ) {
+        self.resolvedPath = resolvedPath
+        self.observedIdentity = observedIdentity
+        self.observedFileType = observedFileType
+    }
+}
+
+/// 不可变删除事务清单。
+///
+/// 契约分层说明：
+/// 1. `preflightValidate(denylist:)` 仅在清单入队前执行风险等级与路径词法/Denylist 预检，**不构成最终执行许可**；
+/// 2. 真正的执行许可必须由后续 `SpaceGuardDeletion` 执行器在 `lstat` 确认真实路径、卷与条目身份后，调用 `verifyExecutionPreconditions(for:snapshot:denylist:)` 核验通过。
 public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
     /// 事务唯一标识
     public let id: UUID
@@ -108,9 +137,11 @@ public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
         self.estimatedReclaimableBytes = estimatedReclaimableBytes
     }
 
-    /// 执行删除前安全门禁校验：逐项拒绝 `R0`/`R4` 风险等级以及命中 `HardcodedDenylist` 的条目。
+    /// 清单入队前词法预检：逐项拒绝 `R0`/`R4` 风险等级以及命中 `HardcodedDenylist` 的条目。
+    ///
+    /// 注意：本方法仅做词法与策略预检，不替代执行器在真实删除前的 `lstat` 身份与路径核验。
     /// - Parameter denylist: 用于校验的硬编码 Denylist 实例。
-    public func validateForDeletion(denylist: HardcodedDenylist = HardcodedDenylist()) throws {
+    public func preflightValidate(denylist: HardcodedDenylist = HardcodedDenylist()) throws {
         for item in items {
             guard item.riskLevel.isDeletable else {
                 throw SpaceGuardError.riskLevelBlocked(
@@ -118,7 +149,58 @@ public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
                     riskLevel: item.riskLevel
                 )
             }
-            try denylist.validateDeletable(path: item.canonicalPath)
+            try denylist.validateDeletable(
+                path: item.canonicalPath,
+                isDirectory: item.fileType == .directory
+            )
         }
+    }
+
+    /// 单条目执行许可门禁契约：要求实测快照完整且与清单记录的卷、条目身份及类型一致，并通过双路径 Denylist 复核。
+    /// - Parameters:
+    ///   - item: 清单中的目标条目。
+    ///   - snapshot: 执行器实时观测到的目标快照；任一解析字段缺失均 Fail-Closed 拒绝。
+    ///   - denylist: 硬编码 Denylist 实例。
+    public func verifyExecutionPreconditions(
+        for item: OperationManifestItem,
+        snapshot: ConfirmedTargetSnapshot?,
+        denylist: HardcodedDenylist = HardcodedDenylist()
+    ) throws {
+        guard item.riskLevel.isDeletable else {
+            throw SpaceGuardError.riskLevelBlocked(
+                path: item.canonicalPath,
+                riskLevel: item.riskLevel
+            )
+        }
+
+        guard let snapshot,
+              let resolvedPath = snapshot.resolvedPath,
+              let observedIdentity = snapshot.observedIdentity,
+              let observedFileType = snapshot.observedFileType else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "真实路径、卷或条目身份未能确认，拒绝授予执行许可"
+            )
+        }
+
+        guard observedIdentity == item.identity else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "卷或文件节点身份发生变更"
+            )
+        }
+
+        guard observedFileType == item.fileType else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "文件系统条目类型发生变更"
+            )
+        }
+
+        try denylist.validateDeletable(
+            path: item.canonicalPath,
+            resolvedPath: resolvedPath,
+            isDirectory: observedFileType == .directory
+        )
     }
 }

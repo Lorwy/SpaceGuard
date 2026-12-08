@@ -86,26 +86,99 @@ final class CoreContractsTests: XCTestCase {
         }
     }
 
-    func testOperationManifestValidationGate() throws {
+    func testOperationManifestPreflightAndExecutionPreconditions() throws {
         let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
         let identity = FileIdentity(volumeID: 1, fileID: 42)
 
+        let validItem = OperationManifestItem(
+            identity: identity,
+            canonicalPath: "/Users/alice/Library/Caches/com.example.app",
+            fileType: .directory,
+            logicalBytes: 1024,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            riskLevel: .r1,
+            ruleID: "app-cache"
+        )
         let validManifest = OperationManifest(
             operationType: .trash,
-            items: [
-                OperationManifestItem(
-                    identity: identity,
-                    canonicalPath: "/Users/alice/Library/Caches/com.example.app",
-                    fileType: .directory,
-                    logicalBytes: 1024,
-                    modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
-                    riskLevel: .r1,
-                    ruleID: "app-cache"
-                )
-            ],
+            items: [validItem],
             estimatedReclaimableBytes: 1024
         )
-        XCTAssertNoThrow(try validManifest.validateForDeletion(denylist: denylist))
+        XCTAssertNoThrow(try validManifest.preflightValidate(denylist: denylist))
+
+        // 执行许可核验：完整且一致的实测快照应通过
+        let confirmedSnapshot = ConfirmedTargetSnapshot(
+            resolvedPath: "/Users/alice/Library/Caches/com.example.app",
+            observedIdentity: identity,
+            observedFileType: .directory
+        )
+        XCTAssertNoThrow(
+            try validManifest.verifyExecutionPreconditions(
+                for: validItem,
+                snapshot: confirmedSnapshot,
+                denylist: denylist
+            )
+        )
+
+        // 执行许可核验：实测快照缺失或任意关键字段为 nil 时必须 Fail-Closed 拒绝
+        let incompleteSnapshots: [ConfirmedTargetSnapshot?] = [
+            nil,
+            ConfirmedTargetSnapshot(resolvedPath: nil, observedIdentity: identity, observedFileType: .directory),
+            ConfirmedTargetSnapshot(resolvedPath: validItem.canonicalPath, observedIdentity: nil, observedFileType: .directory),
+            ConfirmedTargetSnapshot(resolvedPath: validItem.canonicalPath, observedIdentity: identity, observedFileType: nil)
+        ]
+        for snapshot in incompleteSnapshots {
+            XCTAssertThrowsError(
+                try validManifest.verifyExecutionPreconditions(
+                    for: validItem,
+                    snapshot: snapshot,
+                    denylist: denylist
+                )
+            ) { error in
+                guard case .toctouMismatch = error as? SpaceGuardError else {
+                    XCTFail("预期缺失快照抛出 toctouMismatch，实际为: \(error)")
+                    return
+                }
+            }
+        }
+
+        // 执行许可核验：身份或类型发生漂移时必须拒绝
+        let driftedIdentity = ConfirmedTargetSnapshot(
+            resolvedPath: validItem.canonicalPath,
+            observedIdentity: FileIdentity(volumeID: 1, fileID: 99),
+            observedFileType: .directory
+        )
+        XCTAssertThrowsError(
+            try validManifest.verifyExecutionPreconditions(
+                for: validItem,
+                snapshot: driftedIdentity,
+                denylist: denylist
+            )
+        ) { error in
+            guard case .toctouMismatch = error as? SpaceGuardError else {
+                XCTFail("预期身份变更抛出 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        // 执行许可核验：真实路径解析指向 Denylist 时必须阻断
+        let symlinkedToProtected = ConfirmedTargetSnapshot(
+            resolvedPath: "/Users/alice/.ssh",
+            observedIdentity: identity,
+            observedFileType: .directory
+        )
+        XCTAssertThrowsError(
+            try validManifest.verifyExecutionPreconditions(
+                for: validItem,
+                snapshot: symlinkedToProtected,
+                denylist: denylist
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? SpaceGuardError,
+                .denylistBlocked(path: "/Users/alice/.ssh", matchedRule: "~/.ssh")
+            )
+        }
 
         let r0Manifest = OperationManifest(
             operationType: .cleanup,
@@ -119,7 +192,7 @@ final class CoreContractsTests: XCTestCase {
                 )
             ]
         )
-        XCTAssertThrowsError(try r0Manifest.validateForDeletion(denylist: denylist)) { error in
+        XCTAssertThrowsError(try r0Manifest.preflightValidate(denylist: denylist)) { error in
             XCTAssertEqual(
                 error as? SpaceGuardError,
                 .riskLevelBlocked(path: "/Users/alice/Downloads/archive.zip", riskLevel: .r0)
@@ -138,7 +211,7 @@ final class CoreContractsTests: XCTestCase {
                 )
             ]
         )
-        XCTAssertThrowsError(try r4Manifest.validateForDeletion(denylist: denylist)) { error in
+        XCTAssertThrowsError(try r4Manifest.preflightValidate(denylist: denylist)) { error in
             XCTAssertEqual(
                 error as? SpaceGuardError,
                 .riskLevelBlocked(path: "/Users/alice/Downloads/file.txt", riskLevel: .r4)
@@ -157,7 +230,7 @@ final class CoreContractsTests: XCTestCase {
                 )
             ]
         )
-        XCTAssertThrowsError(try denylistManifest.validateForDeletion(denylist: denylist)) { error in
+        XCTAssertThrowsError(try denylistManifest.preflightValidate(denylist: denylist)) { error in
             XCTAssertEqual(
                 error as? SpaceGuardError,
                 .denylistBlocked(path: "/Users/alice/.ssh/id_ed25519", matchedRule: "~/.ssh")

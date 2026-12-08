@@ -125,6 +125,55 @@ final class HardcodedDenylistTests: XCTestCase {
         XCTAssertFalse(denylist.isBlocked(path: weChatTemp))
     }
 
+    func testDirectoryIntersectionBlocksAncestorsAndUnprovenContainersWithoutFalsePositives() {
+        // 保护项的祖先目录（整体删除会波及 `/private/etc`、`/private/var/db`、`/var/db`）必须阻断
+        let ancestorDirectories = [
+            "/private",
+            "/var",
+            "~/Library/Containers",
+            "~/Library/Group Containers",
+            "~/Library/Containers/com.tencent.xinWeChat",
+            "~/Library/Containers/com.tencent.xinWeChat/Data",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0/hash123"
+        ]
+        for path in ancestorDirectories {
+            XCTAssertTrue(denylist.isBlocked(path: path, isDirectory: true), "预期包含受保护项的目录被阻断: \(path)")
+            XCTAssertThrowsError(try denylist.validateDeletable(path: path, isDirectory: true))
+        }
+
+        // 合法精确缓存子目录及独立非敏感目录不应被误伤
+        let safeDirectories = [
+            "/private/tmp/spaceguard-cache",
+            "~/Library/Caches/com.example.safe",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/ImageCache",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/tmp",
+            "~/Downloads/build-artifacts"
+        ]
+        for path in safeDirectories {
+            XCTAssertFalse(denylist.isBlocked(path: path, isDirectory: true), "预期合法缓存目录放行: \(path)")
+            XCTAssertNoThrow(try denylist.validateDeletable(path: path, isDirectory: true))
+        }
+    }
+
+    func testInvalidHomeDirectoryFailsClosedForAllChecks() {
+        let invalidHomes = ["", "   ", "/Users/a\0b", "relative/home"]
+        for home in invalidHomes {
+            let invalidDenylist = HardcodedDenylist(homeDirectory: home)
+            XCTAssertFalse(invalidDenylist.hasValidHomeDirectory)
+            XCTAssertNil(invalidDenylist.homeDirectory)
+            XCTAssertNil(invalidDenylist.normalizePath("/tmp/safe-cache"))
+            XCTAssertTrue(invalidDenylist.isBlocked(path: "/tmp/safe-cache"))
+            XCTAssertNotNil(invalidDenylist.match(path: "/tmp/safe-cache"))
+            XCTAssertThrowsError(try invalidDenylist.validateDeletable(path: "/tmp/safe-cache")) { error in
+                guard case .invalidPath = error as? SpaceGuardError else {
+                    XCTFail("预期无效 home 抛出 invalidPath，实际为: \(error)")
+                    return
+                }
+            }
+        }
+    }
+
     func testDualPathSymlinkCheckBlocksTargetInDenylist() {
         let symlinkPath = "/Users/alice/Downloads/innocent-link"
         let resolvedTarget = "/Users/alice/.ssh/id_ed25519"
