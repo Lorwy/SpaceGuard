@@ -2,10 +2,36 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardStorage
 
+/// 删除事务执行结果（将账本持久化记录、整卷观测差值与未决对账记录严格分离）。
+public struct DeletionExecutionResult: Sendable, Equatable {
+    /// 持久化后的操作事务记录（其中 `actualFreedBytes` 始终保持 `nil`，不以整卷差值冒充实测释放）
+    public let operation: StoredOperation
+
+    /// 整卷可用空间的观测参考差值（仅作参考，不可作为本操作实际释放字节数）
+    public let observedVolumeDeltaBytes: Int64?
+
+    /// 当前操作关联的未决/需对账记录列表（非空表示存在暂停待核实条目）
+    public let pendingReconciliationRecords: [ReconciliationRecord]
+
+    /// 创建删除事务执行结果。
+    public init(
+        operation: StoredOperation,
+        observedVolumeDeltaBytes: Int64?,
+        pendingReconciliationRecords: [ReconciliationRecord] = []
+    ) {
+        self.operation = operation
+        self.observedVolumeDeltaBytes = observedVolumeDeltaBytes
+        self.pendingReconciliationRecords = pendingReconciliationRecords
+    }
+}
+
 /// 事务式非提权删除执行引擎。
 ///
-/// 负责串联不可变清单登记、幂等重试与断点恢复、每项独立授权与 TOCTOU 复核、
-/// 非提权废纸篓移入、逐项实时落盘记账以及前后卷可用容量差值核算。
+/// 安全边界说明：
+/// 1. 阶段稿默认使用 `DisabledTrashAdapter`，绝不默认触发真实磁盘废纸篓操作；
+/// 2. 不将 `#7` 的只读预检证据作为执行许可，而是在执行点独立核验授权、取消状态与实时对象身份；
+/// 3. 移动前通过 `ReconciliationJournal` 独占领取条目，移动后若去向不明或账本落盘失败则进入未决对账暂停状态；
+/// 4. 整卷可用容量差值仅作 `observedVolumeDeltaBytes` 观测返回，账本 `actualFreedBytes` 严格保持 `nil`。
 public actor DeletionExecutorActor {
     private var ledger: FeatureLedger?
     private let authority: AuthorizationAuthority
@@ -13,17 +39,21 @@ public actor DeletionExecutorActor {
     private let probe: any ReadOnlyTargetProbing
     private let trashAdapter: any TrashAdapting
     private let capacityMeasurer: any VolumeCapacityMeasuring
+    private let reconciliationJournal: ReconciliationJournal
     private let denylist: HardcodedDenylist
     private let clock: @Sendable () -> Date
+    private var activeOperations: Set<UUID> = []
+    private let beforeLedgerCommitHook: (@Sendable (OperationItemOutcome) throws -> Void)?
 
     /// 创建删除执行引擎实例。
     /// - Parameters:
     ///   - databaseURL: `FeatureLedger` 持久化 SQLite 数据库文件路径。
     ///   - authority: 共享权威授权状态容器。
-    ///   - preflightVerifier: 只读执行前校验器（默认使用同一 `clock` 构建）。
+    ///   - preflightVerifier: 只读静态/预检校验器（默认使用同一 `clock` 构建）。
     ///   - probe: 只读实时目标探针（默认使用 `PosixReadOnlyTargetProbe`）。
-    ///   - trashAdapter: 非提权废纸篓适配器（默认使用 `SystemFileManagerTrashAdapter`）。
-    ///   - capacityMeasurer: 卷可用容量测量器（默认使用 `SystemVolumeCapacityMeasurer`）。
+    ///   - trashAdapter: 非提权废纸篓适配器（阶段稿默认使用 `DisabledTrashAdapter` 停用真实磁盘操作）。
+    ///   - capacityMeasurer: 卷可用容量观测器（仅用于参考观测差值）。
+    ///   - reconciliationJournal: 原子持久化对账日志（默认落盘在数据库同级 `.reconciliation.json`）。
     ///   - denylist: 硬编码 Denylist 护栏实例。
     ///   - clock: 当前时钟提供函数（测试可注入可变时钟）。
     public init(
@@ -31,8 +61,9 @@ public actor DeletionExecutorActor {
         authority: AuthorizationAuthority,
         preflightVerifier: PreflightVerifier? = nil,
         probe: any ReadOnlyTargetProbing = PosixReadOnlyTargetProbe(),
-        trashAdapter: any TrashAdapting = SystemFileManagerTrashAdapter(),
+        trashAdapter: any TrashAdapting = DisabledTrashAdapter(),
         capacityMeasurer: any VolumeCapacityMeasuring = SystemVolumeCapacityMeasurer(),
+        reconciliationJournal: ReconciliationJournal? = nil,
         denylist: HardcodedDenylist = HardcodedDenylist(),
         clock: @escaping @Sendable () -> Date = Date.init
     ) throws {
@@ -42,8 +73,34 @@ public actor DeletionExecutorActor {
         self.probe = probe
         self.trashAdapter = trashAdapter
         self.capacityMeasurer = capacityMeasurer
+        self.reconciliationJournal = reconciliationJournal
+            ?? ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: databaseURL))
         self.denylist = denylist
         self.clock = clock
+        self.beforeLedgerCommitHook = nil
+    }
+
+    init(
+        databaseURL: URL,
+        authority: AuthorizationAuthority,
+        probe: any ReadOnlyTargetProbing,
+        trashAdapter: any TrashAdapting,
+        capacityMeasurer: any VolumeCapacityMeasuring,
+        reconciliationJournal: ReconciliationJournal,
+        denylist: HardcodedDenylist,
+        clock: @escaping @Sendable () -> Date,
+        beforeLedgerCommitHook: (@Sendable (OperationItemOutcome) throws -> Void)?
+    ) throws {
+        self.ledger = try FeatureLedger(databaseURL: databaseURL)
+        self.authority = authority
+        self.preflightVerifier = PreflightVerifier(clock: clock)
+        self.probe = probe
+        self.trashAdapter = trashAdapter
+        self.capacityMeasurer = capacityMeasurer
+        self.reconciliationJournal = reconciliationJournal
+        self.denylist = denylist
+        self.clock = clock
+        self.beforeLedgerCommitHook = beforeLedgerCommitHook
     }
 
     /// 关闭底层账本数据库连接。
@@ -53,25 +110,37 @@ public actor DeletionExecutorActor {
         try await activeLedger.close()
     }
 
-    /// 执行不可变删除事务清单（支持幂等重试、断点恢复、逐项独立复核与实时落盘记账）。
-    /// - Parameters:
-    ///   - manifest: 不可变删除事务清单。
-    ///   - authorization: 已签发的删除授权令牌句柄。
-    ///   - stepLimit: 可选单轮最多处理的 `.pending` 条目数（主要用于模拟中途崩溃/断点恢复；`nil` 表示执行全部并收束终态）。
-    ///   - cancellationCheck: 可选外部取消检查闭包（与 `Task.isCancelled` 联合生效）。
-    /// - Returns: 持久化后的最新 `StoredOperation` 快照。
+    /// 执行不可变删除事务清单（支持独占领取、未决对账暂停、幂等重试与断点恢复）。
     public func execute(
         manifest: OperationManifest,
         authorization: DeletionAuthorization,
         stepLimit: Int? = nil,
         cancellationCheck: (@Sendable () -> Bool)? = nil
-    ) async throws -> StoredOperation {
+    ) async throws -> DeletionExecutionResult {
         let activeLedger = try requireLedger()
-        var storedOperation = try await loadOrInitializeOperation(manifest: manifest, ledger: activeLedger)
 
-        // 已终态的操作绝不重复删除，直接返回已持久化结果
+        guard activeOperations.insert(manifest.id).inserted else {
+            throw SpaceGuardError.storageError(
+                reason: "操作 \(manifest.id.uuidString) 正在执行中，拒绝并发重入"
+            )
+        }
+        defer { activeOperations.remove(manifest.id) }
+
+        // 若存在未决对账记录，暂停拒绝直接重做该操作，直到对账完成
+        let unresolved = try reconciliationJournal.records(forOperationID: manifest.id)
+        guard unresolved.isEmpty else {
+            throw SpaceGuardError.storageError(
+                reason: "操作 \(manifest.id.uuidString) 存在 \(unresolved.count) 条未决对账记录，已暂停重试"
+            )
+        }
+
+        var storedOperation = try await loadOrInitializeOperation(manifest: manifest, ledger: activeLedger)
         guard storedOperation.status == .pending else {
-            return storedOperation
+            return DeletionExecutionResult(
+                operation: storedOperation,
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: []
+            )
         }
 
         let pendingItems = pendingItemsToExecute(in: manifest, outcomes: storedOperation.outcomes)
@@ -83,59 +152,61 @@ public actor DeletionExecutorActor {
 
         for item in pendingItems {
             if let stepLimit, processedInThisRun >= stepLimit {
-                return try await reloadOperation(id: manifest.id, ledger: activeLedger)
+                let current = try await reloadOperation(id: manifest.id, ledger: activeLedger)
+                return DeletionExecutionResult(operation: current, observedVolumeDeltaBytes: nil)
             }
 
             let isExternallyCancelled = Task.isCancelled || (cancellationCheck?() ?? false)
-            let outcome: OperationItemOutcome
             if isExternallyCancelled || wasCancelled {
                 wasCancelled = true
-                outcome = OperationItemOutcome(
+                let skippedOutcome = OperationItemOutcome(
                     itemID: item.id,
                     status: .skipped,
                     trashPath: nil,
                     error: SpaceGuardError.cancelled.localizedDescription
                 )
+                try await commitOutcome(skippedOutcome, operationID: manifest.id, ledger: activeLedger)
             } else {
-                let stepResult = await executeSingleItem(
+                let outcome = try await executeSingleItem(
                     item,
                     manifest: manifest,
-                    authorization: authorization
+                    authorization: authorization,
+                    ledger: activeLedger,
+                    cancellationCheck: cancellationCheck
                 )
-                if stepResult.triggeredCancellation {
+                if outcome.triggeredCancellation {
                     wasCancelled = true
                 }
-                outcome = stepResult.outcome
             }
 
-            try await activeLedger.recordOperationProgress(id: manifest.id, outcomes: [outcome])
             processedInThisRun += 1
-
             if let stepLimit, processedInThisRun >= stepLimit {
-                return try await reloadOperation(id: manifest.id, ledger: activeLedger)
+                let current = try await reloadOperation(id: manifest.id, ledger: activeLedger)
+                return DeletionExecutionResult(operation: current, observedVolumeDeltaBytes: nil)
             }
         }
 
         storedOperation = try await reloadOperation(id: manifest.id, ledger: activeLedger)
-        let finalStatus = computeFinalStatus(
-            outcomes: storedOperation.outcomes,
-            wasCancelled: wasCancelled
-        )
-
-        let completedCount = storedOperation.outcomes.filter { $0.status == .completed }.count
-        let measuredFreedBytes = computeMeasuredFreedBytes(
-            completedCount: completedCount,
+        let finalStatus = computeFinalStatus(outcomes: storedOperation.outcomes, wasCancelled: wasCancelled)
+        let observedDelta = computeObservedVolumeDelta(
             beforeAvailableBytes: beforeAvailableBytes,
             samplePath: samplePath
         )
 
+        // 卷空闲容量差值仅作观测参考，写入账本的 measuredFreedBytes 严格传 nil
         try await activeLedger.recordOperationProgress(
             id: manifest.id,
             outcomes: [],
             finalStatus: finalStatus,
-            measuredFreedBytes: measuredFreedBytes
+            measuredFreedBytes: nil
         )
-        return try await reloadOperation(id: manifest.id, ledger: activeLedger)
+        let finalOperation = try await reloadOperation(id: manifest.id, ledger: activeLedger)
+        let remainingRecords = try reconciliationJournal.records(forOperationID: manifest.id)
+        return DeletionExecutionResult(
+            operation: finalOperation,
+            observedVolumeDeltaBytes: observedDelta,
+            pendingReconciliationRecords: remainingRecords
+        )
     }
 
     // MARK: - 私有辅助
@@ -192,88 +263,156 @@ public actor DeletionExecutorActor {
     private func executeSingleItem(
         _ item: OperationManifestItem,
         manifest: OperationManifest,
-        authorization: DeletionAuthorization
-    ) async -> (outcome: OperationItemOutcome, triggeredCancellation: Bool) {
-        // 1. 每项提交前独立向共享权威容器复检授权
+        authorization: DeletionAuthorization,
+        ledger: FeatureLedger,
+        cancellationCheck: (@Sendable () -> Bool)?
+    ) async throws -> (outcome: OperationItemOutcome, triggeredCancellation: Bool) {
+        // 1. 独立执行点核验：向权威容器校验授权 -> 实时只读采样 -> 采样后复检授权与完整字段一致
+        let verifiedPath: String
         do {
-            try await authority.validate(
-                authorization: authorization,
-                for: item.id,
-                in: manifest,
-                now: clock()
-            )
-        } catch let error as SpaceGuardError {
-            let isRevoked = (error == .cancelled)
-            return (
-                OperationItemOutcome(
-                    itemID: item.id,
-                    status: .skipped,
-                    trashPath: nil,
-                    error: error.localizedDescription
-                ),
-                isRevoked
-            )
-        } catch {
-            return (
-                OperationItemOutcome(
-                    itemID: item.id,
-                    status: .skipped,
-                    trashPath: nil,
-                    error: error.localizedDescription
-                ),
-                false
-            )
-        }
-
-        // 2. 每项提交前独立执行只读预检与 lstat TOCTOU 复核
-        let evidence: PreflightVerificationEvidence
-        do {
-            evidence = try await preflightVerifier.verifyBeforeExecution(
+            verifiedPath = try await verifyItemAtExecutionPoint(
+                item,
                 manifest: manifest,
-                authority: authority,
                 authorization: authorization,
-                itemID: item.id,
-                probe: probe,
-                denylist: denylist
+                cancellationCheck: cancellationCheck
             )
         } catch let error as SpaceGuardError {
-            return mapVerificationError(error, itemID: item.id)
+            let mapped = mapVerificationError(error, itemID: item.id)
+            try await commitOutcome(mapped.outcome, operationID: manifest.id, ledger: ledger)
+            return mapped
         } catch {
-            return (
-                OperationItemOutcome(
-                    itemID: item.id,
-                    status: .toctouMismatch,
-                    trashPath: nil,
-                    error: error.localizedDescription
-                ),
-                false
+            let outcome = OperationItemOutcome(
+                itemID: item.id,
+                status: .toctouMismatch,
+                trashPath: nil,
+                error: error.localizedDescription
+            )
+            try await commitOutcome(outcome, operationID: manifest.id, ledger: ledger)
+            return (outcome, false)
+        }
+
+        // 2. 移动前独占领取条目，进入 inFlight 未决状态
+        try reconciliationJournal.claimInFlight(
+            operationID: manifest.id,
+            itemID: item.id,
+            originalPath: verifiedPath,
+            at: clock()
+        )
+
+        // 3. 调用废纸篓适配器；严禁在去向不明或记账失败时标为普通失败重试
+        let trashPath: String
+        do {
+            trashPath = try trashAdapter.moveToTrash(at: verifiedPath)
+        } catch {
+            // 适配器明确抛出错误且未发生移动，结算 inFlight 并记录 failed
+            try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
+            let failedOutcome = OperationItemOutcome(
+                itemID: item.id,
+                status: .failed,
+                trashPath: nil,
+                error: error.localizedDescription
+            )
+            try await commitOutcome(failedOutcome, operationID: manifest.id, ledger: ledger)
+            return (failedOutcome, false)
+        }
+
+        guard !trashPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: manifest.id,
+                itemID: item.id,
+                originalPath: verifiedPath,
+                state: .unresolvedDestination,
+                trashPath: nil,
+                errorReason: "废纸篓适配器未返回有效去向路径",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(item.id.uuidString) 移动结果不明（未返回去向路径），已暂停等待对账"
             )
         }
 
-        // 3. 符号链接仅移入链接本身（不跟随指向目标）；普通文件与目录使用真实解析路径
-        let verifiedPath = (item.fileType == .symbolicLink) ? item.canonicalPath : evidence.resolvedPath
+        let completedOutcome = OperationItemOutcome(
+            itemID: item.id,
+            status: .completed,
+            trashPath: trashPath,
+            error: nil
+        )
         do {
-            let trashPath = try trashAdapter.moveToTrash(at: verifiedPath)
-            return (
-                OperationItemOutcome(
-                    itemID: item.id,
-                    status: .completed,
-                    trashPath: trashPath,
-                    error: nil
-                ),
-                false
-            )
+            try await commitOutcome(completedOutcome, operationID: manifest.id, ledger: ledger)
         } catch {
-            return (
-                OperationItemOutcome(
-                    itemID: item.id,
-                    status: .failed,
-                    trashPath: nil,
-                    error: error.localizedDescription
-                ),
-                false
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: manifest.id,
+                itemID: item.id,
+                originalPath: verifiedPath,
+                state: .movedPendingLedger,
+                trashPath: trashPath,
+                errorReason: "移动已返回路径但账本落盘失败: \(error.localizedDescription)",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(item.id.uuidString) 已移入 \(trashPath) 但账本记账失败，已暂停等待对账"
             )
         }
+
+        try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
+        return (completedOutcome, false)
+    }
+
+    private func verifyItemAtExecutionPoint(
+        _ item: OperationManifestItem,
+        manifest: OperationManifest,
+        authorization: DeletionAuthorization,
+        cancellationCheck: (@Sendable () -> Bool)?
+    ) async throws -> String {
+        guard !Task.isCancelled, !(cancellationCheck?() ?? false) else {
+            throw SpaceGuardError.cancelled
+        }
+
+        try await authority.validate(authorization: authorization, for: item.id, in: manifest, now: clock())
+
+        let observation = try probe.probe(item: item)
+
+        // 采样后再次核验取消状态与授权（防止并发撤销或采样期间过期）
+        guard !Task.isCancelled, !(cancellationCheck?() ?? false) else {
+            throw SpaceGuardError.cancelled
+        }
+        try await authority.validate(authorization: authorization, for: item.id, in: manifest, now: clock())
+
+        try manifest.verifyExecutionPreconditions(
+            forItemID: item.id,
+            snapshot: observation?.targetSnapshot,
+            denylist: denylist
+        )
+
+        guard let observation,
+              let resolvedPath = observation.targetSnapshot.resolvedPath,
+              let observedIdentity = observation.targetSnapshot.observedIdentity,
+              let observedLogicalBytes = observation.observedLogicalBytes,
+              let observedModifiedAt = observation.observedModifiedAt,
+              let recordedModifiedAt = item.modifiedAt,
+              item.identity.isConfirmed,
+              observedIdentity.isConfirmed,
+              observedLogicalBytes == item.logicalBytes,
+              abs(observedModifiedAt.timeIntervalSince(recordedModifiedAt)) <= 0.001 else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "执行前实时观测字段缺失或发生 TOCTOU 漂移，拒绝执行"
+            )
+        }
+
+        // 符号链接仅传递自身路径，普通文件与目录使用真实解析路径
+        return (item.fileType == .symbolicLink) ? item.canonicalPath : resolvedPath
+    }
+
+    private func commitOutcome(
+        _ outcome: OperationItemOutcome,
+        operationID: UUID,
+        ledger: FeatureLedger
+    ) async throws {
+        if let beforeLedgerCommitHook {
+            try beforeLedgerCommitHook(outcome)
+        }
+        try await ledger.recordOperationProgress(id: operationID, outcomes: [outcome])
     }
 
     private func mapVerificationError(
@@ -334,16 +473,13 @@ public actor DeletionExecutorActor {
         return .failed
     }
 
-    private func computeMeasuredFreedBytes(
-        completedCount: Int,
+    private func computeObservedVolumeDelta(
         beforeAvailableBytes: Int64?,
         samplePath: String?
     ) -> Int64? {
-        guard completedCount > 0,
-              let beforeAvailableBytes,
+        guard let beforeAvailableBytes,
               let samplePath,
-              let afterAvailableBytes = capacityMeasurer.availableCapacityBytes(forPath: samplePath),
-              afterAvailableBytes >= beforeAvailableBytes else {
+              let afterAvailableBytes = capacityMeasurer.availableCapacityBytes(forPath: samplePath) else {
             return nil
         }
         return afterAvailableBytes - beforeAvailableBytes

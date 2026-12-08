@@ -13,7 +13,25 @@ public protocol TrashAdapting: Sendable {
     func moveToTrash(at verifiedPath: String) throws -> String
 }
 
+/// 阶段稿默认启用的显式停用废纸篓适配器。
+///
+/// 在完成真实对象绑定与 MBP 实机验证前，默认拒绝执行任何真实磁盘废纸篓移动操作，防止阶段稿误触真实文件系统。
+public struct DisabledTrashAdapter: TrashAdapting, Sendable {
+    /// 创建默认停用的废纸篓适配器。
+    public init() {}
+
+    public func moveToTrash(at verifiedPath: String) throws -> String {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "trashItem(disabled)",
+            path: verifiedPath,
+            errnoCode: ENOTSUP
+        )
+    }
+}
+
 /// 基于系统 `FileManager.default.trashItem(at:resultingItemURL:)` 的非提权废纸篓适配器。
+///
+/// 仅限在完成显式实机绑定与用户确认后显式注入使用；阶段稿默认不启用。
 public struct SystemFileManagerTrashAdapter: TrashAdapting, Sendable {
     /// 创建系统废纸篓适配器。
     public init() {}
@@ -40,44 +58,10 @@ public struct SystemFileManagerTrashAdapter: TrashAdapting, Sendable {
     }
 }
 
-/// 仅用于合成目录单元测试的模拟废纸篓适配器。
-///
-/// 将目标移动至指定的临时测试废纸篓目录，绝不触发真实系统废纸篓或永久删除文件。
-public struct SimulatedDirectoryTrashAdapter: TrashAdapting, Sendable {
-    /// 模拟废纸篓根目录
-    public let trashDirectoryURL: URL
-
-    /// 创建模拟废纸篓适配器。
-    /// - Parameter trashDirectoryURL: 临时测试废纸篓目录 URL。
-    public init(trashDirectoryURL: URL) {
-        self.trashDirectoryURL = trashDirectoryURL
-    }
-
-    public func moveToTrash(at verifiedPath: String) throws -> String {
-        let fileManager = FileManager.default
-        do {
-            try fileManager.createDirectory(at: trashDirectoryURL, withIntermediateDirectories: true)
-        } catch {
-            throw mapFileManagerError(error, operation: "createDirectory", path: trashDirectoryURL.path)
-        }
-
-        let sourceURL = URL(fileURLWithPath: verifiedPath)
-        let uniqueName = "\(UUID().uuidString)-\(sourceURL.lastPathComponent)"
-        let destinationURL = trashDirectoryURL.appendingPathComponent(uniqueName)
-
-        do {
-            try fileManager.moveItem(at: sourceURL, to: destinationURL)
-        } catch {
-            throw mapFileManagerError(error, operation: "moveItem", path: verifiedPath)
-        }
-        return destinationURL.path
-    }
-}
-
 /// 卷可用容量只读测量协议。
 ///
-/// 用于在删除前后实测卷可用空间变化；若任意一侧不可测或系统查询失败，必须返回 `nil`，
-/// 严禁使用估算值或逻辑字节大小伪造实测释放量。
+/// 仅用于观测删除前后卷可用空间的参考差值；若任意一侧不可测或系统查询失败，必须返回 `nil`，
+/// 且观测差值**绝不能**直接作为账本中单次操作的 `actualFreedBytes`。
 public protocol VolumeCapacityMeasuring: Sendable {
     /// 查询指定路径所在卷的当前可用字节数。
     /// - Parameter path: 目标文件或所在目录路径。
@@ -125,6 +109,7 @@ public struct SystemVolumeCapacityMeasurer: VolumeCapacityMeasuring, Sendable {
 ///
 /// 全程在禁用线程级 `IOPOL_MATERIALIZE_DATALESS_FILES` 策略区间内执行只读元数据采样，
 /// 绝不触发 iCloud 云占位文件下载，绝不打开或修改文件内容。
+/// 若 `realpath` 解析失败，严格返回 `resolvedPath = nil`（绝不回退为原路径）。
 public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
     /// 创建 POSIX 只读目标探针。
     public init() {}
@@ -149,10 +134,7 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
             let fileID = UInt64(statBuf.st_ino)
             let logicalBytes = Int64(statBuf.st_size)
             let modifiedAt = dateFromTimespec(statBuf.st_mtimespec)
-            let resolvedPath = resolvePathForVerification(
-                canonicalPath: item.canonicalPath,
-                fileType: fileType
-            )
+            let resolvedPath = realPathSync(item.canonicalPath)
 
             return LiveTargetObservation(
                 resolvedPath: resolvedPath,
@@ -162,24 +144,6 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
                 observedModifiedAt: modifiedAt
             )
         }
-    }
-
-    /// 解析用于 Denylist 复核的路径：
-    /// - 符号链接：尝试 `realpath` 解析其最终目标以防止通过软链逃逸受保护目录；若为悬空软链，则解析父目录 `realpath` + 自身名称；
-    /// - 非符号链接：解析 `realpath`（失败时回退为父目录解析或原路径）。
-    private func resolvePathForVerification(canonicalPath: String, fileType: FileEntryType) -> String {
-        if let resolved = realPathSync(canonicalPath) {
-            return resolved
-        }
-        let url = URL(fileURLWithPath: canonicalPath)
-        let parentPath = url.deletingLastPathComponent().path
-        if fileType == .symbolicLink || !parentPath.isEmpty,
-           let resolvedParent = realPathSync(parentPath) {
-            return URL(fileURLWithPath: resolvedParent)
-                .appendingPathComponent(url.lastPathComponent)
-                .path
-        }
-        return canonicalPath
     }
 
     private func realPathSync(_ path: String) -> String? {
@@ -255,6 +219,166 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
         }
 
         return try body()
+    }
+}
+
+/// 移动与账本记账之间的未决对账状态。
+public enum ReconciliationState: String, Codable, Sendable, Equatable {
+    /// 已独占领取，正在执行移动，尚未落盘终态
+    case inFlight
+    /// 适配器已返回废纸篓路径，但账本记账失败，需人工或对账流程核实
+    case movedPendingLedger
+    /// 适配器未返回有效去向路径，结果不明，需对账暂停
+    case unresolvedDestination
+}
+
+/// 单条目的持久化未决/对账记录。
+public struct ReconciliationRecord: Codable, Sendable, Equatable {
+    /// 所属操作 ID
+    public let operationID: UUID
+    /// 目标条目 ID
+    public let itemID: UUID
+    /// 原规范化路径
+    public let originalPath: String
+    /// 适配器返回的废纸篓路径（若有）
+    public let trashPath: String?
+    /// 当前未决对账状态
+    public let state: ReconciliationState
+    /// 错误或暂停原因说明
+    public let errorReason: String?
+    /// 最近更新时间
+    public let updatedAt: Date
+
+    /// 创建对账记录。
+    public init(
+        operationID: UUID,
+        itemID: UUID,
+        originalPath: String,
+        trashPath: String? = nil,
+        state: ReconciliationState,
+        errorReason: String? = nil,
+        updatedAt: Date
+    ) {
+        self.operationID = operationID
+        self.itemID = itemID
+        self.originalPath = originalPath
+        self.trashPath = trashPath
+        self.state = state
+        self.errorReason = errorReason
+        self.updatedAt = updatedAt
+    }
+}
+
+/// 原子持久化对账日志（用于在移动与账本落盘之间提供独占领取与崩溃/记账失败可恢复对账状态）。
+public final class ReconciliationJournal: @unchecked Sendable {
+    private let lock = NSLock()
+    private let journalURL: URL
+
+    /// 基于主数据库文件路径构造对应的对账日志文件路径。
+    public static func defaultURL(forDatabaseURL databaseURL: URL) -> URL {
+        databaseURL.appendingPathExtension("reconciliation.json")
+    }
+
+    /// 创建原子对账日志实例。
+    public init(journalURL: URL) {
+        self.journalURL = journalURL
+    }
+
+    /// 独占领取指定条目进入 `inFlight` 状态；若该条目已存在未决记录则拒绝重复领取。
+    public func claimInFlight(
+        operationID: UUID,
+        itemID: UUID,
+        originalPath: String,
+        at date: Date
+    ) throws {
+        try lock.withLock {
+            var all = try loadLocked()
+            if let existing = all.first(where: { $0.operationID == operationID && $0.itemID == itemID }) {
+                throw SpaceGuardError.storageError(
+                    reason: "条目 \(itemID.uuidString) 处于未决对账状态（\(existing.state.rawValue)），拒绝重复领取"
+                )
+            }
+            all.append(
+                ReconciliationRecord(
+                    operationID: operationID,
+                    itemID: itemID,
+                    originalPath: originalPath,
+                    trashPath: nil,
+                    state: .inFlight,
+                    errorReason: nil,
+                    updatedAt: date
+                )
+            )
+            try saveLocked(all)
+        }
+    }
+
+    /// 将已领取条目更新为需要暂停对账的未决状态（如记账失败或去向不明）。
+    public func markPendingReconciliation(
+        operationID: UUID,
+        itemID: UUID,
+        originalPath: String,
+        state: ReconciliationState,
+        trashPath: String?,
+        errorReason: String,
+        at date: Date
+    ) throws {
+        try lock.withLock {
+            var all = try loadLocked()
+            all.removeAll { $0.operationID == operationID && $0.itemID == itemID }
+            all.append(
+                ReconciliationRecord(
+                    operationID: operationID,
+                    itemID: itemID,
+                    originalPath: originalPath,
+                    trashPath: trashPath,
+                    state: state,
+                    errorReason: errorReason,
+                    updatedAt: date
+                )
+            )
+            try saveLocked(all)
+        }
+    }
+
+    /// 结算并清除指定条目的未决对账记录（仅在移动失败且确定未移动，或移动且记账均成功后调用）。
+    public func settle(operationID: UUID, itemID: UUID) throws {
+        try lock.withLock {
+            var all = try loadLocked()
+            let beforeCount = all.count
+            all.removeAll { $0.operationID == operationID && $0.itemID == itemID }
+            if all.count != beforeCount {
+                try saveLocked(all)
+            }
+        }
+    }
+
+    /// 查询指定操作关联的所有未决对账记录。
+    public func records(forOperationID operationID: UUID) throws -> [ReconciliationRecord] {
+        try lock.withLock {
+            try loadLocked().filter { $0.operationID == operationID }
+        }
+    }
+
+    private func loadLocked() throws -> [ReconciliationRecord] {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else {
+            return []
+        }
+        let data = try Data(contentsOf: journalURL)
+        return try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+    }
+
+    private func saveLocked(_ records: [ReconciliationRecord]) throws {
+        if records.isEmpty {
+            if FileManager.default.fileExists(atPath: journalURL.path) {
+                try FileManager.default.removeItem(at: journalURL)
+            }
+            return
+        }
+        let parentDir = journalURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(records)
+        try data.write(to: journalURL, options: .atomic)
     }
 }
 

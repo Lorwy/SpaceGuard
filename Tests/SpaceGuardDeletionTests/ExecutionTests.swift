@@ -5,23 +5,22 @@ import XCTest
 @testable import SpaceGuardDeletion
 @testable import SpaceGuardStorage
 
-/// 非提权废纸篓执行、部分失败记账、断点恢复与冲突安全不覆盖撤销单元测试（纯合成临时目录与 SQLite 账本）。
+/// 非提权废纸篓执行、未决对账暂停、观测分离与冲突安全撤销单元测试（纯内存/注入无磁盘副作用替身）。
 final class ExecutionTests: XCTestCase {
     private var tempRootURL: URL?
     private static let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+    private static let testHome = "/Users/alice"
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         let rawTemp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SpaceGuardExecutionTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("SpaceGuardExecTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: rawTemp, withIntermediateDirectories: true)
-        let resolvedRoot = Self.resolveRealPath(rawTemp.path)
-        tempRootURL = URL(fileURLWithPath: resolvedRoot, isDirectory: true)
+        tempRootURL = rawTemp
     }
 
     override func tearDownWithError() throws {
         if let root = tempRootURL {
-            // 确保测试中可能 chmod 000 的子目录恢复权限后再清理
             if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
                 for case let url as URL in enumerator {
                     _ = chmod(url.path, 0o755)
@@ -33,254 +32,316 @@ final class ExecutionTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    // MARK: - 1. 正常移入模拟废纸篓、逐项记账与实测释放分离
+    // MARK: - 1. 阶段稿默认停用真实文件操作 & Posix 探针禁止解析回退
 
-    func testExecuteMovesItemsToSimulatedTrashAndSeparatesMeasuredCapacity() async throws {
+    func testDefaultAdaptersAreDisabledForExecutionAndUndo() async throws {
         let env = try makeTestEnvironment()
-        let fileA = try createSyntheticFile(named: "cache-a.bin", contents: Data(repeating: 0x41, count: 2048))
-        let fileB = try createSyntheticFile(named: "cache-b.bin", contents: Data(repeating: 0x42, count: 4096))
+        let filePath = "/Users/alice/Library/Caches/com.example/disabled-test.bin"
+        env.fs.putFile(path: filePath, fileID: 101, size: 1024, modifiedAt: Self.baseDate)
 
-        let manifest = try buildManifest(paths: [fileA, fileB], estimatedBytes: [2048, 4096])
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [1024])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        // 不注入 trashAdapter：必须使用 DisabledTrashAdapter 拒绝真实操作
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(result.operation.status, .failed)
+        XCTAssertEqual(result.operation.outcomes.first?.status, .failed)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+
+        // 构造一条已完成的模拟记录，测试不注入 restoreAdapter 时 UndoExecutorActor 默认停用还原
+        let op2Manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [1024])
+        let auth2 = try await issueR1Authorization(authority: authority, manifest: op2Manifest)
+        let enabledExecutor = try makeExecutor(env: env, authority: authority)
+        _ = try await enabledExecutor.execute(manifest: op2Manifest, authorization: auth2)
+        try await enabledExecutor.close()
+
+        let defaultUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            denylist: env.denylist
+        )
+        do {
+            _ = try await defaultUndo.restore(operationID: op2Manifest.id, itemID: op2Manifest.items[0].id)
+            XCTFail("默认停用还原适配器应拒绝执行")
+        } catch let error as SpaceGuardError {
+            guard case let .systemCallFailed(op, _, code) = error else {
+                XCTFail("期望 systemCallFailed，实际为: \(error)")
+                return
+            }
+            XCTAssertEqual(op, "restoreItem(disabled)")
+            XCTAssertEqual(code, ENOTSUP)
+        }
+        try await defaultUndo.close()
+    }
+
+    func testPosixProbeDoesNotFallbackToCanonicalPathWhenRealpathFails() throws {
+        guard let root = tempRootURL else {
+            XCTFail("临时目录未初始化")
+            return
+        }
+        let danglingPath = root.appendingPathComponent("dangling-link").path
+        let missingTarget = root.appendingPathComponent("missing-target").path
+        try FileManager.default.createSymbolicLink(atPath: danglingPath, withDestinationPath: missingTarget)
+
+        let item = OperationManifestItem(
+            identity: FileIdentity(volumeID: 1, fileID: 99),
+            canonicalPath: danglingPath,
+            fileType: .symbolicLink,
+            logicalBytes: Int64(missingTarget.utf8.count),
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let probe = PosixReadOnlyTargetProbe()
+        let observation = try probe.probe(item: item)
+        XCTAssertNotNil(observation)
+        // realpath 对悬空软链失败，必须严格返回 nil，绝不回退为原路径
+        XCTAssertNil(observation?.targetSnapshot.resolvedPath)
+    }
+
+    // MARK: - 2. 内存安全执行、逐项记账与卷容量仅作观测
+
+    func testExecuteInMemoryAndVolumeDeltaIsObservationOnly() async throws {
+        let env = try makeTestEnvironment()
+        let fileA = "/Users/alice/Library/Caches/com.example/a.bin"
+        let fileB = "/Users/alice/Library/Caches/com.example/b.bin"
+        env.fs.putFile(path: fileA, fileID: 201, size: 2048, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: fileB, fileID: 202, size: 4096, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [fileA, fileB], estimatedBytes: [2048, 4096])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
         let measurer = SequenceCapacityMeasurer(readings: [10_000, 14_096])
-        let executor = try makeExecutor(
-            env: env,
-            authority: authority,
-            capacityMeasurer: measurer
-        )
-        defer { Task { try? await executor.close() } }
-
+        let executor = try makeExecutor(env: env, authority: authority, capacityMeasurer: measurer)
         let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
 
-        XCTAssertEqual(result.status, .completed)
-        XCTAssertEqual(result.manifest.estimatedReclaimableBytes, 6144)
-        XCTAssertEqual(result.actualFreedBytes, 4096)
-        XCTAssertEqual(result.outcomes.count, 2)
-        XCTAssertTrue(result.outcomes.allSatisfy { $0.status == .completed && $0.trashPath != nil })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fileA))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fileB))
-        for outcome in result.outcomes {
-            if let trashPath = outcome.trashPath {
-                XCTAssertTrue(FileManager.default.fileExists(atPath: trashPath))
-            }
-        }
+        XCTAssertEqual(result.operation.status, .completed)
+        XCTAssertEqual(result.operation.manifest.estimatedReclaimableBytes, 6144)
+        // 卷空闲容量差值仅作观测参考，账本 actualFreedBytes 严格保持 nil
+        XCTAssertEqual(result.observedVolumeDeltaBytes, 4096)
+        XCTAssertNil(result.operation.actualFreedBytes)
+        XCTAssertTrue(result.pendingReconciliationRecords.isEmpty)
+        XCTAssertFalse(env.fs.exists(at: fileA))
+        XCTAssertFalse(env.fs.exists(at: fileB))
     }
 
-    func testExecuteRecordsNilMeasuredFreedBytesWhenCapacityUnavailable() async throws {
+    // MARK: - 3. TOCTOU 漂移 / 零身份 / Denylist 不影响兄弟条目
+
+    func testPartialTOCTOUDriftAndZeroIdentitySkippedWithoutBlockingSiblings() async throws {
         let env = try makeTestEnvironment()
-        let fileA = try createSyntheticFile(named: "unmeasurable.bin", contents: Data(repeating: 0x55, count: 1024))
-        let manifest = try buildManifest(paths: [fileA], estimatedBytes: [1024])
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
-
-        let executor = try makeExecutor(env: env, authority: authority)
-        defer { Task { try? await executor.close() } }
-
-        let result = try await executor.execute(manifest: manifest, authorization: auth)
-        XCTAssertEqual(result.status, .completed)
-        XCTAssertEqual(result.manifest.estimatedReclaimableBytes, 1024)
-        XCTAssertNil(result.actualFreedBytes)
-    }
-
-    // MARK: - 2. 单项 TOCTOU 漂移 / Denylist 拦截不影响其他条目
-
-    func testPartialTOCTOUDriftMarksMismatchWithoutBlockingValidSiblings() async throws {
-        let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "valid-1.log", contents: Data(repeating: 0x01, count: 512))
-        let file2 = try createSyntheticFile(named: "drifted-2.log", contents: Data(repeating: 0x02, count: 512))
-        let file3 = try createSyntheticFile(named: "valid-3.log", contents: Data(repeating: 0x03, count: 512))
-
-        let manifest = try buildManifest(paths: [file1, file2, file3], estimatedBytes: [512, 512, 512])
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
-
-        // 在授权签发后、执行前篡改 file2 的内容，制造真实 lstat TOCTOU 漂移
-        try Data(repeating: 0x99, count: 2048).write(to: URL(fileURLWithPath: file2))
-
-        let executor = try makeExecutor(env: env, authority: authority)
-        defer { Task { try? await executor.close() } }
-
-        let result = try await executor.execute(manifest: manifest, authorization: auth)
-
-        XCTAssertEqual(result.status, .partiallyCompleted)
-        XCTAssertEqual(result.outcomes.count, 3)
-        XCTAssertEqual(result.outcomes[0].status, .completed)
-        XCTAssertEqual(result.outcomes[1].status, .toctouMismatch)
-        XCTAssertNil(result.outcomes[1].trashPath)
-        XCTAssertEqual(result.outcomes[2].status, .completed)
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file1))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file2))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file3))
-    }
-
-    func testZeroIdentityOrDenylistProbeObservationSkippedWithoutBlockingOthers() async throws {
-        let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "ok.bin", contents: Data(repeating: 0x11, count: 256))
-        let file2 = try createSyntheticFile(named: "zero-id.bin", contents: Data(repeating: 0x22, count: 256))
-        let file3 = try createSyntheticFile(named: "denylist-escape.bin", contents: Data(repeating: 0x33, count: 256))
-
-        let manifest = try buildManifest(paths: [file1, file2, file3], estimatedBytes: [256, 256, 256])
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
-
-        let item1ID = manifest.items[0].id
-        let item2ID = manifest.items[1].id
-        let item3ID = manifest.items[2].id
-        let realProbe = PosixReadOnlyTargetProbe()
-
-        let customProbe = OverrideTargetProbe { item in
-            if item.id == item2ID {
-                return LiveTargetObservation(
-                    resolvedPath: item.canonicalPath,
-                    observedIdentity: FileIdentity(volumeID: 0, fileID: 0),
-                    observedFileType: item.fileType,
-                    observedLogicalBytes: item.logicalBytes,
-                    observedModifiedAt: item.modifiedAt
-                )
-            }
-            if item.id == item3ID {
-                return LiveTargetObservation(
-                    resolvedPath: "/System/Library/CoreServices/boot.efi",
-                    observedIdentity: item.identity,
-                    observedFileType: item.fileType,
-                    observedLogicalBytes: item.logicalBytes,
-                    observedModifiedAt: item.modifiedAt
-                )
-            }
-            return try realProbe.probe(item: item)
+        let file1 = "/Users/alice/Library/Caches/com.example/ok-1.log"
+        let file2 = "/Users/alice/Library/Caches/com.example/drift-2.log"
+        let file3 = "/Users/alice/Library/Caches/com.example/unresolved-3.log"
+        let file4 = "/Users/alice/Library/Caches/com.example/ok-4.log"
+        for (idx, path) in [file1, file2, file3, file4].enumerated() {
+            env.fs.putFile(path: path, fileID: UInt64(300 + idx), size: 512, modifiedAt: Self.baseDate)
         }
 
-        let executor = try makeExecutor(
-            env: env,
-            authority: authority,
-            probe: customProbe
+        let manifest = try buildManifest(
+            from: env.fs,
+            paths: [file1, file2, file3, file4],
+            estimatedBytes: [512, 512, 512, 512]
         )
-        defer { Task { try? await executor.close() } }
-
-        let result = try await executor.execute(manifest: manifest, authorization: auth)
-        let byID = Dictionary(uniqueKeysWithValues: result.outcomes.map { ($0.itemID, $0) })
-
-        XCTAssertEqual(result.status, .partiallyCompleted)
-        XCTAssertEqual(byID[item1ID]?.status, .completed)
-        XCTAssertEqual(byID[item2ID]?.status, .toctouMismatch)
-        XCTAssertEqual(byID[item3ID]?.status, .toctouMismatch)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file2))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file3))
-    }
-
-    // MARK: - 3. 中途取消与授权撤销
-
-    func testMidRunCancellationSkipsRemainingItems() async throws {
-        let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "cancel-1.bin", contents: Data(repeating: 0x0A, count: 128))
-        let file2 = try createSyntheticFile(named: "cancel-2.bin", contents: Data(repeating: 0x0B, count: 128))
-
-        let manifest = try buildManifest(paths: [file1, file2], estimatedBytes: [128, 128])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        // 模拟授权后 file2 大小漂移，file3 解析失败（resolvedPath = nil）
+        env.fs.putFile(path: file2, fileID: 301, size: 999, modifiedAt: Self.baseDate)
+        env.fs.setResolvedPathOverride(path: file3, resolvedPath: nil)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(result.operation.status, .partiallyCompleted)
+        XCTAssertEqual(result.operation.outcomes.map(\.status), [.completed, .toctouMismatch, .toctouMismatch, .completed])
+        XCTAssertFalse(env.fs.exists(at: file1))
+        XCTAssertTrue(env.fs.exists(at: file2))
+        XCTAssertTrue(env.fs.exists(at: file3))
+        XCTAssertFalse(env.fs.exists(at: file4))
+    }
+
+    // MARK: - 4. 中途取消与授权撤销
+
+    func testMidRunCancellationAndRevokedAuthorization() async throws {
+        let env = try makeTestEnvironment()
+        let file1 = "/Users/alice/Library/Caches/com.example/c1.bin"
+        let file2 = "/Users/alice/Library/Caches/com.example/c2.bin"
+        env.fs.putFile(path: file1, fileID: 401, size: 128, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: file2, fileID: 402, size: 128, modifiedAt: Self.baseDate)
+
+        let manifest1 = try buildManifest(from: env.fs, paths: [file1, file2], estimatedBytes: [128, 128])
+        let authority = AuthorizationAuthority()
+        let auth1 = try await issueR1Authorization(authority: authority, manifest: manifest1)
 
         let flag = CancellationFlag()
-        let countingTrash = RecordingTrashAdapter(wrapping: env.trashAdapter) {
-            flag.cancel()
-        }
-
-        let executor = try makeExecutor(
-            env: env,
-            authority: authority,
-            trashAdapter: countingTrash
-        )
-        defer { Task { try? await executor.close() } }
-
-        let result = try await executor.execute(
-            manifest: manifest,
-            authorization: auth,
+        let trashWithCancel = InMemoryTrashAdapter(fs: env.fs, onTrashed: { _ in flag.cancel() })
+        let executor1 = try makeExecutor(env: env, authority: authority, trashAdapter: trashWithCancel)
+        let res1 = try await executor1.execute(
+            manifest: manifest1,
+            authorization: auth1,
             cancellationCheck: { flag.isCancelled }
         )
+        try await executor1.close()
 
-        XCTAssertEqual(result.status, .partiallyCompleted)
-        XCTAssertEqual(result.outcomes[0].status, .completed)
-        XCTAssertEqual(result.outcomes[1].status, .skipped)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file1))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file2))
-        XCTAssertEqual(countingTrash.trashedPaths.count, 1)
+        XCTAssertEqual(res1.operation.status, .partiallyCompleted)
+        XCTAssertEqual(res1.operation.outcomes.map(\.status), [.completed, .skipped])
+        XCTAssertTrue(env.fs.exists(at: file2))
+
+        // 提前撤销授权
+        let manifest2 = try buildManifest(from: env.fs, paths: [file2], estimatedBytes: [128])
+        let auth2 = try await issueR1Authorization(authority: authority, manifest: manifest2)
+        await authority.revoke(authorizationID: auth2.id, at: Self.baseDate, reason: "取消")
+
+        let executor2 = try makeExecutor(env: env, authority: authority)
+        let res2 = try await executor2.execute(manifest: manifest2, authorization: auth2)
+        try await executor2.close()
+
+        XCTAssertEqual(res2.operation.status, .cancelled)
+        XCTAssertNil(res2.operation.actualFreedBytes)
+        XCTAssertEqual(res2.operation.outcomes.first?.status, .skipped)
     }
 
-    func testRevokedAuthorizationBeforeExecutionProducesCancelledStatus() async throws {
+    // MARK: - 5. 移动与记账之间的未决对账状态（暂停并阻止重试）
+
+    func testEmptyDestinationEntersPendingReconciliationAndBlocksRetry() async throws {
         let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "revoked-1.bin", contents: Data(repeating: 0x0C, count: 128))
-        let manifest = try buildManifest(paths: [file1], estimatedBytes: [128])
+        let file1 = "/Users/alice/Library/Caches/com.example/unresolved.bin"
+        env.fs.putFile(path: file1, fileID: 501, size: 256, modifiedAt: Self.baseDate)
 
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
-        await authority.revoke(authorizationID: auth.id, at: Self.baseDate, reason: "测试撤销")
-
-        let executor = try makeExecutor(env: env, authority: authority)
-        defer { Task { try? await executor.close() } }
-
-        let result = try await executor.execute(manifest: manifest, authorization: auth)
-
-        XCTAssertEqual(result.status, .cancelled)
-        XCTAssertNil(result.actualFreedBytes)
-        XCTAssertEqual(result.outcomes.first?.status, .skipped)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file1))
-    }
-
-    // MARK: - 4. 幂等重试与断点恢复
-
-    func testResumePendingOperationAndIdempotentRetry() async throws {
-        let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "resume-1.bin", contents: Data(repeating: 0x10, count: 512))
-        let file2 = try createSyntheticFile(named: "resume-2.bin", contents: Data(repeating: 0x20, count: 512))
-
-        let manifest = try buildManifest(paths: [file1, file2], estimatedBytes: [512, 512])
+        let manifest = try buildManifest(from: env.fs, paths: [file1], estimatedBytes: [256])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
-        let recordingTrash = RecordingTrashAdapter(wrapping: env.trashAdapter)
-        let executor = try makeExecutor(
-            env: env,
+        let emptyTrash = StubTrashAdapter { _ in "" }
+        let executor = try makeExecutor(env: env, authority: authority, trashAdapter: emptyTrash)
+
+        do {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+            XCTFail("未返回去向路径应进入未决对账暂停状态并抛出错误")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        }
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pendingRecords = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pendingRecords.count, 1)
+        XCTAssertEqual(pendingRecords.first?.state, .unresolvedDestination)
+
+        // 后续同清单重试必须暂停拒绝直接重做
+        do {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+            XCTFail("存在未决对账记录时禁止直接重试")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        }
+        try await executor.close()
+    }
+
+    func testMovedPendingLedgerEntersPendingReconciliationAndBlocksRetry() async throws {
+        let env = try makeTestEnvironment()
+        let file1 = "/Users/alice/Library/Caches/com.example/ledger-fail.bin"
+        env.fs.putFile(path: file1, fileID: 502, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [file1], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
             authority: authority,
-            trashAdapter: recordingTrash
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            beforeLedgerCommitHook: { outcome in
+                if outcome.status == .completed {
+                    throw SpaceGuardError.storageError(reason: "模拟账本落盘 I/O 失败")
+                }
+            }
         )
-        defer { Task { try? await executor.close() } }
 
-        // 第一轮仅处理第 1 项模拟进程中断
-        let interrupted = try await executor.execute(manifest: manifest, authorization: auth, stepLimit: 1)
-        XCTAssertEqual(interrupted.status, .pending)
-        XCTAssertEqual(interrupted.outcomes[0].status, .completed)
-        XCTAssertEqual(interrupted.outcomes[1].status, .pending)
-        XCTAssertEqual(recordingTrash.trashedPaths, [file1])
+        do {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+            XCTFail("移动成功但记账失败应进入未决对账状态")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        }
 
-        // 第二轮使用同一清单断点恢复：仅处理剩余 .pending 条目
-        let resumed = try await executor.execute(manifest: manifest, authorization: auth)
-        XCTAssertEqual(resumed.status, .completed)
-        XCTAssertEqual(resumed.outcomes[0].status, .completed)
-        XCTAssertEqual(resumed.outcomes[1].status, .completed)
-        XCTAssertEqual(recordingTrash.trashedPaths, [file1, file2])
+        let records = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.state, .movedPendingLedger)
+        XCTAssertNotNil(records.first?.trashPath)
 
-        // 第三轮对已终态清单幂等重试：直接返回持久结果，不重复移入废纸篓
-        let replayed = try await executor.execute(manifest: manifest, authorization: auth)
-        XCTAssertEqual(replayed, resumed)
-        XCTAssertEqual(recordingTrash.trashedPaths, [file1, file2])
+        // 未决对账记录存在时，拒绝重试执行且拒绝撤销
+        let undoActor = try makeUndoExecutor(env: env)
+        do {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+            XCTFail("存在未决对账记录时禁止执行撤销")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        }
+
+        try await undoActor.close()
+        try await executor.close()
     }
 
-    func testTamperedManifestWithSameIDIsRejected() async throws {
-        let env = try makeTestEnvironment()
-        let file1 = try createSyntheticFile(named: "orig.bin", contents: Data(repeating: 0x31, count: 256))
-        let manifestID = UUID()
-        let manifest = try buildManifest(id: manifestID, paths: [file1], estimatedBytes: [256])
+    // MARK: - 6. 断点恢复与幂等重试
 
+    func testResumePendingOperationIdempotentRetryAndTamperRejection() async throws {
+        let env = try makeTestEnvironment()
+        let file1 = "/Users/alice/Library/Caches/com.example/r1.bin"
+        let file2 = "/Users/alice/Library/Caches/com.example/r2.bin"
+        env.fs.putFile(path: file1, fileID: 601, size: 512, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: file2, fileID: 602, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [file1, file2], estimatedBytes: [512, 512])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
         let executor = try makeExecutor(env: env, authority: authority)
-        defer { Task { try? await executor.close() } }
+        let interrupted = try await executor.execute(manifest: manifest, authorization: auth, stepLimit: 1)
+        XCTAssertEqual(interrupted.operation.status, .pending)
+        XCTAssertEqual(interrupted.operation.outcomes.map(\.status), [.completed, .pending])
+        XCTAssertEqual(env.trashAdapter.movedPaths, [file1])
 
-        _ = try await executor.execute(manifest: manifest, authorization: auth)
+        let resumed = try await executor.execute(manifest: manifest, authorization: auth)
+        XCTAssertEqual(resumed.operation.status, .completed)
+        XCTAssertEqual(env.trashAdapter.movedPaths, [file1, file2])
 
+        let replayed = try await executor.execute(manifest: manifest, authorization: auth)
+        XCTAssertEqual(replayed.operation, resumed.operation)
+        XCTAssertEqual(env.trashAdapter.movedPaths, [file1, file2])
+
+        // 同 ID 篡改内容必须拒绝
         let tamperedItem = OperationManifestItem(
             id: manifest.items[0].id,
             identity: manifest.items[0].identity,
@@ -290,33 +351,33 @@ final class ExecutionTests: XCTestCase {
             modifiedAt: manifest.items[0].modifiedAt,
             riskLevel: .r1
         )
-        let tamperedManifest = OperationManifest(
-            id: manifestID,
+        let tampered = OperationManifest(
+            id: manifest.id,
             createdAt: manifest.createdAt,
             operationType: .cleanup,
             items: [tamperedItem],
             estimatedReclaimableBytes: 999_999
         )
-
         do {
-            _ = try await executor.execute(manifest: tamperedManifest, authorization: auth)
-            XCTFail("篡改同 ID 清单内容应被拒绝")
+            _ = try await executor.execute(manifest: tampered, authorization: auth)
+            XCTFail("同 ID 篡改清单应被拒绝")
         } catch let error as SpaceGuardError {
             guard case .toctouMismatch = error else {
-                XCTFail("期望抛出 toctouMismatch，实际为: \(error)")
+                XCTFail("期望 toctouMismatch，实际为: \(error)")
                 return
             }
         }
+        try await executor.close()
     }
 
-    // MARK: - 5. 冲突安全不覆盖撤销
+    // MARK: - 7. 撤销身份核对与目的地安全冲突校验
 
-    func testUndoRestoreSuccessAndPreservesAuditTrail() async throws {
+    func testUndoChecksTrashIdentityAndBlocksReplacedTrashObject() async throws {
         let env = try makeTestEnvironment()
-        let payload = Data("restore-me-safely".utf8)
-        let filePath = try createSyntheticFile(named: "undo-ok.txt", contents: payload)
-        let manifest = try buildManifest(paths: [filePath], estimatedBytes: [Int64(payload.count)])
+        let file1 = "/Users/alice/Library/Caches/com.example/undo-id.bin"
+        env.fs.putFile(path: file1, fileID: 701, size: 1024, modifiedAt: Self.baseDate)
 
+        let manifest = try buildManifest(from: env.fs, paths: [file1], estimatedBytes: [1024])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
@@ -324,40 +385,31 @@ final class ExecutionTests: XCTestCase {
         let executed = try await executor.execute(manifest: manifest, authorization: auth)
         try await executor.close()
 
-        let itemID = manifest.items[0].id
-        let trashPath = executed.outcomes[0].trashPath
-        XCTAssertNotNil(trashPath)
+        let trashPath = try XCTUnwrap(executed.operation.outcomes.first?.trashPath)
+        // 篡改废纸篓中对象的底层身份（模拟废纸篓对象被替换）
+        env.fs.putFile(path: trashPath, fileID: 9999, size: 1024, modifiedAt: Self.baseDate)
 
-        let undoActor = try UndoExecutorActor(databaseURL: env.databaseURL, denylist: env.denylist)
-        let restoredOutcome = try await undoActor.restore(operationID: manifest.id, itemID: itemID)
+        let undoActor = try makeUndoExecutor(env: env)
+        do {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+            XCTFail("废纸篓对象身份变更应被撤销器拦截")
+        } catch let error as SpaceGuardError {
+            guard case .toctouMismatch = error else {
+                XCTFail("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
         try await undoActor.close()
-
-        XCTAssertEqual(restoredOutcome.status, .restored)
-        XCTAssertEqual(restoredOutcome.trashPath, trashPath)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: filePath))
-        let restoredData = try Data(contentsOf: URL(fileURLWithPath: filePath))
-        XCTAssertEqual(restoredData, payload)
-        if let trashPath {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: trashPath))
-        }
     }
 
-    func testUndoRejectsExistingFileAndDanglingSymlinkAndInaccessibleParent() async throws {
+    func testUndoSuccessAndDestinationConflictChecks() async throws {
         let env = try makeTestEnvironment()
-        let regularConflictPath = try createSyntheticFile(named: "conflict-file.txt", contents: Data("orig".utf8))
-        let danglingPath = try createSyntheticFile(named: "conflict-symlink.txt", contents: Data("sym".utf8))
+        let file1 = "/Users/alice/Library/Caches/com.example/undo-ok.bin"
+        let file2 = "/Users/alice/Library/Caches/com.example/undo-conflict.bin"
+        env.fs.putFile(path: file1, fileID: 801, size: 512, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: file2, fileID: 802, size: 512, modifiedAt: Self.baseDate)
 
-        let lockedDir = try createSubdirectory(named: "locked-parent")
-        let lockedFilePath = try createSyntheticFile(
-            named: "inside-locked.txt",
-            inDirectory: lockedDir,
-            contents: Data("locked".utf8)
-        )
-
-        let manifest = try buildManifest(
-            paths: [regularConflictPath, danglingPath, lockedFilePath],
-            estimatedBytes: [4, 3, 6]
-        )
+        let manifest = try buildManifest(from: env.fs, paths: [file1, file2], estimatedBytes: [512, 512])
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
@@ -365,142 +417,104 @@ final class ExecutionTests: XCTestCase {
         let executed = try await executor.execute(manifest: manifest, authorization: auth)
         try await executor.close()
 
-        // 1. 原路径出现新的普通文件
-        let replacementData = Data("do-not-overwrite".utf8)
-        try replacementData.write(to: URL(fileURLWithPath: regularConflictPath))
+        let undoActor = try makeUndoExecutor(env: env)
+        // 1. file1 正常还原成功并保留 trashPath 审计
+        let restored = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        XCTAssertEqual(restored.status, .restored)
+        XCTAssertEqual(restored.trashPath, executed.operation.outcomes[0].trashPath)
+        XCTAssertTrue(env.fs.exists(at: file1))
 
-        // 2. 原路径出现悬空符号链接（fileExists 返回 false，必须由 lstat 拦截）
-        let nonexistentTarget = env.rootURL.appendingPathComponent("missing-target-\(UUID().uuidString)").path
-        try FileManager.default.createSymbolicLink(atPath: danglingPath, withDestinationPath: nonexistentTarget)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: danglingPath))
-
-        // 3. 父目录 chmod 000 不可访问（lstat 返回 EACCES != ENOENT）
-        XCTAssertEqual(chmod(lockedDir.path, 0o000), 0)
-        defer { _ = chmod(lockedDir.path, 0o755) }
-
-        let undoActor = try UndoExecutorActor(databaseURL: env.databaseURL, denylist: env.denylist)
-        defer { Task { try? await undoActor.close() } }
-
-        for (index, item) in manifest.items.enumerated() {
-            do {
-                _ = try await undoActor.restore(operationID: manifest.id, itemID: item.id)
-                XCTFail("冲突场景应拒绝还原: \(item.canonicalPath)")
-            } catch let error as SpaceGuardError {
-                guard case .restoreConflict = error else {
-                    XCTFail("期望抛出 restoreConflict，实际为: \(error)")
-                    return
-                }
-            }
-            if let trashPath = executed.outcomes[index].trashPath {
-                var st = stat()
-                XCTAssertEqual(lstat(trashPath, &st), 0, "废纸篓源文件必须完好保留")
+        // 2. file2 原路径出现冲突条目，拒绝还原并保留废纸篓对象
+        env.fs.putFile(path: file2, fileID: 888, size: 64, modifiedAt: Self.baseDate)
+        do {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[1].id)
+            XCTFail("目标冲突时禁止覆盖还原")
+        } catch let error as SpaceGuardError {
+            guard case .restoreConflict = error else {
+                XCTFail("期望 restoreConflict，实际为: \(error)")
+                return
             }
         }
-
-        // 验证普通冲突文件内容未被覆盖
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: regularConflictPath)), replacementData)
-        // 验证悬空符号链接未被覆盖
-        var linkStat = stat()
-        XCTAssertEqual(lstat(danglingPath, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        if let trash2 = executed.operation.outcomes[1].trashPath {
+            XCTAssertTrue(env.fs.exists(at: trash2))
+        }
+        try await undoActor.close()
     }
 
-    // MARK: - 测试夹具辅助
+    // MARK: - 夹具辅助
 
     private struct TestEnvironment {
-        let rootURL: URL
         let databaseURL: URL
-        let trashAdapter: SimulatedDirectoryTrashAdapter
+        let fs: InMemoryFileSystem
+        let probe: InMemoryTargetProbe
+        let trashAdapter: InMemoryTrashAdapter
+        let undoAdapter: InMemoryUndoRestoreAdapter
+        let destinationChecker: InMemoryDestinationChecker
         let denylist: HardcodedDenylist
-    }
-
-    private func makeExecutor(
-        env: TestEnvironment,
-        authority: AuthorizationAuthority,
-        probe: any ReadOnlyTargetProbing = PosixReadOnlyTargetProbe(),
-        trashAdapter: (any TrashAdapting)? = nil,
-        capacityMeasurer: any VolumeCapacityMeasuring = UnavailableCapacityMeasurer()
-    ) throws -> DeletionExecutorActor {
-        let fixedNow = Self.baseDate
-        return try DeletionExecutorActor(
-            databaseURL: env.databaseURL,
-            authority: authority,
-            probe: probe,
-            trashAdapter: trashAdapter ?? env.trashAdapter,
-            capacityMeasurer: capacityMeasurer,
-            denylist: env.denylist,
-            clock: { fixedNow }
-        )
     }
 
     private func makeTestEnvironment() throws -> TestEnvironment {
         guard let root = tempRootURL else {
             throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
         }
-        let dbURL = root.appendingPathComponent("ledger.sqlite")
-        let trashURL = root.appendingPathComponent("SimulatedTrash", isDirectory: true)
-        try FileManager.default.createDirectory(at: trashURL, withIntermediateDirectories: true)
+        let fs = InMemoryFileSystem()
         return TestEnvironment(
-            rootURL: root,
-            databaseURL: dbURL,
-            trashAdapter: SimulatedDirectoryTrashAdapter(trashDirectoryURL: trashURL),
-            denylist: HardcodedDenylist(homeDirectory: "/Users/alice")
+            databaseURL: root.appendingPathComponent("ledger.sqlite"),
+            fs: fs,
+            probe: InMemoryTargetProbe(fs: fs),
+            trashAdapter: InMemoryTrashAdapter(fs: fs),
+            undoAdapter: InMemoryUndoRestoreAdapter(fs: fs),
+            destinationChecker: InMemoryDestinationChecker(fs: fs),
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome)
         )
     }
 
-    private func createSubdirectory(named name: String) throws -> URL {
-        guard let root = tempRootURL else {
-            throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
-        }
-        let dir = root.appendingPathComponent(name, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    private func makeExecutor(
+        env: TestEnvironment,
+        authority: AuthorizationAuthority,
+        trashAdapter: (any TrashAdapting)? = nil,
+        capacityMeasurer: any VolumeCapacityMeasuring = UnavailableCapacityMeasurer()
+    ) throws -> DeletionExecutorActor {
+        try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: trashAdapter ?? env.trashAdapter,
+            capacityMeasurer: capacityMeasurer,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
     }
 
-    private func createSyntheticFile(
-        named name: String,
-        inDirectory directory: URL? = nil,
-        contents: Data
-    ) throws -> String {
-        guard let baseDir = directory ?? tempRootURL else {
-            throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
-        }
-        let fileURL = baseDir.appendingPathComponent(name)
-        try contents.write(to: fileURL)
-        return fileURL.path
+    private func makeUndoExecutor(env: TestEnvironment) throws -> UndoExecutorActor {
+        try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: env.undoAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            denylist: env.denylist
+        )
     }
 
     private func buildManifest(
-        id: UUID = UUID(),
+        from fs: InMemoryFileSystem,
         paths: [String],
         estimatedBytes: [Int64?]
     ) throws -> OperationManifest {
-        let probe = PosixReadOnlyTargetProbe()
         var candidates: [DeletionCandidate] = []
-        for (index, path) in paths.enumerated() {
-            let dummyItem = OperationManifestItem(
-                identity: FileIdentity(volumeID: 1, fileID: UInt64(index + 1)),
-                canonicalPath: path,
-                fileType: .regularFile,
-                logicalBytes: 0,
-                modifiedAt: nil,
-                riskLevel: .r1
-            )
-            guard let obs = try probe.probe(item: dummyItem),
-                  let identity = obs.targetSnapshot.observedIdentity,
-                  let fileType = obs.targetSnapshot.observedFileType,
-                  let logicalBytes = obs.observedLogicalBytes else {
-                throw SpaceGuardError.toctouMismatch(path: path, reason: "测试文件采样失败")
+        for (idx, path) in paths.enumerated() {
+            guard let entry = fs.entry(at: path) else {
+                throw SpaceGuardError.toctouMismatch(path: path, reason: "内存测试文件不存在")
             }
             candidates.append(
                 DeletionCandidate(
-                    identity: identity,
+                    identity: entry.identity,
                     canonicalPath: path,
-                    resolvedPath: obs.targetSnapshot.resolvedPath,
-                    fileType: fileType,
-                    logicalBytes: logicalBytes,
-                    estimatedReclaimableBytes: estimatedBytes[index],
-                    modifiedAt: obs.observedModifiedAt,
+                    resolvedPath: entry.resolvedPath,
+                    fileType: entry.fileType,
+                    logicalBytes: entry.logicalBytes,
+                    estimatedReclaimableBytes: estimatedBytes[idx],
+                    modifiedAt: entry.modifiedAt,
                     riskLevel: .r1,
                     isSelected: true
                 )
@@ -509,8 +523,7 @@ final class ExecutionTests: XCTestCase {
         return try ManifestBuilder.build(
             from: candidates,
             operationType: .cleanup,
-            denylist: HardcodedDenylist(homeDirectory: "/Users/alice"),
-            manifestID: id,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
             createdAt: Self.baseDate
         )
     }
@@ -524,20 +537,141 @@ final class ExecutionTests: XCTestCase {
             manifest: manifest,
             confirmation: confirmation,
             now: Self.baseDate,
-            denylist: HardcodedDenylist(homeDirectory: "/Users/alice")
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome)
         )
-    }
-
-    private static func resolveRealPath(_ path: String) -> String {
-        guard let cResolved = realpath(path, nil) else {
-            return path
-        }
-        defer { free(cResolved) }
-        return String(cString: cResolved)
     }
 }
 
-// MARK: - 注入测试替身
+// MARK: - 无真实磁盘副作用的内存/注入替身
+
+private final class InMemoryFileSystem: @unchecked Sendable {
+    struct Entry {
+        let identity: FileIdentity
+        let fileType: FileEntryType
+        let logicalBytes: Int64
+        let modifiedAt: Date
+        var resolvedPath: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func putFile(
+        path: String,
+        volumeID: UInt64 = 1,
+        fileID: UInt64,
+        fileType: FileEntryType = .regularFile,
+        size: Int64,
+        modifiedAt: Date
+    ) {
+        lock.withLock {
+            entries[path] = Entry(
+                identity: FileIdentity(volumeID: volumeID, fileID: fileID),
+                fileType: fileType,
+                logicalBytes: size,
+                modifiedAt: modifiedAt,
+                resolvedPath: path
+            )
+        }
+    }
+
+    func setResolvedPathOverride(path: String, resolvedPath: String?) {
+        lock.withLock {
+            entries[path]?.resolvedPath = resolvedPath
+        }
+    }
+
+    func exists(at path: String) -> Bool {
+        lock.withLock { entries[path] != nil }
+    }
+
+    func entry(at path: String) -> Entry? {
+        lock.withLock { entries[path] }
+    }
+
+    func move(from source: String, to destination: String) throws {
+        try lock.withLock {
+            guard let item = entries[source] else {
+                throw SpaceGuardError.systemCallFailed(operation: "inMemoryMove", path: source, errnoCode: ENOENT)
+            }
+            guard entries[destination] == nil else {
+                throw SpaceGuardError.restoreConflict(originalPath: destination, trashPath: source)
+            }
+            entries.removeValue(forKey: source)
+            var moved = item
+            moved.resolvedPath = destination
+            entries[destination] = moved
+        }
+    }
+}
+
+private struct InMemoryTargetProbe: ReadOnlyTargetProbing {
+    let fs: InMemoryFileSystem
+
+    func probe(item: OperationManifestItem) throws -> LiveTargetObservation? {
+        guard let entry = fs.entry(at: item.canonicalPath) else {
+            return nil
+        }
+        return LiveTargetObservation(
+            resolvedPath: entry.resolvedPath,
+            observedIdentity: entry.identity,
+            observedFileType: entry.fileType,
+            observedLogicalBytes: entry.logicalBytes,
+            observedModifiedAt: entry.modifiedAt
+        )
+    }
+}
+
+private final class InMemoryTrashAdapter: TrashAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let fs: InMemoryFileSystem
+    private let onTrashed: (@Sendable (String) -> Void)?
+    private var history: [String] = []
+
+    init(fs: InMemoryFileSystem, onTrashed: (@Sendable (String) -> Void)? = nil) {
+        self.fs = fs
+        self.onTrashed = onTrashed
+    }
+
+    var movedPaths: [String] {
+        lock.withLock { history }
+    }
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        let name = URL(fileURLWithPath: verifiedPath).lastPathComponent
+        let trashPath = "/Users/alice/.Trash/\(UUID().uuidString)-\(name)"
+        try fs.move(from: verifiedPath, to: trashPath)
+        lock.withLock { history.append(verifiedPath) }
+        onTrashed?(verifiedPath)
+        return trashPath
+    }
+}
+
+private struct StubTrashAdapter: TrashAdapting {
+    let handler: @Sendable (String) throws -> String
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        try handler(verifiedPath)
+    }
+}
+
+private struct InMemoryUndoRestoreAdapter: UndoRestoreAdapting {
+    let fs: InMemoryFileSystem
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        try fs.move(from: trashPath, to: originalPath)
+    }
+}
+
+private struct InMemoryDestinationChecker: UndoDestinationChecking {
+    let fs: InMemoryFileSystem
+
+    func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {
+        if fs.exists(at: originalPath) {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+    }
+}
 
 private final class SequenceCapacityMeasurer: VolumeCapacityMeasuring, @unchecked Sendable {
     private let lock = NSLock()
@@ -548,10 +682,10 @@ private final class SequenceCapacityMeasurer: VolumeCapacityMeasuring, @unchecke
     }
 
     func availableCapacityBytes(forPath path: String) -> Int64? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !readings.isEmpty else { return nil }
-        return readings.removeFirst()
+        lock.withLock {
+            guard !readings.isEmpty else { return nil }
+            return readings.removeFirst()
+        }
     }
 }
 
@@ -559,54 +693,15 @@ private struct UnavailableCapacityMeasurer: VolumeCapacityMeasuring {
     func availableCapacityBytes(forPath path: String) -> Int64? { nil }
 }
 
-private struct OverrideTargetProbe: ReadOnlyTargetProbing {
-    let handler: @Sendable (OperationManifestItem) throws -> LiveTargetObservation?
-
-    func probe(item: OperationManifestItem) throws -> LiveTargetObservation? {
-        try handler(item)
-    }
-}
-
 private final class CancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
     var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+        lock.withLock { cancelled }
     }
 
     func cancel() {
-        lock.lock()
-        defer { lock.unlock() }
-        cancelled = true
-    }
-}
-
-private final class RecordingTrashAdapter: TrashAdapting, @unchecked Sendable {
-    private let lock = NSLock()
-    private let inner: any TrashAdapting
-    private let onTrashed: (@Sendable () -> Void)?
-    private var recorded: [String] = []
-
-    init(wrapping inner: any TrashAdapting, onTrashed: (@Sendable () -> Void)? = nil) {
-        self.inner = inner
-        self.onTrashed = onTrashed
-    }
-
-    var trashedPaths: [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recorded
-    }
-
-    func moveToTrash(at verifiedPath: String) throws -> String {
-        let result = try inner.moveToTrash(at: verifiedPath)
-        lock.lock()
-        recorded.append(verifiedPath)
-        lock.unlock()
-        onTrashed?()
-        return result
+        lock.withLock { cancelled = true }
     }
 }
