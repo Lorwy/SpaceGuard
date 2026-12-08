@@ -1,0 +1,672 @@
+import Darwin
+import Foundation
+import Testing
+import SpaceGuardCore
+import SpaceGuardStorage
+@testable import SpaceGuardScanner
+
+@Suite("SpaceGuardScanner Tests")
+struct ScannerTests {
+    private func makeTempDirectory(prefix: String = "SpaceGuardScannerTests") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let cResolved = realpath(dir.path, nil) {
+            defer { free(cResolved) }
+            return URL(fileURLWithPath: String(cString: cResolved), isDirectory: true)
+        }
+        return dir
+    }
+
+    @Test("硬链接保留多路径节点、物理占用仅计一次且保守置未知可释放")
+    func hardLinksDeduplicatePhysicalBytes() async throws {
+        let root = try makeTempDirectory(prefix: "hardlink")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileA = root.appendingPathComponent("a.bin")
+        let fileB = root.appendingPathComponent("b.bin")
+        let subDir = root.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let fileC = subDir.appendingPathComponent("c.bin")
+
+        let payload = Data(repeating: 0xAB, count: 64 * 1024)
+        try payload.write(to: fileA)
+        try FileManager.default.linkItem(at: fileA, to: fileB)
+        try FileManager.default.linkItem(at: fileA, to: fileC)
+
+        let scanner = ScannerActor()
+        let result = try await scanner.scan(rootURL: root)
+
+        let fileEntries = result.entries.filter { $0.node.fileType == .regularFile }
+        #expect(fileEntries.count == 3)
+        #expect(result.hardLinkDuplicateCount == 2)
+        #expect(result.coverageScope == .complete)
+        #expect(result.isBaselineSnapshotEligible == true)
+        #expect(result.status == .completed)
+
+        let singleAllocated = fileEntries[0].node.size.allocatedBytes
+        #expect(singleAllocated > 0)
+        #expect(result.deduplicatedAllocatedBytes == singleAllocated)
+        #expect(result.totalLogicalBytes == Int64(payload.count) * 3)
+
+        // 因 st_nlink > 1（扫描范围外仍可能存在硬链接），可释放量保守置为 nil
+        #expect(result.hasUnknownReclaimableItems == true)
+        #expect(result.estimatedReclaimableBytes == nil)
+        for entry in fileEntries {
+            #expect(entry.linkCount == 3)
+            #expect(entry.node.size.estimatedReclaimableBytes == nil)
+        }
+    }
+
+    @Test("符号链接不越界且不递归循环目录")
+    func symbolicLinksDoNotEscapeOrLoop() async throws {
+        let root = try makeTempDirectory(prefix: "symlink-root")
+        let outside = try makeTempDirectory(prefix: "symlink-outside")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        let secretFile = outside.appendingPathComponent("outside-secret.txt")
+        try Data(repeating: 0x55, count: 8192).write(to: secretFile)
+
+        let escapeLink = root.appendingPathComponent("escape-link")
+        try FileManager.default.createSymbolicLink(at: escapeLink, withDestinationURL: outside)
+
+        let loopLink = root.appendingPathComponent("loop-to-root")
+        try FileManager.default.createSymbolicLink(at: loopLink, withDestinationURL: root)
+
+        let scanner = ScannerActor()
+        let result = try await scanner.scan(rootURL: root)
+
+        #expect(result.symlinkSkippedCount == 2)
+        #expect(result.entries.contains { $0.node.path == secretFile.path } == false)
+        #expect(result.entries.filter { $0.node.fileType == .symbolicLink }.count == 2)
+        #expect(result.gaps.filter { $0.kind == .symbolicLinkSkipped }.count == 2)
+        #expect(result.inaccessibleCount == 0)
+    }
+
+    @Test("稀疏文件逻辑大小与物理块分配大小严格分离")
+    func sparseFileSeparatesLogicalAndAllocatedBytes() async throws {
+        let root = try makeTempDirectory(prefix: "sparse")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sparseURL = root.appendingPathComponent("sparse.img")
+        FileManager.default.createFile(atPath: sparseURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: sparseURL)
+        defer { try? handle.close() }
+
+        // 在 64 MiB 偏移处写入 1 字节，构造大空洞稀疏文件
+        let offset: UInt64 = 64 * 1024 * 1024
+        try handle.seek(toOffset: offset)
+        try handle.write(contentsOf: Data([0x7E]))
+        try handle.close()
+
+        var statBuf = stat()
+        #expect(lstat(sparseURL.path, &statBuf) == 0)
+        let actualLogical = Int64(statBuf.st_size)
+        let actualAllocated = Int64(statBuf.st_blocks) * 512
+
+        if actualAllocated < actualLogical {
+            let scanner = ScannerActor()
+            let result = try await scanner.scan(rootURL: root)
+            let sparseEntry = try #require(result.entries.first { $0.node.path == sparseURL.path })
+            #expect(sparseEntry.node.size.logicalBytes == actualLogical)
+            #expect(sparseEntry.node.size.allocatedBytes == actualAllocated)
+            #expect(sparseEntry.node.size.allocatedBytes < sparseEntry.node.size.logicalBytes)
+            #expect(result.totalLogicalBytes == actualLogical)
+            #expect(result.deduplicatedAllocatedBytes == actualAllocated)
+        } else {
+            // 若当前运行文件系统未产生稀疏空洞，则使用注入采样器验证逻辑与分配大小分离核算
+            let now = Date()
+            let syntheticRoot = "/Volumes/SparseTest"
+            let mockSampler = MockFileSystemSampler(
+                metadataByPath: [
+                    syntheticRoot: makeMockMetadata(
+                        path: syntheticRoot,
+                        name: "SparseTest",
+                        identity: FileIdentity(volumeID: 99, fileID: 1),
+                        fileType: .directory,
+                        linkCount: 2,
+                        now: now
+                    )
+                ],
+                childrenByPath: [
+                    syntheticRoot: .success([
+                        makeMockMetadata(
+                            path: "\(syntheticRoot)/sparse.img",
+                            name: "sparse.img",
+                            identity: FileIdentity(volumeID: 99, fileID: 2),
+                            fileType: .regularFile,
+                            logicalBytes: 64 * 1024 * 1024 + 1,
+                            allocatedBytes: 4096,
+                            now: now
+                        )
+                    ])
+                ]
+            )
+            let scanner = ScannerActor(sampler: mockSampler)
+            let result = try await scanner.scan(rootURL: URL(fileURLWithPath: syntheticRoot))
+            let sparseEntry = try #require(result.entries.first { $0.node.name == "sparse.img" })
+            #expect(sparseEntry.node.size.logicalBytes == 64 * 1024 * 1024 + 1)
+            #expect(sparseEntry.node.size.allocatedBytes == 4096)
+            #expect(result.totalLogicalBytes == 64 * 1024 * 1024 + 1)
+            #expect(result.deduplicatedAllocatedBytes == 4096)
+        }
+    }
+
+    @Test("权限缺口与真实零字节文件严格区分且不伪装 0 B")
+    func permissionGapIsRecordedSeparatelyFromZeroByteFiles() async throws {
+        let root = try makeTempDirectory(prefix: "perm")
+        let lockedDir = root.appendingPathComponent("locked", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let zeroFile = root.appendingPathComponent("empty.txt")
+        FileManager.default.createFile(atPath: zeroFile.path, contents: Data())
+
+        if geteuid() != 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+
+            let scanner = ScannerActor()
+            let result = try await scanner.scan(rootURL: root)
+
+            #expect(result.zeroByteFileCount == 1)
+            #expect(result.inaccessibleCount >= 1)
+            #expect(result.coverageScope == .partialWithGaps)
+            #expect(result.coverageScope.isComplete == false)
+            #expect(result.isBaselineSnapshotEligible == false)
+            #expect(result.snapshots.isEmpty)
+            #expect(result.estimatedReclaimableBytes == nil)
+            #expect(result.gaps.contains { $0.path == lockedDir.path && $0.kind == .permissionDenied })
+        }
+    }
+
+    @Test("TN3150 同步 I/O 区间（含初始化路径解析）禁用实体化并在结束后恢复")
+    func tn3150PolicyIsDisabledDuringSyncIOAndRestoredAfter() async throws {
+        let root = try makeTempDirectory(prefix: "tn3150")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let file = root.appendingPathComponent("doc.txt")
+        try Data("hello".utf8).write(to: file)
+
+        let baselinePolicy = try DatalessPolicyGuard.currentThreadMaterializationPolicy()
+        let observer = PolicyRecorder()
+        let sampler = LocalPosixFileSystemSampler(policyObserver: { activePolicy in
+            observer.record(activePolicy)
+        })
+
+        // 验证初始化路径解析也在 TN3150 护栏内执行
+        _ = sampler.canonicalizeRootPath(root.path)
+        let afterCanonicalizeCount = observer.recordedPolicies.count
+        #expect(afterCanonicalizeCount >= 1)
+
+        let scanner = ScannerActor(sampler: sampler)
+        let result = try await scanner.scan(rootURL: root)
+
+        let afterPolicy = try DatalessPolicyGuard.currentThreadMaterializationPolicy()
+        #expect(result.status == .completed)
+        #expect(observer.recordedPolicies.count > afterCanonicalizeCount)
+        #expect(observer.recordedPolicies.allSatisfy { $0 == IOPOL_MATERIALIZE_DATALESS_FILES_OFF })
+        #expect(afterPolicy == baselinePolicy)
+    }
+
+    @Test("FSOPT_ATTR_CMN_EXTENDED 正常独占/Clone 与查询失败保守未知")
+    func extendedFlagsDetectorCoversExclusiveCloneAndFailure() async throws {
+        let root = try makeTempDirectory(prefix: "clone-flags")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let localFile = root.appendingPathComponent("exclusive.bin")
+        try Data(repeating: 0x33, count: 8192).write(to: localFile)
+
+        // 真实调用 getattrlist(..., FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)
+        let realStatus = LocalPosixFileSystemSampler.detectSharedBlocksNoFollow(at: localFile.path)
+        #expect(realStatus == .exclusive || realStatus == .sharedClone)
+
+        // 查询不存在路径必然失败，必须返回 .unknown 而非 .exclusive
+        let failedStatus = LocalPosixFileSystemSampler.detectSharedBlocksNoFollow(at: root.appendingPathComponent("missing.bin").path)
+        #expect(failedStatus == .unknown)
+
+        // 模拟 getattrlist 查询失败：可释放量必须保守置 nil
+        let unknownSampler = LocalPosixFileSystemSampler(extendedFlagsDetector: { _ in .unknown })
+        let unknownResult = try await ScannerActor(sampler: unknownSampler).scan(rootURL: root)
+        #expect(unknownResult.hasUnknownReclaimableItems == true)
+        #expect(unknownResult.estimatedReclaimableBytes == nil)
+
+        // 模拟正常独占返回：无硬链接且独占时可估算可释放量
+        let exclusiveSampler = LocalPosixFileSystemSampler(extendedFlagsDetector: { _ in .exclusive })
+        let exclusiveResult = try await ScannerActor(sampler: exclusiveSampler).scan(rootURL: root)
+        #expect(exclusiveResult.hasUnknownReclaimableItems == false)
+        #expect(exclusiveResult.estimatedReclaimableBytes == exclusiveResult.deduplicatedAllocatedBytes)
+    }
+
+    @Test("云占位目录跳过枚举、外接卷边界、不可达卷与 Clone 保守估算")
+    func injectedSamplerVerifiesDatalessDirSkipVolumeBoundaryAndClone() async throws {
+        let now = Date()
+        let rootPath = "/Volumes/TestRoot"
+        let rootID = FileIdentity(volumeID: 100, fileID: 1)
+
+        let datalessDir = PosixSampledMetadata(
+            path: "\(rootPath)/iCloudDrive",
+            name: "iCloudDrive",
+            identity: FileIdentity(volumeID: 100, fileID: 10),
+            fileType: .directory,
+            logicalBytes: 0,
+            allocatedBytes: 0,
+            linkCount: 2,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: UInt64(SF_DATALESS),
+            datalessState: .dataless,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+
+        let datalessFile = PosixSampledMetadata(
+            path: "\(rootPath)/cloud.bin",
+            name: "cloud.bin",
+            identity: FileIdentity(volumeID: 100, fileID: 2),
+            fileType: .regularFile,
+            logicalBytes: 1_000_000,
+            allocatedBytes: 0,
+            linkCount: 1,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: UInt64(SF_DATALESS),
+            datalessState: .dataless,
+            cloneStatus: .unknown,
+            permissionState: .accessible
+        )
+
+        let cloneFile = PosixSampledMetadata(
+            path: "\(rootPath)/clone.bin",
+            name: "clone.bin",
+            identity: FileIdentity(volumeID: 100, fileID: 3),
+            fileType: .regularFile,
+            logicalBytes: 8192,
+            allocatedBytes: 8192,
+            linkCount: 1,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .local,
+            cloneStatus: .sharedClone,
+            permissionState: .accessible
+        )
+
+        let normalFile = PosixSampledMetadata(
+            path: "\(rootPath)/normal.bin",
+            name: "normal.bin",
+            identity: FileIdentity(volumeID: 100, fileID: 4),
+            fileType: .regularFile,
+            logicalBytes: 4096,
+            allocatedBytes: 4096,
+            linkCount: 1,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .local,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+
+        let externalMount = PosixSampledMetadata(
+            path: "\(rootPath)/ExternalDrive",
+            name: "ExternalDrive",
+            identity: FileIdentity(volumeID: 200, fileID: 1),
+            fileType: .directory,
+            logicalBytes: 0,
+            allocatedBytes: 0,
+            linkCount: 2,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .local,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+
+        let unavailableSubdir = PosixSampledMetadata(
+            path: "\(rootPath)/OfflineMount",
+            name: "OfflineMount",
+            identity: FileIdentity(volumeID: 100, fileID: 5),
+            fileType: .directory,
+            logicalBytes: 0,
+            allocatedBytes: 0,
+            linkCount: 2,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .unknown,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+
+        let rootMeta = PosixSampledMetadata(
+            path: rootPath,
+            name: "TestRoot",
+            identity: rootID,
+            fileType: .directory,
+            logicalBytes: 0,
+            allocatedBytes: 0,
+            linkCount: 2,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .local,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+
+        let mockSampler = MockFileSystemSampler(
+            metadataByPath: [rootPath: rootMeta],
+            childrenByPath: [
+                rootPath: .success([datalessDir, datalessFile, cloneFile, normalFile, externalMount, unavailableSubdir]),
+                datalessDir.path: .success([]),
+                unavailableSubdir.path: .failure(.systemCallFailed(operation: "lstat", path: unavailableSubdir.path, errnoCode: ENODEV)),
+                externalMount.path: .success([])
+            ]
+        )
+
+        let scanner = ScannerActor(sampler: mockSampler)
+        let result = try await scanner.scan(rootURL: URL(fileURLWithPath: rootPath))
+
+        #expect(result.datalessFileCount == 1)
+        #expect(result.datalessSkippedCount == 1)
+        #expect(result.volumeBoundaryCount == 1)
+        #expect(result.inaccessibleCount == 1)
+        #expect(result.coverageScope == .partialWithGaps)
+        #expect(result.coverageReasons.contains(.hasSkippedDataless))
+        #expect(result.isBaselineSnapshotEligible == false)
+        #expect(result.snapshots.isEmpty)
+        #expect(result.hasUnknownReclaimableItems == true)
+        #expect(result.estimatedReclaimableBytes == nil)
+        #expect(result.knownReclaimableBytes == 4096)
+        #expect(result.gaps.contains { $0.path == datalessDir.path && $0.kind == .datalessSkipped })
+        #expect(result.gaps.contains { $0.path == externalMount.path && $0.kind == .volumeBoundary })
+        #expect(result.gaps.contains { $0.path == unavailableSubdir.path && $0.kind == .volumeUnavailable })
+        #expect(mockSampler.listedPaths.contains(datalessDir.path) == false)
+        #expect(mockSampler.listedPaths.contains(externalMount.path) == false)
+    }
+
+    @Test("部分扫描、深度截断、取消与子树重扫均不污染完整快照基线")
+    func partialScansDoNotPolluteBaselineSnapshots() async throws {
+        let root = try makeTempDirectory(prefix: "baseline-isolation")
+        let dbDir = try makeTempDirectory(prefix: "baseline-db")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: dbDir)
+        }
+
+        let subA = root.appendingPathComponent("subA", isDirectory: true)
+        let deep = subA.appendingPathComponent("deep", isDirectory: true)
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        try Data(repeating: 0x01, count: 4096).write(to: deep.appendingPathComponent("d.dat"))
+
+        let dbURL = dbDir.appendingPathComponent("spaceguard.sqlite")
+        let storage = try StorageActor(databaseURL: dbURL)
+        defer { Task { try? await storage.close() } }
+
+        let scanner = ScannerActor()
+
+        // 1. 深度截断扫描不得写入 DirectorySnapshot
+        let depthResult = try await scanner.scan(
+            rootURL: root,
+            configuration: ScanConfiguration(maxDepth: 1),
+            storage: storage
+        )
+        #expect(depthResult.coverageScope == .depthTruncated)
+        #expect(depthResult.coverageScope.isComplete == false)
+        #expect(depthResult.coverageReasons == [.depthTruncated])
+        #expect(depthResult.isBaselineSnapshotEligible == false)
+        #expect(depthResult.snapshots.isEmpty)
+
+        // 2. 子树重扫不得写入 DirectorySnapshot
+        let subtreeResult = try await scanner.rescanSubtree(at: subA, storage: storage)
+        #expect(subtreeResult.coverageScope == .subtreeOnly)
+        #expect(subtreeResult.isBaselineSnapshotEligible == false)
+        #expect(subtreeResult.snapshots.isEmpty)
+
+        let rootMeta = try sampleIdentityForTest(at: root.path)
+        let snapshotsBeforeFull = try await storage.snapshots(for: rootMeta)
+        #expect(snapshotsBeforeFull.isEmpty)
+
+        // 3. 只有可比完整扫描才写入 DirectorySnapshot
+        let fullResult = try await scanner.scan(
+            rootURL: root,
+            configuration: ScanConfiguration(persistBatchSize: 2),
+            storage: storage
+        )
+        let scanID = try #require(fullResult.scanID)
+        let storedScan = try await storage.scan(id: scanID)
+        #expect(storedScan?.status == .completed)
+        #expect(fullResult.coverageScope == .complete)
+        #expect(fullResult.isBaselineSnapshotEligible == true)
+        #expect(fullResult.snapshots.isEmpty == false)
+
+        let snapshotsAfterFull = try await storage.snapshots(for: rootMeta)
+        #expect(snapshotsAfterFull.count == 1)
+
+        let rootNodes = try await storage.fileNodes(scanID: scanID, parentID: nil)
+        #expect(rootNodes.count == 1)
+    }
+
+    @Test("暂停中遭遇外层 Task 取消可单次唤醒结束并允许下次扫描")
+    func externalTaskCancellationWakesPausedScanAndAllowsNextScan() async throws {
+        let root = try makeTempDirectory(prefix: "external-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for idx in 0..<5 {
+            let sub = root.appendingPathComponent("dir-\(idx)", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data(repeating: UInt8(idx), count: 4096).write(to: sub.appendingPathComponent("f.dat"))
+        }
+
+        let slowSampler = SlowDirectorySampler(delayNanoseconds: 25_000_000)
+        let scanner = ScannerActor(sampler: slowSampler)
+
+        let scanTask = Task {
+            try await scanner.scan(
+                rootURL: root,
+                configuration: ScanConfiguration(yieldIntervalDirectories: 1)
+            )
+        }
+
+        try await Task.sleep(nanoseconds: 10_000_000)
+        await scanner.pause()
+
+        // 通过外层 Task.cancel() 中止处于暂停等待中的扫描
+        scanTask.cancel()
+        let cancelledResult = try await scanTask.value
+        #expect(cancelledResult.status == .cancelled)
+        #expect(cancelledResult.coverageScope == .partialCancelled)
+        #expect(cancelledResult.snapshots.isEmpty)
+
+        let idleState = await scanner.state
+        #expect(idleState == .idle)
+
+        // 使用同一个 ScannerActor 实例紧接着发起第 2 轮扫描，验证不会被第 1 轮延迟取消串台影响
+        let nextResult = try await scanner.scan(rootURL: root)
+        #expect(nextResult.status == .completed)
+        #expect(nextResult.coverageScope == .complete)
+        #expect(nextResult.isBaselineSnapshotEligible == true)
+    }
+
+    @Test("最后一轮进度回调挂起期间取消不发布完整基线快照")
+    func cancellingDuringFinalProgressCallbackNeverPublishesBaselineSnapshots() async throws {
+        let root = try makeTempDirectory(prefix: "final-progress-cancel")
+        let dbDir = try makeTempDirectory(prefix: "final-progress-db")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: dbDir)
+        }
+
+        try Data(repeating: 0x2A, count: 4096).write(to: root.appendingPathComponent("sample.dat"))
+
+        let dbURL = dbDir.appendingPathComponent("spaceguard.sqlite")
+        let storage = try StorageActor(databaseURL: dbURL)
+        defer { Task { try? await storage.close() } }
+
+        let scanner = ScannerActor()
+        let taskBox = TaskCancelBox()
+
+        let scanTask = Task {
+            try await scanner.scan(
+                rootURL: root,
+                configuration: ScanConfiguration(yieldIntervalDirectories: 1),
+                storage: storage
+            ) { _ in
+                // 在最后一轮进度回调挂起点取消外层 Task
+                taskBox.cancelHeldTask()
+                await Task.yield()
+            }
+        }
+        taskBox.hold(scanTask)
+
+        let result = try await scanTask.value
+        #expect(result.status == .cancelled)
+        #expect(result.coverageScope == .partialCancelled)
+        #expect(result.isBaselineSnapshotEligible == false)
+        #expect(result.snapshots.isEmpty)
+
+        let scanID = try #require(result.scanID)
+        let storedScan = try await storage.scan(id: scanID)
+        #expect(storedScan?.status == .cancelled)
+
+        let rootID = try sampleIdentityForTest(at: root.path)
+        let storedSnapshots = try await storage.snapshots(for: rootID)
+        #expect(storedSnapshots.isEmpty)
+    }
+    private func sampleIdentityForTest(at path: String) throws -> FileIdentity {
+        switch LocalPosixFileSystemSampler().sampleMetadata(at: path, observedAt: Date()) {
+        case let .success(meta):
+            return meta.identity
+        case let .failure(error):
+            throw error
+        }
+    }
+
+    private func makeMockMetadata(
+        path: String,
+        name: String,
+        identity: FileIdentity,
+        fileType: FileEntryType,
+        logicalBytes: Int64 = 0,
+        allocatedBytes: Int64 = 0,
+        linkCount: UInt64 = 1,
+        now: Date
+    ) -> PosixSampledMetadata {
+        PosixSampledMetadata(
+            path: path,
+            name: name,
+            identity: identity,
+            fileType: fileType,
+            logicalBytes: logicalBytes,
+            allocatedBytes: allocatedBytes,
+            linkCount: linkCount,
+            timestamps: TimestampSet(firstSeenAt: now),
+            flags: 0,
+            datalessState: .local,
+            cloneStatus: .exclusive,
+            permissionState: .accessible
+        )
+    }
+}
+
+// MARK: - 测试辅助工具与注入适配器
+
+private final class TaskCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<ScanResult, Error>?
+
+    func hold(_ task: Task<ScanResult, Error>) {
+        lock.lock()
+        self.task = task
+        lock.unlock()
+    }
+
+    func cancelHeldTask() {
+        lock.lock()
+        let target = task
+        lock.unlock()
+        target?.cancel()
+    }
+}
+
+private final class PolicyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var policies: [Int32] = []
+
+    var recordedPolicies: [Int32] {
+        lock.lock()
+        defer { lock.unlock() }
+        return policies
+    }
+
+    func record(_ policy: Int32) {
+        lock.lock()
+        policies.append(policy)
+        lock.unlock()
+    }
+}
+
+private final class MockFileSystemSampler: FileSystemSampling, @unchecked Sendable {
+    private let metadataByPath: [String: PosixSampledMetadata]
+    private let childrenByPath: [String: Result<[PosixSampledMetadata], SpaceGuardError>]
+    private let lock = NSLock()
+    private var recordedListedPaths: [String] = []
+
+    init(
+        metadataByPath: [String: PosixSampledMetadata],
+        childrenByPath: [String: Result<[PosixSampledMetadata], SpaceGuardError>]
+    ) {
+        self.metadataByPath = metadataByPath
+        self.childrenByPath = childrenByPath
+    }
+
+    var listedPaths: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedListedPaths
+    }
+
+    func canonicalizeRootPath(_ path: String) -> String {
+        path
+    }
+
+    func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
+        if let meta = metadataByPath[path] {
+            return .success(meta)
+        }
+        return .failure(.systemCallFailed(operation: "lstat", path: path, errnoCode: ENOENT))
+    }
+
+    func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
+        lock.lock()
+        recordedListedPaths.append(path)
+        lock.unlock()
+        return childrenByPath[path] ?? .success([])
+    }
+
+    func volumeUUID(for path: String) -> UUID? {
+        nil
+    }
+}
+
+private struct SlowDirectorySampler: FileSystemSampling {
+    let delayNanoseconds: UInt64
+    private let inner = LocalPosixFileSystemSampler()
+
+    func canonicalizeRootPath(_ path: String) -> String {
+        inner.canonicalizeRootPath(path)
+    }
+
+    func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
+        inner.sampleMetadata(at: path, observedAt: observedAt)
+    }
+
+    func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
+        usleep(useconds_t(delayNanoseconds / 1000))
+        return inner.listDirectory(at: path, observedAt: observedAt)
+    }
+
+    func volumeUUID(for path: String) -> UUID? {
+        inner.volumeUUID(for: path)
+    }
+}
