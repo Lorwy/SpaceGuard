@@ -1,12 +1,17 @@
+import AppKit
 import Observation
+import SpaceGuardScanner
 import SwiftUI
 
-/// 全盘空间地图状态控制器（支持注入合成目录树状态、选中、下钻、面包屑回退与 Quick Look 门禁评估）。
+/// 全盘空间地图状态控制器（支持注入合成目录树或连接 `#3 ScannerActor` 扫描结果）。
 @MainActor
 @Observable
 public final class RadarViewModel {
-    /// 注入的完整只读目录树根节点
+    /// 注入或扫描生成的完整只读目录树根节点
     public private(set) var rootNode: RadarTreeNode?
+
+    /// `#3` 扫盘覆盖范围摘要（未扫描或仅注入合成树时为 `nil`）
+    public private(set) var coverageSummary: RadarScanCoverageSummary?
 
     /// 当前下钻面包屑栈（首元素为根，末元素为当前展示目录）
     public private(set) var breadcrumbStack: [RadarTreeNode]
@@ -16,6 +21,18 @@ public final class RadarViewModel {
 
     /// 最近一次 Quick Look 门禁评估结果
     public private(set) var lastQuickLookDecision: QuickLookPreviewDecision?
+
+    /// 是否正在执行只读扫描
+    public private(set) var isScanning: Bool = false
+
+    /// 扫描实时进度快照
+    public private(set) var scanProgress: ScanProgress?
+
+    /// 最近一次扫描错误信息
+    public private(set) var scanErrorMessage: String?
+
+    private var activeScanner: ScannerActor?
+    private var activeScanTask: Task<Void, Never>?
 
     /// 当前正在展示的目录节点
     public var currentRootNode: RadarTreeNode? {
@@ -67,6 +84,52 @@ public final class RadarViewModel {
         }
     }
 
+    /// 从 `#3 ScanResult` 自动组装层级目录树并同步覆盖范围摘要。
+    /// - Parameter result: `#3` 扫盘输出报告。
+    public func loadScanResult(_ result: ScanResult) {
+        coverageSummary = RadarScanCoverageSummary(scanResult: result)
+        scanErrorMessage = nil
+        loadTree(RadarTreeNode.buildTree(from: result))
+    }
+
+    /// 对用户明确选定的目录发起 `#3 ScannerActor` 只读扫描并展示结果（绝不自动扫描敏感目录）。
+    /// - Parameters:
+    ///   - url: 用户选定的根目录 URL。
+    ///   - scanner: 扫盘引擎实例，默认新建 `ScannerActor()`。
+    public func scanDirectory(at url: URL, scanner: ScannerActor = ScannerActor()) async {
+        activeScanTask?.cancel()
+        activeScanner = scanner
+        isScanning = true
+        scanProgress = nil
+        scanErrorMessage = nil
+
+        let task = Task { @MainActor in
+            do {
+                let result = try await scanner.scan(rootURL: url) { [weak self] progress in
+                    await MainActor.run {
+                        self?.scanProgress = progress
+                    }
+                }
+                loadScanResult(result)
+            } catch {
+                scanErrorMessage = error.localizedDescription
+            }
+            isScanning = false
+            activeScanner = nil
+        }
+        activeScanTask = task
+        await task.value
+    }
+
+    /// 取消当前正在进行的只读扫描。
+    public func cancelScan() {
+        let scanner = activeScanner
+        activeScanTask?.cancel()
+        Task {
+            await scanner?.cancel()
+        }
+    }
+
     /// 选中指定节点（同步 Treemap、`NSOutlineView` 与右侧检视器）。
     /// - Parameter id: 目标节点 ID；传 `nil` 清空选中。
     public func selectNode(id: String?) {
@@ -114,8 +177,6 @@ public final class RadarViewModel {
     }
 
     /// 计算当前目录在指定画布范围内的 Treemap 矩形布局。
-    /// - Parameter bounds: 画布矩形。
-    /// - Returns: 布局结果列表。
     public func treemapItems(in bounds: CGRect) -> [TreemapRectItem] {
         guard let currentRootNode else {
             return []
@@ -127,8 +188,7 @@ public final class RadarViewModel {
         )
     }
 
-    /// 评估当前选中节点的 Quick Look 安全门禁（不打开系统面板，便于单测验证）。
-    /// - Returns: 门禁裁决结果；未选中节点时返回 `nil`。
+    /// 评估当前选中节点的 Quick Look 静态门禁（不打开系统面板，便于单测验证）。
     @discardableResult
     public func evaluateQuickLookForSelected() -> QuickLookPreviewDecision? {
         guard let node = selectedNode else {
@@ -140,8 +200,7 @@ public final class RadarViewModel {
         return decision
     }
 
-    /// 通过 `QuickLookCoordinator` 对选中节点执行受门禁保护的 Quick Look 预览。
-    /// - Parameter coordinator: `QLPreviewPanel` 协调器。
+    /// 通过 `QuickLookCoordinator` 对选中节点执行受实时复核门禁保护的 Quick Look 预览。
     public func triggerQuickLookForSelected(using coordinator: QuickLookCoordinator) {
         guard let node = selectedNode else {
             lastQuickLookDecision = nil
@@ -151,22 +210,43 @@ public final class RadarViewModel {
     }
 }
 
-/// 全盘空间地图主视图：组合面包屑、`Canvas` Treemap、`NSOutlineView` 四时间列与右侧证据检视器。
+/// 全盘空间地图主视图：组合扫描入口、覆盖范围提示、面包屑、`Canvas` Treemap、`NSOutlineView` 四时间列与右侧证据检视器。
 public struct SpaceRadarMapView: View {
-    @Bindable var viewModel: RadarViewModel
+    @State private var ownedViewModel: RadarViewModel
+    private let externalViewModel: RadarViewModel?
+    private let localization: LocalizationController?
     @State private var quickLookCoordinator = QuickLookCoordinator()
 
-    /// 创建全盘空间地图主视图。
-    /// - Parameter viewModel: 空间地图状态控制器。
+    private var viewModel: RadarViewModel {
+        externalViewModel ?? ownedViewModel
+    }
+
+    private var isEnglish: Bool {
+        RadarLocalization.isEnglish(localization)
+    }
+
+    /// 创建全盘空间地图主视图（支持注入外部 ViewModel 与主窗口语言控制器）。
     public init(viewModel: RadarViewModel) {
-        self.viewModel = viewModel
+        self.externalViewModel = viewModel
+        self._ownedViewModel = State(initialValue: viewModel)
+        self.localization = nil
+    }
+
+    init(viewModel: RadarViewModel? = nil, localization: LocalizationController? = nil) {
+        self.externalViewModel = viewModel
+        self._ownedViewModel = State(initialValue: viewModel ?? RadarViewModel())
+        self.localization = localization
     }
 
     public var body: some View {
         VStack(spacing: 0) {
+            scanHeaderBar
+            Divider()
+
             TreemapBreadcrumbBar(
                 breadcrumbs: viewModel.breadcrumbStack,
                 canNavigateUp: viewModel.canNavigateUp,
+                isEnglish: isEnglish,
                 onSelectBreadcrumb: { viewModel.navigateToBreadcrumb(nodeID: $0.id) },
                 onNavigateUp: { viewModel.navigateUp() }
             )
@@ -187,6 +267,7 @@ public struct SpaceRadarMapView: View {
                         RadarOutlineViewRepresentable(
                             rootNode: currentRoot,
                             selectedNodeID: viewModel.selectedNodeID,
+                            isEnglish: isEnglish,
                             onSelectNode: { viewModel.selectNode(id: $0) },
                             onDrillDown: { viewModel.drillDown(to: $0) },
                             onRequestQuickLook: {
@@ -200,6 +281,7 @@ public struct SpaceRadarMapView: View {
                     RadarEvidenceInspectorView(
                         selectedNode: viewModel.selectedNode,
                         quickLookDecision: viewModel.lastQuickLookDecision,
+                        isEnglish: isEnglish,
                         onTriggerQuickLook: {
                             viewModel.triggerQuickLookForSelected(using: quickLookCoordinator)
                         },
@@ -209,12 +291,83 @@ public struct SpaceRadarMapView: View {
                 }
             } else {
                 ContentUnavailableView(
-                    "尚未加载空间扫描结果",
+                    isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果",
                     systemImage: "square.grid.3x3.topleft.filled",
-                    description: Text("完成只读磁盘扫描后，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。")
+                    description: Text(isEnglish
+                        ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
+                        : "请点击上方“选择目录只读扫描”发起扫描，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    private var scanHeaderBar: some View {
+        HStack(spacing: 10) {
+            if viewModel.isScanning {
+                ProgressView()
+                    .controlSize(.small)
+                Text(scanProgressText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button(isEnglish ? "Cancel Scan" : "取消扫描") {
+                    viewModel.cancelScan()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button {
+                    pickDirectoryAndScan()
+                } label: {
+                    Label(isEnglish ? "Choose Directory & Scan" : "选择目录只读扫描", systemImage: "folder.badge.magnifyingglass")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            if let summary = viewModel.coverageSummary {
+                Label(
+                    summary.bannerText(isEnglish: isEnglish),
+                    systemImage: summary.isComplete ? "checkmark.shield" : "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(summary.isComplete ? Color.secondary : Color.orange)
+                .lineLimit(1)
+            } else if let error = viewModel.scanErrorMessage {
+                Label(error, systemImage: "xmark.octagon")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.background)
+    }
+
+    private var scanProgressText: String {
+        guard let progress = viewModel.scanProgress else {
+            return isEnglish ? "Scanning (read-only)…" : "正在只读扫描…"
+        }
+        return isEnglish
+            ? "Scanned \(progress.scannedCount) items · \(RadarFormatting.formatBytes(progress.uniquePhysicalBytes))"
+            : "已扫描 \(progress.scannedCount) 项 · \(RadarFormatting.formatBytes(progress.uniquePhysicalBytes))"
+    }
+
+    private func pickDirectoryAndScan() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = isEnglish ? "Scan (Read-Only)" : "只读扫描"
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        Task {
+            await viewModel.scanDirectory(at: url)
         }
     }
 }

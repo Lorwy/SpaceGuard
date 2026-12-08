@@ -4,6 +4,7 @@ import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
 import SpaceGuardScanner
+import SpaceGuardStorage
 
 /// 全盘空间地图（Treemap 布局、下钻/面包屑、Quick Look 安全门禁、四时间与双口径展示）单元测试。
 final class RadarLayoutTests: XCTestCase {
@@ -323,5 +324,273 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(sizeRows[1].label, "逻辑大小 (logical)")
         XCTAssertNotEqual(sizeRows[0].value, sizeRows[1].value)
         XCTAssertTrue(sizeRows[2].value.contains("未知"))
+    }
+
+    // MARK: - 5. #3 ScanResult 扁平条目重建完整目录树测试
+
+    @MainActor
+    func testBuildTreeFromScanResultReconstructsHierarchyAndCoverageSummary() {
+        let now = Date(timeIntervalSince1970: 1_700_010_000)
+        let rootEntry = ScannedEntry(
+            node: FileNode(
+                name: "Workspace",
+                path: "/tmp/Workspace",
+                identity: FileIdentity(volumeID: 1, fileID: 100),
+                fileType: .directory,
+                size: .zero,
+                timestamps: TimestampSet(firstSeenAt: now),
+                lastSeenAt: now,
+                permissionState: .accessible
+            ),
+            linkCount: 2,
+            isDuplicateHardLink: false,
+            datalessState: .local,
+            cloneStatus: .exclusive
+        )
+        let subDirEntry = ScannedEntry(
+            node: FileNode(
+                name: "Assets",
+                path: "/tmp/Workspace/Assets",
+                identity: FileIdentity(volumeID: 1, fileID: 101),
+                fileType: .directory,
+                size: .zero,
+                timestamps: TimestampSet(firstSeenAt: now),
+                lastSeenAt: now,
+                permissionState: .accessible
+            ),
+            linkCount: 2,
+            isDuplicateHardLink: false,
+            datalessState: .local,
+            cloneStatus: .exclusive
+        )
+        let fileA = ScannedEntry(
+            node: FileNode(
+                name: "bundle.bin",
+                path: "/tmp/Workspace/Assets/bundle.bin",
+                identity: FileIdentity(volumeID: 1, fileID: 102),
+                fileType: .regularFile,
+                size: SizeMetrics(logicalBytes: 12_000, allocatedBytes: 8_192, estimatedReclaimableBytes: 8_192),
+                timestamps: TimestampSet(firstSeenAt: now),
+                lastSeenAt: now,
+                permissionState: .accessible
+            ),
+            linkCount: 1,
+            isDuplicateHardLink: false,
+            datalessState: .local,
+            cloneStatus: .exclusive
+        )
+        let fileB = ScannedEntry(
+            node: FileNode(
+                name: "readme.md",
+                path: "/tmp/Workspace/readme.md",
+                identity: FileIdentity(volumeID: 1, fileID: 103),
+                fileType: .regularFile,
+                size: SizeMetrics(logicalBytes: 2_000, allocatedBytes: 4_096, estimatedReclaimableBytes: 4_096),
+                timestamps: TimestampSet(firstSeenAt: now),
+                lastSeenAt: now,
+                permissionState: .accessible
+            ),
+            linkCount: 1,
+            isDuplicateHardLink: false,
+            datalessState: .local,
+            cloneStatus: .exclusive
+        )
+
+        let scanResult = ScanResult(
+            scanID: 1,
+            rootPath: "/tmp/Workspace",
+            rootVolumeID: 1,
+            status: .completed,
+            coverageScope: .partialWithGaps,
+            coverageReasons: [.hasInaccessiblePaths],
+            startedAt: now,
+            finishedAt: now,
+            entries: [rootEntry, subDirEntry, fileA, fileB],
+            snapshots: [],
+            gaps: [],
+            totalLogicalBytes: 14_000,
+            deduplicatedAllocatedBytes: 12_288,
+            estimatedReclaimableBytes: 12_288,
+            knownReclaimableBytes: 12_288,
+            hasUnknownReclaimableItems: false,
+            inaccessibleCount: 1,
+            datalessFileCount: 0,
+            datalessSkippedCount: 0,
+            datalessUnknownCount: 0,
+            volumeBoundaryCount: 0,
+            symlinkSkippedCount: 0,
+            zeroByteFileCount: 0,
+            hardLinkDuplicateCount: 0
+        )
+
+        let viewModel = RadarViewModel()
+        viewModel.loadScanResult(scanResult)
+
+        XCTAssertNotNil(viewModel.rootNode)
+        XCTAssertEqual(viewModel.rootNode?.size.allocatedBytes, 12_288)
+        XCTAssertEqual(viewModel.rootNode?.size.logicalBytes, 14_000)
+        XCTAssertEqual(viewModel.rootNode?.children.count, 2)
+        XCTAssertEqual(viewModel.rootNode?.children.first?.name, "Assets")
+        XCTAssertEqual(viewModel.rootNode?.children.first?.children.first?.name, "bundle.bin")
+        XCTAssertEqual(viewModel.coverageSummary?.isComplete, false)
+        XCTAssertTrue(viewModel.coverageSummary?.bannerText(isEnglish: false).contains("无权限缺口 1 项") == true)
+    }
+
+    // MARK: - 6. 大目录惰性行对象构建测试（5,000+ 节点）
+
+    func testOutlineRowItemMaterializesChildrenLazilyForLargeTrees() {
+        var directories: [RadarTreeNode] = []
+        for dirIndex in 0..<10 {
+            var files: [RadarTreeNode] = []
+            for fileIndex in 0..<505 {
+                files.append(
+                    makeFileNode(
+                        id: "f-\(dirIndex)-\(fileIndex)",
+                        name: "file-\(fileIndex).dat",
+                        path: "/large/dir-\(dirIndex)/file-\(fileIndex).dat",
+                        allocatedBytes: 4096
+                    )
+                )
+            }
+            directories.append(
+                makeFileNode(
+                    id: "dir-\(dirIndex)",
+                    name: "dir-\(dirIndex)",
+                    path: "/large/dir-\(dirIndex)",
+                    allocatedBytes: Int64(505 * 4096),
+                    entryType: .directory,
+                    children: files
+                )
+            )
+        }
+        let largeRoot = makeFileNode(
+            id: "large-root",
+            name: "large",
+            path: "/large",
+            allocatedBytes: Int64(5050 * 4096),
+            entryType: .directory,
+            children: directories
+        )
+
+        let rootWrapper = RadarOutlineRowItem(node: largeRoot)
+        XCTAssertFalse(rootWrapper.hasMaterializedChildren)
+        XCTAssertEqual(rootWrapper.childCount, 10)
+        XCTAssertEqual(rootWrapper.countMaterializedItems(), 1, "初始化根包装对象时绝不能递归创建整树行对象")
+
+        // 仅展开第一层目录时，只创建第一层 10 个直接子节点，不实例化 5,050 个孙子文件
+        _ = rootWrapper.child(at: 0)
+        XCTAssertTrue(rootWrapper.hasMaterializedChildren)
+        XCTAssertEqual(rootWrapper.countMaterializedItems(), 11)
+        XCTAssertFalse(rootWrapper.child(at: 0).hasMaterializedChildren)
+    }
+
+    // MARK: - 7. Quick Look 交付回调实时复核漂移撤销测试
+
+    @MainActor
+    func testQuickLookCoordinatorRevokesPreviewWhenLiveStateDriftsBeforeDelivery() {
+        final class DriftingSampler: FileSystemSampling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var currentMetadata: PosixSampledMetadata
+
+            init(initial: PosixSampledMetadata) {
+                self.currentMetadata = initial
+            }
+
+            func update(_ next: PosixSampledMetadata) {
+                lock.lock()
+                defer { lock.unlock() }
+                currentMetadata = next
+            }
+
+            func canonicalizeRootPath(_ path: String) -> String { path }
+
+            func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
+                lock.lock()
+                defer { lock.unlock() }
+                return .success(currentMetadata)
+            }
+
+            func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
+                .success([])
+            }
+
+            func volumeUUID(for path: String) -> UUID? { nil }
+        }
+
+        let now = Date()
+        let path = "/Users/test/live-check.txt"
+        let originalIdentity = FileIdentity(volumeID: 1, fileID: 9001)
+        let node = makeFileNode(
+            id: "live-node",
+            name: "live-check.txt",
+            path: path,
+            allocatedBytes: 4096,
+            entryType: .regularFile,
+            permissionState: .accessible,
+            datalessState: .local,
+            isResolvedFileURLConfirmed: true
+        )
+        let exactNode = RadarTreeNode(
+            id: node.id,
+            identity: originalIdentity,
+            name: node.name,
+            path: path,
+            entryType: .regularFile,
+            size: node.size,
+            timestamps: node.timestamps,
+            permissionState: .accessible,
+            datalessState: .local,
+            cloneStatus: .exclusive,
+            isResolvedFileURLConfirmed: true
+        )
+
+        let sampler = DriftingSampler(
+            initial: PosixSampledMetadata(
+                path: path,
+                name: "live-check.txt",
+                identity: originalIdentity,
+                fileType: .regularFile,
+                logicalBytes: 4096,
+                allocatedBytes: 4096,
+                linkCount: 1,
+                timestamps: TimestampSet(firstSeenAt: now),
+                flags: 0,
+                datalessState: .local,
+                cloneStatus: .exclusive,
+                permissionState: .accessible
+            )
+        )
+
+        let coordinator = QuickLookCoordinator(liveVerifier: ScannerQuickLookLiveVerifier(sampler: sampler))
+
+        // 初审通过
+        let initialDecision = coordinator.previewIfAllowed(exactNode)
+        XCTAssertTrue(initialDecision.isAllowed)
+        XCTAssertNotNil(coordinator.currentPreviewURL)
+        XCTAssertEqual(coordinator.numberOfPreviewItems(in: nil), 1)
+
+        // 在系统回调 previewItemAt 前，文件漂移为云占位且 inode 发生变化
+        sampler.update(
+            PosixSampledMetadata(
+                path: path,
+                name: "live-check.txt",
+                identity: FileIdentity(volumeID: 1, fileID: 9999),
+                fileType: .regularFile,
+                logicalBytes: 4096,
+                allocatedBytes: 0,
+                linkCount: 1,
+                timestamps: TimestampSet(firstSeenAt: now),
+                flags: 0,
+                datalessState: .dataless,
+                cloneStatus: .exclusive,
+                permissionState: .accessible
+            )
+        )
+
+        // 系统数据源回调时必须立即撤销并拒绝交付
+        XCTAssertNil(coordinator.previewPanel(nil, previewItemAt: 0))
+        XCTAssertNil(coordinator.currentPreviewURL)
+        XCTAssertEqual(coordinator.numberOfPreviewItems(in: nil), 0)
+        XCTAssertEqual(coordinator.lastDecision?.isAllowed, false)
     }
 }

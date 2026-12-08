@@ -14,15 +14,20 @@ public struct TreemapBreadcrumbBar: View {
     /// 是否允许向上返回
     public let canNavigateUp: Bool
 
+    /// 是否使用英文界面
+    public let isEnglish: Bool
+
     /// 创建面包屑导航栏。
     public init(
         breadcrumbs: [RadarTreeNode],
         canNavigateUp: Bool,
+        isEnglish: Bool = false,
         onSelectBreadcrumb: @escaping (RadarTreeNode) -> Void,
         onNavigateUp: @escaping () -> Void
     ) {
         self.breadcrumbs = breadcrumbs
         self.canNavigateUp = canNavigateUp
+        self.isEnglish = isEnglish
         self.onSelectBreadcrumb = onSelectBreadcrumb
         self.onNavigateUp = onNavigateUp
     }
@@ -30,7 +35,7 @@ public struct TreemapBreadcrumbBar: View {
     public var body: some View {
         HStack(spacing: 8) {
             Button(action: onNavigateUp) {
-                Label("返回上级", systemImage: "chevron.left")
+                Label(isEnglish ? "Up" : "返回上级", systemImage: "chevron.left")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)

@@ -14,15 +14,20 @@ public struct RadarEvidenceInspectorView: View {
     /// 若选中节点为目录，触发下钻回调
     public let onDrillDown: (String) -> Void
 
+    /// 是否使用英文界面
+    public let isEnglish: Bool
+
     /// 创建右侧证据检视器视图。
     public init(
         selectedNode: RadarTreeNode?,
         quickLookDecision: QuickLookPreviewDecision?,
+        isEnglish: Bool = false,
         onTriggerQuickLook: @escaping () -> Void,
         onDrillDown: @escaping (String) -> Void
     ) {
         self.selectedNode = selectedNode
         self.quickLookDecision = quickLookDecision
+        self.isEnglish = isEnglish
         self.onTriggerQuickLook = onTriggerQuickLook
         self.onDrillDown = onDrillDown
     }
@@ -34,9 +39,15 @@ public struct RadarEvidenceInspectorView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     headerSection(for: node)
                     Divider()
-                    keyValueSection(title: "空间占用口径", rows: RadarFormatting.sizeSummaryRows(for: node.size))
+                    keyValueSection(
+                        title: isEnglish ? "Space Metrics" : "空间占用口径",
+                        rows: RadarFormatting.sizeSummaryRows(for: node.size, isEnglish: isEnglish)
+                    )
                     Divider()
-                    keyValueSection(title: "四时间维度（严格分离）", rows: RadarFormatting.fourTimestampRows(for: node.timestamps))
+                    keyValueSection(
+                        title: isEnglish ? "Four Timestamps (Separated)" : "四时间维度（严格分离）",
+                        rows: RadarFormatting.fourTimestampRows(for: node.timestamps, isEnglish: isEnglish)
+                    )
                     Divider()
                     safetyEvidenceSection(for: node)
                     Divider()
@@ -45,9 +56,11 @@ public struct RadarEvidenceInspectorView: View {
                 .padding(14)
             } else {
                 ContentUnavailableView(
-                    "未选择文件或目录",
+                    isEnglish ? "No Item Selected" : "未选择文件或目录",
                     systemImage: "sidebar.right",
-                    description: Text("在左侧 Treemap 或目录树中点击任意节点，查看四时间证据与空间占用口径。")
+                    description: Text(isEnglish
+                        ? "Select any node in the Treemap or outline tree to inspect timestamps and space metrics."
+                        : "在左侧 Treemap 或目录树中点击任意节点，查看四时间证据与空间占用口径。")
                 )
                 .frame(maxWidth: .infinity, minHeight: 260)
             }

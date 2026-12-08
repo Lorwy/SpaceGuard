@@ -47,19 +47,6 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     }
 
     /// 创建空间地图只读树节点。
-    /// - Parameters:
-    ///   - id: 节点唯一标识，默认由卷号、节点号与路径组合生成。
-    ///   - identity: 文件系统底层身份。
-    ///   - name: 节点名称。
-    ///   - path: 观测路径。
-    ///   - entryType: 文件条目类型。
-    ///   - size: 四口径空间占用度量。
-    ///   - timestamps: 四时间维度集合。
-    ///   - permissionState: 权限状态。
-    ///   - datalessState: 云占位状态。
-    ///   - cloneStatus: APFS Clone 共享块状态。
-    ///   - isResolvedFileURLConfirmed: 是否已确认本地路径解析。
-    ///   - children: 子节点数组。
     public init(
         id: String? = nil,
         identity: FileIdentity,
@@ -89,10 +76,6 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     }
 
     /// 基于 `#3` 扫盘单条记录构建只读树节点。
-    /// - Parameters:
-    ///   - scannedEntry: 扫描器产出的条目事实。
-    ///   - isResolvedFileURLConfirmed: 是否已确认本地文件 URL 解析安全。
-    ///   - children: 子节点列表。
     public init(
         scannedEntry: ScannedEntry,
         isResolvedFileURLConfirmed: Bool,
@@ -114,9 +97,133 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         )
     }
 
+    /// 从 `#3` 完整 `ScanResult` 的扁平条目列表组装整棵层级目录树。
+    ///
+    /// 按父路径关系重建目录层级，自底向上聚合目录的双口径大小（`allocatedBytes` / `logicalBytes`），
+    /// 并保守保留未知可回收估算、权限状态与云占位状态。
+    /// - Parameter scanResult: `#3` 扫盘输出报告。
+    /// - Returns: 组装完成的空间地图根节点；若扫描无任何条目则返回 `nil`。
+    public static func buildTree(from scanResult: ScanResult) -> RadarTreeNode? {
+        guard !scanResult.entries.isEmpty else {
+            return nil
+        }
+
+        let normalizedRoot = normalizePath(scanResult.rootPath)
+        var entriesByPath: [String: ScannedEntry] = [:]
+        var childrenByParent: [String: [String]] = [:]
+
+        for entry in scanResult.entries {
+            let entryPath = normalizePath(entry.node.path)
+            if entriesByPath[entryPath] == nil {
+                entriesByPath[entryPath] = entry
+                if entryPath != normalizedRoot {
+                    let parentPath = normalizePath((entryPath as NSString).deletingLastPathComponent)
+                    childrenByParent[parentPath, default: []].append(entryPath)
+                }
+            }
+        }
+
+        return buildSubtree(
+            at: normalizedRoot,
+            entriesByPath: entriesByPath,
+            childrenByParent: childrenByParent,
+            fallbackDate: scanResult.startedAt
+        )
+    }
+
+    private static func buildSubtree(
+        at path: String,
+        entriesByPath: [String: ScannedEntry],
+        childrenByParent: [String: [String]],
+        fallbackDate: Date
+    ) -> RadarTreeNode {
+        let childPaths = childrenByParent[path] ?? []
+        let builtChildren = childPaths
+            .map { buildSubtree(at: $0, entriesByPath: entriesByPath, childrenByParent: childrenByParent, fallbackDate: fallbackDate) }
+            .sorted { lhs, rhs in
+                if lhs.size.allocatedBytes != rhs.size.allocatedBytes {
+                    return lhs.size.allocatedBytes > rhs.size.allocatedBytes
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+
+        guard let entry = entriesByPath[path] else {
+            let aggregated = aggregateDirectorySize(ownSize: .zero, children: builtChildren)
+            let displayName = (path as NSString).lastPathComponent.isEmpty ? path : (path as NSString).lastPathComponent
+            return RadarTreeNode(
+                identity: FileIdentity(volumeID: 0, fileID: 0),
+                name: displayName,
+                path: path,
+                entryType: .directory,
+                size: aggregated,
+                timestamps: TimestampSet(firstSeenAt: fallbackDate),
+                permissionState: .accessible,
+                datalessState: .local,
+                cloneStatus: .unknown,
+                isResolvedFileURLConfirmed: false,
+                children: builtChildren
+            )
+        }
+
+        let node = entry.node
+        let resolvedSize: SizeMetrics
+        if node.fileType == .directory, !builtChildren.isEmpty {
+            resolvedSize = aggregateDirectorySize(ownSize: node.size, children: builtChildren)
+        } else {
+            resolvedSize = node.size
+        }
+
+        let isConfirmedFile = node.fileType == .regularFile
+            && node.permissionState == .accessible
+            && entry.datalessState == .local
+            && path.hasPrefix("/")
+
+        return RadarTreeNode(
+            identity: node.identity,
+            name: node.name.isEmpty ? (path as NSString).lastPathComponent : node.name,
+            path: path,
+            entryType: node.fileType,
+            size: resolvedSize,
+            timestamps: node.timestamps,
+            permissionState: node.permissionState,
+            datalessState: entry.datalessState,
+            cloneStatus: entry.cloneStatus,
+            isResolvedFileURLConfirmed: isConfirmedFile,
+            children: builtChildren
+        )
+    }
+
+    private static func aggregateDirectorySize(ownSize: SizeMetrics, children: [RadarTreeNode]) -> SizeMetrics {
+        var totalLogical = max(0, ownSize.logicalBytes)
+        var totalAllocated = max(0, ownSize.allocatedBytes)
+        var reclaimableSum: Int64? = ownSize.estimatedReclaimableBytes
+
+        for child in children {
+            totalLogical += max(0, child.size.logicalBytes)
+            totalAllocated += max(0, child.size.allocatedBytes)
+            if let current = reclaimableSum, let childReclaimable = child.size.estimatedReclaimableBytes {
+                reclaimableSum = current + childReclaimable
+            } else {
+                reclaimableSum = nil
+            }
+        }
+
+        return SizeMetrics(
+            logicalBytes: totalLogical,
+            allocatedBytes: totalAllocated,
+            estimatedReclaimableBytes: reclaimableSum,
+            actualFreedBytes: ownSize.actualFreedBytes
+        )
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        guard path.count > 1, path.hasSuffix("/") else {
+            return path
+        }
+        return String(path.dropLast())
+    }
+
     /// 在当前子树中按 `id` 深度优先查找目标节点。
-    /// - Parameter targetID: 目标节点标识。
-    /// - Returns: 匹配到的只读树节点，未找到返回 `nil`。
     public func findNode(id targetID: String) -> RadarTreeNode? {
         if id == targetID {
             return self
@@ -130,8 +237,6 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     }
 
     /// 查找从当前根节点到目标节点 `targetID` 的面包屑路径序列。
-    /// - Parameter targetID: 目标节点标识。
-    /// - Returns: 包含根与目标节点的路径数组；未找到时返回 `nil`。
     public func breadcrumbPath(to targetID: String) -> [RadarTreeNode]? {
         if id == targetID {
             return [self]
@@ -145,14 +250,83 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     }
 }
 
+/// `#3` 扫盘覆盖范围摘要，用于在空间地图顶部诚实呈现覆盖完整性与缺口。
+public struct RadarScanCoverageSummary: Sendable, Hashable {
+    public let rootPath: String
+    public let status: ScanStatus
+    public let coverageScope: ScanCoverageScope
+    public let coverageReasons: Set<ScanCoverageIncompleteReason>
+    public let inaccessibleCount: Int64
+    public let datalessSkippedCount: Int64
+    public let volumeBoundaryCount: Int64
+    public let symlinkSkippedCount: Int64
+    public let deduplicatedAllocatedBytes: Int64
+    public let totalLogicalBytes: Int64
+
+    public init(scanResult: ScanResult) {
+        self.rootPath = scanResult.rootPath
+        self.status = scanResult.status
+        self.coverageScope = scanResult.coverageScope
+        self.coverageReasons = scanResult.coverageReasons
+        self.inaccessibleCount = scanResult.inaccessibleCount
+        self.datalessSkippedCount = scanResult.datalessSkippedCount
+        self.volumeBoundaryCount = scanResult.volumeBoundaryCount
+        self.symlinkSkippedCount = scanResult.symlinkSkippedCount
+        self.deduplicatedAllocatedBytes = scanResult.deduplicatedAllocatedBytes
+        self.totalLogicalBytes = scanResult.totalLogicalBytes
+    }
+
+    /// 是否完整覆盖（无取消、无深度截断、无权限或云占位缺口）。
+    public var isComplete: Bool {
+        coverageScope.isComplete && coverageReasons.isEmpty
+    }
+
+    /// 生成中英文覆盖状态提示文案。
+    public func bannerText(isEnglish: Bool) -> String {
+        if isComplete {
+            return isEnglish
+                ? "Complete read-only scan: \(rootPath) (\(RadarFormatting.formatBytes(deduplicatedAllocatedBytes)) allocated)"
+                : "完整只读扫描：\(rootPath)（去重物理占用 \(RadarFormatting.formatBytes(deduplicatedAllocatedBytes))）"
+        }
+
+        var gaps: [String] = []
+        if inaccessibleCount > 0 {
+            gaps.append(isEnglish ? "inaccessible: \(inaccessibleCount)" : "无权限缺口 \(inaccessibleCount) 项")
+        }
+        if datalessSkippedCount > 0 {
+            gaps.append(isEnglish ? "dataless skipped: \(datalessSkippedCount)" : "跳过云占位目录 \(datalessSkippedCount) 项")
+        }
+        if volumeBoundaryCount > 0 {
+            gaps.append(isEnglish ? "volume boundaries: \(volumeBoundaryCount)" : "未跨卷边界 \(volumeBoundaryCount) 处")
+        }
+        if status == .cancelled {
+            gaps.append(isEnglish ? "cancelled" : "已取消（局部结果）")
+        }
+        let detail = gaps.isEmpty ? coverageScope.rawValue : gaps.joined(separator: " · ")
+        return isEnglish
+            ? "Partial scan coverage (\(coverageScope.rawValue)): \(detail)"
+            : "扫描覆盖受限（\(coverageScope.rawValue)）：\(detail)"
+    }
+}
+
+/// 空间地图多语言文本辅助（遵循 `LocalizationController` 的中英文实时切换）。
+public enum RadarLocalization {
+    @MainActor
+    static func isEnglish(_ controller: LocalizationController?) -> Bool {
+        controller?.effectiveLocaleIdentifier == "en"
+    }
+
+    public static func text(zh: String, en: String, isEnglish: Bool) -> String {
+        isEnglish ? en : zh
+    }
+}
+
 /// 空间地图展示格式化工具（严格区分双口径大小与四时间维度，缺失时间统一显示 `—`）。
 public enum RadarFormatting {
     /// 缺失值占位符
     public static let missingPlaceholder = "—"
 
     /// 格式化字节数为人类可读文本（遵循十进制文件大小风格）。
-    /// - Parameter bytes: 字节数。
-    /// - Returns: 格式化后的字符串（例如 `128 MB`）。
     public static func formatBytes(_ bytes: Int64) -> String {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
@@ -163,8 +337,6 @@ public enum RadarFormatting {
     }
 
     /// 格式化可选时间戳；缺失时严格返回 `—`，绝不用其他时间字段替代。
-    /// - Parameter date: 可选时间值。
-    /// - Returns: 确定性本地化时间文本或 `—`。
     public static func formatTimestamp(_ date: Date?) -> String {
         guard let date else {
             return missingPlaceholder
@@ -176,73 +348,77 @@ public enum RadarFormatting {
     }
 
     /// 生成四时间明细行（严格分离创建、修改、访问与首见时间）。
-    /// - Parameter timestamps: 节点四时间集合。
-    /// - Returns: 带中文标签的四行时间展示数组。
-    public static func fourTimestampRows(for timestamps: TimestampSet) -> [(label: String, value: String)] {
+    public static func fourTimestampRows(
+        for timestamps: TimestampSet,
+        isEnglish: Bool = false
+    ) -> [(label: String, value: String)] {
         [
-            ("创建时间", formatTimestamp(timestamps.createdAt)),
-            ("修改时间", formatTimestamp(timestamps.modifiedAt)),
-            ("访问时间", formatTimestamp(timestamps.accessedAt)),
-            ("首见时间", formatTimestamp(timestamps.firstSeenAt))
+            (isEnglish ? "Created" : "创建时间", formatTimestamp(timestamps.createdAt)),
+            (isEnglish ? "Modified" : "修改时间", formatTimestamp(timestamps.modifiedAt)),
+            (isEnglish ? "Accessed" : "访问时间", formatTimestamp(timestamps.accessedAt)),
+            (isEnglish ? "First Seen" : "首见时间", formatTimestamp(timestamps.firstSeenAt))
         ]
     }
 
     /// 生成双口径及可回收估算明细行。
-    /// - Parameter size: 四口径空间占用度量。
-    /// - Returns: 带中文标签的大小展示数组。
-    public static func sizeSummaryRows(for size: SizeMetrics) -> [(label: String, value: String)] {
+    public static func sizeSummaryRows(
+        for size: SizeMetrics,
+        isEnglish: Bool = false
+    ) -> [(label: String, value: String)] {
         let reclaimableText: String
         if let estimated = size.estimatedReclaimableBytes {
             reclaimableText = formatBytes(estimated)
         } else {
-            reclaimableText = "未知（含共享块 / 硬链接或云占位）"
+            reclaimableText = isEnglish
+                ? "Unknown (shared blocks / hard links / dataless)"
+                : "未知（含共享块 / 硬链接或云占位）"
         }
         return [
-            ("物理占用 (allocated)", formatBytes(size.allocatedBytes)),
-            ("逻辑大小 (logical)", formatBytes(size.logicalBytes)),
-            ("保守可估算释放", reclaimableText)
+            (isEnglish ? "Allocated Size" : "物理占用 (allocated)", formatBytes(size.allocatedBytes)),
+            (isEnglish ? "Logical Size" : "逻辑大小 (logical)", formatBytes(size.logicalBytes)),
+            (isEnglish ? "Est. Reclaimable" : "保守可估算释放", reclaimableText)
         ]
     }
 
-    /// 权限状态的中文可读描述。
-    public static func permissionDescription(_ state: PermissionState) -> String {
+    /// 权限状态的中文/英文可读描述。
+    public static func permissionDescription(_ state: PermissionState, isEnglish: Bool = false) -> String {
         switch state {
         case .accessible:
-            return "已确认可访问"
+            return isEnglish ? "Accessible" : "已确认可访问"
         case .denied:
-            return "权限被拒绝 (EACCES/EPERM)"
+            return isEnglish ? "Denied (EACCES/EPERM)" : "权限被拒绝 (EACCES/EPERM)"
         case .sipProtected:
-            return "受 SIP 系统完整性保护"
+            return isEnglish ? "SIP Protected" : "受 SIP 系统完整性保护"
         case .fullDiskAccessRequired:
-            return "需要完全磁盘访问权限 (FDA)"
+            return isEnglish ? "Full Disk Access Required" : "需要完全磁盘访问权限 (FDA)"
         case .volumeUnavailable:
-            return "所属卷不可用或已卸载"
+            return isEnglish ? "Volume Unavailable" : "所属卷不可用或已卸载"
         case .unknown:
-            return "权限状态未知"
+            return isEnglish ? "Permission Unknown" : "权限状态未知"
         }
     }
 
-    /// 云占位状态的中文可读描述。
-    public static func datalessDescription(_ state: DatalessState) -> String {
+    /// 云占位状态的可读描述。
+    public static func datalessDescription(_ state: DatalessState, isEnglish: Bool = false) -> String {
         switch state {
         case .local:
-            return "已本地驻留"
+            return isEnglish ? "Locally Resident" : "已本地驻留"
         case .dataless:
-            return "云占位文件 (SF_DATALESS，未下载)"
+            return isEnglish ? "Dataless (SF_DATALESS)" : "云占位文件 (SF_DATALESS，未下载)"
         case .unknown:
-            return "云占位状态未知"
+            return isEnglish ? "Dataless Status Unknown" : "云占位状态未知"
         }
     }
 
-    /// APFS Clone 共享状态的中文可读描述。
-    public static func cloneStatusDescription(_ status: CloneShareStatus) -> String {
+    /// APFS Clone 共享状态的可读描述。
+    public static func cloneStatusDescription(_ status: CloneShareStatus, isEnglish: Bool = false) -> String {
         switch status {
         case .exclusive:
-            return "独占物理块"
+            return isEnglish ? "Exclusive Blocks" : "独占物理块"
         case .sharedClone:
-            return "可能存在 APFS Clone 共享块"
+            return isEnglish ? "Shared Clone Blocks" : "可能存在 APFS Clone 共享块"
         case .unknown:
-            return "共享块状态未知（保守估算）"
+            return isEnglish ? "Clone Status Unknown" : "共享块状态未知（保守估算）"
         }
     }
 }

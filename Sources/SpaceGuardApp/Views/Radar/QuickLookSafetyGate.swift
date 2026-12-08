@@ -16,6 +16,10 @@ public enum QuickLookDenialReason: Sendable, Hashable {
     case resolvedURLNotConfirmed
     /// 路径为空或无法构造有效的本地文件 URL
     case invalidFileURL(String)
+    /// 交付前实时复核发现底层文件身份 `(volumeID, fileID)` 已漂移
+    case identityDrifted(expected: FileIdentity, actual: FileIdentity)
+    /// 交付前实时元数据复核失败（文件不存在、权限变化或 I/O 失败）
+    case liveVerificationFailed(String)
 
     /// 对应的中文拦截说明。
     public var localizedReason: String {
@@ -30,6 +34,10 @@ public enum QuickLookDenialReason: Sendable, Hashable {
             return "文件路径解析尚未确认，出于安全门禁已阻止 Quick Look 打开。"
         case .invalidFileURL(let path):
             return "无效的文件路径「\(path)」，无法安全构造本地预览 URL。"
+        case .identityDrifted(let expected, let actual):
+            return "实时复核发现文件底层身份已变化（预期 \(expected.volumeID):\(expected.fileID)，实际 \(actual.volumeID):\(actual.fileID)），已立即撤销预览。"
+        case .liveVerificationFailed(let message):
+            return "实时元数据复核失败（\(message)），已撤销 Quick Look 交付。"
         }
     }
 }
@@ -58,16 +66,9 @@ public enum QuickLookPreviewDecision: Sendable, Hashable {
     }
 }
 
-/// Quick Look 预览安全门禁策略。
-///
-/// 严格遵循安全铁律：仅当节点同时满足
-/// 1. `entryType == .regularFile`（普通文件，非目录/符号链接）
-/// 2. `permissionState == .accessible`（#3 已确认可访问）
-/// 3. `datalessState == .local`（已确认本地驻留）
-/// 4. `isResolvedFileURLConfirmed == true`（路径解析已确认）
-/// 时才允许触发 `QLPreviewPanel`，否则一律拦截并仅返回原因说明。
+/// Quick Look 预览静态门禁策略（基于扫描节点快照的快速预检）。
 public enum QuickLookPreviewPolicy {
-    /// 评估指定树节点是否允许触发 Quick Look 预览。
+    /// 评估指定树节点是否满足静态安全门禁。
     /// - Parameter node: 空间地图只读树节点。
     /// - Returns: 安全门禁裁决结果。
     public static func evaluate(_ node: RadarTreeNode) -> QuickLookPreviewDecision {
@@ -101,43 +102,137 @@ public enum QuickLookPreviewPolicy {
     }
 }
 
-/// `QLPreviewPanel` 只读预览协调器（受 `QuickLookPreviewPolicy` 严格保护）。
+/// Quick Look 交付前实时证据复核器抽象（支持真实 POSIX 采样器与测试替身注入）。
+public protocol QuickLookLiveVerifier: Sendable {
+    /// 在向系统 `QLPreviewPanel` 交付前实时复核目标文件的身份、类型、权限、云占位状态与路径一致性。
+    func verify(node: RadarTreeNode) -> QuickLookPreviewDecision
+}
+
+/// 基于 `SpaceGuardScanner.FileSystemSampling` 的实时复核实现（在 TN3150 防实体化护栏下执行 `lstat` 不跟随符号链接）。
+public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
+    private let sampler: any FileSystemSampling
+
+    /// 创建基于只读采样器的实时复核器。
+    /// - Parameter sampler: 文件系统采样器，默认使用 `LocalPosixFileSystemSampler()`。
+    public init(sampler: any FileSystemSampling = LocalPosixFileSystemSampler()) {
+        self.sampler = sampler
+    }
+
+    public func verify(node: RadarTreeNode) -> QuickLookPreviewDecision {
+        let staticDecision = QuickLookPreviewPolicy.evaluate(node)
+        guard case .allowed = staticDecision else {
+            return staticDecision
+        }
+
+        let canonicalPath = sampler.canonicalizeRootPath(node.path)
+        guard canonicalPath == node.path || !canonicalPath.isEmpty else {
+            let reason = QuickLookDenialReason.resolvedURLNotConfirmed
+            return .denied(reasons: [reason], summary: reason.localizedReason)
+        }
+
+        switch sampler.sampleMetadata(at: node.path, observedAt: Date()) {
+        case .failure(let error):
+            let reason = QuickLookDenialReason.liveVerificationFailed(error.localizedDescription)
+            return .denied(reasons: [reason], summary: reason.localizedReason)
+
+        case .success(let live):
+            var reasons: [QuickLookDenialReason] = []
+            if live.fileType != .regularFile {
+                reasons.append(.notRegularFile(live.fileType))
+            }
+            if live.permissionState != .accessible {
+                reasons.append(.permissionNotAccessible(live.permissionState))
+            }
+            if live.datalessState != .local {
+                reasons.append(.notLocallyResident(live.datalessState))
+            }
+            if live.identity != node.identity {
+                reasons.append(.identityDrifted(expected: node.identity, actual: live.identity))
+            }
+
+            if reasons.isEmpty {
+                return .allowed(url: URL(fileURLWithPath: node.path, isDirectory: false))
+            }
+            let summary = reasons.map(\.localizedReason).joined(separator: " ")
+            return .denied(reasons: reasons, summary: summary)
+        }
+    }
+}
+
+/// `QLPreviewPanel` 只读预览协调器（每次向系统交付前均执行实时证据复核）。
 @MainActor
 public final class QuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    /// 当前已通过安全门禁的预览文件 URL（未通过时保持为 `nil`）
+    private let liveVerifier: any QuickLookLiveVerifier
+
+    /// 当前待预览节点（每次数据源回调时再次实时复核）
+    private var pendingNode: RadarTreeNode?
+
+    /// 当前已通过实时复核的预览文件 URL（未通过或被撤销时为 `nil`）
     private(set) var currentPreviewURL: URL?
 
-    /// 最近一次门禁裁决结果（用于在界面上展示拦截原因）
+    /// 最近一次门禁裁决结果（用于在界面上展示拦截或撤销原因）
     private(set) var lastDecision: QuickLookPreviewDecision?
 
     /// 创建 Quick Look 预览协调器。
-    public override init() {
+    /// - Parameter liveVerifier: 交付前实时复核器，默认使用 `ScannerQuickLookLiveVerifier()`。
+    public init(liveVerifier: any QuickLookLiveVerifier = ScannerQuickLookLiveVerifier()) {
+        self.liveVerifier = liveVerifier
         super.init()
     }
 
-    /// 在执行安全门禁评估后尝试打开 `QLPreviewPanel`；门禁不通过时绝不触发系统面板或文件读取。
+    /// 在执行静态门禁与实时证据复核后尝试打开 `QLPreviewPanel`；任一环节不通过均立即拒绝。
     /// - Parameter node: 待预览节点。
     /// - Returns: 本次门禁裁决结果。
     @discardableResult
     public func previewIfAllowed(_ node: RadarTreeNode) -> QuickLookPreviewDecision {
-        let decision = QuickLookPreviewPolicy.evaluate(node)
+        let decision = liveVerifier.verify(node: node)
         lastDecision = decision
 
         switch decision {
         case .allowed(let url):
+            pendingNode = node
             currentPreviewURL = url
             presentPreviewPanel()
         case .denied:
-            currentPreviewURL = nil
+            revokePreview(with: decision)
         }
         return decision
     }
 
     /// 关闭当前 `QLPreviewPanel` 并清空只读数据源。
     public func clearPreview() {
+        pendingNode = nil
         currentPreviewURL = nil
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
             panel.reloadData()
+            panel.orderOut(nil)
+        }
+    }
+
+    private func revokePreview(with decision: QuickLookPreviewDecision) {
+        pendingNode = nil
+        currentPreviewURL = nil
+        lastDecision = decision
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
+            panel.reloadData()
+            panel.orderOut(nil)
+        }
+    }
+
+    private func verifyPendingNodeForDelivery() -> URL? {
+        guard let node = pendingNode else {
+            currentPreviewURL = nil
+            return nil
+        }
+        let decision = liveVerifier.verify(node: node)
+        lastDecision = decision
+        switch decision {
+        case .allowed(let url):
+            currentPreviewURL = url
+            return url
+        case .denied:
+            revokePreview(with: decision)
+            return nil
         }
     }
 
@@ -154,13 +249,13 @@ public final class QuickLookCoordinator: NSObject, @preconcurrency QLPreviewPane
     // MARK: - QLPreviewPanelDataSource
 
     public func numberOfPreviewItems(in panel: QLPreviewPanel?) -> Int {
-        currentPreviewURL == nil ? 0 : 1
+        verifyPendingNodeForDelivery() == nil ? 0 : 1
     }
 
     public func previewPanel(_ panel: QLPreviewPanel?, previewItemAt index: Int) -> (any QLPreviewItem)? {
-        guard index == 0, let url = currentPreviewURL else {
+        guard index == 0, let verifiedURL = verifyPendingNodeForDelivery() else {
             return nil
         }
-        return url as NSURL
+        return verifiedURL as NSURL
     }
 }
