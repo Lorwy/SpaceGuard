@@ -481,6 +481,23 @@ public enum BulkAttrListReader {
         if missingCommon || missingFileAttr {
             switch fallbackStatProvider(entryName) {
             case let .success(st):
+                // 1. 核对所有已知的重叠身份/类型证据，确保两次采样对应同一对象
+                let devConflict = devID.map { UInt32(bitPattern: $0) != UInt32(bitPattern: st.st_dev) } ?? false
+                let fileIDConflict = fileID.map { $0 != UInt64(st.st_ino) } ?? false
+                let typeConflict = parsedObjType.map { $0 != mapPosixMode(st.st_mode) } ?? false
+
+                if devConflict || fileIDConflict || typeConflict {
+                    return .gap(
+                        ScanGapRecord(
+                            path: childPath,
+                            kind: .ioError,
+                            permissionState: .unknown,
+                            errnoCode: EBADF,
+                            message: "fstatat 补采结果与批量属性身份或类型不一致：\(childPath)"
+                        ),
+                        placeholder: nil
+                    )
+                }
                 resolvedStat = st
             case let .failure(err):
                 if err == ENOENT {
@@ -497,10 +514,22 @@ public enum BulkAttrListReader {
             }
         }
 
-        // 合并批量属性与 fstatat 补取属性（二者皆有则优先批量属性，缺失则取 fstatat 真实值）
-        guard let finalDevID = devID ?? resolvedStat.map({ $0.st_dev }),
-              let finalFileID = fileID ?? resolvedStat.map({ UInt64($0.st_ino) }),
-              let finalFileType = parsedObjType ?? resolvedStat.map({ mapPosixMode($0.st_mode) }),
+        // 2. 若批量结果缺乏完整身份/类型（无法证明两次采样为同一对象），则完全采用 fstatat 同一次采样的完整属性，绝不混拼批量字段
+        if let st = resolvedStat, (devID == nil || fileID == nil || parsedObjType == nil) {
+            return .entry(
+                makeMetadataFromSingleStat(
+                    st,
+                    path: childPath,
+                    name: entryName,
+                    observedAt: observedAt
+                )
+            )
+        }
+
+        // 3. 批量结果已具备完整身份与类型（且与 fstatat 一致），可安全合并缺失属性
+        guard let finalDevID = devID,
+              let finalFileID = fileID,
+              let finalFileType = parsedObjType,
               let finalFlags = flagsRaw ?? resolvedStat.map({ UInt32($0.st_flags) })
         else {
             let placeholder = makeErrorPlaceholder(
@@ -578,6 +607,39 @@ public enum BulkAttrListReader {
                 cloneStatus: cloneStatus,
                 permissionState: .accessible
             )
+        )
+    }
+
+    private static func makeMetadataFromSingleStat(
+        _ st: stat,
+        path: String,
+        name: String,
+        observedAt: Date
+    ) -> PosixSampledMetadata {
+        let fileType = mapPosixMode(st.st_mode)
+        let statFlags = UInt32(st.st_flags)
+        let datalessState: DatalessState = (statFlags & UInt32(SF_DATALESS)) != 0 ? .dataless : .local
+        // fstatat 无法证明 APFS 共享块标志，普通文件保守置为 .unknown
+        let cloneStatus: CloneShareStatus = fileType == .regularFile ? .unknown : .exclusive
+        let timestamps = TimestampSet(
+            createdAt: dateFromTimespec(st.st_birthtimespec),
+            modifiedAt: dateFromTimespec(st.st_mtimespec),
+            accessedAt: dateFromTimespec(st.st_atimespec),
+            firstSeenAt: observedAt
+        )
+        return PosixSampledMetadata(
+            path: path,
+            name: name,
+            identity: FileIdentity(volumeID: UInt64(UInt32(bitPattern: st.st_dev)), fileID: UInt64(st.st_ino)),
+            fileType: fileType,
+            logicalBytes: Int64(st.st_size),
+            allocatedBytes: Int64(st.st_blocks) * 512,
+            linkCount: UInt64(st.st_nlink),
+            timestamps: timestamps,
+            flags: UInt64(statFlags),
+            datalessState: datalessState,
+            cloneStatus: cloneStatus,
+            permissionState: .accessible
         )
     }
 

@@ -493,4 +493,119 @@ struct BenchmarkTests {
             #expect(errnoCode == EBADF)
         }
     }
+
+    @Test("补采属性与批量结果身份或类型冲突时立即中止合并并记 CoverageGap")
+    func fallbackStatConflictAbortsMergeWithCoverageGap() {
+        let now = Date()
+        let nameBytes = Array("conflict.bin\0".utf8)
+        let commonHeaderSize = 4 + MemoryLayout<attribute_set_t>.size + MemoryLayout<attrreference_t>.size
+            + MemoryLayout<dev_t>.size + MemoryLayout<UInt32>.size + MemoryLayout<UInt64>.size
+        var buf = [UInt8](repeating: 0, count: commonHeaderSize + nameBytes.count)
+
+        let totalLen = UInt32(buf.count)
+        var attrs = attribute_set_t()
+        // 返回 NAME + DEVID + OBJTYPE + FILEID，故意缺失 fileattr 触发 fstatat 补采
+        var commonMask: attrgroup_t = attrgroup_t(ATTR_CMN_NAME)
+        commonMask |= attrgroup_t(ATTR_CMN_DEVID)
+        commonMask |= attrgroup_t(ATTR_CMN_OBJTYPE)
+        commonMask |= attrgroup_t(ATTR_CMN_FILEID)
+        attrs.commonattr = commonMask
+
+        var cursor = 4
+        buf.replaceSubrange(0..<4, with: withUnsafeBytes(of: totalLen) { Array($0) })
+        buf.replaceSubrange(cursor..<(cursor + MemoryLayout<attribute_set_t>.size), with: withUnsafeBytes(of: attrs) { Array($0) })
+        cursor += MemoryLayout<attribute_set_t>.size
+
+        let dataOffset = Int32(commonHeaderSize - cursor)
+        let nameRef = attrreference_t(attr_dataoffset: dataOffset, attr_length: UInt32(nameBytes.count))
+        buf.replaceSubrange(cursor..<(cursor + MemoryLayout<attrreference_t>.size), with: withUnsafeBytes(of: nameRef) { Array($0) })
+        cursor += MemoryLayout<attrreference_t>.size
+
+        buf.replaceSubrange(cursor..<(cursor + MemoryLayout<dev_t>.size), with: withUnsafeBytes(of: dev_t(77)) { Array($0) })
+        cursor += MemoryLayout<dev_t>.size
+        buf.replaceSubrange(cursor..<(cursor + 4), with: withUnsafeBytes(of: UInt32(VREG.rawValue)) { Array($0) })
+        cursor += 4
+        buf.replaceSubrange(cursor..<(cursor + 8), with: withUnsafeBytes(of: UInt64(100)) { Array($0) })
+        buf.replaceSubrange(commonHeaderSize..<buf.count, with: nameBytes)
+
+        var mismatchedStat = stat()
+        mismatchedStat.st_dev = 77
+        mismatchedStat.st_ino = 999 // inode 冲突！
+        mismatchedStat.st_mode = mode_t(S_IFREG | 0o644)
+        mismatchedStat.st_nlink = 1
+
+        let outcome = buf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/conflict",
+                observedAt: now,
+                extendedRequested: false,
+                fallbackStatProvider: { _ in .success(mismatchedStat) }
+            )
+        }
+        #expect(outcome.entries.isEmpty)
+        #expect(outcome.entryGaps.count == 1)
+        #expect(outcome.entryGaps[0].kind == .ioError)
+        #expect(outcome.entryGaps[0].errnoCode == EBADF)
+    }
+
+    @Test("批量结果缺少完整身份时完全采用 fstatat 单次采样，绝不混拼且共享状态保守未知")
+    func fallbackStatWithoutFullBulkIdentityUsesPureStatAndUnknownClone() {
+        let now = Date()
+        let nameBytes = Array("purestat.bin\0".utf8)
+        let fixedPart = 4 + MemoryLayout<attribute_set_t>.size + MemoryLayout<attrreference_t>.size
+            + MemoryLayout<UInt32>.size + MemoryLayout<UInt32>.size + MemoryLayout<UInt64>.size
+        var buf = [UInt8](repeating: 0, count: fixedPart + nameBytes.count)
+
+        let totalLen = UInt32(buf.count)
+        var attrs = attribute_set_t()
+        // 缺少 DEVID 与 FILEID，但携带了 FLAGS=SF_DATALESS 与 forkattr EXT_FLAGS=0（验证绝不混拼）
+        attrs.commonattr = attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_OBJTYPE) | attrgroup_t(ATTR_CMN_FLAGS)
+        attrs.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+
+        var cursor = 4
+        buf.replaceSubrange(0..<4, with: withUnsafeBytes(of: totalLen) { Array($0) })
+        buf.replaceSubrange(cursor..<(cursor + MemoryLayout<attribute_set_t>.size), with: withUnsafeBytes(of: attrs) { Array($0) })
+        cursor += MemoryLayout<attribute_set_t>.size
+
+        let nameRef = attrreference_t(attr_dataoffset: Int32(fixedPart - cursor), attr_length: UInt32(nameBytes.count))
+        buf.replaceSubrange(cursor..<(cursor + MemoryLayout<attrreference_t>.size), with: withUnsafeBytes(of: nameRef) { Array($0) })
+        cursor += MemoryLayout<attrreference_t>.size
+
+        buf.replaceSubrange(cursor..<(cursor + 4), with: withUnsafeBytes(of: UInt32(VREG.rawValue)) { Array($0) })
+        cursor += 4
+        buf.replaceSubrange(cursor..<(cursor + 4), with: withUnsafeBytes(of: UInt32(SF_DATALESS)) { Array($0) })
+        cursor += 4
+        buf.replaceSubrange(cursor..<(cursor + 8), with: withUnsafeBytes(of: UInt64(0)) { Array($0) })
+        buf.replaceSubrange(fixedPart..<buf.count, with: nameBytes)
+
+        var pureStat = stat()
+        pureStat.st_dev = 88
+        pureStat.st_ino = 5566
+        pureStat.st_mode = mode_t(S_IFREG | 0o644)
+        pureStat.st_flags = 0 // fstatat 显示本地驻留，绝不混拼批量的 SF_DATALESS
+        pureStat.st_nlink = 1
+        pureStat.st_size = 2048
+        pureStat.st_blocks = 8
+
+        let outcome = buf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/pure",
+                observedAt: now,
+                extendedRequested: true,
+                fallbackStatProvider: { _ in .success(pureStat) }
+            )
+        }
+        #expect(outcome.entryGaps.isEmpty)
+        #expect(outcome.entries.count == 1)
+        let entry = outcome.entries[0]
+        #expect(entry.identity == FileIdentity(volumeID: 88, fileID: 5566))
+        #expect(entry.datalessState == .local)
+        #expect(entry.cloneStatus == .unknown)
+        #expect(entry.logicalBytes == 2048)
+        #expect(entry.allocatedBytes == 8 * 512)
+    }
 }
