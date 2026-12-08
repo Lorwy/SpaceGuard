@@ -1,0 +1,297 @@
+import Darwin
+import Foundation
+import SQLite3
+import SpaceGuardCore
+
+enum SQLValue {
+    case null
+    case integer(Int64)
+    case real(Double)
+    case text(String)
+
+    static func optionalInteger(_ value: Int64?) -> Self {
+        value.map(Self.integer) ?? .null
+    }
+
+    static func date(_ value: Date?) throws -> Self {
+        guard let value else { return .null }
+        let seconds = value.timeIntervalSince1970
+        guard seconds.isFinite else { throw invalid("non-finite timestamp") }
+        return .real(seconds)
+    }
+}
+
+func invalid(_ message: String) -> SpaceGuardError {
+    .storageError(reason: message)
+}
+
+struct SQLRow {
+    fileprivate let statement: OpaquePointer
+
+    func integer(_ index: Int32) throws -> Int64 {
+        guard let value = try optionalInteger(index) else {
+            throw invalid("unexpected NULL integer column \(index)")
+        }
+        return value
+    }
+
+    func optionalInteger(_ index: Int32) throws -> Int64? {
+        switch sqlite3_column_type(statement, index) {
+        case SQLITE_NULL: return nil
+        case SQLITE_INTEGER: return sqlite3_column_int64(statement, index)
+        default: throw invalid("unexpected integer column type at \(index)")
+        }
+    }
+
+    func optionalText(_ index: Int32) throws -> String? {
+        let type = sqlite3_column_type(statement, index)
+        if type == SQLITE_NULL { return nil }
+        guard type == SQLITE_TEXT, let pointer = sqlite3_column_text(statement, index) else {
+            throw invalid("unexpected text column type at \(index)")
+        }
+        let buffer = UnsafeBufferPointer(start: pointer, count: Int(sqlite3_column_bytes(statement, index)))
+        guard let string = String(bytes: buffer, encoding: .utf8) else {
+            throw invalid("invalid UTF-8 in column \(index)")
+        }
+        return string
+    }
+
+    func text(_ index: Int32) throws -> String {
+        guard let value = try optionalText(index) else {
+            throw invalid("unexpected NULL text column \(index)")
+        }
+        return value
+    }
+
+    func optionalDate(_ index: Int32) throws -> Date? {
+        let type = sqlite3_column_type(statement, index)
+        if type == SQLITE_NULL { return nil }
+        guard type == SQLITE_FLOAT || type == SQLITE_INTEGER else {
+            throw invalid("unexpected timestamp column type at \(index)")
+        }
+        let seconds = sqlite3_column_double(statement, index)
+        guard seconds.isFinite else { throw invalid("non-finite persisted timestamp") }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    func date(_ index: Int32) throws -> Date {
+        guard let value = try optionalDate(index) else {
+            throw invalid("unexpected NULL timestamp column \(index)")
+        }
+        return value
+    }
+
+    func fileIdentity(_ firstColumn: Int32) throws -> FileIdentity {
+        try FileIdentity(
+            volumeID: UInt64(bitPattern: integer(firstColumn)),
+            fileID: UInt64(bitPattern: integer(firstColumn + 1))
+        )
+    }
+}
+
+/// 仅由 StorageActor 访问；句柄和预编译语句从不跨 actor 传递。
+final class SQLiteDatabase {
+    private var handle: OpaquePointer?
+    private var lastErrorCode: Int32?
+
+    init(url: URL) throws {
+        guard url.isFileURL, url.path.hasPrefix("/"), !url.hasDirectoryPath,
+              !url.path.utf8.contains(0) else {
+            throw invalid("storage requires an absolute local database file URL")
+        }
+        // macOS 的 /var 等目录别名需先解析，只解析父目录，SQLite 仍禁止跟随数据库文件本身的链接。
+        guard let resolvedParent = realpath(url.deletingLastPathComponent().path, nil) else {
+            throw invalid("cannot resolve SQLite database parent (errno=\(errno))")
+        }
+        defer { free(resolvedParent) }
+        let path = String(cString: resolvedParent) + "/" + url.lastPathComponent
+        var pointer: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW
+        let code = sqlite3_open_v2(path, &pointer, flags, nil)
+        guard code == SQLITE_OK, let pointer else {
+            let detail = pointer.map(sqlite3_extended_errcode) ?? code
+            if let pointer { sqlite3_close_v2(pointer) }
+            throw Self.failure("open", detail)
+        }
+        handle = pointer
+    }
+
+    deinit {
+        if let handle { sqlite3_close_v2(handle) }
+    }
+
+    func close() throws {
+        guard let handle else { return }
+        try check(sqlite3_close(handle), "close")
+        self.handle = nil
+    }
+
+    func enableConnectionOptions() throws {
+        let handle = try liveHandle()
+        try check(sqlite3_extended_result_codes(handle, 1), "extended_result_codes")
+        try check(sqlite3_busy_timeout(handle, 3_000), "busy_timeout")
+        try execute("PRAGMA foreign_keys = ON")
+        guard try query("PRAGMA foreign_keys", decode: { try $0.integer(0) }).first == 1 else {
+            throw invalid("could not enable SQLite foreign keys")
+        }
+    }
+
+    /// 只重试启动阶段的锁冲突；SQLite 在 journal mode 锁升级时可能跳过 busy handler。
+    func retryStartupLocks(_ body: () throws -> Void) throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        var delay: TimeInterval = 0.005
+        while true {
+            lastErrorCode = nil
+            do {
+                try body()
+                return
+            } catch {
+                guard let code = lastErrorCode.map({ $0 & 0xff }),
+                      code == SQLITE_BUSY || code == SQLITE_LOCKED,
+                      clock.now < deadline else {
+                    throw error
+                }
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(delay * 2, 0.05)
+            }
+        }
+    }
+
+    func enableWAL() throws {
+        if try journalMode() != "wal" {
+            let modes = try query("PRAGMA journal_mode = WAL", decode: { try $0.text(0).lowercased() })
+            guard modes.first == "wal" else { throw invalid("SQLite WAL was not enabled") }
+        }
+    }
+
+    private func journalMode() throws -> String? {
+        try query("PRAGMA journal_mode", decode: { try $0.text(0).lowercased() }).first
+    }
+
+    func execute(_ sql: String) throws {
+        try check(sqlite3_exec(liveHandle(), sql, nil, nil, nil), "execute")
+    }
+
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        let handle = try liveHandle()
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let result = try body()
+            try execute("COMMIT")
+            return result
+        } catch {
+            // SQLite 的部分错误已自动回滚；只有事务仍打开时才显式回滚。
+            if sqlite3_get_autocommit(handle) == 0 {
+                do {
+                    try execute("ROLLBACK")
+                } catch {
+                    // 无法确定连接状态时永久关闭，不能让下一次写入继续使用未结束事务。
+                    sqlite3_close_v2(handle)
+                    self.handle = nil
+                    lastErrorCode = nil
+                    throw invalid("SQLite rollback failed; connection closed")
+                }
+            }
+            throw error
+        }
+    }
+
+    func query<T>(
+        _ sql: String, _ values: [SQLValue] = [], decode: (SQLRow) throws -> T
+    ) throws -> [T] {
+        try withStatement(sql) { statement in
+            try bind(values, to: statement)
+            var rows: [T] = []
+            while true {
+                switch sqlite3_step(statement) {
+                case SQLITE_ROW: rows.append(try decode(SQLRow(statement: statement)))
+                case SQLITE_DONE: return rows
+                case let code: throw rememberFailure("step query", code)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func run(_ sql: String, _ values: [SQLValue]) throws -> Int {
+        let handle = try liveHandle()
+        try withStatement(sql) { statement in
+            try bind(values, to: statement)
+            try check(sqlite3_step(statement), "step mutation", expected: SQLITE_DONE)
+        }
+        return Int(sqlite3_changes64(handle))
+    }
+
+    func batchInsert<Record>(
+        _ sql: String, records: [Record], values: (Record) throws -> [SQLValue]
+    ) throws -> [Int64] {
+        let handle = try liveHandle()
+        return try withStatement(sql) { statement in
+            var ids: [Int64] = []
+            ids.reserveCapacity(records.count)
+            for record in records {
+                try bind(values(record), to: statement)
+                try check(sqlite3_step(statement), "step batch insert", expected: SQLITE_DONE)
+                ids.append(sqlite3_last_insert_rowid(handle))
+                try check(sqlite3_reset(statement), "reset statement")
+                try check(sqlite3_clear_bindings(statement), "clear bindings")
+            }
+            return ids
+        }
+    }
+
+    private func withStatement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        var statement: OpaquePointer?
+        let code = try sqlite3_prepare_v2(liveHandle(), sql, -1, &statement, nil)
+        defer { if let statement { sqlite3_finalize(statement) } }
+        try check(code, "prepare")
+        guard let statement else { throw invalid("SQLite prepared an empty statement") }
+        return try body(statement)
+    }
+
+    private func bind(_ values: [SQLValue], to statement: OpaquePointer) throws {
+        guard Int(sqlite3_bind_parameter_count(statement)) == values.count else {
+            throw invalid("unexpected SQLite bind parameter count")
+        }
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            let result: Int32
+            switch value {
+            case .null:
+                result = sqlite3_bind_null(statement, index)
+            case let .integer(value):
+                result = sqlite3_bind_int64(statement, index, value)
+            case let .real(value):
+                result = sqlite3_bind_double(statement, index, value)
+            case let .text(value):
+                guard let length = Int32(exactly: value.utf8.count) else {
+                    throw invalid("SQLite text exceeds the supported byte length")
+                }
+                // SQLITE_TRANSIENT 让 SQLite 在 withCString 离开作用域前复制 UTF-8。
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                result = value.withCString { sqlite3_bind_text(statement, index, $0, length, transient) }
+            }
+            try check(result, "bind")
+        }
+    }
+
+    private func liveHandle() throws -> OpaquePointer {
+        guard let handle else { throw invalid("SQLite connection is closed") }
+        return handle
+    }
+
+    private func check(_ code: Int32, _ operation: String, expected: Int32 = SQLITE_OK) throws {
+        if code != expected { throw rememberFailure(operation, code) }
+    }
+
+    private func rememberFailure(_ operation: String, _ code: Int32) -> SpaceGuardError {
+        lastErrorCode = code
+        return Self.failure(operation, code)
+    }
+
+    private static func failure(_ operation: String, _ code: Int32) -> SpaceGuardError {
+        // 保留扩展错误码以供诊断，不将数据库路径或条目文本带入日志错误。
+        invalid("SQLite \(operation) failed (result=\(code))")
+    }
+}
