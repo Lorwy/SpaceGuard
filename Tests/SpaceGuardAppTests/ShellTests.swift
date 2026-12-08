@@ -85,12 +85,12 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(defaultChecker.status, .notDetermined)
         XCTAssertFalse(defaultChecker.isFullCoverageConfirmed)
         XCTAssertTrue(defaultChecker.hasCoverageGap)
-        XCTAssertEqual(defaultChecker.coverageGaps.count, 3)
+        XCTAssertEqual(defaultChecker.coverageGaps.count, 4)
         XCTAssertEqual(defaultChecker.observableScope, .unverified)
         defaultChecker.refresh()
         XCTAssertTrue(defaultRecorder.urls.isEmpty, "启动与重新检测绝不能自动打开系统设置")
 
-        // 2. 注入单点可达：即使某单点可读，也不推断全盘覆盖或清空缺口
+        // 2. 注入单点可达：即使某单点可读，也不推断授权已授予或全盘覆盖
         let singlePathChecker = FDAChecker(
             probe: StaticFDAProbe(outcome: .singlePathReadable),
             observableScope: .userReadableDefault
@@ -99,7 +99,7 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(singlePathChecker.status, .notDetermined)
         XCTAssertFalse(singlePathChecker.isFullCoverageConfirmed)
         XCTAssertTrue(singlePathChecker.hasCoverageGap)
-        XCTAssertEqual(singlePathChecker.coverageGaps.count, 3)
+        XCTAssertEqual(singlePathChecker.coverageGaps.count, 4)
         XCTAssertEqual(singlePathChecker.observableScope, .userReadableDefault)
 
         // 3. 注入拒绝状态：明确点击才打开系统设置
@@ -111,7 +111,7 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(deniedChecker.status, .denied)
         XCTAssertFalse(deniedChecker.isFullCoverageConfirmed)
         XCTAssertTrue(deniedChecker.hasCoverageGap)
-        XCTAssertEqual(deniedChecker.coverageGaps.count, 3)
+        XCTAssertEqual(deniedChecker.coverageGaps.count, 4)
         XCTAssertEqual(deniedChecker.statusTitleKey, "fda.status.denied")
 
         deniedChecker.refresh()
@@ -132,17 +132,67 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(notDeterminedChecker.status, .notDetermined)
         XCTAssertTrue(notDeterminedChecker.hasCoverageGap)
 
-        // 6. 仅明确确认全盘授权时才清空缺口
-        let grantedChecker = FDAChecker(
+        // 6. 仅授权 + 扫描证据 .verifiedComplete 均确认时才呈现完整覆盖
+        let grantedAndVerifiedChecker = FDAChecker(
             probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
-            observableScope: .expandedWithVolumes
+            observableScope: .verifiedComplete
         )
-        XCTAssertEqual(grantedChecker.status, .granted)
-        XCTAssertTrue(grantedChecker.isFullCoverageConfirmed)
-        XCTAssertFalse(grantedChecker.hasCoverageGap)
-        XCTAssertTrue(grantedChecker.coverageGaps.isEmpty)
-        XCTAssertEqual(grantedChecker.statusTitleKey, "fda.status.granted")
-        XCTAssertEqual(grantedChecker.observableScope, .expandedWithVolumes)
+        XCTAssertEqual(grantedAndVerifiedChecker.status, .granted)
+        XCTAssertTrue(grantedAndVerifiedChecker.isFullCoverageConfirmed)
+        XCTAssertFalse(grantedAndVerifiedChecker.hasCoverageGap)
+        XCTAssertTrue(grantedAndVerifiedChecker.coverageGaps.isEmpty)
+        XCTAssertEqual(grantedAndVerifiedChecker.statusTitleKey, "fda.status.granted")
+        XCTAssertEqual(grantedAndVerifiedChecker.coverageBannerKey, "fda.coverage.full")
+        XCTAssertEqual(grantedAndVerifiedChecker.observableScope, .verifiedComplete)
+    }
+
+    @MainActor
+    func testGrantedAuthorizationWithUnverifiedScanStillShowsUnknownCoverageAndBanner() {
+        let catalog = LocalizedCatalog.load()
+        let checker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            observableScope: .unverified
+        )
+
+        XCTAssertEqual(checker.status, .granted)
+        XCTAssertFalse(checker.isFullCoverageConfirmed)
+        XCTAssertTrue(checker.hasCoverageGap)
+        XCTAssertEqual(checker.coverageBannerKey, "fda.coverage.unverified_banner")
+        XCTAssertEqual(checker.coverageGaps.map(\.id), ["scan_pending"])
+
+        let zhBanner = catalog.string(forKey: checker.coverageBannerKey, localeIdentifier: "zh-Hans")
+        let enBanner = catalog.string(forKey: checker.coverageBannerKey, localeIdentifier: "en")
+        XCTAssertTrue(zhBanner.contains("未知"))
+        XCTAssertTrue(enBanner.lowercased().contains("unknown"))
+        XCTAssertNotEqual(checker.coverageBannerKey, "fda.coverage.full")
+    }
+
+    @MainActor
+    func testGrantedAuthorizationWithPartialScanScopeShowsLimitedCoverageAndBanner() {
+        let catalog = LocalizedCatalog.load()
+        let checker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            observableScope: .userReadableDefault
+        )
+
+        XCTAssertEqual(checker.status, .granted)
+        XCTAssertFalse(checker.isFullCoverageConfirmed)
+        XCTAssertTrue(checker.hasCoverageGap)
+        XCTAssertEqual(checker.coverageBannerKey, "fda.coverage.limited_banner")
+        XCTAssertEqual(checker.coverageGaps.map(\.id), ["partial_scope"])
+
+        let zhBanner = catalog.string(forKey: checker.coverageBannerKey, localeIdentifier: "zh-Hans")
+        let enBanner = catalog.string(forKey: checker.coverageBannerKey, localeIdentifier: "en")
+        XCTAssertTrue(zhBanner.contains("受限"))
+        XCTAssertTrue(enBanner.lowercased().contains("limited"))
+
+        // 切换为 expandedPartial 时同样保持非完整覆盖
+        checker.updateObservableScope(.expandedPartial)
+        XCTAssertEqual(checker.status, .granted)
+        XCTAssertFalse(checker.isFullCoverageConfirmed)
+        XCTAssertTrue(checker.hasCoverageGap)
+        XCTAssertEqual(checker.coverageBannerKey, "fda.coverage.limited_banner")
+        XCTAssertEqual(checker.coverageGaps.map(\.id), ["partial_scope"])
     }
 
     @MainActor

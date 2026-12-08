@@ -65,11 +65,11 @@ struct SidebarView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(
-                    systemName: shellState.fdaChecker.hasCoverageGap
-                        ? "exclamationmark.triangle.fill"
-                        : "checkmark.seal.fill"
+                    systemName: shellState.fdaChecker.status == .granted
+                        ? "checkmark.seal.fill"
+                        : "exclamationmark.triangle.fill"
                 )
-                .foregroundStyle(shellState.fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+                .foregroundStyle(shellState.fdaChecker.status == .granted ? Color.green : Color.orange)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(localization.text("sidebar.footer.fda_label"))

@@ -86,13 +86,93 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Full Disk Access is granted. Read-only inspection can cover protected user containers and external volumes (SIP system areas remain read-only/excluded)."
+            "value": "Scan evidence confirms complete coverage for the selected scope (SIP system areas remain separately classified)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已授予完全磁盘访问权限。只读巡检可覆盖受保护的用户容器与外接卷（系统 SIP 保护区仍按规范单独归类）。"
+            "value": "扫描证据已确认选定范围完整覆盖（系统 SIP 保护区仍按规范单独归类）。"
+          }
+        }
+      }
+    },
+    "fda.coverage.unverified_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Actual scan coverage is unknown: no scan evidence has been verified yet, even if authorization is granted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实际扫描覆盖未知：尚未产生可核验的扫描证据（即使已获授权也不假定完整覆盖）。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.scan_pending.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan Coverage Not Yet Verified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未完成扫描核验"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.scan_pending.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization status alone does not prove disk coverage. Actual coverage must be reported by the scanner."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅凭授权状态无法证明全盘覆盖，实际覆盖范围须由后续扫描引擎实测证据确认。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.partial_scope.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial Scan Scope Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前仅覆盖部分目录范围"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.partial_scope.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current scan evidence covers only a subset of directories or still includes skipped/restricted paths."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前扫描证据仅涵盖部分可读目录或仍存在跳过/受限路径，不能宣称全盘完整覆盖。"
           }
         }
       }
@@ -257,18 +337,34 @@
         }
       }
     },
-    "fda.scope.expanded_volumes": {
+    "fda.scope.expanded_partial": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Expanded to authorized containers & selected volumes"
+            "value": "Expanded scan with remaining restricted/skipped paths"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已扩展至已授权容器与选定外接卷"
+            "value": "已扩展扫描（仍存在受限或跳过目录，覆盖有限）"
+          }
+        }
+      }
+    },
+    "fda.scope.verified_complete": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified complete coverage by scan evidence"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由扫描证据确认完整覆盖"
           }
         }
       }

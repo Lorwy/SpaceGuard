@@ -1,10 +1,14 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// Full Disk Access 透明引导卡片：分离展示「授权状态」与「可观测扫描范围」，并在未确认全盘授权时展示缺口清单。
+/// Full Disk Access 透明引导卡片：严格分离展示「授权状态」与「实际扫描覆盖证据」。
 struct FDAGuideCard: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
+
+    private var isAuthorizationGranted: Bool {
+        fdaChecker.status == .granted
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -23,7 +27,7 @@ struct FDAGuideCard: View {
                             .foregroundStyle(.secondary)
                         Text(localization.text(fdaChecker.statusTitleKey))
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+                            .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
                     }
 
                     HStack(spacing: 6) {
@@ -32,7 +36,7 @@ struct FDAGuideCard: View {
                             .foregroundStyle(.secondary)
                         Text(localization.text(fdaChecker.observableScope.titleKey))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(fdaChecker.isFullCoverageConfirmed ? Color.green : Color.secondary)
                     }
                 }
 
@@ -44,11 +48,11 @@ struct FDAGuideCard: View {
                 .buttonStyle(.bordered)
             }
 
-            if fdaChecker.hasCoverageGap {
-                Text(localization.text("fda.coverage.limited_banner"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            Text(localization.text(fdaChecker.coverageBannerKey))
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
+            if fdaChecker.hasCoverageGap {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(fdaChecker.coverageGaps) { gap in
                         HStack(alignment: .top, spacing: 8) {
@@ -70,7 +74,9 @@ struct FDAGuideCard: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
 
+            if !isAuthorizationGranted {
                 Button {
                     fdaChecker.openSystemSettings()
                 } label: {
@@ -80,10 +86,6 @@ struct FDAGuideCard: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
-            } else {
-                Text(localization.text("fda.coverage.full"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)

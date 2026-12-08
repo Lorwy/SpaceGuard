@@ -3,26 +3,28 @@ import Foundation
 import Observation
 import SpaceGuardCore
 
-/// Full Disk Access (FDA) 探测结果（严格区分“单点可读”与“明确全盘授权确认”）。
+/// Full Disk Access (FDA) 探测结果（仅反映系统授权状态本身，不代表实际扫描覆盖）。
 enum FDAProbeOutcome: Sendable, Hashable {
-    /// 未探测或无外部明确授权确认（保守视为未知/覆盖有限）
+    /// 未探测或无外部明确授权确认（保守视为未知）
     case unknown
     /// 明确被拒绝或权限受限
     case denied
-    /// 仅单点路径可读：不能据此推断全盘无缺口
+    /// 仅单点路径可读：不能据此推断授权已授予或全盘无缺口
     case singlePathReadable
-    /// 已通过外部显式/完整授权校验确认全盘可读
+    /// 外部显式确认系统已授予 FDA 授权（仍不自动等于扫描已完整覆盖）
     case explicitlyConfirmedGranted
 }
 
-/// 可观测扫描范围摘要（与 FDA 授权状态严格分离，待后续扫描引擎接入后由扫描器注入）。
+/// 扫描证据驱动的可观测扫描范围（与 FDA 授权状态彻底分离，仅由扫描引擎实测证据更新）。
 enum ObservableScanScope: Sendable, Hashable {
-    /// 尚未接入扫描器核验
+    /// 尚未扫描，实际覆盖未知
     case unverified
-    /// 仅用户可读目录（Home 与 Applications）
+    /// 仅覆盖用户可读目录（部分覆盖，存在未覆盖或受限范围）
     case userReadableDefault
-    /// 已扩展至已授权容器与选定外接卷
-    case expandedWithVolumes
+    /// 已扩展扫描，但扫描证据显示仍存在受限或跳过目录（部分覆盖）
+    case expandedPartial
+    /// 扫描证据已明确确认选定范围完整覆盖
+    case verifiedComplete
 
     /// 对应的本地化范围描述 Key。
     var titleKey: String {
@@ -31,8 +33,10 @@ enum ObservableScanScope: Sendable, Hashable {
             return "fda.scope.unverified"
         case .userReadableDefault:
             return "fda.scope.user_readable"
-        case .expandedWithVolumes:
-            return "fda.scope.expanded_volumes"
+        case .expandedPartial:
+            return "fda.scope.expanded_partial"
+        case .verifiedComplete:
+            return "fda.scope.verified_complete"
         }
     }
 }
@@ -64,14 +68,14 @@ struct StaticFDAProbe: FDAProbe {
     }
 }
 
-/// FDA 未确认全盘覆盖时的覆盖范围缺口条目。
+/// 覆盖范围缺口或未核验说明条目。
 struct FDACoverageGap: Identifiable, Sendable, Hashable {
     let id: String
     let titleKey: String
     let descriptionKey: String
 }
 
-/// Full Disk Access 状态控制器：保守管理授权状态与可观测扫描范围，绝不凭单点探测推断全盘覆盖。
+/// Full Disk Access 状态控制器：彻底解耦「授权状态」与「实际扫描覆盖证据」。
 @MainActor
 @Observable
 final class FDAChecker {
@@ -83,10 +87,10 @@ final class FDAChecker {
     private let probe: any FDAProbe
     private let openURLHandler: @Sendable (URL) -> Void
 
-    /// 最近一次探测结果（区分 `.singlePathReadable` 与 `.explicitlyConfirmedGranted`）。
+    /// 最近一次探测结果（仅影响授权状态 `status`）。
     private(set) var lastProbeOutcome: FDAProbeOutcome
 
-    /// 独立的可观测扫描范围（与授权状态分离，由外部扫描器更新）。
+    /// 扫描证据驱动的可观测扫描范围（与授权状态独立，决定实际覆盖是否完整）。
     var observableScope: ObservableScanScope
 
     init(
@@ -102,7 +106,7 @@ final class FDAChecker {
         self.lastProbeOutcome = probe.probeOutcome()
     }
 
-    /// 映射为标准化授权状态：仅 `.explicitlyConfirmedGranted` 才为 `.granted`，单点可读仍保守归为 `.notDetermined`。
+    /// 授权状态：仅反映系统授权本身，绝不代表实际扫描覆盖。
     var status: FullDiskAccessStatus {
         switch lastProbeOutcome {
         case .explicitlyConfirmedGranted:
@@ -114,12 +118,12 @@ final class FDAChecker {
         }
     }
 
-    /// 是否已明确确认全盘无缺口覆盖（单点可达时仍返回 `false`）。
+    /// 是否已由扫描证据明确确认完整覆盖（完全取自 `observableScope`，授权本身绝不触发为 `true`）。
     var isFullCoverageConfirmed: Bool {
-        lastProbeOutcome == .explicitlyConfirmedGranted
+        observableScope == .verifiedComplete
     }
 
-    /// 是否存在覆盖范围缺口（任何未明确确认全盘授权的状态均视为存在缺口）。
+    /// 是否存在未知覆盖或覆盖缺口（未扫描或仅部分覆盖时始终为 `true`）。
     var hasCoverageGap: Bool {
         !isFullCoverageConfirmed
     }
@@ -136,28 +140,64 @@ final class FDAChecker {
         }
     }
 
-    /// 未获明确全盘授权确认时透明列出的覆盖范围缺口清单；绝不伪装成 100% 覆盖。
+    /// 覆盖状态横幅文案 key：完全由实际扫描证据与授权缺口共同决定，绝不因仅获授权就展示完整覆盖。
+    var coverageBannerKey: String {
+        if isFullCoverageConfirmed {
+            return "fda.coverage.full"
+        }
+        if observableScope == .unverified {
+            return "fda.coverage.unverified_banner"
+        }
+        return "fda.coverage.limited_banner"
+    }
+
+    /// 覆盖范围缺口与待核验说明清单：未确认完整扫描证据时始终保留相应提示。
     var coverageGaps: [FDACoverageGap] {
         guard hasCoverageGap else {
             return []
         }
-        return [
-            FDACoverageGap(
-                id: "userdata",
-                titleKey: "fda.coverage.gap.userdata.title",
-                descriptionKey: "fda.coverage.gap.userdata.desc"
-            ),
-            FDACoverageGap(
-                id: "containers",
-                titleKey: "fda.coverage.gap.containers.title",
-                descriptionKey: "fda.coverage.gap.containers.desc"
-            ),
-            FDACoverageGap(
-                id: "external",
-                titleKey: "fda.coverage.gap.external.title",
-                descriptionKey: "fda.coverage.gap.external.desc"
+
+        var gaps: [FDACoverageGap] = []
+
+        if observableScope == .unverified {
+            gaps.append(
+                FDACoverageGap(
+                    id: "scan_pending",
+                    titleKey: "fda.coverage.gap.scan_pending.title",
+                    descriptionKey: "fda.coverage.gap.scan_pending.desc"
+                )
             )
-        ]
+        } else if observableScope == .userReadableDefault || observableScope == .expandedPartial {
+            gaps.append(
+                FDACoverageGap(
+                    id: "partial_scope",
+                    titleKey: "fda.coverage.gap.partial_scope.title",
+                    descriptionKey: "fda.coverage.gap.partial_scope.desc"
+                )
+            )
+        }
+
+        if status != .granted {
+            gaps.append(contentsOf: [
+                FDACoverageGap(
+                    id: "userdata",
+                    titleKey: "fda.coverage.gap.userdata.title",
+                    descriptionKey: "fda.coverage.gap.userdata.desc"
+                ),
+                FDACoverageGap(
+                    id: "containers",
+                    titleKey: "fda.coverage.gap.containers.title",
+                    descriptionKey: "fda.coverage.gap.containers.desc"
+                ),
+                FDACoverageGap(
+                    id: "external",
+                    titleKey: "fda.coverage.gap.external.title",
+                    descriptionKey: "fda.coverage.gap.external.desc"
+                )
+            ])
+        }
+
+        return gaps
     }
 
     /// 重新执行探测（不触碰敏感文件，也不打开系统设置）。
@@ -165,7 +205,7 @@ final class FDAChecker {
         lastProbeOutcome = probe.probeOutcome()
     }
 
-    /// 更新可观测扫描范围（与授权状态独立）。
+    /// 更新扫描证据驱动的可观测扫描范围（与授权状态独立）。
     func updateObservableScope(_ scope: ObservableScanScope) {
         observableScope = scope
     }
