@@ -57,6 +57,11 @@ public struct OTASignatureVerifier: Sendable {
     /// 4. 校验 `SHA256.hash(data: rulesData)` 与 `manifest.rulesSHA256`（64 位小写 hex）完全一致；
     /// 5. 使用 `RulePackParser.parse(rulesData, source: .ota)` 解析规则包并确认 `packVersion` 一致。
     public func verify(payload: OTAFetchPayload) throws -> VerifiedOTABundle {
+        try verify(payload: payload, enforceExpiration: true)
+    }
+
+    /// 执行 Ed25519 验签、SHA-256 与声明式解析校验，可选是否强制校验时钟过期（供档案完整性核对复用）。
+    func verify(payload: OTAFetchPayload, enforceExpiration: Bool) throws -> VerifiedOTABundle {
         let rawSignature = try Self.decodeEd25519Signature(payload.signatureData)
 
         guard !payload.manifestData.isEmpty, !payload.manifestData.contains(0) else {
@@ -88,9 +93,11 @@ public struct OTASignatureVerifier: Sendable {
             throw SpaceGuardError.signatureVerificationFailed(reason: "OTA 清单发布时间晚于或等于过期时间")
         }
 
-        let now = clock()
-        guard now < manifest.expiresAt else {
-            throw SpaceGuardError.signatureVerificationFailed(reason: "OTA 规则包已过期")
+        if enforceExpiration {
+            let now = clock()
+            guard now < manifest.expiresAt else {
+                throw SpaceGuardError.signatureVerificationFailed(reason: "OTA 规则包已过期")
+            }
         }
 
         guard Self.isLowercaseSHA256Hex(manifest.rulesSHA256) else {

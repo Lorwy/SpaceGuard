@@ -628,18 +628,16 @@ struct OTATests {
         #expect(fallback == nil)
         #expect(await manager.activeOTAVersion() == nil)
 
-        // 篡改持久化档案中 v2-long 的 rulesData 后重启恢复：必须拒收并停留在安全基线
+        // 篡改持久化档案中 v2-long 的 rulesData 后重启恢复：必须拒收、锁定切换并停留在安全基线
         let store = OTASignedArchiveStore(archiveURL: archiveURL)
-        var tamperedState = try store.load()
-        if let v2Record = tamperedState.records["v2-long"] {
+        if case let .loaded(loadedState) = try store.load(),
+           let v2Record = loadedState.records["v2-long"] {
+            var tamperedState = loadedState
             tamperedState.activeVersion = "v2-long"
             tamperedState.records["v2-long"] = OTASignedArchiveRecord(
-                packVersion: v2Record.packVersion,
                 manifestData: v2Record.manifestData,
                 rulesData: Data("{\"tampered\":true}".utf8),
-                signatureData: v2Record.signatureData,
-                publishedAt: v2Record.publishedAt,
-                expiresAt: v2Record.expiresAt
+                signatureData: v2Record.signatureData
             )
             try store.save(tamperedState)
         }
@@ -652,9 +650,99 @@ struct OTATests {
             fetcher: fetcher,
             clock: { clock.now() }
         )
+        #expect(await recovered.isArchivePausedForRecovery())
         #expect(await recovered.activeOTAVersion() == nil)
         #expect(await recovered.classify(makeObservation(otaFixtureHome + "/Library/Caches/LongV2/item")).disposition == .unmatched)
         #expect(await recovered.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+    }
+
+    @Test func corruptedOrInconsistentArchiveLocksTransitionsWithoutOverwritingDisk() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack(path: "~/Library/Caches/BuiltinOnly")
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1", packVersion: "v1", path: "~/Library/Caches/ArchiveV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/ArchiveV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(20),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        // 1. 档案 JSON 损坏：启动必须锁定切换，不覆盖磁盘原文件，且拒绝合法新包激活
+        let corruptedBytes = Data("{corrupted-ota-archive".utf8)
+        try corruptedBytes.write(to: archiveURL, options: [.atomic])
+
+        let fetcher = MockOTAFetcher(payload: payloadV2)
+        let corruptedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await corruptedManager.isArchivePausedForRecovery())
+        #expect(await corruptedManager.activeOTAVersion() == nil)
+        #expect(await corruptedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+        #expect((try? Data(contentsOf: archiveURL)) == corruptedBytes)
+
+        await #expect(throws: SpaceGuardError.self) {
+            try await corruptedManager.applyUpdate()
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await corruptedManager.rollbackToPrevious()
+        }
+        #expect((try? Data(contentsOf: archiveURL)) == corruptedBytes)
+
+        // 2. 显式可信恢复后解除锁定并正常安装 v1
+        try await corruptedManager.resetCorruptedArchiveAfterTrustedRecovery()
+        #expect(await !corruptedManager.isArchivePausedForRecovery())
+        await fetcher.setPayload(payloadV1)
+        _ = try await corruptedManager.applyUpdate()
+        #expect(await corruptedManager.activeOTAVersion() == "v1")
+
+        // 3. 篡改档案防倒退水位（highestPublishedAt 回拨）或索引键不一致：重启后必须锁定并拒绝合法 v2
+        let store = OTASignedArchiveStore(archiveURL: archiveURL)
+        guard case let .loaded(validState) = try store.load() else {
+            Issue.record("预期应成功读取有效档案")
+            return
+        }
+        var inconsistentState = validState
+        inconsistentState.highestPublishedAt = baseDate.addingTimeInterval(-100)
+        try store.save(inconsistentState)
+        let inconsistentDiskBytes = try Data(contentsOf: archiveURL)
+
+        await fetcher.setPayload(payloadV2)
+        let lockedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await lockedManager.isArchivePausedForRecovery())
+        #expect(await lockedManager.activeOTAVersion() == nil)
+        #expect(await lockedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ArchiveV1/item")).disposition == .unmatched)
+        await #expect(throws: SpaceGuardError.self) {
+            try await lockedManager.applyUpdate()
+        }
+        #expect((try? Data(contentsOf: archiveURL)) == inconsistentDiskBytes)
     }
 
     @Test func antiRollbackRejectsOlderOrReplayedVersionsOnApplyUpdate() async throws {

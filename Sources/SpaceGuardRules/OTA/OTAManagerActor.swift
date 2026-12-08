@@ -3,7 +3,7 @@ import Foundation
 import SpaceGuardCore
 
 /// OTA 线上签名规则热更管理器：基于单一原子持久化档案，提供 Ed25519 验签、
-/// Denylist 冲突拦截、防版本倒退、并发切换隔离、运行期过期自动失效与持久化一键回滚。
+/// Denylist 冲突拦截、防版本倒退、并发切换隔离、档案损坏锁定门禁、运行期过期自动失效与持久化一键回滚。
 public actor OTAManagerActor {
     private let archiveStore: OTASignedArchiveStore
     private let verifier: OTASignatureVerifier
@@ -18,18 +18,13 @@ public actor OTAManagerActor {
     private var currentOTAPack: DeclarativeRulePack?
     private var activeExpiresAt: Date?
     private var isTransitioning: Bool = false
+    private var isArchiveLocked: Bool
+    private var archiveLockReason: String?
 
-    /// 初始化 OTA 热更管理器，并从单一持久化档案恢复当前生效的 OTA 规则包。
-    /// 启动恢复时会对活跃包重新执行完整 Ed25519 验签、SHA-256 校验、时钟有效期检查与 Denylist 扫描；
-    /// 若档案中无活跃包或活跃包已过期/被篡改，则安全回退至 `local + builtin` 基线。
-    /// - Parameters:
-    ///   - archiveURL: 单一原子持久化档案文件地址。
-    ///   - homeDirectory: 用户主目录路径，用于 `HardcodedDenylist` 与规则路径规范化。
-    ///   - publicKey: 内置信任的 Ed25519 公钥。
-    ///   - builtinPack: 内置基础规则包。
-    ///   - localPack: 可选的本地覆盖规则包。
-    ///   - fetcher: 可注入的 OTA 拉取实现。
-    ///   - clock: 可注入时钟，默认返回当前系统时间。
+    /// 初始化 OTA 热更管理器，严格区分「首次启动档案不存在」与「档案读取失败/损坏/不一致」：
+    /// - 仅当档案文件确实不存在时按空档案初始化；
+    /// - 读取失败或档案索引与已签名 `manifest` 版本/水位不一致时，保留 `local + builtin` 基线并锁定切换门禁，
+    ///   且绝不覆盖磁盘档案文件，直至调用方显式执行可信恢复。
     public init(
         archiveURL: URL,
         homeDirectory: String,
@@ -49,23 +44,39 @@ public actor OTAManagerActor {
             otaPack: nil
         )
 
-        let loadedState = (try? store.load()) ?? OTASignedArchiveState()
+        var restoredState = OTASignedArchiveState()
         var restoredEngine = baselineEngine
         var restoredPack: DeclarativeRulePack?
         var restoredExpiresAt: Date?
+        var locked = false
+        var lockReason: String?
 
-        if let activeVersion = loadedState.activeVersion,
-           let record = loadedState.records[activeVersion],
-           let verified = Self.verifyRecord(
-               record,
-               verifier: sigVerifier,
-               validator: conflictValidator,
-               builtinPack: builtinPack,
-               localPack: localPack
-           ) {
-            restoredEngine = verified.engine
-            restoredPack = verified.bundle.pack
-            restoredExpiresAt = verified.bundle.manifest.expiresAt
+        do {
+            switch try store.load() {
+            case .notFound:
+                restoredState = OTASignedArchiveState()
+            case let .loaded(loadedState):
+                try Self.validateArchiveConsistency(loadedState, verifier: sigVerifier)
+                restoredState = loadedState
+
+                if let activeVersion = loadedState.activeVersion,
+                   let record = loadedState.records[activeVersion],
+                   let verified = Self.verifyRecord(
+                       record,
+                       verifier: sigVerifier,
+                       validator: conflictValidator,
+                       builtinPack: builtinPack,
+                       localPack: localPack
+                   ) {
+                    restoredEngine = verified.engine
+                    restoredPack = verified.bundle.pack
+                    restoredExpiresAt = verified.bundle.manifest.expiresAt
+                }
+            }
+        } catch {
+            // 档案读取失败、JSON 损坏或已签名版本/水位不一致：降级至安全基线并锁定切换，绝不覆写原档案
+            locked = true
+            lockReason = "OTA 持久化档案不可用或一致性校验失败，已暂停切换直至可信恢复: \(error.localizedDescription)"
         }
 
         self.archiveStore = store
@@ -75,29 +86,28 @@ public actor OTAManagerActor {
         self.localPack = localPack
         self.fetcher = fetcher
         self.clock = clock
-        self.archiveState = loadedState
+        self.archiveState = restoredState
         self.currentEngine = restoredEngine
         self.currentOTAPack = restoredPack
         self.activeExpiresAt = restoredExpiresAt
+        self.isArchiveLocked = locked
+        self.archiveLockReason = lockReason
     }
 
     /// 拉取并应用最新 OTA 规则包。
     ///
-    /// 执行流程：并发门禁检查 -> 拉取 -> Ed25519 验签与 SHA-256/有效期校验 ->
+    /// 执行流程：档案锁定与并发门禁检查 -> 拉取 -> Ed25519 验签与 SHA-256/有效期校验 ->
     /// 防版本倒退校验（拒绝已安装版本及 `publishedAt <= highestPublishedAt`） ->
     /// Denylist 静态冲突扫描与四层引擎试建 -> 单一档案原子提交 -> 原子切换内存引擎（免重启生效）。
     @discardableResult
     public func applyUpdate() async throws -> DeclarativeRulePack {
-        guard !isTransitioning else {
-            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发更新")
-        }
+        try ensureWritableTransitionAllowed()
         isTransitioning = true
         defer { isTransitioning = false }
 
         let payload = try await fetcher.fetchLatest()
         let verified = try verifier.verify(payload: payload)
 
-        // 防版本倒退：拒绝同版重放或旧时间戳降级
         if archiveState.seenVersions.contains(verified.pack.packVersion) {
             throw SpaceGuardError.invalidRulePack(
                 reason: "OTA 版本 \(verified.pack.packVersion) 已安装过，拒绝重放或降级"
@@ -117,12 +127,9 @@ public actor OTAManagerActor {
         )
 
         let record = OTASignedArchiveRecord(
-            packVersion: verified.pack.packVersion,
             manifestData: payload.manifestData,
             rulesData: verified.rulesData,
-            signatureData: verified.signatureEd25519,
-            publishedAt: verified.manifest.publishedAt,
-            expiresAt: verified.manifest.expiresAt
+            signatureData: verified.signatureEd25519
         )
 
         var nextState = archiveState
@@ -151,9 +158,7 @@ public actor OTAManagerActor {
     /// - Returns: 回滚后生效的 OTA 版本号；若回退至无 OTA 基线则返回 `nil`。
     @discardableResult
     public func rollbackToPrevious() throws -> String? {
-        guard !isTransitioning else {
-            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发回滚")
-        }
+        try ensureWritableTransitionAllowed()
         isTransitioning = true
         defer { isTransitioning = false }
 
@@ -172,6 +177,7 @@ public actor OTAManagerActor {
             guard let record = archiveState.records[targetVersion],
                   let verified = Self.verifyRecord(
                       record,
+                      expectedVersion: targetVersion,
                       verifier: verifier,
                       validator: validator,
                       builtinPack: builtinPack,
@@ -194,7 +200,6 @@ public actor OTAManagerActor {
             return targetVersion
         }
 
-        // 无可用历史版本：停用当前 OTA，单一档案原子提交回退至 local + builtin 基线
         let baselineEngine = try validator.validateAndBuildEngine(
             builtinPack: builtinPack,
             localPack: localPack,
@@ -212,11 +217,9 @@ public actor OTAManagerActor {
         return nil
     }
 
-    /// 回滚至指定的历史 OTA 版本。必须重新通过完整验签、有效期检查与 Denylist 冲突扫描，否则拒绝回滚。
+    /// 回滚至指定的历史 OTA 版本。必须重新通过完整验签、版本核对、有效期检查与 Denylist 冲突扫描，否则拒绝回滚。
     public func rollback(to targetVersion: String) throws {
-        guard !isTransitioning else {
-            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发回滚")
-        }
+        try ensureWritableTransitionAllowed()
         isTransitioning = true
         defer { isTransitioning = false }
 
@@ -230,6 +233,10 @@ public actor OTAManagerActor {
             signatureData: record.signatureData
         )
         let verified = try verifier.verify(payload: payload)
+        guard verified.manifest.packVersion == targetVersion else {
+            throw SpaceGuardError.invalidRulePack(reason: "档案索引版本 \(targetVersion) 与已签名清单版本不一致")
+        }
+
         let candidateEngine = try validator.validateAndBuildEngine(
             builtinPack: builtinPack,
             localPack: localPack,
@@ -251,6 +258,30 @@ public actor OTAManagerActor {
         activeExpiresAt = verified.manifest.expiresAt
     }
 
+    /// 在确认安全风险后，显式清除已损坏档案并解除锁定，使管理器恢复为可写基线状态。
+    public func resetCorruptedArchiveAfterTrustedRecovery() throws {
+        guard !isTransitioning else {
+            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发恢复")
+        }
+        isTransitioning = true
+        defer { isTransitioning = false }
+
+        let baselineEngine = try validator.validateAndBuildEngine(
+            builtinPack: builtinPack,
+            localPack: localPack,
+            otaPack: nil
+        )
+        let cleanState = OTASignedArchiveState()
+        try archiveStore.save(cleanState)
+
+        archiveState = cleanState
+        currentEngine = baselineEngine
+        currentOTAPack = nil
+        activeExpiresAt = nil
+        isArchiveLocked = false
+        archiveLockReason = nil
+    }
+
     /// 使用当前生效的四层规则引擎对扫描观察结果进行分类。
     /// 调用前自动核查活跃 OTA 有效期，一旦过期立即失效并退回 `local + builtin` 基线。
     public func classify(_ observation: RuleObservation) -> RuleClassification {
@@ -258,7 +289,7 @@ public actor OTAManagerActor {
         return currentEngine.classify(observation)
     }
 
-    /// 返回当前生效的 OTA 规则包版本号；未启用或已过期失效时返回 `nil`。
+    /// 返回当前生效的 OTA 规则包版本号；未启用、已过期失效或档案锁定时返回 `nil`。
     public func activeOTAVersion() -> String? {
         evictExpiredOTACacheIfNeeded()
         return currentOTAPack?.packVersion
@@ -269,7 +300,23 @@ public actor OTAManagerActor {
         archiveState.rollbackStack
     }
 
-    // MARK: - 内部过期失效与重验辅助
+    /// 返回当前是否因档案不可用或校验不一致而处于暂停切换锁定状态。
+    public func isArchivePausedForRecovery() -> Bool {
+        isArchiveLocked
+    }
+
+    // MARK: - 内部门禁、一致性核对与过期失效辅助
+
+    private func ensureWritableTransitionAllowed() throws {
+        guard !isArchiveLocked else {
+            throw SpaceGuardError.invalidRulePack(
+                reason: archiveLockReason ?? "OTA 档案不可用或校验不一致，已暂停切换直至可信恢复"
+            )
+        }
+        guard !isTransitioning else {
+            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发修改")
+        }
+    }
 
     /// 每次生效或读取前检查当前缓存的 OTA 包是否已过期；一旦超过 `expiresAt` 立即使内存缓存失效。
     private func evictExpiredOTACacheIfNeeded() {
@@ -288,9 +335,48 @@ public actor OTAManagerActor {
         activeExpiresAt = nil
     }
 
-    /// 对档案中保存的完整签名材料执行重验签、有效期检查与 Denylist 冲突扫描。
+    /// 加载时全局核对档案索引、`rollbackStack`、`activeVersion`、已签名 `OTAManifest` 与防倒退水位的一致性。
+    private static func validateArchiveConsistency(
+        _ state: OTASignedArchiveState,
+        verifier: OTASignatureVerifier
+    ) throws {
+        for (keyVersion, record) in state.records {
+            let payload = OTAFetchPayload(
+                manifestData: record.manifestData,
+                rulesData: record.rulesData,
+                signatureData: record.signatureData
+            )
+            let verified = try verifier.verify(payload: payload, enforceExpiration: false)
+            guard verified.manifest.packVersion == keyVersion else {
+                throw SpaceGuardError.storageError(
+                    reason: "档案索引版本 (\(keyVersion)) 与已签名清单版本 (\(verified.manifest.packVersion)) 不一致"
+                )
+            }
+            guard state.seenVersions.contains(verified.manifest.packVersion) else {
+                throw SpaceGuardError.storageError(
+                    reason: "档案已签名版本 \(verified.manifest.packVersion) 缺失于 seenVersions"
+                )
+            }
+            guard let highestPublished = state.highestPublishedAt,
+                  verified.manifest.publishedAt <= highestPublished else {
+                throw SpaceGuardError.storageError(
+                    reason: "档案防倒退水位线低于已签名清单发布时间"
+                )
+            }
+        }
+
+        if let activeVersion = state.activeVersion, state.records[activeVersion] == nil {
+            throw SpaceGuardError.storageError(reason: "档案活跃版本 \(activeVersion) 缺少对应签名记录")
+        }
+        for stackVersion in state.rollbackStack where state.records[stackVersion] == nil {
+            throw SpaceGuardError.storageError(reason: "档案回滚栈版本 \(stackVersion) 缺少对应签名记录")
+        }
+    }
+
+    /// 对档案中保存的完整签名材料执行重验签、可选版本核对、有效期检查与 Denylist 冲突扫描。
     private static func verifyRecord(
         _ record: OTASignedArchiveRecord,
+        expectedVersion: String? = nil,
         verifier: OTASignatureVerifier,
         validator: OTAConflictValidator,
         builtinPack: DeclarativeRulePack,
@@ -301,12 +387,17 @@ public actor OTAManagerActor {
             rulesData: record.rulesData,
             signatureData: record.signatureData
         )
-        guard let verified = try? verifier.verify(payload: payload),
-              let engine = try? validator.validateAndBuildEngine(
-                  builtinPack: builtinPack,
-                  localPack: localPack,
-                  otaPack: verified.pack
-              ) else {
+        guard let verified = try? verifier.verify(payload: payload) else {
+            return nil
+        }
+        if let expectedVersion, verified.manifest.packVersion != expectedVersion {
+            return nil
+        }
+        guard let engine = try? validator.validateAndBuildEngine(
+            builtinPack: builtinPack,
+            localPack: localPack,
+            otaPack: verified.pack
+        ) else {
             return nil
         }
         return (verified, engine)

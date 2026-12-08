@@ -2,11 +2,9 @@ import Foundation
 import SpaceGuardCore
 
 /// 单个已验签 OTA 规则包的完整原始签名材料档案条目。
-/// 用于在启动恢复、一键回滚与运行期重验时完整重建并重新验证 Ed25519 签名与 SHA-256 摘要。
+/// 仅保留原始签名三元组，不在档案中重复存储未签名的 `packVersion`、`publishedAt` 或 `expiresAt`，
+/// 所有版本与时间字段在加载和回滚时均直接从已验签 `manifestData` 解码核对。
 public struct OTASignedArchiveRecord: Codable, Sendable, Equatable {
-    /// 规则包版本号
-    public let packVersion: String
-
     /// `manifest.json` 原始字节流（Ed25519 签名覆盖对象）
     public let manifestData: Data
 
@@ -16,27 +14,15 @@ public struct OTASignedArchiveRecord: Codable, Sendable, Equatable {
     /// 64 字节原始 Ed25519 签名
     public let signatureData: Data
 
-    /// 清单发布时间（用于防版本倒退水位线校验）
-    public let publishedAt: Date
-
-    /// 清单过期时间（用于恢复、回滚与运行期缓存失效检查）
-    public let expiresAt: Date
-
     /// 创建签名包档案记录。
     public init(
-        packVersion: String,
         manifestData: Data,
         rulesData: Data,
-        signatureData: Data,
-        publishedAt: Date,
-        expiresAt: Date
+        signatureData: Data
     ) {
-        self.packVersion = packVersion
         self.manifestData = manifestData
         self.rulesData = rulesData
         self.signatureData = signatureData
-        self.publishedAt = publishedAt
-        self.expiresAt = expiresAt
     }
 }
 
@@ -78,6 +64,15 @@ public struct OTASignedArchiveState: Codable, Sendable, Equatable {
     }
 }
 
+/// 档案加载结果：严格区分「首次启动文件不存在」与「文件存在且读取成功」。
+/// 读取失败、JSON 损坏或格式非法时抛出结构化错误，绝不降级返回空档案。
+public enum OTASignedArchiveLoadResult: Sendable, Equatable {
+    /// 档案文件确实不存在（仅此时允许按首次启动初始化）
+    case notFound
+    /// 档案文件存在并成功解码
+    case loaded(OTASignedArchiveState)
+}
+
 /// 基于单文件原子写入（`Data.write(..., options: .atomic)`）的单一持久化事实存储。
 /// 每次激活、回滚与停用都在同一个档案文件中一次性原子提交，杜绝双写分裂与部分提交。
 public struct OTASignedArchiveStore: Sendable {
@@ -89,23 +84,34 @@ public struct OTASignedArchiveStore: Sendable {
         self.archiveURL = archiveURL
     }
 
-    /// 从磁盘读取单一持久化档案；若文件尚未创建则返回初始空状态。
-    public func load() throws -> OTASignedArchiveState {
+    /// 从磁盘读取单一持久化档案，严格区分「文件确实不存在」与「读取/解码失败」。
+    public func load() throws -> OTASignedArchiveLoadResult {
         guard FileManager.default.fileExists(atPath: archiveURL.path) else {
-            return OTASignedArchiveState()
+            return .notFound
         }
+        let data: Data
         do {
-            let data = try Data(contentsOf: archiveURL)
+            data = try Data(contentsOf: archiveURL)
+        } catch let error as NSError
+            where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return .notFound
+        } catch {
+            throw SpaceGuardError.storageError(
+                reason: "读取 OTA 持久化档案失败: \(error.localizedDescription)"
+            )
+        }
+
+        do {
             let state = try JSONDecoder().decode(OTASignedArchiveState.self, from: data)
             guard state.schemaVersion == 1 else {
                 throw SpaceGuardError.storageError(reason: "不支持的 OTA 档案格式版本: \(state.schemaVersion)")
             }
-            return state
+            return .loaded(state)
         } catch let error as SpaceGuardError {
             throw error
         } catch {
             throw SpaceGuardError.storageError(
-                reason: "读取 OTA 持久化档案失败: \(error.localizedDescription)"
+                reason: "OTA 持久化档案解码失败: \(error.localizedDescription)"
             )
         }
     }
