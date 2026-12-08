@@ -322,4 +322,175 @@ struct BenchmarkTests {
         #expect(bulkColdRes.entries.count == dirCount * filesPerDir + dirCount + 11)
         #expect(bulkWarmAvg > 0)
     }
+
+    @Test("单条解析失败、名称越界与无效 UTF-8 必记 CoverageGap 且阻止发布完整基线")
+    func malformedBulkBufferAndInvalidNameProduceCoverageGap() {
+        let now = Date()
+
+        // 1. 构造条目长度越界的损坏缓冲区
+        var truncatedBuf = [UInt8](repeating: 0, count: 8)
+        let badLen: UInt32 = 128
+        withUnsafeBytes(of: badLen) { truncatedBuf.replaceSubrange(0..<4, with: $0) }
+        let truncatedListing = truncatedBuf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/corrupt",
+                observedAt: now,
+                extendedRequested: false,
+                fallbackStatProvider: { _ in .failure(ENOENT) }
+            )
+        }
+        #expect(truncatedListing.entryGaps.count == 1)
+        #expect(truncatedListing.entryGaps[0].kind == .ioError)
+
+        // 2. 构造有界非 UTF-8 名称（无 NUL 终止符且包含非法字节 0xFF）
+        var badNameBuf = [UInt8](repeating: 0, count: 4 + MemoryLayout<attribute_set_t>.size + MemoryLayout<attrreference_t>.size + 4)
+        let totalLen = UInt32(badNameBuf.count)
+        var attrs = attribute_set_t()
+        attrs.commonattr = attrgroup_t(ATTR_CMN_NAME)
+        let refOffset = 4 + MemoryLayout<attribute_set_t>.size
+        let nameRef = attrreference_t(attr_dataoffset: Int32(MemoryLayout<attrreference_t>.size), attr_length: 4)
+        badNameBuf.replaceSubrange(0..<4, with: withUnsafeBytes(of: totalLen) { Array($0) })
+        badNameBuf.replaceSubrange(4..<(4 + MemoryLayout<attribute_set_t>.size), with: withUnsafeBytes(of: attrs) { Array($0) })
+        badNameBuf.replaceSubrange(refOffset..<(refOffset + MemoryLayout<attrreference_t>.size), with: withUnsafeBytes(of: nameRef) { Array($0) })
+        let payloadStart = refOffset + MemoryLayout<attrreference_t>.size
+        badNameBuf[payloadStart] = 0xFF
+        badNameBuf[payloadStart + 1] = 0xFE
+        badNameBuf[payloadStart + 2] = 0xFD
+        badNameBuf[payloadStart + 3] = 0xFC
+
+        let badNameListing = badNameBuf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/corrupt",
+                observedAt: now,
+                extendedRequested: false,
+                fallbackStatProvider: { _ in .failure(ENOENT) }
+            )
+        }
+        #expect(badNameListing.entryGaps.count == 1)
+        #expect(badNameListing.entryGaps[0].errnoCode == EILSEQ)
+
+        // 确认经过 BulkScanAccumulator 归并后绝不发布完整快照
+        var acc = BulkScanAccumulator(
+            rootPath: "/tmp/corrupt",
+            scanID: nil,
+            startedAt: now,
+            batchSize: 100,
+            isSubtreeRescan: false
+        )
+        for gap in badNameListing.entryGaps {
+            acc.addGap(gap)
+        }
+        let result = acc.finalizeResult(
+            rootVolumeID: 1,
+            status: .completed,
+            cancelled: false,
+            failed: false,
+            finishedAt: now,
+            snapshotMinBytes: 0
+        )
+        #expect(result.coverageScope == .partialWithGaps)
+        #expect(result.isBaselineSnapshotEligible == false)
+        #expect(result.snapshots.isEmpty)
+        #expect(result.inaccessibleCount == 1)
+    }
+
+    @Test("缺失批量属性时通过 fstatat 补取真实元数据，补取失败则严格标未知不可访问")
+    func missingBulkAttributesFallbackToFstatatOrConservativeUnknown() {
+        let now = Date()
+        let nameBytes = Array("missing.bin\0".utf8)
+        let headerSize = 4 + MemoryLayout<attribute_set_t>.size + MemoryLayout<attrreference_t>.size + MemoryLayout<UInt32>.size
+        var buf = [UInt8](repeating: 0, count: headerSize + nameBytes.count)
+
+        let totalLen = UInt32(buf.count)
+        var attrs = attribute_set_t()
+        // 故意只返回 NAME 和 OBJTYPE（缺失 DEVID、FILEID、FLAGS、LINKCOUNT、ALLOCSIZE、DATALENGTH）
+        attrs.commonattr = attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_OBJTYPE)
+        let refOffset = 4 + MemoryLayout<attribute_set_t>.size
+        let objTypeOffset = refOffset + MemoryLayout<attrreference_t>.size
+        let nameRef = attrreference_t(attr_dataoffset: Int32(MemoryLayout<attrreference_t>.size + MemoryLayout<UInt32>.size), attr_length: UInt32(nameBytes.count))
+
+        buf.replaceSubrange(0..<4, with: withUnsafeBytes(of: totalLen) { Array($0) })
+        buf.replaceSubrange(4..<(4 + MemoryLayout<attribute_set_t>.size), with: withUnsafeBytes(of: attrs) { Array($0) })
+        buf.replaceSubrange(refOffset..<(refOffset + MemoryLayout<attrreference_t>.size), with: withUnsafeBytes(of: nameRef) { Array($0) })
+        buf.replaceSubrange(objTypeOffset..<(objTypeOffset + 4), with: withUnsafeBytes(of: UInt32(VREG.rawValue)) { Array($0) })
+        buf.replaceSubrange(headerSize..<buf.count, with: nameBytes)
+
+        // 场景 A：fstatat 成功补取真实元数据
+        var fakeStat = stat()
+        fakeStat.st_dev = 77
+        fakeStat.st_ino = 998877
+        fakeStat.st_mode = mode_t(S_IFREG | 0o644)
+        fakeStat.st_nlink = 1
+        fakeStat.st_size = 12345
+        fakeStat.st_blocks = 32 // 16384 字节
+
+        let recovered = buf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/fallback",
+                observedAt: now,
+                extendedRequested: true,
+                fallbackStatProvider: { _ in .success(fakeStat) }
+            )
+        }
+        #expect(recovered.entryGaps.isEmpty)
+        #expect(recovered.entries.count == 1)
+        let item = recovered.entries[0]
+        #expect(item.identity == FileIdentity(volumeID: 77, fileID: 998877))
+        #expect(item.logicalBytes == 12345)
+        #expect(item.allocatedBytes == 32 * 512)
+        #expect(item.permissionState == .accessible)
+        #expect(item.cloneStatus == .unknown)
+
+        // 场景 B：fstatat 补取失败（EACCES）时严禁填 0/1 标可访问，必须标记为拒绝/未知
+        let denied = buf.withUnsafeBytes { raw in
+            BulkAttrListReader.parseBulkBuffer(
+                buffer: raw,
+                entryCount: 1,
+                directoryPath: "/tmp/fallback",
+                observedAt: now,
+                extendedRequested: true,
+                fallbackStatProvider: { _ in .failure(EACCES) }
+            )
+        }
+        #expect(denied.entries.count == 1)
+        #expect(denied.entries[0].permissionState == .denied)
+        #expect(denied.entries[0].datalessState == .unknown)
+        #expect(denied.entries[0].cloneStatus == .unknown)
+    }
+
+    @Test("并发目录任务打开后核对身份锚点，发现不匹配立即中止枚举")
+    func directoryAnchorMismatchAbortsEnumerationWithCoverageGap() throws {
+        let root = try makeTempDirectory(prefix: "bulk-anchor")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("secret".utf8).write(to: root.appendingPathComponent("inside.txt"))
+        let meta = try BulkAttrListReader.sampleRootMetadata(at: root.path, observedAt: Date()).get()
+
+        // 故意传入错误的 fileID，模拟入队后目录被替换为其他 inode
+        let mismatchedAnchor = BulkDirectoryAnchor(
+            path: root.path,
+            expectedIdentity: FileIdentity(volumeID: meta.identity.volumeID, fileID: meta.identity.fileID &+ 999),
+            expectedRootVolumeID: meta.identity.volumeID,
+            followMountPoints: false
+        )
+
+        let result = BulkAttrListReader.listDirectory(anchor: mismatchedAnchor, observedAt: Date())
+        switch result {
+        case .success:
+            Issue.record("预期锚点不匹配时应立即中止并返回错误，不应枚举子项")
+        case let .failure(error):
+            guard case let .systemCallFailed(operation, _, errnoCode) = error else {
+                Issue.record("错误类型不符合预期：\(error)")
+                return
+            }
+            #expect(operation == "fstat.anchorMismatch")
+            #expect(errnoCode == EBADF)
+        }
+    }
 }

@@ -36,7 +36,12 @@ public actor BulkScannerActor {
     private struct DirectoryTaskOutput: Sendable {
         let directoryPath: String
         let depth: Int
-        let result: Result<[PosixSampledMetadata], SpaceGuardError>
+        let result: Result<BulkDirectoryListing, SpaceGuardError>
+    }
+
+    private struct QueuedDirectory: Sendable {
+        let anchor: BulkDirectoryAnchor
+        let depth: Int
     }
 
     private let policyObserver: DatalessPolicyGuard.PolicyObserver?
@@ -264,7 +269,13 @@ public actor BulkScannerActor {
 
             acc.registerDirectory(path: rootMeta.path, identity: rootMeta.identity)
 
-            var pendingDirs: [(path: String, depth: Int)] = [(rootMeta.path, 0)]
+            let rootAnchor = BulkDirectoryAnchor(
+                path: rootMeta.path,
+                expectedIdentity: rootMeta.identity,
+                expectedRootVolumeID: rootVolumeID,
+                followMountPoints: configuration.base.followMountPoints
+            )
+            var pendingDirs: [QueuedDirectory] = [QueuedDirectory(anchor: rootAnchor, depth: 0)]
             var queueIndex = 0
             var processedDirs = 0
             let maxConcurrency = configuration.maxConcurrentDirectories
@@ -380,24 +391,24 @@ public actor BulkScannerActor {
 
     private static func addDirectoryTask(
         to group: inout ThrowingTaskGroup<DirectoryTaskOutput, any Error>,
-        dir: (path: String, depth: Int),
+        dir: QueuedDirectory,
         observer: DatalessPolicyGuard.PolicyObserver?
     ) {
         group.addTask {
             if Task.isCancelled {
                 return DirectoryTaskOutput(
-                    directoryPath: dir.path,
+                    directoryPath: dir.anchor.path,
                     depth: dir.depth,
-                    result: .failure(.systemCallFailed(operation: "getattrlistbulk", path: dir.path, errnoCode: ECANCELED))
+                    result: .failure(.systemCallFailed(operation: "getattrlistbulk", path: dir.anchor.path, errnoCode: ECANCELED))
                 )
             }
             let listResult = BulkAttrListReader.listDirectory(
-                at: dir.path,
+                anchor: dir.anchor,
                 observedAt: Date(),
                 policyObserver: observer
             )
             return DirectoryTaskOutput(
-                directoryPath: dir.path,
+                directoryPath: dir.anchor.path,
                 depth: dir.depth,
                 result: listResult
             )
@@ -409,14 +420,19 @@ public actor BulkScannerActor {
         rootVolumeID: UInt64,
         followMountPoints: Bool,
         accumulator acc: inout BulkScanAccumulator,
-        discoveredSubdirectories: inout [(path: String, depth: Int)]
+        discoveredSubdirectories: inout [QueuedDirectory]
     ) {
         switch output.result {
         case let .failure(error):
             acc.addGap(classifyErrorGap(error, fallbackPath: output.directoryPath))
 
-        case let .success(children):
-            for child in children {
+        case let .success(listing):
+            // 优先记录单条解码/解析缺口，确保任何条目失败都会阻止发布完整基线快照
+            for entryGap in listing.entryGaps {
+                acc.addGap(entryGap)
+            }
+
+            for child in listing.entries {
                 if child.permissionState != .accessible {
                     acc.appendEntry(child, parentPath: output.directoryPath)
                     let kind: ScanBoundaryKind = child.permissionState == .sipProtected
@@ -483,7 +499,13 @@ public actor BulkScannerActor {
                 let addedPhysical = acc.appendEntry(child, parentPath: output.directoryPath)
                 if child.fileType == .directory {
                     acc.registerDirectory(path: child.path, identity: child.identity)
-                    discoveredSubdirectories.append((child.path, output.depth + 1))
+                    let childAnchor = BulkDirectoryAnchor(
+                        path: child.path,
+                        expectedIdentity: child.identity,
+                        expectedRootVolumeID: rootVolumeID,
+                        followMountPoints: followMountPoints
+                    )
+                    discoveredSubdirectories.append(QueuedDirectory(anchor: childAnchor, depth: output.depth + 1))
                 } else if addedPhysical > 0 {
                     acc.propagateBytesToAncestors(from: output.directoryPath, physicalBytes: addedPhysical, fileIncrement: 1)
                 } else if child.fileType == .regularFile {
@@ -569,6 +591,24 @@ public actor BulkScannerActor {
                 message: sip ? "受 SIP 保护路径无法读取" : "权限不足，无法读取目录或文件"
             )
         case let .systemCallFailed(operation, path, errnoCode):
+            if operation == "fstat.datalessDirectory" {
+                return ScanGapRecord(
+                    path: path.isEmpty ? fallbackPath : path,
+                    kind: .datalessSkipped,
+                    permissionState: .accessible,
+                    errnoCode: errnoCode,
+                    message: "云占位目录跳过枚举（TN3150）：\(path.isEmpty ? fallbackPath : path)"
+                )
+            }
+            if operation == "fstat.volumeBoundaryMismatch" {
+                return ScanGapRecord(
+                    path: path.isEmpty ? fallbackPath : path,
+                    kind: .volumeBoundary,
+                    permissionState: .volumeUnavailable,
+                    errnoCode: errnoCode,
+                    message: "默认不跨越卷挂载点：\(path.isEmpty ? fallbackPath : path)"
+                )
+            }
             let volErr = errnoCode == ENXIO || errnoCode == ENODEV || errnoCode == ENOTCONN
             return ScanGapRecord(
                 path: path.isEmpty ? fallbackPath : path,
