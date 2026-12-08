@@ -28,7 +28,9 @@ final class GrowthDiffTests: XCTestCase {
                 DirectorySnapshot(identity: idExpanded, path: "/Users/test/DerivedData", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 1_000, fileCount: 10),
                 DirectorySnapshot(identity: idShrunk, path: "/Users/test/Logs", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 800, fileCount: 8),
                 DirectorySnapshot(identity: idRemoved, path: "/Users/test/OldTemp", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 500, fileCount: 5)
-            ]
+            ],
+            verifiedRootAllocatedBytes: 2_300,
+            existenceEvidence: .completeDirectorySet([idExpanded, idShrunk, idRemoved])
         )
 
         let base24h = makeBatch(
@@ -38,7 +40,9 @@ final class GrowthDiffTests: XCTestCase {
             capturedAt: now.addingTimeInterval(-86_400),
             snapshots: [
                 DirectorySnapshot(identity: idExpanded, path: "/Users/test/DerivedData", capturedAt: now.addingTimeInterval(-86_400), allocatedBytes: 500, fileCount: 5)
-            ]
+            ],
+            verifiedRootAllocatedBytes: 500,
+            existenceEvidence: .completeDirectorySet([idExpanded])
         )
 
         let base7d = makeBatch(
@@ -48,7 +52,9 @@ final class GrowthDiffTests: XCTestCase {
             capturedAt: now.addingTimeInterval(-7 * 86_400),
             snapshots: [
                 DirectorySnapshot(identity: idExpanded, path: "/Users/test/DerivedData", capturedAt: now.addingTimeInterval(-7 * 86_400), allocatedBytes: 200, fileCount: 2)
-            ]
+            ],
+            verifiedRootAllocatedBytes: 200,
+            existenceEvidence: .completeDirectorySet([idExpanded])
         )
 
         let base30d = makeBatch(
@@ -58,7 +64,9 @@ final class GrowthDiffTests: XCTestCase {
             capturedAt: now.addingTimeInterval(-30 * 86_400),
             snapshots: [
                 DirectorySnapshot(identity: idExpanded, path: "/Users/test/DerivedData", capturedAt: now.addingTimeInterval(-30 * 86_400), allocatedBytes: 100, fileCount: 1)
-            ]
+            ],
+            verifiedRootAllocatedBytes: 100,
+            existenceEvidence: .completeDirectorySet([idExpanded])
         )
 
         let current = makeBatch(
@@ -70,7 +78,9 @@ final class GrowthDiffTests: XCTestCase {
                 DirectorySnapshot(identity: idExpanded, path: "/Users/test/DerivedData", capturedAt: now, allocatedBytes: 2_500, fileCount: 25),
                 DirectorySnapshot(identity: idShrunk, path: "/Users/test/Logs", capturedAt: now, allocatedBytes: 300, fileCount: 3),
                 DirectorySnapshot(identity: idAdded, path: "/Users/test/NewModel", capturedAt: now, allocatedBytes: 4_000, fileCount: 4)
-            ]
+            ],
+            verifiedRootAllocatedBytes: 6_800,
+            existenceEvidence: .completeDirectorySet([idExpanded, idShrunk, idAdded])
         )
 
         let allBatches = [base1h, base24h, base7d, base30d]
@@ -373,6 +383,149 @@ final class GrowthDiffTests: XCTestCase {
 
     // MARK: - 测试辅助构造方法
 
+    func testThresholdCrossingWithoutExistenceEvidenceRemainsUnknownAndExcludedFromTop() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let engine = SnapshotDiffEngine()
+        let crossedInID = FileIdentity(volumeID: 1, fileID: 601) // 40MB -> 60MB 跨入快照阈值
+        let crossedOutID = FileIdentity(volumeID: 1, fileID: 602) // 60MB -> 40MB 跨出快照阈值
+
+        let baseline = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now.addingTimeInterval(-3600),
+            snapshots: [
+                DirectorySnapshot(identity: crossedOutID, path: "/Users/test/CrossedOut", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 60_000_000, fileCount: 60)
+            ],
+            existenceEvidence: .snapshotsOnly
+        )
+
+        let current = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now,
+            snapshots: [
+                DirectorySnapshot(identity: crossedInID, path: "/Users/test/CrossedIn", capturedAt: now, allocatedBytes: 60_000_000, fileCount: 60)
+            ],
+            existenceEvidence: .snapshotsOnly
+        )
+
+        let report = engine.compare(baseline: baseline, current: current, window: .oneHour)
+        XCTAssertTrue(report.comparability.isComparable)
+        XCTAssertEqual(report.entries.count, 2)
+        XCTAssertTrue(report.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
+        XCTAssertTrue(report.topGrowthEntries(limit: 5).isEmpty)
+        XCTAssertNil(report.totalNetDeltaBytes)
+        XCTAssertEqual(GrowthDiffViewModel.formatDeltaBytes(report.totalNetDeltaBytes), "未知")
+    }
+
+    func testTotalNetDeltaUsesVerifiedRootAndAvoidsParentChildDoubleCounting() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let engine = SnapshotDiffEngine()
+        let parentID = FileIdentity(volumeID: 1, fileID: 701)
+        let childID = FileIdentity(volumeID: 1, fileID: 702)
+
+        let baseline = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now.addingTimeInterval(-3600),
+            snapshots: [
+                DirectorySnapshot(identity: parentID, path: "/Users/test/Projects", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 5_000, fileCount: 5),
+                DirectorySnapshot(identity: childID, path: "/Users/test/Projects/Build", capturedAt: now.addingTimeInterval(-3600), allocatedBytes: 2_000, fileCount: 2)
+            ],
+            verifiedRootAllocatedBytes: 10_000,
+            existenceEvidence: .completeDirectorySet([parentID, childID])
+        )
+
+        let current = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now,
+            snapshots: [
+                DirectorySnapshot(identity: parentID, path: "/Users/test/Projects", capturedAt: now, allocatedBytes: 8_000, fileCount: 8),
+                DirectorySnapshot(identity: childID, path: "/Users/test/Projects/Build", capturedAt: now, allocatedBytes: 4_000, fileCount: 4)
+            ],
+            verifiedRootAllocatedBytes: 13_000,
+            existenceEvidence: .completeDirectorySet([parentID, childID])
+        )
+
+        // 父目录 +3000、子目录 +2000，若错误累加会得出 5000；正确口径应为经核验根目录差 13000 - 10000 = 3000
+        let report = engine.compare(baseline: baseline, current: current, window: .oneHour)
+        XCTAssertEqual(report.totalNetDeltaBytes, 3_000)
+
+        // 若当前缺少经核验的根目录总量，全局净增长必须为 nil（展示为“未知”，不能显示 0）
+        let unverifiedCurrent = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now,
+            snapshots: current.snapshots,
+            verifiedRootAllocatedBytes: nil,
+            existenceEvidence: .completeDirectorySet([parentID, childID])
+        )
+        let unverifiedReport = engine.compare(baseline: baseline, current: unverifiedCurrent, window: .oneHour)
+        XCTAssertNil(unverifiedReport.totalNetDeltaBytes)
+        XCTAssertEqual(GrowthDiffViewModel.formatDeltaBytes(unverifiedReport.totalNetDeltaBytes), "未知")
+    }
+
+    func testReversedTimelineRejectedAndStaleBaselineSpanReported() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let engine = SnapshotDiffEngine()
+        let dirID = FileIdentity(volumeID: 1, fileID: 801)
+
+        // 1. 显式逆序（基线晚于当前）必须被拒绝
+        let futureBaseline = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now.addingTimeInterval(3600),
+            snapshots: [
+                DirectorySnapshot(identity: dirID, path: "/Users/test/App", capturedAt: now.addingTimeInterval(3600), allocatedBytes: 1_000, fileCount: 1)
+            ],
+            verifiedRootAllocatedBytes: 1_000
+        )
+        let current = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now,
+            snapshots: [
+                DirectorySnapshot(identity: dirID, path: "/Users/test/App", capturedAt: now, allocatedBytes: 2_000, fileCount: 2)
+            ],
+            verifiedRootAllocatedBytes: 2_000
+        )
+
+        let reversedReport = engine.compare(baseline: futureBaseline, current: current, window: .oneHour)
+        XCTAssertFalse(reversedReport.comparability.isComparable)
+        XCTAssertNil(reversedReport.actualSpan)
+        XCTAssertNil(reversedReport.totalNetDeltaBytes)
+        XCTAssertTrue(reversedReport.comparability.reasons.contains {
+            if case .reversedTimeline = $0 { return true }
+            return false
+        })
+
+        // 2. 陈旧基线（选 1h 窗口但基线来自 7 天前）应准确记录实际跨度并标记陈旧
+        let staleBaseline = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now.addingTimeInterval(-7 * 86_400),
+            snapshots: [
+                DirectorySnapshot(identity: dirID, path: "/Users/test/App", capturedAt: now.addingTimeInterval(-7 * 86_400), allocatedBytes: 500, fileCount: 1)
+            ],
+            verifiedRootAllocatedBytes: 500
+        )
+        let staleReport = engine.compare(batches: [staleBaseline], current: current, window: .oneHour)
+        XCTAssertTrue(staleReport.comparability.isComparable)
+        XCTAssertEqual(staleReport.actualSpan, 7 * 86_400)
+        XCTAssertTrue(staleReport.isStaleBaselineForWindow)
+        XCTAssertTrue(staleReport.actualSpanDescription.contains("7 天前"))
+        XCTAssertTrue(staleReport.actualSpanDescription.contains("陈旧基线"))
+    }
+
     private func makeBatch(
         rootPath: String,
         volumeUUID: UUID?,
@@ -382,7 +535,9 @@ final class GrowthDiffTests: XCTestCase {
         coverageReasons: Set<ScanCoverageIncompleteReason> = [],
         inaccessibleCount: Int64 = 0,
         gapPaths: Set<String> = [],
-        snapshots: [DirectorySnapshot]
+        snapshots: [DirectorySnapshot],
+        verifiedRootAllocatedBytes: Int64? = nil,
+        existenceEvidence: DirectoryExistenceEvidence = .snapshotsOnly
     ) -> SnapshotBatch {
         SnapshotBatch(
             rootPath: rootPath,
@@ -393,7 +548,9 @@ final class GrowthDiffTests: XCTestCase {
             coverageReasons: coverageReasons,
             inaccessibleCount: inaccessibleCount,
             gapPaths: gapPaths,
-            snapshots: snapshots
+            snapshots: snapshots,
+            verifiedRootAllocatedBytes: verifiedRootAllocatedBytes,
+            existenceEvidence: existenceEvidence
         )
     }
 }

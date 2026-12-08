@@ -94,12 +94,12 @@ public final class GrowthDiffViewModel {
     }
 
     /// 格式化字节数为可读字符串。
-    public static func formatBytes(_ bytes: Int64) -> String {
+    nonisolated public static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     /// 格式化带正负号的净增长字节数；未知时返回 `"未知"`。
-    public static func formatDeltaBytes(_ delta: Int64?) -> String {
+    nonisolated public static func formatDeltaBytes(_ delta: Int64?) -> String {
         guard let delta else {
             return "未知"
         }
@@ -172,6 +172,16 @@ public struct GrowthDiffView: View {
     private var directoryDiffSection: some View {
         let report = viewModel.diffReport
         return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Text(report.actualSpanDescription)
+                    .font(.caption)
+                    .foregroundStyle(report.isStaleBaselineForWindow ? .orange : .secondary)
+                Spacer()
+                Text("全局净增长（经核验根总量）：\(GrowthDiffViewModel.formatDeltaBytes(report.totalNetDeltaBytes))")
+                    .font(.caption.monospacedDigit().bold())
+                    .foregroundStyle(report.totalNetDeltaBytes == nil ? .orange : .primary)
+            }
+
             if case let .incomparable(reasons) = report.comparability {
                 incomparableBanner(reasons: reasons)
             }
@@ -276,7 +286,7 @@ public struct GrowthDiffView: View {
     private var recentAdditionsSection: some View {
         let sections = viewModel.recentSections
         return VStack(alignment: .leading, spacing: 12) {
-            Text("时间口径严格分离：首次观测 (firstSeenAt) / 创建时间 (birthtime) / 添加时间 (kMDItemDateAdded)，缺失元数据统一显示 “—”。")
+            Text("时间口径严格分离：首次观测 (firstSeenAt) / 创建时间 (birthtime) / 添加时间 (kMDItemDateAdded)，缺失元数据统一显示 “—”。注：单轮扫盘的首次观测仅代表当次扫描，接入持久历史账本前不冒充历史首次见到。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

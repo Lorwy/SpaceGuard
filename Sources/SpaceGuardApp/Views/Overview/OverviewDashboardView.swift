@@ -126,6 +126,16 @@ public struct OverviewDashboardView: View {
                 .frame(maxWidth: 220)
             }
 
+            HStack(spacing: 12) {
+                Text(report.actualSpanDescription)
+                    .font(.caption)
+                    .foregroundStyle(report.isStaleBaselineForWindow ? .orange : .secondary)
+                Spacer()
+                Text("全局净增长（经核验根总量）：\(GrowthDiffViewModel.formatDeltaBytes(report.totalNetDeltaBytes))")
+                    .font(.caption.monospacedDigit().bold())
+                    .foregroundStyle(report.totalNetDeltaBytes == nil ? .orange : .primary)
+            }
+
             if case let .incomparable(reasons) = report.comparability {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("当前无法安全对比历史增长：")

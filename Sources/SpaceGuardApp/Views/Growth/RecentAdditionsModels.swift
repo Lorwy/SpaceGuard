@@ -64,8 +64,14 @@ public struct RecentAdditionItem: Sendable, Identifiable, Hashable {
     /// 实际物理块占用（`st_blocks * 512`）
     public let allocatedBytes: Int64
 
-    /// SpaceGuard 账本首次观测时间（不可用其他时间替代）
+    /// SpaceGuard 账本首次观测时间（不可用其他时间替代）。
+    ///
+    /// - Note: 单轮 `#3` 扫盘直接产出的 `firstSeenAt` 仅代表当次扫描观测时间；
+    ///   接入持久存储历史账本并校验卷/根身份前，不得将其冒充为历史首次见到时间。
     public let firstSeenAt: Date
+
+    /// `firstSeenAt` 是否已由持久存储历史账本背书（单轮 `#3` 扫盘直出为 `false`）
+    public let isFirstSeenBackedByPersistentLedger: Bool
 
     /// 文件系统创建时间（`birthtime`，可能缺失）
     public let createdAt: Date?
@@ -82,7 +88,8 @@ public struct RecentAdditionItem: Sendable, Identifiable, Hashable {
         allocatedBytes: Int64,
         firstSeenAt: Date,
         createdAt: Date?,
-        dateAddedAt: Date? = nil
+        dateAddedAt: Date? = nil,
+        isFirstSeenBackedByPersistentLedger: Bool = false
     ) {
         self.id = "\(identity.volumeID):\(identity.fileID):\(path)"
         self.identity = identity
@@ -93,10 +100,15 @@ public struct RecentAdditionItem: Sendable, Identifiable, Hashable {
         self.firstSeenAt = firstSeenAt
         self.createdAt = createdAt
         self.dateAddedAt = dateAddedAt
+        self.isFirstSeenBackedByPersistentLedger = isFirstSeenBackedByPersistentLedger
     }
 
-    /// 从扫盘条目构建近期新增记录（严格保留原始时间口径，不进行回退替代）。
-    public init(scannedEntry: ScannedEntry, dateAddedAt: Date? = nil) {
+    /// 从扫盘条目构建近期新增记录（严格保留原始时间口径，不进行回退替代；单轮扫盘不冒充历史首次观测）。
+    public init(
+        scannedEntry: ScannedEntry,
+        dateAddedAt: Date? = nil,
+        isFirstSeenBackedByPersistentLedger: Bool = false
+    ) {
         let node = scannedEntry.node
         self.init(
             identity: node.identity,
@@ -106,7 +118,8 @@ public struct RecentAdditionItem: Sendable, Identifiable, Hashable {
             allocatedBytes: node.size.allocatedBytes,
             firstSeenAt: node.timestamps.firstSeenAt,
             createdAt: node.timestamps.createdAt,
-            dateAddedAt: dateAddedAt
+            dateAddedAt: dateAddedAt,
+            isFirstSeenBackedByPersistentLedger: isFirstSeenBackedByPersistentLedger
         )
     }
 

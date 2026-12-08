@@ -49,15 +49,15 @@ public enum GrowthTimeWindow: String, CaseIterable, Identifiable, Sendable, Hash
 
 /// 目录增长对比状态分类（严格区分已确认变化与不可比未知态）。
 public enum DirectoryGrowthStatus: String, Sendable, Hashable, Codable, CaseIterable {
-    /// 新增目录（基线不存在、当前存在）
+    /// 新增目录（基线已由独立存在性证据确认当时不存在、当前存在）
     case added
     /// 膨胀目录（物理块占用净增长 > 0）
     case expanded
     /// 缩减目录（物理块占用净增长 < 0）
     case shrunk
-    /// 已确认移除目录（仅当当前快照完整无缺口时才可确认）
+    /// 已确认移除目录（当前已由独立存在性证据确认不存在，且无权限缺口）
     case removed
-    /// 未知或不可比（存在权限缺口、未扫描、跨卷或覆盖不完整）
+    /// 未知或不可比（无独立存在性证据、跨大小阈值、权限缺口、未扫描、跨卷或覆盖不完整）
     case unknown
 
     /// 中文徽章标签
@@ -72,12 +72,25 @@ public enum DirectoryGrowthStatus: String, Sendable, Hashable, Codable, CaseIter
     }
 }
 
-/// 快照不可比的具体原因（严格拦截跨卷、跨根目录与残缺扫描误报）。
+/// 快照批次对“未生成快照的小目录”是否具备独立存在性证据。
+///
+/// `#3 Scanner` 在完整扫描下也会按 `snapshotMinAllocatedBytes` 阈值跳过小目录，
+/// 因此仅凭 `DirectorySnapshot` 缺席无法区分“新建/删除”与“跨过大小阈值”。
+public enum DirectoryExistenceEvidence: Sendable, Hashable {
+    /// 仅拥有达到阈值的目录快照；未出现在快照中的目录存在性未知（默认保守门禁）
+    case snapshotsOnly
+    /// 拥有当次完整扫描观测到的全部目录 `FileIdentity` 集合，可独立证实目录是否真实存在
+    case completeDirectorySet(Set<FileIdentity>)
+}
+
+/// 快照不可比的具体原因（严格拦截跨卷、跨根目录、逆序时间线与残缺扫描误报）。
 public enum SnapshotIncomparabilityReason: Sendable, Hashable, Codable {
     /// 缺少符合时间窗口的基线快照
     case missingBaseline
     /// 缺少当前快照
     case missingCurrent
+    /// 基线时间晚于当前时间（逆序对比非法）
+    case reversedTimeline(baselineCapturedAt: Date, currentCapturedAt: Date)
     /// 卷标识不一致或缺失，无法确认同卷
     case volumeMismatch(baselineVolume: String, currentVolume: String)
     /// 扫描根目录不一致
@@ -94,6 +107,8 @@ public enum SnapshotIncomparabilityReason: Sendable, Hashable, Codable {
             return "所选时间窗口内尚无可用的完整基线快照，暂无法计算净增长。"
         case .missingCurrent:
             return "当前尚无已完成的扫描快照。"
+        case .reversedTimeline:
+            return "基线时间晚于当前时间（时间线逆序），已拒绝计算对比。"
         case let .volumeMismatch(baselineVolume, currentVolume):
             return "快照所属卷不一致（基线：\(baselineVolume)，当前：\(currentVolume)），已拦截跨卷对比。"
         case let .rootPathMismatch(baselineRoot, currentRoot):
@@ -132,7 +147,7 @@ public enum SnapshotComparabilityStatus: Sendable, Hashable, Codable {
     }
 }
 
-/// 携带扫描口径元数据的目录快照批次（用于严格门禁校验）。
+/// 携带扫描口径元数据与存在性证据的目录快照批次（用于严格门禁校验）。
 public struct SnapshotBatch: Sendable, Hashable {
     /// 关联的扫描记录 ID
     public let scanID: Int64?
@@ -164,6 +179,12 @@ public struct SnapshotBatch: Sendable, Hashable {
     /// 目录快照列表
     public let snapshots: [DirectorySnapshot]
 
+    /// 经核验的根目录自身物理块总量（同口径全局净增长唯一依据，无法核验时为 `nil`）
+    public let verifiedRootAllocatedBytes: Int64?
+
+    /// 独立目录存在性证据（默认 `.snapshotsOnly` 保守门禁）
+    public let existenceEvidence: DirectoryExistenceEvidence
+
     /// 是否满足可比对的完整扫描条件
     public var isCompleteComparable: Bool {
         coverageScope.isComplete && coverageReasons.isEmpty && inaccessibleCount == 0
@@ -180,10 +201,13 @@ public struct SnapshotBatch: Sendable, Hashable {
         coverageReasons: Set<ScanCoverageIncompleteReason> = [],
         inaccessibleCount: Int64 = 0,
         gapPaths: Set<String> = [],
-        snapshots: [DirectorySnapshot]
+        snapshots: [DirectorySnapshot],
+        verifiedRootAllocatedBytes: Int64? = nil,
+        existenceEvidence: DirectoryExistenceEvidence = .snapshotsOnly
     ) {
+        let normalizedRoot = SnapshotDiffEngine.normalizePath(rootPath)
         self.scanID = scanID
-        self.rootPath = SnapshotDiffEngine.normalizePath(rootPath)
+        self.rootPath = normalizedRoot
         self.volumeUUID = volumeUUID
         self.volumeID = volumeID
         self.capturedAt = capturedAt
@@ -192,10 +216,32 @@ public struct SnapshotBatch: Sendable, Hashable {
         self.inaccessibleCount = inaccessibleCount
         self.gapPaths = Set(gapPaths.map { SnapshotDiffEngine.normalizePath($0) })
         self.snapshots = snapshots
+        self.existenceEvidence = existenceEvidence
+
+        if let explicitRootBytes = verifiedRootAllocatedBytes {
+            self.verifiedRootAllocatedBytes = explicitRootBytes
+        } else if coverageScope.isComplete && coverageReasons.isEmpty && inaccessibleCount == 0 {
+            self.verifiedRootAllocatedBytes = snapshots.first {
+                SnapshotDiffEngine.normalizePath($0.path) == normalizedRoot
+            }?.allocatedBytes
+        } else {
+            self.verifiedRootAllocatedBytes = nil
+        }
     }
 
-    /// 从 `#3 ScanResult` 构建快照批次。
+    /// 从 `#3 ScanResult` 构建快照批次（完整扫描时提取全量目录存在性集合与去重根目录总量）。
     public init(scanResult: ScanResult, volumeUUID: UUID? = nil) {
+        let directoryIdentities = Set(
+            scanResult.entries
+                .filter { $0.node.fileType == .directory }
+                .map(\.node.identity)
+        )
+        let isEligible = scanResult.isBaselineSnapshotEligible && scanResult.inaccessibleCount == 0
+        let evidence: DirectoryExistenceEvidence = (isEligible && !directoryIdentities.isEmpty)
+            ? .completeDirectorySet(directoryIdentities)
+            : .snapshotsOnly
+        let rootBytes: Int64? = isEligible ? scanResult.deduplicatedAllocatedBytes : nil
+
         self.init(
             scanID: scanResult.scanID,
             rootPath: scanResult.rootPath,
@@ -206,7 +252,9 @@ public struct SnapshotBatch: Sendable, Hashable {
             coverageReasons: scanResult.coverageReasons,
             inaccessibleCount: scanResult.inaccessibleCount,
             gapPaths: Set(scanResult.gaps.map(\.path)),
-            snapshots: scanResult.snapshots
+            snapshots: scanResult.snapshots,
+            verifiedRootAllocatedBytes: rootBytes,
+            existenceEvidence: evidence
         )
     }
 }
@@ -276,7 +324,7 @@ public struct DirectoryDiffEntry: Sendable, Identifiable, Hashable {
 
 /// 历史目录快照 Diff 报告。
 public struct SnapshotDiffReport: Sendable, Hashable {
-    /// 所选时间窗口
+    /// 目标对比时间窗口
     public let window: GrowthTimeWindow
 
     /// 批次可比性状态
@@ -288,18 +336,49 @@ public struct SnapshotDiffReport: Sendable, Hashable {
     /// 当前快照捕获时间
     public let currentCapturedAt: Date?
 
-    /// 全部目录变化条目（已按净增长降序排列）
+    /// 实际对比跨度（秒）；仅当时间线合法且双方时间戳存在时有值
+    public let actualSpan: TimeInterval?
+
+    /// 基线相对目标窗口是否显著陈旧（实际跨度大于目标窗口 1.5 倍时标记为 `true`）
+    public let isStaleBaselineForWindow: Bool
+
+    /// 经核验的基线根目录物理块总量
+    public let baselineRootAllocatedBytes: Int64?
+
+    /// 经核验的当前根目录物理块总量
+    public let currentRootAllocatedBytes: Int64?
+
+    /// 全部目录变化条目（已按净增长降序排列，未知条目排在末尾）
     public let entries: [DirectoryDiffEntry]
 
-    /// 计算整体净增长（仅当可比时有值）
-    public var totalNetGrowthBytes: Int64? {
-        guard comparability.isComparable else {
+    /// 全局净增长字节数（严格基于经核验、同口径根目录总量单独相减，绝不累加父子条目；无法确认时返回 `nil`）
+    public var totalNetDeltaBytes: Int64? {
+        guard comparability.isComparable,
+              let baselineRootAllocatedBytes,
+              let currentRootAllocatedBytes else {
             return nil
         }
-        return entries.compactMap(\.deltaBytes).reduce(0, +)
+        return currentRootAllocatedBytes - baselineRootAllocatedBytes
     }
 
-    /// 返回净增长大于 0 的暴涨 Top 目录榜。
+    /// 与 `totalNetDeltaBytes` 等价的兼容只读属性。
+    public var totalNetGrowthBytes: Int64? {
+        totalNetDeltaBytes
+    }
+
+    /// 实际对比跨度可读描述（避免把陈旧基线误标为精确短窗口）。
+    public var actualSpanDescription: String {
+        guard let actualSpan else {
+            return "实际跨度：未知"
+        }
+        let spanText = Self.formatTimeInterval(actualSpan)
+        if isStaleBaselineForWindow {
+            return "实际跨度：\(spanText)前 → 当前（陈旧基线，非精确 \(window.shortLabel) 窗口）"
+        }
+        return "实际跨度：\(spanText)前 → 当前"
+    }
+
+    /// 返回净增长大于 0 且状态为已确认 `added`/`expanded` 的暴涨 Top 目录榜（严禁包含 `unknown`）。
     public func topGrowthEntries(limit: Int = 5) -> [DirectoryDiffEntry] {
         guard comparability.isComparable, limit > 0 else {
             return []
@@ -313,10 +392,26 @@ public struct SnapshotDiffReport: Sendable, Hashable {
                 .prefix(limit)
         )
     }
+
+    private static func formatTimeInterval(_ interval: TimeInterval) -> String {
+        let totalMinutes = Int(max(0, interval) / 60)
+        if totalMinutes < 60 {
+            return "\(max(1, totalMinutes)) 分钟"
+        }
+        let totalHours = totalMinutes / 60
+        if totalHours < 48 {
+            return "\(totalHours) 小时"
+        }
+        let days = totalHours / 24
+        return "\(days) 天"
+    }
 }
 
 /// 历史目录快照 Diff 引擎（无状态纯函数式计算，满足 Swift 6 严格并发）。
 public struct SnapshotDiffEngine: Sendable {
+    /// 认定基线相对于目标时间窗口显著陈旧的倍率阈值
+    public static let staleBaselineRatioThreshold: Double = 1.5
+
     public init() {}
 
     /// 规范化目录路径（移除末尾冗余 `/` 以便口径对齐）。
@@ -363,6 +458,10 @@ public struct SnapshotDiffEngine: Sendable {
                 comparability: .incomparable(reasons: [.missingCurrent]),
                 baselineCapturedAt: nil,
                 currentCapturedAt: nil,
+                actualSpan: nil,
+                isStaleBaselineForWindow: false,
+                baselineRootAllocatedBytes: nil,
+                currentRootAllocatedBytes: nil,
                 entries: []
             )
         }
@@ -382,6 +481,10 @@ public struct SnapshotDiffEngine: Sendable {
                 comparability: .incomparable(reasons: [.missingCurrent]),
                 baselineCapturedAt: baseline?.capturedAt,
                 currentCapturedAt: nil,
+                actualSpan: nil,
+                isStaleBaselineForWindow: false,
+                baselineRootAllocatedBytes: nil,
+                currentRootAllocatedBytes: nil,
                 entries: []
             )
         }
@@ -392,9 +495,17 @@ public struct SnapshotDiffEngine: Sendable {
                 comparability: .incomparable(reasons: [.missingBaseline]),
                 baselineCapturedAt: nil,
                 currentCapturedAt: current.capturedAt,
+                actualSpan: nil,
+                isStaleBaselineForWindow: false,
+                baselineRootAllocatedBytes: nil,
+                currentRootAllocatedBytes: current.verifiedRootAllocatedBytes,
                 entries: []
             )
         }
+
+        let isValidChronology = baseline.capturedAt <= current.capturedAt
+        let span: TimeInterval? = isValidChronology ? current.capturedAt.timeIntervalSince(baseline.capturedAt) : nil
+        let isStale = span.map { $0 > window.timeInterval * Self.staleBaselineRatioThreshold } ?? false
 
         let gateReasons = validateComparability(baseline: baseline, current: current)
         if !gateReasons.isEmpty {
@@ -404,6 +515,10 @@ public struct SnapshotDiffEngine: Sendable {
                 comparability: .incomparable(reasons: gateReasons),
                 baselineCapturedAt: baseline.capturedAt,
                 currentCapturedAt: current.capturedAt,
+                actualSpan: span,
+                isStaleBaselineForWindow: isStale,
+                baselineRootAllocatedBytes: nil,
+                currentRootAllocatedBytes: nil,
                 entries: unknownEntries
             )
         }
@@ -414,6 +529,10 @@ public struct SnapshotDiffEngine: Sendable {
             comparability: .comparable,
             baselineCapturedAt: baseline.capturedAt,
             currentCapturedAt: current.capturedAt,
+            actualSpan: span,
+            isStaleBaselineForWindow: isStale,
+            baselineRootAllocatedBytes: baseline.verifiedRootAllocatedBytes,
+            currentRootAllocatedBytes: current.verifiedRootAllocatedBytes,
             entries: entries
         )
     }
@@ -425,6 +544,15 @@ public struct SnapshotDiffEngine: Sendable {
         current: SnapshotBatch
     ) -> [SnapshotIncomparabilityReason] {
         var reasons: [SnapshotIncomparabilityReason] = []
+
+        if baseline.capturedAt > current.capturedAt {
+            reasons.append(
+                .reversedTimeline(
+                    baselineCapturedAt: baseline.capturedAt,
+                    currentCapturedAt: current.capturedAt
+                )
+            )
+        }
 
         if !isSameVolume(baseline, current) {
             reasons.append(
@@ -487,15 +615,8 @@ public struct SnapshotDiffEngine: Sendable {
         baseline: SnapshotBatch,
         current: SnapshotBatch
     ) -> [DirectoryDiffEntry] {
-        var baselineByID: [FileIdentity: DirectorySnapshot] = [:]
-        for item in baseline.snapshots {
-            baselineByID[item.identity] = item
-        }
-
-        var currentByID: [FileIdentity: DirectorySnapshot] = [:]
-        for item in current.snapshots {
-            currentByID[item.identity] = item
-        }
+        let baselineByID = Dictionary(baseline.snapshots.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
+        let currentByID = Dictionary(current.snapshots.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
 
         let allIdentities = Set(baselineByID.keys).union(currentByID.keys)
         let entries: [DirectoryDiffEntry] = allIdentities.compactMap { identity in
@@ -524,15 +645,8 @@ public struct SnapshotDiffEngine: Sendable {
         baseline: SnapshotBatch,
         current: SnapshotBatch
     ) -> [DirectoryDiffEntry] {
-        var baselineByID: [FileIdentity: DirectorySnapshot] = [:]
-        for item in baseline.snapshots {
-            baselineByID[item.identity] = item
-        }
-
-        var currentByID: [FileIdentity: DirectorySnapshot] = [:]
-        for item in current.snapshots {
-            currentByID[item.identity] = item
-        }
+        let baselineByID = Dictionary(baseline.snapshots.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
+        let currentByID = Dictionary(current.snapshots.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
 
         let allIdentities = Set(baselineByID.keys).union(currentByID.keys)
         var results: [DirectoryDiffEntry] = []
@@ -543,18 +657,41 @@ public struct SnapshotDiffEngine: Sendable {
 
             switch (baseSnap, currSnap) {
             case (nil, let curr?):
-                results.append(
-                    DirectoryDiffEntry(
-                        identity: identity,
-                        path: curr.path,
-                        status: .added,
-                        baselineBytes: nil,
-                        currentBytes: curr.allocatedBytes,
-                        deltaBytes: curr.allocatedBytes,
-                        baselineFileCount: nil,
-                        currentFileCount: curr.fileCount
+                let confirmedAbsentInBaseline: Bool
+                if case let .completeDirectorySet(baselineIDs) = baseline.existenceEvidence {
+                    confirmedAbsentInBaseline = !baselineIDs.contains(identity)
+                } else {
+                    confirmedAbsentInBaseline = false
+                }
+
+                if confirmedAbsentInBaseline {
+                    results.append(
+                        DirectoryDiffEntry(
+                            identity: identity,
+                            path: curr.path,
+                            status: .added,
+                            baselineBytes: nil,
+                            currentBytes: curr.allocatedBytes,
+                            deltaBytes: curr.allocatedBytes,
+                            baselineFileCount: nil,
+                            currentFileCount: curr.fileCount
+                        )
                     )
-                )
+                } else {
+                    results.append(
+                        DirectoryDiffEntry(
+                            identity: identity,
+                            path: curr.path,
+                            status: .unknown,
+                            baselineBytes: nil,
+                            currentBytes: curr.allocatedBytes,
+                            deltaBytes: nil,
+                            baselineFileCount: nil,
+                            currentFileCount: curr.fileCount,
+                            note: "基线无该目录快照且缺少独立存在性证据（可能跨大小阈值进入快照），保守标为未知"
+                        )
+                    )
+                }
 
             case (let base?, let curr?):
                 let delta = curr.allocatedBytes - base.allocatedBytes
@@ -588,21 +725,15 @@ public struct SnapshotDiffEngine: Sendable {
 
             case (let base?, nil):
                 let normalizedPath = Self.normalizePath(base.path)
-                if isPathAffectedByGaps(normalizedPath, gapPaths: current.gapPaths) {
-                    results.append(
-                        DirectoryDiffEntry(
-                            identity: identity,
-                            path: normalizedPath,
-                            status: .unknown,
-                            baselineBytes: base.allocatedBytes,
-                            currentBytes: nil,
-                            deltaBytes: nil,
-                            baselineFileCount: base.fileCount,
-                            currentFileCount: nil,
-                            note: "目录位于缺口范围内，不判定为已移除"
-                        )
-                    )
+                let affectedByGaps = isPathAffectedByGaps(normalizedPath, gapPaths: current.gapPaths)
+                let confirmedAbsentInCurrent: Bool
+                if !affectedByGaps, case let .completeDirectorySet(currentIDs) = current.existenceEvidence {
+                    confirmedAbsentInCurrent = !currentIDs.contains(identity)
                 } else {
+                    confirmedAbsentInCurrent = false
+                }
+
+                if confirmedAbsentInCurrent {
                     results.append(
                         DirectoryDiffEntry(
                             identity: identity,
@@ -613,6 +744,23 @@ public struct SnapshotDiffEngine: Sendable {
                             deltaBytes: -base.allocatedBytes,
                             baselineFileCount: base.fileCount,
                             currentFileCount: 0
+                        )
+                    )
+                } else {
+                    let note = affectedByGaps
+                        ? "目录位于缺口范围内，不判定为已移除"
+                        : "当前无该目录快照且缺少独立存在性证据（可能缩减至快照阈值以下），保守标为未知"
+                    results.append(
+                        DirectoryDiffEntry(
+                            identity: identity,
+                            path: normalizedPath,
+                            status: .unknown,
+                            baselineBytes: base.allocatedBytes,
+                            currentBytes: nil,
+                            deltaBytes: nil,
+                            baselineFileCount: base.fileCount,
+                            currentFileCount: nil,
+                            note: note
                         )
                     )
                 }
