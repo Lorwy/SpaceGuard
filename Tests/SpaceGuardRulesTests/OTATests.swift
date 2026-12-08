@@ -1,0 +1,898 @@
+import CryptoKit
+import Foundation
+import SpaceGuardCore
+import SpaceGuardRules
+import Testing
+
+private let otaFixtureHome = "/Users/OTAFixture"
+
+/// 测试用线程安全 Mock OTA 拉取器，支持可选挂起钩子以验证并发隔离，不触碰任何真实网络。
+private actor MockOTAFetcher: OTAFetching {
+    private var nextPayload: OTAFetchPayload
+    private var fetchDelayNanoseconds: UInt64 = 0
+
+    init(payload: OTAFetchPayload) {
+        self.nextPayload = payload
+    }
+
+    func setPayload(_ payload: OTAFetchPayload) {
+        self.nextPayload = payload
+    }
+
+    func setDelay(nanoseconds: UInt64) {
+        self.fetchDelayNanoseconds = nanoseconds
+    }
+
+    func fetchLatest() async throws -> OTAFetchPayload {
+        if fetchDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: fetchDelayNanoseconds)
+        }
+        return nextPayload
+    }
+}
+
+/// 测试用线程安全可推进时钟。
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ initial: Date) {
+        self.current = initial
+    }
+
+    func now() -> Date {
+        lock.withLock { current }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock {
+            current = current.addingTimeInterval(seconds)
+        }
+    }
+}
+
+private func makeRuleEntry(
+    id: String,
+    packVersion: String,
+    path: String,
+    scope: String = "children",
+    entryType: String = "directory",
+    category: String = "cache",
+    risk: String = "R1",
+    regenerable: Bool = true,
+    defaultSelected: Bool = true
+) -> [String: Any] {
+    [
+        "id": id,
+        "schemaVersion": 1,
+        "packVersion": packVersion,
+        "title_i18n": ["zh-Hans": "OTA 测试规则 \(id)", "en": "OTA test rule \(id)"],
+        "notes_i18n": ["zh-Hans": "仅用于测试分类", "en": "For classification test only"],
+        "category": category,
+        "risk": risk,
+        "regenerable": regenerable,
+        "defaultSelected": defaultSelected,
+        "match": [
+            "path": path,
+            "scope": scope,
+            "entryType": entryType
+        ]
+    ]
+}
+
+private func makeRulesData(version: String, entries: [[String: Any]]) throws -> Data {
+    try JSONSerialization.data(
+        withJSONObject: [
+            "schemaVersion": 1,
+            "packVersion": version,
+            "rules": entries
+        ],
+        options: [.sortedKeys]
+    )
+}
+
+private func makeSignedPayload(
+    privateKey: Curve25519.Signing.PrivateKey,
+    packVersion: String,
+    manifestPackVersion: String? = nil,
+    rulesEntries: [[String: Any]],
+    publishedAt: Date,
+    expiresAt: Date,
+    useBase64Signature: Bool = false
+) throws -> OTAFetchPayload {
+    let rulesData = try makeRulesData(version: packVersion, entries: rulesEntries)
+    let digest = SHA256.hash(data: rulesData)
+    let shaHex = digest.map { byte in
+        let h = String(byte, radix: 16)
+        return h.count == 1 ? "0" + h : h
+    }.joined()
+
+    let manifest = OTAManifest(
+        schemaVersion: 1,
+        packVersion: manifestPackVersion ?? packVersion,
+        publishedAt: publishedAt,
+        expiresAt: expiresAt,
+        rulesSHA256: shaHex
+    )
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    let manifestData = try encoder.encode(manifest)
+    let rawSig = try privateKey.signature(for: manifestData)
+    let signatureData = useBase64Signature ? Data(rawSig.base64EncodedString().utf8) : rawSig
+    return OTAFetchPayload(
+        manifestData: manifestData,
+        rulesData: rulesData,
+        signatureData: signatureData
+    )
+}
+
+private func makeObservation(
+    _ path: String,
+    fileType: FileEntryType = .directory
+) -> RuleObservation {
+    RuleObservation(
+        path: path,
+        verifiedPath: path,
+        fileType: fileType,
+        permission: .accessible,
+        coverage: .complete,
+        residency: .local,
+        regeneration: .confirmedRegenerable,
+        ownership: .confirmedExclusive
+    )
+}
+
+private func makeTempArchiveURL() throws -> (directory: URL, archiveURL: URL) {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SpaceGuardOTATests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    return (tempDir, tempDir.appendingPathComponent("ota-archive.json"))
+}
+
+private func makeBuiltinPack(path: String = "~/Library/Caches/BuiltinApp") throws -> DeclarativeRulePack {
+    let data = try makeRulesData(
+        version: "builtin.1",
+        entries: [makeRuleEntry(id: "builtin.cache", packVersion: "builtin.1", path: path)]
+    )
+    return try RulePackParser.parse(data, source: .builtIn)
+}
+
+@Suite
+struct OTATests {
+    @Test func validSignedOTAHotUpdateTakesEffectImmediatelyAndForcesDefaultSelectedFalse() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let otaPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2026.12.09",
+            rulesEntries: [
+                makeRuleEntry(
+                    id: "ota.new-cache",
+                    packVersion: "v2026.12.09",
+                    path: "~/Library/Caches/OTATarget",
+                    defaultSelected: true
+                )
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600),
+            useBase64Signature: true
+        )
+        let fetcher = MockOTAFetcher(payload: otaPayload)
+
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+
+        let before = await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/OTATarget/sub"))
+        #expect(before.disposition == .unmatched)
+        #expect(await manager.activeOTAVersion() == nil)
+
+        let appliedPack = try await manager.applyUpdate()
+        #expect(appliedPack.packVersion == "v2026.12.09")
+        #expect(appliedPack.rules.allSatisfy { !$0.defaultSelected })
+
+        let after = await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/OTATarget/sub"))
+        #expect(after.disposition == .candidate)
+        #expect(after.effectiveRisk == .r1)
+        #expect(!after.defaultSelected)
+        #expect(after.matches.first?.source == .ota)
+        #expect(await manager.activeOTAVersion() == "v2026.12.09")
+    }
+
+    @Test func tamperedSignatureTamperedRulesMismatchedVersionAndExpiredManifestAreRejected() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let validV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1", packVersion: "v1", path: "~/Library/Caches/V1Target", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let fetcher = MockOTAFetcher(payload: validV1)
+
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(100) }
+        )
+        _ = try await manager.applyUpdate()
+        #expect(await manager.activeOTAVersion() == "v1")
+
+        // 1. 篡改签名字节
+        var badSigBytes = validV1.signatureData
+        badSigBytes[0] ^= 0xFF
+        await fetcher.setPayload(
+            OTAFetchPayload(
+                manifestData: validV1.manifestData,
+                rulesData: validV1.rulesData,
+                signatureData: badSigBytes
+            )
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+
+        // 2. 篡改 rules.json 字节
+        let tamperedRules = try makeRulesData(
+            version: "v2",
+            entries: [makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/EvilTarget", defaultSelected: false)]
+        )
+        let validV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/V2Target", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(10),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        await fetcher.setPayload(
+            OTAFetchPayload(
+                manifestData: validV2.manifestData,
+                rulesData: tamperedRules,
+                signatureData: validV2.signatureData
+            )
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+
+        // 3. manifest 与 rules.json 版本号不一致
+        let mismatchedPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            manifestPackVersion: "v2.1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/V2Target", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(10),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        await fetcher.setPayload(mismatchedPayload)
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+
+        // 4. 过期清单
+        let expiredPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v3",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v3", packVersion: "v3", path: "~/Library/Caches/V3Target", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(10),
+            expiresAt: baseDate.addingTimeInterval(50)
+        )
+        await fetcher.setPayload(expiredPayload)
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+
+        #expect(await manager.activeOTAVersion() == "v1")
+        #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/V1Target/item")).disposition == .candidate)
+        #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/V2Target/item")).disposition == .unmatched)
+    }
+
+    @Test func rulesTargetingDenylistOrUncertainPathsAreRejectedAsWholePack() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let dangerousPaths = [
+            "/System/Library/Caches",
+            "~/.ssh",
+            "~/Library/Keychains",
+            "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b4.0.9/Message",
+            "~/Library/Caches/*"
+        ]
+
+        let fetcher = MockOTAFetcher(
+            payload: try makeSignedPayload(
+                privateKey: keyPair,
+                packVersion: "v0",
+                rulesEntries: [makeRuleEntry(id: "ota.safe", packVersion: "v0", path: "~/Library/Caches/Safe", defaultSelected: false)],
+                publishedAt: baseDate,
+                expiresAt: baseDate.addingTimeInterval(3600)
+            )
+        )
+
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(10) }
+        )
+
+        for (index, badPath) in dangerousPaths.enumerated() {
+            let version = "v-bad-\(index)"
+            let payload = try makeSignedPayload(
+                privateKey: keyPair,
+                packVersion: version,
+                rulesEntries: [
+                    makeRuleEntry(id: "ota.good.\(index)", packVersion: version, path: "~/Library/Caches/ShouldNotActivate", defaultSelected: false),
+                    makeRuleEntry(id: "ota.bad.\(index)", packVersion: version, path: badPath, defaultSelected: false)
+                ],
+                publishedAt: baseDate.addingTimeInterval(TimeInterval(index + 1)),
+                expiresAt: baseDate.addingTimeInterval(3600)
+            )
+            await fetcher.setPayload(payload)
+            await #expect(throws: SpaceGuardError.self) {
+                try await manager.applyUpdate()
+            }
+            #expect(await manager.activeOTAVersion() == nil)
+            #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ShouldNotActivate/item")).disposition == .unmatched)
+        }
+    }
+
+    @Test func fourLayerPriorityPrecedenceDenylistOverLocalOverOTAOverBuiltin() throws {
+        let builtinData = try makeRulesData(
+            version: "builtin.1",
+            entries: [
+                makeRuleEntry(
+                    id: "builtin.shared",
+                    packVersion: "builtin.1",
+                    path: "~/Library/Caches/LayeredTarget",
+                    risk: "R1",
+                    regenerable: true,
+                    defaultSelected: false
+                ),
+                makeRuleEntry(
+                    id: "builtin.only",
+                    packVersion: "builtin.1",
+                    path: "~/Library/Caches/OTAOverridesBuiltin",
+                    risk: "R1",
+                    regenerable: true,
+                    defaultSelected: false
+                )
+            ]
+        )
+        let otaData = try makeRulesData(
+            version: "ota.1",
+            entries: [
+                makeRuleEntry(
+                    id: "ota.shared",
+                    packVersion: "ota.1",
+                    path: "~/Library/Caches/LayeredTarget",
+                    risk: "R2",
+                    regenerable: false,
+                    defaultSelected: false
+                ),
+                makeRuleEntry(
+                    id: "ota.overrides-builtin",
+                    packVersion: "ota.1",
+                    path: "~/Library/Caches/OTAOverridesBuiltin",
+                    risk: "R2",
+                    regenerable: false,
+                    defaultSelected: false
+                )
+            ]
+        )
+        let localData = try makeRulesData(
+            version: "local.1",
+            entries: [
+                makeRuleEntry(
+                    id: "local.shared",
+                    packVersion: "local.1",
+                    path: "~/Library/Caches/LayeredTarget",
+                    category: "userData",
+                    risk: "R0",
+                    regenerable: false,
+                    defaultSelected: false
+                )
+            ]
+        )
+
+        let builtinPack = try RulePackParser.parse(builtinData, source: .builtIn)
+        let otaPack = try RulePackParser.parse(otaData, source: .ota)
+        let localPack = try RulePackParser.parse(localData, source: .local)
+
+        let validator = OTAConflictValidator(homeDirectory: otaFixtureHome)
+        let engine = try validator.validateAndBuildEngine(
+            builtinPack: builtinPack,
+            localPack: localPack,
+            otaPack: otaPack
+        )
+
+        let denylistHit = engine.classify(makeObservation(otaFixtureHome + "/.ssh/id_ed25519", fileType: .regularFile))
+        #expect(denylistHit.disposition == .protected && denylistHit.effectiveRisk == .r4)
+
+        let localWin = engine.classify(makeObservation(otaFixtureHome + "/Library/Caches/LayeredTarget/file"))
+        #expect(localWin.matches.map(\.source) == [.local, .ota, .builtIn])
+        #expect(localWin.matches.first?.rule.id == "local.shared")
+        #expect(localWin.disposition == .readOnly && localWin.effectiveRisk == .r0)
+
+        let otaWin = engine.classify(makeObservation(otaFixtureHome + "/Library/Caches/OTAOverridesBuiltin/file"))
+        #expect(otaWin.matches.map(\.source) == [.ota, .builtIn])
+        #expect(otaWin.matches.first?.rule.id == "ota.overrides-builtin")
+    }
+
+    @Test func rollbackAfterV1ToV2UpdatePersistsAcrossRestartAndCanRevertToBaseline() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack(path: "~/Library/Caches/BuiltinOnly")
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1.rule", packVersion: "v1", path: "~/Library/Caches/TargetV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2.rule", packVersion: "v2", path: "~/Library/Caches/TargetV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(10),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+
+        // 第一阶段：安装 v1 -> 升级 v2
+        let firstManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(20) }
+        )
+        _ = try await firstManager.applyUpdate()
+        #expect(await firstManager.activeOTAVersion() == "v1")
+
+        await fetcher.setPayload(payloadV2)
+        _ = try await firstManager.applyUpdate()
+        #expect(await firstManager.activeOTAVersion() == "v2")
+        #expect(await firstManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TargetV2/a")).disposition == .candidate)
+        #expect(await firstManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TargetV1/a")).disposition == .unmatched)
+
+        // 第二阶段：重启恢复，从单一档案重新验签加载 v2 并一键回滚至 v1
+        let restartedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await restartedManager.activeOTAVersion() == "v2")
+        #expect(await restartedManager.availableRollbackVersions() == ["v1", "v2"])
+
+        let rolledBackTo = try await restartedManager.rollbackToPrevious()
+        #expect(rolledBackTo == "v1")
+        #expect(await restartedManager.activeOTAVersion() == "v1")
+        #expect(await restartedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TargetV1/a")).disposition == .candidate)
+        #expect(await restartedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TargetV2/a")).disposition == .unmatched)
+
+        // 第三阶段：再次重启确认 v1 已持久化为活动版本，继续回滚退回无 OTA 基线
+        let thirdManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(40) }
+        )
+        #expect(await thirdManager.activeOTAVersion() == "v1")
+        let baselineResult = try await thirdManager.rollbackToPrevious()
+        #expect(baselineResult == nil)
+        #expect(await thirdManager.activeOTAVersion() == nil)
+        #expect(await thirdManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TargetV1/a")).disposition == .unmatched)
+        #expect(await thirdManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/a")).disposition == .candidate)
+    }
+
+    @Test func runtimeClockExpirationInvalidatesCachedOTAPackImmediately() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let clock = MutableClock(baseDate.addingTimeInterval(10))
+        let builtinPack = try makeBuiltinPack(path: "~/Library/Caches/BuiltinOnly")
+
+        let payload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v-expiring",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.expiring", packVersion: "v-expiring", path: "~/Library/Caches/ExpiringTarget", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(100)
+        )
+        let fetcher = MockOTAFetcher(payload: payload)
+
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { clock.now() }
+        )
+        _ = try await manager.applyUpdate()
+
+        // 有效期内生效
+        #expect(await manager.activeOTAVersion() == "v-expiring")
+        #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ExpiringTarget/item")).disposition == .candidate)
+
+        // 推进时钟越过 expiresAt：缓存的当前 OTA 规则立即失效，退回 builtin 基线
+        clock.advance(by: 120)
+        #expect(await manager.activeOTAVersion() == nil)
+        #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ExpiringTarget/item")).disposition == .unmatched)
+        #expect(await manager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+    }
+
+    @Test func tamperedOrExpiredArchiveRecordIsRejectedOnRestartAndRollback() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let clock = MutableClock(baseDate.addingTimeInterval(10))
+        let builtinPack = try makeBuiltinPack(path: "~/Library/Caches/BuiltinOnly")
+
+        // v1 有效期很短（50s），v2 有效期较长（5000s）
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1-short",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1.short", packVersion: "v1-short", path: "~/Library/Caches/ShortV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(50)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2-long",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2.long", packVersion: "v2-long", path: "~/Library/Caches/LongV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(5),
+            expiresAt: baseDate.addingTimeInterval(5000)
+        )
+
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { clock.now() }
+        )
+        _ = try await manager.applyUpdate()
+        await fetcher.setPayload(payloadV2)
+        _ = try await manager.applyUpdate()
+
+        // 时钟推进至 100s：v1-short 已过期，v2-long 仍有效
+        clock.advance(by: 90)
+        // 显式回滚到已过期的 v1-short 必须被拒绝
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.rollback(to: "v1-short")
+        }
+        // rollbackToPrevious 跳过已过期的 v1-short 并安全停用回退基线
+        let fallback = try await manager.rollbackToPrevious()
+        #expect(fallback == nil)
+        #expect(await manager.activeOTAVersion() == nil)
+
+        // 篡改持久化档案中 v2-long 的 rulesData 后重启恢复：必须拒收、锁定切换并停留在安全基线
+        let store = OTASignedArchiveStore(archiveURL: archiveURL)
+        if case let .loaded(loadedState) = try store.load(),
+           let v2Record = loadedState.records["v2-long"] {
+            var tamperedState = loadedState
+            tamperedState.activeVersion = "v2-long"
+            tamperedState.records["v2-long"] = OTASignedArchiveRecord(
+                manifestData: v2Record.manifestData,
+                rulesData: Data("{\"tampered\":true}".utf8),
+                signatureData: v2Record.signatureData
+            )
+            try store.save(tamperedState)
+        }
+
+        let recovered = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { clock.now() }
+        )
+        #expect(await recovered.isArchivePausedForRecovery())
+        #expect(await recovered.activeOTAVersion() == nil)
+        #expect(await recovered.classify(makeObservation(otaFixtureHome + "/Library/Caches/LongV2/item")).disposition == .unmatched)
+        #expect(await recovered.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+    }
+
+    @Test func corruptedOrInconsistentArchiveLocksTransitionsWithoutOverwritingDisk() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack(path: "~/Library/Caches/BuiltinOnly")
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1", packVersion: "v1", path: "~/Library/Caches/ArchiveV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/ArchiveV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(20),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        // 1. 档案 JSON 损坏：启动必须锁定切换，不覆盖磁盘原文件，且拒绝合法新包激活
+        let corruptedBytes = Data("{corrupted-ota-archive".utf8)
+        try corruptedBytes.write(to: archiveURL, options: [.atomic])
+
+        let fetcher = MockOTAFetcher(payload: payloadV2)
+        let corruptedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await corruptedManager.isArchivePausedForRecovery())
+        #expect(await corruptedManager.activeOTAVersion() == nil)
+        #expect(await corruptedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+        #expect((try? Data(contentsOf: archiveURL)) == corruptedBytes)
+
+        await #expect(throws: SpaceGuardError.self) {
+            try await corruptedManager.applyUpdate()
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await corruptedManager.rollbackToPrevious()
+        }
+        #expect((try? Data(contentsOf: archiveURL)) == corruptedBytes)
+
+        // 2. 独立正常安装 v1 后验证两类不可恢复场景：
+        // (a) 档案不可访问（chmod 000）：不得误判为首次运行，必须锁定并保留原档案与水位；恢复权限后可完整恢复
+        let (permDir, permArchiveURL) = try makeTempArchiveURL()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permArchiveURL.path)
+            try? FileManager.default.removeItem(at: permDir)
+        }
+
+        let permFetcher = MockOTAFetcher(payload: payloadV1)
+        let normalManager = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        _ = try await normalManager.applyUpdate()
+        #expect(await normalManager.activeOTAVersion() == "v1")
+
+        // 设为不可读（chmod 000）
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: permArchiveURL.path)
+        await permFetcher.setPayload(payloadV2)
+
+        let unreadableManager = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await unreadableManager.isArchivePausedForRecovery())
+        #expect(await unreadableManager.activeOTAVersion() == nil)
+        #expect(await unreadableManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+        await #expect(throws: SpaceGuardError.self) {
+            try await unreadableManager.applyUpdate()
+        }
+
+        // 恢复读取权限后重启：原档案 v1 与防倒退水位丝毫未损
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permArchiveURL.path)
+        let restoredAfterPermission = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await !restoredAfterPermission.isArchivePausedForRecovery())
+        #expect(await restoredAfterPermission.activeOTAVersion() == "v1")
+
+        // (b) 篡改档案防倒退水位（highestPublishedAt 回拨）：重启后必须锁定并拒绝合法 v2，不覆写磁盘原档案
+        let store = OTASignedArchiveStore(archiveURL: permArchiveURL)
+        guard case let .loaded(validState) = try store.load() else {
+            Issue.record("预期应成功读取有效档案")
+            return
+        }
+        var inconsistentState = validState
+        inconsistentState.highestPublishedAt = baseDate.addingTimeInterval(-100)
+        try store.save(inconsistentState)
+        let inconsistentDiskBytes = try Data(contentsOf: permArchiveURL)
+
+        let lockedManager = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await lockedManager.isArchivePausedForRecovery())
+        #expect(await lockedManager.activeOTAVersion() == nil)
+        #expect(await lockedManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ArchiveV1/item")).disposition == .unmatched)
+        await #expect(throws: SpaceGuardError.self) {
+            try await lockedManager.applyUpdate()
+        }
+        #expect((try? Data(contentsOf: permArchiveURL)) == inconsistentDiskBytes)
+    }
+
+    @Test func antiRollbackRejectsOlderOrReplayedVersionsOnApplyUpdate() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let newerPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2026.12.10",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.newer", packVersion: "v2026.12.10", path: "~/Library/Caches/NewerTarget", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(100),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let olderTimestampPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2026.12.09",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.older", packVersion: "v2026.12.09", path: "~/Library/Caches/OlderTarget", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(50),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        let fetcher = MockOTAFetcher(payload: newerPayload)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(120) }
+        )
+        _ = try await manager.applyUpdate()
+
+        // 1. 同版本重放拒绝
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+
+        // 2. 旧时间戳降级包拒绝
+        await fetcher.setPayload(olderTimestampPayload)
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "v2026.12.10")
+    }
+
+    @Test func concurrentApplyUpdateAndRollbackAreSerializedWithoutInterleaving() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1", packVersion: "v1", path: "~/Library/Caches/ConcurrentV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2", packVersion: "v2", path: "~/Library/Caches/ConcurrentV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(20),
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        _ = try await manager.applyUpdate()
+
+        await fetcher.setPayload(payloadV2)
+        await fetcher.setDelay(nanoseconds: 150_000_000)
+
+        let updateTask = Task {
+            try await manager.applyUpdate()
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        // 在 applyUpdate 挂起期间发起并发回滚：必须被互斥门禁拒绝，不得交错破坏状态
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.rollbackToPrevious()
+        }
+
+        let applied = try await updateTask.value
+        #expect(applied.packVersion == "v2")
+        #expect(await manager.activeOTAVersion() == "v2")
+    }
+}
