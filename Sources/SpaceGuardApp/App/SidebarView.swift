@@ -77,6 +77,10 @@ struct SidebarView: View {
                     Text(localization.text(shellState.fdaChecker.statusTitleKey))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    Text(localization.text(shellState.fdaChecker.observableScope.titleKey))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
 
                 Spacer()

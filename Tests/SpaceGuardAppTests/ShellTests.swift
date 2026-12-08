@@ -78,30 +78,71 @@ final class ShellTests: XCTestCase {
             }
         }
 
-        let recorder = URLRecorder()
+        // 1. 默认无探针：保守返回未知/有限覆盖，不宣称完整覆盖，且不自动打开系统设置
+        let defaultRecorder = URLRecorder()
+        let defaultChecker = FDAChecker(openURLHandler: { defaultRecorder.append($0) })
+        XCTAssertEqual(defaultChecker.lastProbeOutcome, .unknown)
+        XCTAssertEqual(defaultChecker.status, .notDetermined)
+        XCTAssertFalse(defaultChecker.isFullCoverageConfirmed)
+        XCTAssertTrue(defaultChecker.hasCoverageGap)
+        XCTAssertEqual(defaultChecker.coverageGaps.count, 3)
+        XCTAssertEqual(defaultChecker.observableScope, .unverified)
+        defaultChecker.refresh()
+        XCTAssertTrue(defaultRecorder.urls.isEmpty, "启动与重新检测绝不能自动打开系统设置")
+
+        // 2. 注入单点可达：即使某单点可读，也不推断全盘覆盖或清空缺口
+        let singlePathChecker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .singlePathReadable),
+            observableScope: .userReadableDefault
+        )
+        XCTAssertEqual(singlePathChecker.lastProbeOutcome, .singlePathReadable)
+        XCTAssertEqual(singlePathChecker.status, .notDetermined)
+        XCTAssertFalse(singlePathChecker.isFullCoverageConfirmed)
+        XCTAssertTrue(singlePathChecker.hasCoverageGap)
+        XCTAssertEqual(singlePathChecker.coverageGaps.count, 3)
+        XCTAssertEqual(singlePathChecker.observableScope, .userReadableDefault)
+
+        // 3. 注入拒绝状态：明确点击才打开系统设置
+        let deniedRecorder = URLRecorder()
         let deniedChecker = FDAChecker(
-            probe: StaticFDAProbe(status: .denied),
-            openURLHandler: { recorder.append($0) }
+            probe: StaticFDAProbe(outcome: .denied),
+            openURLHandler: { deniedRecorder.append($0) }
         )
         XCTAssertEqual(deniedChecker.status, .denied)
+        XCTAssertFalse(deniedChecker.isFullCoverageConfirmed)
         XCTAssertTrue(deniedChecker.hasCoverageGap)
         XCTAssertEqual(deniedChecker.coverageGaps.count, 3)
         XCTAssertEqual(deniedChecker.statusTitleKey, "fda.status.denied")
 
+        deniedChecker.refresh()
+        XCTAssertTrue(deniedRecorder.urls.isEmpty)
         deniedChecker.openSystemSettings()
-        XCTAssertEqual(recorder.urls.first, FDAChecker.systemSettingsPrivacyURL)
+        XCTAssertEqual(deniedRecorder.urls, [FDAChecker.systemSettingsPrivacyURL].compactMap { $0 })
 
-        let notDeterminedChecker = FDAChecker(probe: StaticFDAProbe(status: .notDetermined))
+        // 4. 注入未知状态
+        let notDeterminedChecker = FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
         XCTAssertEqual(notDeterminedChecker.status, .notDetermined)
         XCTAssertTrue(notDeterminedChecker.hasCoverageGap)
         XCTAssertFalse(notDeterminedChecker.coverageGaps.isEmpty)
         XCTAssertEqual(notDeterminedChecker.statusTitleKey, "fda.status.not_determined")
 
-        let grantedChecker = FDAChecker(probe: StaticFDAProbe(status: .granted))
+        // 5. 授权状态与可观测扫描范围分离验证
+        notDeterminedChecker.updateObservableScope(.userReadableDefault)
+        XCTAssertEqual(notDeterminedChecker.observableScope, .userReadableDefault)
+        XCTAssertEqual(notDeterminedChecker.status, .notDetermined)
+        XCTAssertTrue(notDeterminedChecker.hasCoverageGap)
+
+        // 6. 仅明确确认全盘授权时才清空缺口
+        let grantedChecker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            observableScope: .expandedWithVolumes
+        )
         XCTAssertEqual(grantedChecker.status, .granted)
+        XCTAssertTrue(grantedChecker.isFullCoverageConfirmed)
         XCTAssertFalse(grantedChecker.hasCoverageGap)
         XCTAssertTrue(grantedChecker.coverageGaps.isEmpty)
         XCTAssertEqual(grantedChecker.statusTitleKey, "fda.status.granted")
+        XCTAssertEqual(grantedChecker.observableScope, .expandedWithVolumes)
     }
 
     @MainActor
@@ -113,7 +154,7 @@ final class ShellTests: XCTestCase {
         let shellState = AppShellState(
             sentinelState: MenuBarSentinelState(),
             localization: localization,
-            fdaChecker: FDAChecker(probe: StaticFDAProbe(status: .denied))
+            fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .denied))
         )
 
         // 空态验证

@@ -198,13 +198,93 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Limited scan coverage: Full Disk Access is not granted, so SpaceGuard cannot report 100% disk coverage."
+            "value": "Coverage is unknown or limited: without explicit full-disk authorization confirmation, SpaceGuard never infers 100% coverage from a single readable path."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "覆盖范围受限：尚未获得完全磁盘访问权限，SpaceGuard 不会显示虚假的 100% 全盘覆盖。"
+            "value": "覆盖状态未知或受限：未获明确全盘授权确认前，SpaceGuard 绝不凭单点可读推断 100% 全盘覆盖。"
+          }
+        }
+      }
+    },
+    "fda.scope.label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Observable Scan Scope"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可观测扫描范围"
+          }
+        }
+      }
+    },
+    "fda.scope.unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unverified (awaiting scanner capability report)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待核验（等待扫描引擎报告实际可读范围）"
+          }
+        }
+      }
+    },
+    "fda.scope.user_readable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User-readable directories only (Home & Applications)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅用户可读目录（Home 与 Applications，受限目录单独归类）"
+          }
+        }
+      }
+    },
+    "fda.scope.expanded_volumes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded to authorized containers & selected volumes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已扩展至已授权容器与选定外接卷"
+          }
+        }
+      }
+    },
+    "fda.status.label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization Status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权状态"
           }
         }
       }

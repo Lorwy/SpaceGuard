@@ -1,7 +1,7 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// Full Disk Access 透明引导卡片：在未授权时明确展示覆盖缺口与系统设置直达按钮。
+/// Full Disk Access 透明引导卡片：分离展示「授权状态」与「可观测扫描范围」，并在未确认全盘授权时展示缺口清单。
 struct FDAGuideCard: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
@@ -13,12 +13,27 @@ struct FDAGuideCard: View {
                     .font(.title3)
                     .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(localization.text("fda.guide.title"))
                         .font(.headline)
-                    Text(localization.text(fdaChecker.statusTitleKey))
-                        .font(.subheadline)
-                        .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+
+                    HStack(spacing: 6) {
+                        Text("\(localization.text("fda.status.label")):")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(localization.text(fdaChecker.statusTitleKey))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("\(localization.text("fda.scope.label")):")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(localization.text(fdaChecker.observableScope.titleKey))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
