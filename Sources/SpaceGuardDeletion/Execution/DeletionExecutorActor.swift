@@ -299,21 +299,23 @@ public actor DeletionExecutorActor {
             at: clock()
         )
 
-        // 3. 调用废纸篓适配器；严禁在去向不明或记账失败时标为普通失败重试
+        // 3. 调用废纸篓适配器；无论抛出异常或去向不明，均保留未决对账暂停状态（禁止清除或重试）
         let trashPath: String
         do {
             trashPath = try trashAdapter.moveToTrash(at: verifiedPath)
         } catch {
-            // 适配器明确抛出错误且未发生移动，结算 inFlight 并记录 failed
-            try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
-            let failedOutcome = OperationItemOutcome(
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: manifest.id,
                 itemID: item.id,
-                status: .failed,
+                originalPath: verifiedPath,
+                state: .unresolvedExecution,
                 trashPath: nil,
-                error: error.localizedDescription
+                errorReason: "废纸篓适配器执行异常，结果可能不明: \(error.localizedDescription)",
+                at: clock()
             )
-            try await commitOutcome(failedOutcome, operationID: manifest.id, ledger: ledger)
-            return (failedOutcome, false)
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(item.id.uuidString) 移动阶段异常（\(error.localizedDescription)），已保留未决对账暂停状态"
+            )
         }
 
         guard !trashPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

@@ -15,7 +15,7 @@ public protocol TrashAdapting: Sendable {
 
 /// 阶段稿默认启用的显式停用废纸篓适配器。
 ///
-/// 在完成真实对象绑定与 MBP 实机验证前，默认拒绝执行任何真实磁盘废纸篓移动操作，防止阶段稿误触真实文件系统。
+/// 真实系统废纸篓适配器与身份授权绑定留待后续 PR 另验；本阶段仅提供无副作用的停用接口与协议抽象。
 public struct DisabledTrashAdapter: TrashAdapting, Sendable {
     /// 创建默认停用的废纸篓适配器。
     public init() {}
@@ -26,35 +26,6 @@ public struct DisabledTrashAdapter: TrashAdapting, Sendable {
             path: verifiedPath,
             errnoCode: ENOTSUP
         )
-    }
-}
-
-/// 基于系统 `FileManager.default.trashItem(at:resultingItemURL:)` 的非提权废纸篓适配器。
-///
-/// 仅限在完成显式实机绑定与用户确认后显式注入使用；阶段稿默认不启用。
-public struct SystemFileManagerTrashAdapter: TrashAdapting, Sendable {
-    /// 创建系统废纸篓适配器。
-    public init() {}
-
-    public func moveToTrash(at verifiedPath: String) throws -> String {
-        let sourceURL = URL(fileURLWithPath: verifiedPath)
-        var resultingURL: NSURL?
-        do {
-            try FileManager.default.trashItem(at: sourceURL, resultingItemURL: &resultingURL)
-        } catch let error as SpaceGuardError {
-            throw error
-        } catch {
-            throw mapFileManagerError(error, operation: "trashItem", path: verifiedPath)
-        }
-
-        guard let trashedPath = resultingURL?.path, !trashedPath.isEmpty else {
-            throw SpaceGuardError.systemCallFailed(
-                operation: "trashItem",
-                path: verifiedPath,
-                errnoCode: EIO
-            )
-        }
-        return trashedPath
     }
 }
 
@@ -222,14 +193,22 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
     }
 }
 
-/// 移动与账本记账之间的未决对账状态。
+/// 删除执行与撤销还原之间的未决对账状态。
 public enum ReconciliationState: String, Codable, Sendable, Equatable {
-    /// 已独占领取，正在执行移动，尚未落盘终态
+    /// 已独占领取执行，正在调用适配器移入废纸篓
     case inFlight
-    /// 适配器已返回废纸篓路径，但账本记账失败，需人工或对账流程核实
+    /// 适配器已返回废纸篓路径，但账本记账失败，需对账暂停
     case movedPendingLedger
     /// 适配器未返回有效去向路径，结果不明，需对账暂停
     case unresolvedDestination
+    /// 适配器在移动阶段抛出异常（结果可能不明），保留未决暂停
+    case unresolvedExecution
+    /// 已独占领取撤销，正在调用适配器执行还原
+    case undoInFlight
+    /// 还原适配器已执行，但账本更新 `.restored` 失败，需对账暂停
+    case restoredPendingLedger
+    /// 还原适配器在还原阶段抛出异常（结果可能不明），保留未决暂停
+    case unresolvedUndo
 }
 
 /// 单条目的持久化未决/对账记录。
@@ -269,10 +248,13 @@ public struct ReconciliationRecord: Codable, Sendable, Equatable {
     }
 }
 
-/// 原子持久化对账日志（用于在移动与账本落盘之间提供独占领取与崩溃/记账失败可恢复对账状态）。
+/// 以磁盘文件为单一权威事实的原子持久化对账日志。
+///
+/// 通过 POSIX `flock` 跨实例/跨进程排他锁保护磁盘读写，并严格按 `ENOENT` 区分“首次无文件”
+/// 与“权限拒绝/解码损坏”；任何读取或解码失败（非 `ENOENT`）立即抛出错误并锁定停止，绝不报告空记录。
 public final class ReconciliationJournal: @unchecked Sendable {
-    private let lock = NSLock()
     private let journalURL: URL
+    private let lockFileURL: URL
 
     /// 基于主数据库文件路径构造对应的对账日志文件路径。
     public static func defaultURL(forDatabaseURL databaseURL: URL) -> URL {
@@ -282,17 +264,20 @@ public final class ReconciliationJournal: @unchecked Sendable {
     /// 创建原子对账日志实例。
     public init(journalURL: URL) {
         self.journalURL = journalURL
+        self.lockFileURL = journalURL.appendingPathExtension("lock")
     }
 
-    /// 独占领取指定条目进入 `inFlight` 状态；若该条目已存在未决记录则拒绝重复领取。
+    /// 独占领取指定条目进入初始未决状态（`inFlight` 或 `undoInFlight`）；若已存在未决记录则拒绝重复领取。
     public func claimInFlight(
         operationID: UUID,
         itemID: UUID,
         originalPath: String,
+        trashPath: String? = nil,
+        initialState: ReconciliationState = .inFlight,
         at date: Date
     ) throws {
-        try lock.withLock {
-            var all = try loadLocked()
+        try withDiskLock {
+            var all = try loadFromDiskAuthoritatively()
             if let existing = all.first(where: { $0.operationID == operationID && $0.itemID == itemID }) {
                 throw SpaceGuardError.storageError(
                     reason: "条目 \(itemID.uuidString) 处于未决对账状态（\(existing.state.rawValue)），拒绝重复领取"
@@ -303,17 +288,17 @@ public final class ReconciliationJournal: @unchecked Sendable {
                     operationID: operationID,
                     itemID: itemID,
                     originalPath: originalPath,
-                    trashPath: nil,
-                    state: .inFlight,
+                    trashPath: trashPath,
+                    state: initialState,
                     errorReason: nil,
                     updatedAt: date
                 )
             )
-            try saveLocked(all)
+            try saveToDiskAtomically(all)
         }
     }
 
-    /// 将已领取条目更新为需要暂停对账的未决状态（如记账失败或去向不明）。
+    /// 将已领取条目更新为需要暂停对账的未决状态。
     public func markPendingReconciliation(
         operationID: UUID,
         itemID: UUID,
@@ -323,8 +308,8 @@ public final class ReconciliationJournal: @unchecked Sendable {
         errorReason: String,
         at date: Date
     ) throws {
-        try lock.withLock {
-            var all = try loadLocked()
+        try withDiskLock {
+            var all = try loadFromDiskAuthoritatively()
             all.removeAll { $0.operationID == operationID && $0.itemID == itemID }
             all.append(
                 ReconciliationRecord(
@@ -337,68 +322,102 @@ public final class ReconciliationJournal: @unchecked Sendable {
                     updatedAt: date
                 )
             )
-            try saveLocked(all)
+            try saveToDiskAtomically(all)
         }
     }
 
-    /// 结算并清除指定条目的未决对账记录（仅在移动失败且确定未移动，或移动且记账均成功后调用）。
+    /// 结清并清除指定条目的未决对账记录（仅在移动与账本记账均确认成功后调用）。
     public func settle(operationID: UUID, itemID: UUID) throws {
-        try lock.withLock {
-            var all = try loadLocked()
+        try withDiskLock {
+            var all = try loadFromDiskAuthoritatively()
             let beforeCount = all.count
             all.removeAll { $0.operationID == operationID && $0.itemID == itemID }
             if all.count != beforeCount {
-                try saveLocked(all)
+                try saveToDiskAtomically(all)
             }
         }
     }
 
-    /// 查询指定操作关联的所有未决对账记录。
+    /// 查询指定操作关联的所有未决对账记录（读取异常或解码损坏时直接抛出错误，绝不返回空数组）。
     public func records(forOperationID operationID: UUID) throws -> [ReconciliationRecord] {
-        try lock.withLock {
-            try loadLocked().filter { $0.operationID == operationID }
+        try withDiskLock {
+            try loadFromDiskAuthoritatively().filter { $0.operationID == operationID }
         }
     }
 
-    private func loadLocked() throws -> [ReconciliationRecord] {
-        guard FileManager.default.fileExists(atPath: journalURL.path) else {
-            return []
+    private func withDiskLock<T>(_ body: () throws -> T) throws -> T {
+        let parentDir = lockFileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        } catch {
+            throw SpaceGuardError.storageError(reason: "创建对账锁目录失败: \(error.localizedDescription)")
         }
-        let data = try Data(contentsOf: journalURL)
-        return try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+
+        errno = 0
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else {
+            let err = errno
+            if err == EACCES || err == EPERM {
+                throw SpaceGuardError.permissionDenied(path: lockFileURL.path, errnoCode: err)
+            }
+            throw SpaceGuardError.systemCallFailed(operation: "open", path: lockFileURL.path, errnoCode: err)
+        }
+        defer { close(fd) }
+
+        errno = 0
+        guard flock(fd, LOCK_EX) == 0 else {
+            let err = errno
+            throw SpaceGuardError.systemCallFailed(operation: "flock", path: lockFileURL.path, errnoCode: err)
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+
+        return try body()
     }
 
-    private func saveLocked(_ records: [ReconciliationRecord]) throws {
+    /// 严格按 `ENOENT` 区分“首次无文件”与“读取错误/损坏”；非 `ENOENT` 立即报错停止，绝不返回空数组。
+    private func loadFromDiskAuthoritatively() throws -> [ReconciliationRecord] {
+        do {
+            let data = try Data(contentsOf: journalURL)
+            return try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+        } catch let error as NSError {
+            if isNoSuchFileError(error) {
+                return []
+            }
+            throw SpaceGuardError.storageError(
+                reason: "对账日志读取或解码失败（\(journalURL.path)），已锁定停止: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func saveToDiskAtomically(_ records: [ReconciliationRecord]) throws {
         if records.isEmpty {
-            if FileManager.default.fileExists(atPath: journalURL.path) {
-                try FileManager.default.removeItem(at: journalURL)
+            errno = 0
+            if unlink(journalURL.path) != 0 {
+                let err = errno
+                if err != ENOENT {
+                    throw SpaceGuardError.systemCallFailed(operation: "unlink", path: journalURL.path, errnoCode: err)
+                }
             }
             return
         }
-        let parentDir = journalURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(records)
-        try data.write(to: journalURL, options: .atomic)
+        do {
+            try data.write(to: journalURL, options: .atomic)
+        } catch {
+            throw SpaceGuardError.storageError(reason: "写入对账日志失败: \(error.localizedDescription)")
+        }
     }
-}
 
-/// 将 Foundation 文件系统错误映射为结构化 `SpaceGuardError`。
-func mapFileManagerError(_ error: Error, operation: String, path: String) -> SpaceGuardError {
-    let nsError = error as NSError
-    if nsError.domain == NSPOSIXErrorDomain {
-        let code = Int32(nsError.code)
-        if code == EACCES || code == EPERM {
-            return .permissionDenied(path: path, errnoCode: code)
+    private func isNoSuchFileError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return true
         }
-        return .systemCallFailed(operation: operation, path: path, errnoCode: code)
+        if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isNoSuchFileError(underlying)
+        }
+        return false
     }
-    if nsError.domain == NSCocoaErrorDomain {
-        if nsError.code == NSFileReadNoPermissionError || nsError.code == NSFileWriteNoPermissionError {
-            return .permissionDenied(path: path, errnoCode: EACCES)
-        }
-        if nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError {
-            return .systemCallFailed(operation: operation, path: path, errnoCode: ENOENT)
-        }
-    }
-    return .systemCallFailed(operation: operation, path: path, errnoCode: Int32(nsError.code))
 }

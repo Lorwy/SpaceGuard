@@ -16,7 +16,7 @@ public protocol UndoRestoreAdapting: Sendable {
 
 /// 阶段稿默认启用的显式停用还原适配器。
 ///
-/// 在完成真实对象绑定与实机验证前，默认拒绝执行任何真实磁盘还原移动操作。
+/// 真实系统还原适配器与实机绑定留待后续 PR 另验；本阶段仅提供无副作用的停用接口与协议抽象。
 public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
     /// 创建默认停用的还原适配器。
     public init() {}
@@ -27,26 +27,6 @@ public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
             path: originalPath,
             errnoCode: ENOTSUP
         )
-    }
-}
-
-/// 基于 `FileManager.default.moveItem` 的真实文件系统不覆盖还原适配器。
-///
-/// 仅限在完成显式实机绑定与用户确认后显式注入使用；阶段稿默认不启用。
-public struct SystemFileManagerUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
-    /// 创建默认不覆盖还原适配器。
-    public init() {}
-
-    public func restoreItem(from trashPath: String, to originalPath: String) throws {
-        let sourceURL = URL(fileURLWithPath: trashPath)
-        let destinationURL = URL(fileURLWithPath: originalPath)
-        do {
-            try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
-        } catch let error as SpaceGuardError {
-            throw error
-        } catch {
-            throw mapFileManagerError(error, operation: "moveItem", path: originalPath)
-        }
     }
 }
 
@@ -96,7 +76,8 @@ public struct PosixUndoDestinationChecker: UndoDestinationChecking, Sendable {
 /// 2. 通过只读探针核对废纸篓对象当前 `(volumeID, fileID)`、`fileType`、`logicalBytes` 与原账本记录一致；
 /// 3. `HardcodedDenylist` 对原路径、父目录与废纸篓真实路径的多重护栏校验；
 /// 4. 目的地严格无冲突（`ENOENT`）与实体可写父目录校验；
-/// 5. 移动还原成功后才更新账本为 `.restored`（保留 `trashPath` 审计证据）。
+/// 5. 还原前先在 `ReconciliationJournal` 独占领取 `undoInFlight`，若还原异常或账本更新失败均保留未决暂停，
+///    仅在账本更新 `.restored` 成功后才结清未决记录。
 public actor UndoExecutorActor {
     private var ledger: FeatureLedger?
     private let restoreAdapter: any UndoRestoreAdapting
@@ -104,22 +85,19 @@ public actor UndoExecutorActor {
     private let destinationChecker: any UndoDestinationChecking
     private let reconciliationJournal: ReconciliationJournal
     private let denylist: HardcodedDenylist
+    private let clock: @Sendable () -> Date
+    private var activeOperations: Set<UUID> = []
+    private let beforeLedgerCommitHook: (@Sendable () throws -> Void)?
 
     /// 创建撤销执行器实例。
-    /// - Parameters:
-    ///   - databaseURL: `FeatureLedger` 持久化 SQLite 数据库文件路径。
-    ///   - restoreAdapter: 不覆盖还原适配器（阶段稿默认使用 `DisabledUndoRestoreAdapter` 停用真实磁盘操作）。
-    ///   - probe: 只读目标探针（用于核对废纸篓中对象的真实身份与大小）。
-    ///   - destinationChecker: 目的地无冲突与父目录安全校验器。
-    ///   - reconciliationJournal: 原子持久化对账日志。
-    ///   - denylist: 硬编码 Denylist 护栏实例。
     public init(
         databaseURL: URL,
         restoreAdapter: any UndoRestoreAdapting = DisabledUndoRestoreAdapter(),
         probe: any ReadOnlyTargetProbing = PosixReadOnlyTargetProbe(),
         destinationChecker: any UndoDestinationChecking = PosixUndoDestinationChecker(),
         reconciliationJournal: ReconciliationJournal? = nil,
-        denylist: HardcodedDenylist = HardcodedDenylist()
+        denylist: HardcodedDenylist = HardcodedDenylist(),
+        clock: @escaping @Sendable () -> Date = Date.init
     ) throws {
         self.ledger = try FeatureLedger(databaseURL: databaseURL)
         self.restoreAdapter = restoreAdapter
@@ -128,6 +106,28 @@ public actor UndoExecutorActor {
         self.reconciliationJournal = reconciliationJournal
             ?? ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: databaseURL))
         self.denylist = denylist
+        self.clock = clock
+        self.beforeLedgerCommitHook = nil
+    }
+
+    init(
+        databaseURL: URL,
+        restoreAdapter: any UndoRestoreAdapting,
+        probe: any ReadOnlyTargetProbing,
+        destinationChecker: any UndoDestinationChecking,
+        reconciliationJournal: ReconciliationJournal,
+        denylist: HardcodedDenylist,
+        clock: @escaping @Sendable () -> Date,
+        beforeLedgerCommitHook: (@Sendable () throws -> Void)?
+    ) throws {
+        self.ledger = try FeatureLedger(databaseURL: databaseURL)
+        self.restoreAdapter = restoreAdapter
+        self.probe = probe
+        self.destinationChecker = destinationChecker
+        self.reconciliationJournal = reconciliationJournal
+        self.denylist = denylist
+        self.clock = clock
+        self.beforeLedgerCommitHook = beforeLedgerCommitHook
     }
 
     /// 关闭底层账本数据库连接。
@@ -140,6 +140,13 @@ public actor UndoExecutorActor {
     /// 从废纸篓安全还原指定事务中的单个已删除条目。
     public func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
         let activeLedger = try requireLedger()
+
+        guard activeOperations.insert(operationID).inserted else {
+            throw SpaceGuardError.storageError(
+                reason: "操作 \(operationID.uuidString) 正在执行撤销中，拒绝并发重入"
+            )
+        }
+        defer { activeOperations.remove(operationID) }
 
         // 1. 存在未决对账记录时禁止重做或撤销
         let pendingReconciliations = try reconciliationJournal.records(forOperationID: operationID)
@@ -187,9 +194,54 @@ public actor UndoExecutorActor {
             trashPath: trashPath
         )
 
-        // 5. 执行不覆盖移动还原，成功后才更新账本审计状态（保留 trashPath）
-        try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
-        try await activeLedger.recordRestoredOperationItem(operationID: operationID, itemID: itemID)
+        // 5. 还原前先独占领取 undoInFlight；任何还原异常或记账失败均保留未决暂停
+        try reconciliationJournal.claimInFlight(
+            operationID: operationID,
+            itemID: itemID,
+            originalPath: originalPath,
+            trashPath: trashPath,
+            initialState: .undoInFlight,
+            at: clock()
+        )
+
+        do {
+            try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
+        } catch {
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: operationID,
+                itemID: itemID,
+                originalPath: originalPath,
+                state: .unresolvedUndo,
+                trashPath: trashPath,
+                errorReason: "还原适配器执行异常，结果可能不明: \(error.localizedDescription)",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(itemID.uuidString) 还原阶段异常（\(error.localizedDescription)），已保留未决对账暂停状态"
+            )
+        }
+
+        do {
+            if let beforeLedgerCommitHook {
+                try beforeLedgerCommitHook()
+            }
+            try await activeLedger.recordRestoredOperationItem(operationID: operationID, itemID: itemID)
+        } catch {
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: operationID,
+                itemID: itemID,
+                originalPath: originalPath,
+                state: .restoredPendingLedger,
+                trashPath: trashPath,
+                errorReason: "还原已执行但账本落盘失败: \(error.localizedDescription)",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(itemID.uuidString) 已调用还原但账本更新失败，已保留未决对账暂停状态"
+            )
+        }
+
+        try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
 
         return OperationItemOutcome(
             itemID: itemID,

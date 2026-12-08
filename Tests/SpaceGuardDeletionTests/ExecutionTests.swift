@@ -43,7 +43,7 @@ final class ExecutionTests: XCTestCase {
         let authority = AuthorizationAuthority()
         let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
-        // 不注入 trashAdapter：必须使用 DisabledTrashAdapter 拒绝真实操作
+        // 不注入 trashAdapter：必须使用 DisabledTrashAdapter 拒绝真实操作并进入未决暂停
         let executor = try DeletionExecutorActor(
             databaseURL: env.databaseURL,
             authority: authority,
@@ -52,11 +52,20 @@ final class ExecutionTests: XCTestCase {
             denylist: env.denylist,
             clock: { Self.baseDate }
         )
-        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        do {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+            XCTFail("默认停用废纸篓适配器应拒绝执行")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        }
         try await executor.close()
 
-        XCTAssertEqual(result.operation.status, .failed)
-        XCTAssertEqual(result.operation.outcomes.first?.status, .failed)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let execPending = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(execPending.first?.state, .unresolvedExecution)
         XCTAssertTrue(env.fs.exists(at: filePath))
 
         // 构造一条已完成的模拟记录，测试不注入 restoreAdapter 时 UndoExecutorActor 默认停用还原
@@ -76,13 +85,13 @@ final class ExecutionTests: XCTestCase {
             _ = try await defaultUndo.restore(operationID: op2Manifest.id, itemID: op2Manifest.items[0].id)
             XCTFail("默认停用还原适配器应拒绝执行")
         } catch let error as SpaceGuardError {
-            guard case let .systemCallFailed(op, _, code) = error else {
-                XCTFail("期望 systemCallFailed，实际为: \(error)")
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
                 return
             }
-            XCTAssertEqual(op, "restoreItem(disabled)")
-            XCTAssertEqual(code, ENOTSUP)
         }
+        let undoPending = try journal.records(forOperationID: op2Manifest.id)
+        XCTAssertEqual(undoPending.first?.state, .unresolvedUndo)
         try await defaultUndo.close()
     }
 
@@ -314,6 +323,127 @@ final class ExecutionTests: XCTestCase {
         try await executor.close()
     }
 
+    func testMoveToTrashExceptionRetainsPendingReconciliationAndBlocksRetry() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/throw-on-move.bin"
+        env.fs.putFile(path: filePath, fileID: 503, size: 256, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [256])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let throwingTrash = StubTrashAdapter { _ in
+            throw SpaceGuardError.systemCallFailed(operation: "trashItem", path: filePath, errnoCode: EIO)
+        }
+        let executor = try makeExecutor(env: env, authority: authority, trashAdapter: throwingTrash)
+        await assertThrowsStorageError {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+        }
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pending = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.state, .unresolvedExecution)
+
+        // 保留未决状态下绝不允许直接重试
+        await assertThrowsStorageError {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+        }
+        try await executor.close()
+    }
+
+    func testUndoExceptionAndLedgerFailureRetainPendingReconciliationAndBlockRetry() async throws {
+        let env = try makeTestEnvironment()
+        let file1 = "/Users/alice/Library/Caches/com.example/undo-err-1.bin"
+        let file2 = "/Users/alice/Library/Caches/com.example/undo-err-2.bin"
+        env.fs.putFile(path: file1, fileID: 504, size: 256, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: file2, fileID: 505, size: 256, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [file1, file2], estimatedBytes: [256, 256])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        _ = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+
+        // 1. 还原适配器抛出异常 -> 保留 unresolvedUndo 并阻断重做
+        let throwingUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: StubUndoRestoreAdapter { _, _ in
+                throw SpaceGuardError.systemCallFailed(operation: "restore", path: file1, errnoCode: EIO)
+            },
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        await assertThrowsStorageError {
+            _ = try await throwingUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        XCTAssertEqual(try journal.records(forOperationID: manifest.id).first?.state, .unresolvedUndo)
+        await assertThrowsStorageError {
+            _ = try await throwingUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        try await throwingUndo.close()
+
+        // 清理操作1的未决后，测试 2. 还原成功但账本落盘失败 -> restoredPendingLedger
+        try journal.settle(operationID: manifest.id, itemID: manifest.items[0].id)
+        let hookUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: env.undoAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            beforeLedgerCommitHook: {
+                throw SpaceGuardError.storageError(reason: "模拟还原记账失败")
+            }
+        )
+        await assertThrowsStorageError {
+            _ = try await hookUndo.restore(operationID: manifest.id, itemID: manifest.items[1].id)
+        }
+        XCTAssertEqual(try journal.records(forOperationID: manifest.id).first?.state, .restoredPendingLedger)
+        await assertThrowsStorageError {
+            _ = try await hookUndo.restore(operationID: manifest.id, itemID: manifest.items[1].id)
+        }
+        try await hookUndo.close()
+    }
+
+    func testCorruptedOrInaccessibleReconciliationJournalFailsClosedInsteadOfReturningEmpty() throws {
+        guard let root = tempRootURL else {
+            XCTFail("临时目录未初始化")
+            return
+        }
+        let corruptURL = root.appendingPathComponent("corrupt.reconciliation.json")
+        try Data("{not-valid-json".utf8).write(to: corruptURL)
+        let corruptJournal = ReconciliationJournal(journalURL: corruptURL)
+
+        XCTAssertThrowsError(try corruptJournal.records(forOperationID: UUID())) { error in
+            guard case SpaceGuardError.storageError = error else {
+                XCTFail("损坏对账日志必须报错停止，实际为: \(error)")
+                return
+            }
+        }
+
+        let unreadableURL = root.appendingPathComponent("unreadable.reconciliation.json")
+        try Data("[]".utf8).write(to: unreadableURL)
+        XCTAssertEqual(chmod(unreadableURL.path, 0o000), 0)
+        defer { _ = chmod(unreadableURL.path, 0o600) }
+        let unreadableJournal = ReconciliationJournal(journalURL: unreadableURL)
+
+        XCTAssertThrowsError(try unreadableJournal.records(forOperationID: UUID())) { error in
+            guard case SpaceGuardError.storageError = error else {
+                XCTFail("不可读对账日志必须报错停止，绝不能返回空数组，实际为: \(error)")
+                return
+            }
+        }
+    }
+
     // MARK: - 6. 断点恢复与幂等重试
 
     func testResumePendingOperationIdempotentRetryAndTamperRejection() async throws {
@@ -528,6 +658,20 @@ final class ExecutionTests: XCTestCase {
         )
     }
 
+    private func assertThrowsStorageError(_ operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            XCTFail("期望抛出 SpaceGuardError.storageError")
+        } catch let error as SpaceGuardError {
+            guard case .storageError = error else {
+                XCTFail("期望 storageError，实际为: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("期望 SpaceGuardError.storageError，实际为: \(error)")
+        }
+    }
+
     private func issueR1Authorization(
         authority: AuthorizationAuthority,
         manifest: OperationManifest
@@ -652,6 +796,14 @@ private struct StubTrashAdapter: TrashAdapting {
 
     func moveToTrash(at verifiedPath: String) throws -> String {
         try handler(verifiedPath)
+    }
+}
+
+private struct StubUndoRestoreAdapter: UndoRestoreAdapting {
+    let handler: @Sendable (String, String) throws -> Void
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        try handler(trashPath, originalPath)
     }
 }
 
