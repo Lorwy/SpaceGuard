@@ -59,7 +59,7 @@ private func strings(_ database: SQLiteDatabase, _ sql: String) throws -> [Strin
 
 @Suite
 struct StorageTests {
-    @Test func createsOnlyThreeTablesInRealWALAndRetainsDataAfterReopen() async throws {
+    @Test func opensScanTablesInRealWALAndRetainsDataAfterReopen() async throws {
         let f = try Fixture()
         defer { f.clean() }
         let store = try StorageActor(databaseURL: f.databaseURL)
@@ -67,9 +67,9 @@ struct StorageTests {
         let id = try await store.beginScan(rootPath: "/fixture/临时路径", volumeUUID: volumeUUID, startedAt: instant)
         let raw = try f.database()
         #expect(try strings(raw, "PRAGMA journal_mode") == ["wal"])
-        #expect(try integer(raw, "PRAGMA user_version") == 1)
-        #expect(try strings(raw, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-                == ["DirectorySnapshot", "FileNode", "Scan"])
+        #expect(try integer(raw, "PRAGMA user_version") == StorageSchema.currentVersion)
+        let tables = try strings(raw, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        #expect(Set(["DirectorySnapshot", "FileNode", "Scan"]).isSubset(of: tables))
         #expect(FileManager.default.fileExists(atPath: f.databaseURL.path + "-wal"))
         try raw.close()
         try await store.finishScan(
@@ -122,14 +122,15 @@ struct StorageTests {
         defer { f.clean() }
         let seed = try f.database()
         try seed.execute("CREATE TABLE FutureData (value INTEGER); INSERT INTO FutureData VALUES (42);")
-        try seed.execute("PRAGMA user_version = 2")
+        let futureVersion = StorageSchema.currentVersion + 1
+        try seed.execute("PRAGMA user_version = \(futureVersion)")
         #expect(try strings(seed, "PRAGMA journal_mode") == ["delete"])
         try seed.close()
-        #expect(throws: SpaceGuardError.storageError(reason: "unsupported SQLite schema version 2; maximum 1")) {
+        #expect(throws: SpaceGuardError.storageError(reason: "unsupported SQLite schema version \(futureVersion); maximum \(StorageSchema.currentVersion)")) {
             try StorageActor(databaseURL: f.databaseURL)
         }
         let verify = try f.database()
-        #expect(try integer(verify, "PRAGMA user_version") == 2)
+        #expect(try integer(verify, "PRAGMA user_version") == futureVersion)
         #expect(try integer(verify, "SELECT value FROM FutureData") == 42)
         #expect(try strings(verify, "PRAGMA journal_mode") == ["delete"])
         #expect(try strings(verify, "SELECT name FROM sqlite_master WHERE type='table'") == ["FutureData"])
@@ -152,7 +153,7 @@ struct StorageTests {
         let repaired = try StorageActor(databaseURL: f.databaseURL)
         try await repaired.close()
         let version = try f.database()
-        #expect(try integer(version, "PRAGMA user_version") == 1)
+        #expect(try integer(version, "PRAGMA user_version") == StorageSchema.currentVersion)
         try version.close()
     }
 
@@ -173,7 +174,7 @@ struct StorageTests {
         }
         #expect(scans.count == 6)
         let verify = try f.database()
-        #expect(try integer(verify, "PRAGMA user_version") == 1)
+        #expect(try integer(verify, "PRAGMA user_version") == StorageSchema.currentVersion)
         #expect(try integer(verify, "SELECT count(*) FROM Scan") == 6)
         try verify.close()
     }

@@ -2,7 +2,10 @@ import SpaceGuardCore
 
 enum StorageSchema {
     // 迁移按序追加，数组下标与 user_version 固定对应；同一事务推进所有待执行步骤。
-    private static let migrations = [createVersion1]
+    private static let migrations: [(sql: String, tables: [String])] = [
+        (createVersion1, ["Scan", "FileNode", "DirectorySnapshot"]),
+        (createVersion2, version2Tables)
+    ]
     static let currentVersion = Int64(migrations.count)
 
     static func prepare(_ database: SQLiteDatabase) throws {
@@ -19,18 +22,25 @@ enum StorageSchema {
                 // 另一个连接可能先完成迁移；在取得写锁后以实际版本为准。
                 let locked = try version(in: database)
                 try requireSupported(locked)
-                for (index, sql) in migrations.enumerated() where Int64(index + 1) > locked {
-                    try database.execute(sql)
+                try requireTables(for: locked, in: database)
+                for (index, migration) in migrations.enumerated() where Int64(index + 1) > locked {
+                    try database.execute(migration.sql)
                     try database.execute("PRAGMA user_version = \(index + 1)")
                 }
+                try requireTables(for: currentVersion, in: database)
             }
+        } else {
+            try requireTables(for: initial, in: database)
         }
-        try requireSupported(version(in: database))
+    }
+
+    private static func requireTables(for version: Int64, in database: SQLiteDatabase) throws {
+        guard version > 0 else { return }
+        let expected = migrations.prefix(Int(version)).flatMap(\.tables)
         let tables = try database.query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('Scan', 'FileNode', 'DirectorySnapshot')",
-            decode: { try $0.text(0) }
+            "SELECT name FROM sqlite_master WHERE type = 'table'", decode: { try $0.text(0) }
         )
-        guard tables.count == 3 else { throw invalid("incomplete storage schema") }
+        guard Set(expected).isSubset(of: tables) else { throw invalid("incomplete storage schema") }
     }
 
     private static func version(in database: SQLiteDatabase) throws -> Int64 {
@@ -46,7 +56,8 @@ enum StorageSchema {
         }
     }
 
-    private static let createVersion1 = """
+    // 保持历史 DDL 原样；测试使用它创建真实的 v1 数据库验证升级。
+    static let createVersion1 = """
         CREATE TABLE Scan (
             id INTEGER PRIMARY KEY,
             root_path TEXT NOT NULL CHECK (length(root_path) > 0),
