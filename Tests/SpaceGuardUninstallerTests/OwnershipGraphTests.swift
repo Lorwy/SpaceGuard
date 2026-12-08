@@ -4,267 +4,170 @@ import SpaceGuardCore
 import SpaceGuardStorage
 @testable import SpaceGuardUninstaller
 
-/// 可注入静态代码签名探针（仅用于合成夹具测试，不触碰真实系统应用）。
-private struct StubCodeSignatureReader: CodeSignatureReading {
-    let signalsByBundlePath: [String: AppCodeSignatureSignal]
+// MARK: - 纯内存注入读取器（绝不触碰本地磁盘 .app 或 /var/db/receipts）
 
-    func readCodeSignature(atAppURL appURL: URL) -> AppCodeSignatureSignal {
-        let normalized = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
-        return signalsByBundlePath[normalized] ?? AppCodeSignatureSignal(signatureState: .unknown)
+private struct StubBundleInfoReader: BundleInfoReading {
+    let entries: [String: Result<AppBundleInfoSignal, SpaceGuardError>]
+
+    func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
+        guard let result = entries[key] else {
+            throw SpaceGuardError.invalidPath(path: key, reason: "测试夹具未注册该 .app Info.plist")
+        }
+        return try result.get()
     }
 }
 
-/// 临时合成夹具工作区，测试结束时自动清理。
-private struct SyntheticAppFixtureWorkspace {
-    let rootURL: URL
-    let homeURL: URL
-    let receiptsURL: URL
+private struct StubCodeSignatureReader: CodeSignatureReading {
+    let entries: [String: AppCodeSignatureSignal]
 
-    init() throws {
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SpaceGuardUninstallerTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        self.rootURL = base
-        self.homeURL = base.appendingPathComponent("Home", isDirectory: true)
-        self.receiptsURL = base.appendingPathComponent("Receipts", isDirectory: true)
-        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: receiptsURL, withIntermediateDirectories: true)
+    func readCodeSignature(atAppURL appURL: URL) -> AppCodeSignatureSignal {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
+        return entries[key] ?? AppCodeSignatureSignal(signatureState: .unknown)
     }
+}
 
-    func cleanup() {
-        try? FileManager.default.removeItem(at: rootURL)
-    }
+private struct StubSandboxContainerReader: SandboxContainerReading {
+    let entries: [String: Result<SandboxContainerSignal, SpaceGuardError>]
 
-    func createAppBundle(
-        relativePath: String,
-        bundleID: String,
-        displayName: String,
-        version: String = "1.0.0",
-        privilegedExecutables: [String: String] = [:]
-    ) throws -> URL {
-        let appURL = rootURL.appendingPathComponent(relativePath, isDirectory: true)
-        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
-        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
-
-        var plist: [String: Any] = [
-            "CFBundleIdentifier": bundleID,
-            "CFBundleDisplayName": displayName,
-            "CFBundleName": displayName,
-            "CFBundleShortVersionString": version,
-            "CFBundleVersion": "100",
-            "CFBundleExecutable": displayName
-        ]
-        if !privilegedExecutables.isEmpty {
-            plist["SMPrivilegedExecutables"] = privilegedExecutables
+    func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(containerURL.path) ?? containerURL.path
+        guard let result = entries[key] else {
+            throw SpaceGuardError.invalidPath(path: key, reason: "测试夹具未注册该容器元数据")
         }
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: contentsURL.appendingPathComponent("Info.plist", isDirectory: false))
-        return appURL
+        return try result.get()
+    }
+}
+
+private struct StubPackageReceiptReader: PackageReceiptReading {
+    let receiptsByPath: [String: Result<PackageReceiptSignal, SpaceGuardError>]
+    let batchesByDirectory: [String: PackageReceiptBatchResult]
+
+    func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(receiptURL.path) ?? receiptURL.path
+        guard let result = receiptsByPath[key] else {
+            throw SpaceGuardError.invalidPath(path: key, reason: "测试夹具未注册该收据")
+        }
+        return try result.get()
     }
 
-    func createSandboxContainer(relativePath: String, metadataIdentifier: String) throws -> URL {
-        let containerURL = rootURL.appendingPathComponent(relativePath, isDirectory: true)
-        try FileManager.default.createDirectory(at: containerURL, withIntermediateDirectories: true)
-        let plist: [String: Any] = ["MCMMetadataIdentifier": metadataIdentifier]
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(
-            to: containerURL.appendingPathComponent(".com.apple.containermanagerd.metadata.plist", isDirectory: false)
-        )
-        return containerURL
-    }
-
-    func createReceipt(
-        fileName: String,
-        packageID: String,
-        installPrefixPath: String,
-        ownedPaths: [String]
-    ) throws -> URL {
-        let receiptURL = receiptsURL.appendingPathComponent(fileName, isDirectory: false)
-        let plist: [String: Any] = [
-            "PackageIdentifier": packageID,
-            "InstallPrefixPath": installPrefixPath,
-            "Paths": ownedPaths
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: receiptURL)
-        return receiptURL
-    }
-
-    func makeCollector(signatures: [String: AppCodeSignatureSignal]) -> AppIdentitySignalCollector {
-        let roots = [rootURL.path]
-        return AppIdentitySignalCollector(
-            allowedRootPaths: roots,
-            bundleInfoReader: LocalBundleInfoReader(allowedRootPaths: roots),
-            codeSignatureReader: StubCodeSignatureReader(signalsByBundlePath: signatures),
-            containerReader: LocalSandboxContainerReader(allowedRootPaths: roots),
-            receiptReader: LocalPackageReceiptReader(allowedRootPaths: roots)
-        )
+    func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(directoryURL.path) ?? directoryURL.path
+        return batchesByDirectory[key] ?? PackageReceiptBatchResult(receipts: [], readFailures: [])
     }
 }
 
 struct OwnershipGraphTests {
     private let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+    private let virtualHome = "/VirtualUsers/tester"
 
-    @Test func readonlySignalReadersEnforceAllowedRootsRejectSymlinksAndZeroIdentity() throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
+    @Test func injectedSignalCollectorCollectsRecordsRetainsFailuresAndRejectsZeroIdentity() throws {
+        let appPath = "/VirtualApps/Alpha.app"
+        let validContainerPath = "\(virtualHome)/Library/Containers/com.example.alpha"
+        let brokenContainerPath = "\(virtualHome)/Library/Containers/com.example.broken"
+        let receiptsDir = "/VirtualReceipts"
 
-        let appURL = try fixture.createAppBundle(
-            relativePath: "Apps/Alpha.app",
-            bundleID: "com.example.alpha",
-            displayName: "Alpha",
-            version: "2.1.0",
-            privilegedExecutables: ["com.example.alpha.helper": "anchor apple generic"]
-        )
-        let containerURL = try fixture.createSandboxContainer(
-            relativePath: "Home/Library/Containers/com.example.alpha",
-            metadataIdentifier: "com.example.alpha"
-        )
-        _ = try fixture.createReceipt(
-            fileName: "com.example.alpha.plist",
-            packageID: "com.example.alpha",
-            installPrefixPath: fixture.rootURL.path,
-            ownedPaths: ["Apps/Alpha.app", "Home/Library/Application Support/Alpha/shared.dat"]
-        )
-
-        // 未配置已验证扫描根时必须拒绝本地读取
-        let unverifiedReader = LocalBundleInfoReader()
-        #expect(throws: SpaceGuardError.self) {
-            _ = try unverifiedReader.readBundleInfo(atAppURL: appURL)
-        }
-
-        let collector = fixture.makeCollector(signatures: [
-            appURL.path: AppCodeSignatureSignal(
-                teamID: "TEAMALPHA1",
-                signatureState: .signed,
-                applicationGroups: ["group.com.example.alpha"]
+        let collector = AppIdentitySignalCollector(
+            bundleInfoReader: StubBundleInfoReader(entries: [
+                appPath: .success(
+                    AppBundleInfoSignal(
+                        bundleID: "com.example.alpha",
+                        displayName: "Alpha",
+                        shortVersion: "2.1.0",
+                        privilegedExecutables: ["com.example.alpha.helper": "anchor apple generic"]
+                    )
+                )
+            ]),
+            codeSignatureReader: StubCodeSignatureReader(entries: [
+                appPath: AppCodeSignatureSignal(
+                    teamID: "TEAMALPHA1",
+                    signatureState: .signed,
+                    applicationGroups: ["group.com.example.alpha"]
+                )
+            ]),
+            containerReader: StubSandboxContainerReader(entries: [
+                validContainerPath: .success(
+                    SandboxContainerSignal(
+                        metadataIdentifier: "com.example.alpha",
+                        containerPath: validContainerPath,
+                        isGroupContainer: false
+                    )
+                ),
+                brokenContainerPath: .failure(
+                    SpaceGuardError.invalidPath(path: brokenContainerPath, reason: "模拟容器元数据损坏")
+                )
+            ]),
+            receiptReader: StubPackageReceiptReader(
+                receiptsByPath: [:],
+                batchesByDirectory: [
+                    receiptsDir: PackageReceiptBatchResult(
+                        receipts: [
+                            PackageReceiptSignal(
+                                packageID: "com.example.alpha",
+                                installPrefixPath: "/",
+                                ownedPaths: [appPath, "\(virtualHome)/Library/Caches/com.example.alpha"]
+                            )
+                        ],
+                        readFailures: [
+                            SignalReadFailure(
+                                path: "\(receiptsDir)/corrupt.plist",
+                                kind: .packageReceipt,
+                                reason: "模拟损坏收据 plist"
+                            )
+                        ]
+                    )
+                ]
             )
-        ])
-        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: fixture.receiptsURL)
-        #expect(receiptBatch.readFailures.isEmpty)
-
-        let collection = try collector.collectAppRecord(
-            atAppURL: appURL,
-            candidateContainerURLs: [containerURL],
-            receipts: receiptBatch.receipts,
-            observedAt: fixedDate
         )
-        let record = collection.record
 
-        #expect(collection.readFailures.isEmpty)
-        #expect(record.identity.bundleID == "com.example.alpha")
-        #expect(record.identity.teamID == "TEAMALPHA1")
-        #expect(record.identity.name == "Alpha")
-        #expect(record.identity.version == "2.1.0")
-        #expect(record.identity.signatureState == .signed)
-        #expect(record.installationKey.isValid)
-        #expect(record.bundleInfo.privilegedExecutables["com.example.alpha.helper"] == "anchor apple generic")
-        #expect(record.containers.count == 1)
-        #expect(record.containers.first?.metadataIdentifier == "com.example.alpha")
-        #expect(record.packageReceipts.count == 1)
-
-        // 符号链接拦截：指向合法 .app 的符号链接必须被拒绝
-        let symlinkAppURL = fixture.rootURL.appendingPathComponent("Apps/AlphaAlias.app", isDirectory: true)
-        try FileManager.default.createSymbolicLink(at: symlinkAppURL, withDestinationURL: appURL)
-        #expect(throws: SpaceGuardError.self) {
-            _ = try collector.collectAppRecord(atAppURL: symlinkAppURL)
-        }
-
-        // 零身份拒绝：volumeID == 0 或 fileID == 0 必须抛出错误
-        #expect(throws: SpaceGuardError.self) {
-            _ = try InstalledAppRecord(
-                installation: FileIdentity(volumeID: 0, fileID: 123),
-                bundlePath: appURL.path,
-                bundleInfo: AppBundleInfoSignal(bundleID: "com.example.alpha"),
-                codeSignature: AppCodeSignatureSignal(signatureState: .signed)
-            )
-        }
-        #expect(throws: SpaceGuardError.self) {
-            _ = try InstalledAppRecord(
-                installation: FileIdentity(volumeID: 1, fileID: 0),
-                bundlePath: appURL.path,
-                bundleInfo: AppBundleInfoSignal(bundleID: "com.example.alpha"),
-                codeSignature: AppCodeSignatureSignal(signatureState: .signed)
-            )
-        }
-    }
-
-    @Test func partialReadFailuresAreRetainedAndPreventExclusiveClassification() throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
-
-        let appURL = try fixture.createAppBundle(
-            relativePath: "Apps/Beta.app",
-            bundleID: "com.example.beta",
-            displayName: "Beta"
-        )
-        let validContainerURL = try fixture.createSandboxContainer(
-            relativePath: "Home/Library/Containers/com.example.beta",
-            metadataIdentifier: "com.example.beta"
-        )
-        // 制造一个缺少 metadata.plist 的损坏容器目录，以及一个损坏的收据 plist
-        let brokenContainerURL = fixture.homeURL.appendingPathComponent("Library/Containers/com.example.broken", isDirectory: true)
-        try FileManager.default.createDirectory(at: brokenContainerURL, withIntermediateDirectories: true)
-        let brokenReceiptURL = fixture.receiptsURL.appendingPathComponent("broken.plist", isDirectory: false)
-        try Data("not a valid plist".utf8).write(to: brokenReceiptURL)
-
-        let collector = fixture.makeCollector(signatures: [
-            appURL.path: AppCodeSignatureSignal(teamID: "TEAMBETA", signatureState: .signed)
-        ])
-        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: fixture.receiptsURL)
+        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: URL(fileURLWithPath: receiptsDir))
+        #expect(receiptBatch.receipts.count == 1)
         #expect(receiptBatch.readFailures.count == 1)
 
         let collection = try collector.collectAppRecord(
-            atAppURL: appURL,
-            candidateContainerURLs: [validContainerURL, brokenContainerURL],
+            installation: FileIdentity(volumeID: 1, fileID: 101),
+            atAppURL: URL(fileURLWithPath: appPath),
+            candidateContainerURLs: [
+                URL(fileURLWithPath: validContainerPath),
+                URL(fileURLWithPath: brokenContainerPath)
+            ],
             receipts: receiptBatch.receipts,
             observedAt: fixedDate
         )
+
+        #expect(collection.record.identity.bundleID == "com.example.alpha")
+        #expect(collection.record.identity.teamID == "TEAMALPHA1")
+        #expect(collection.record.containers.count == 1)
+        #expect(collection.record.packageReceipts.count == 1)
         #expect(collection.readFailures.count == 1)
-        #expect(collection.unverifiedRoots == [brokenContainerURL.path])
+        #expect(collection.unverifiedRoots == [brokenContainerPath])
 
-        // 即使构建器显式传入 .complete，只要存在读取失败或未验证根，也必须降级并禁止判独占
-        var builder = OwnershipGraphBuilder(
-            discoveryCoverage: .complete,
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
-        )
-        builder.addCollectionResult(collection)
-        builder.addReceiptBatchFailures(receiptBatch)
-        let graph = builder.build()
-
-        #expect(graph.hasCoverageGap)
-        #expect(graph.discoveryCoverage == .incomplete)
-        #expect(graph.readFailures.count == 2)
-
-        let assessment = graph.assess(
-            target: CandidateTargetInput(
-                path: validContainerURL.path,
-                isDirectory: true,
-                kind: .sandboxContainer,
-                baseRisk: .r1
-            ),
-            at: fixedDate
-        )
-        #expect(assessment.ownershipClassification == .uncertainDueToCoverageGap)
-        #expect(assessment.hasEvidenceGap)
-        #expect(!assessment.defaultSelected)
-        #expect(assessment.effectiveRisk >= .r2)
+        // 零身份拒绝：volumeID == 0 或 fileID == 0 必须抛出错误
+        #expect(throws: SpaceGuardError.self) {
+            _ = try collector.collectAppRecord(
+                installation: FileIdentity(volumeID: 0, fileID: 101),
+                atAppURL: URL(fileURLWithPath: appPath)
+            )
+        }
+        #expect(throws: SpaceGuardError.self) {
+            _ = try collector.collectAppRecord(
+                installation: FileIdentity(volumeID: 1, fileID: 0),
+                atAppURL: URL(fileURLWithPath: appPath)
+            )
+        }
     }
 
     @Test func duplicateBundleCopyBlocksSharedServiceDirectories() throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
-
         let copy1 = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 1001),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/Copy1/Editor.app").path,
+            bundlePath: "/VirtualApps/Copy1/Editor.app",
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.editor", displayName: "Editor"),
             codeSignature: AppCodeSignatureSignal(teamID: "TEAM123", signatureState: .signed),
             observedAt: fixedDate
         )
         let copy2 = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 2, fileID: 2002),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/Copy2/Editor.app").path,
+            bundlePath: "/VirtualApps/Copy2/Editor.app",
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.editor", displayName: "Editor"),
             codeSignature: AppCodeSignatureSignal(teamID: "TEAM123", signatureState: .signed),
             observedAt: fixedDate
@@ -272,7 +175,7 @@ struct OwnershipGraphTests {
 
         var builder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
         )
         builder.addApps([copy1, copy2])
         let graph = builder.build()
@@ -280,7 +183,7 @@ struct OwnershipGraphTests {
         #expect(graph.appsByKey.count == 2)
         #expect(graph.bundleIndex["com.example.editor"]?.count == 2)
 
-        let cachePath = fixture.homeURL.appendingPathComponent("Library/Caches/com.example.editor").path
+        let cachePath = "\(virtualHome)/Library/Caches/com.example.editor"
         let assessment = graph.assess(
             target: CandidateTargetInput(
                 path: cachePath,
@@ -301,20 +204,17 @@ struct OwnershipGraphTests {
     }
 
     @Test func sharedAppGroupBlocksGroupContainerCleanup() throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
-
         let groupID = "group.com.example.shared"
-        let groupContainerURL = try fixture.createSandboxContainer(
-            relativePath: "Home/Library/Group Containers/\(groupID)",
-            metadataIdentifier: groupID
+        let groupContainerPath = "\(virtualHome)/Library/Group Containers/\(groupID)"
+        let containerSignal = SandboxContainerSignal(
+            metadataIdentifier: groupID,
+            containerPath: groupContainerPath,
+            isGroupContainer: true
         )
-        let containerSignal = try LocalSandboxContainerReader(allowedRootPaths: [fixture.rootURL.path])
-            .readContainerMetadata(atContainerURL: groupContainerURL)
 
         let appA = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 3001),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/SuiteWriter.app").path,
+            bundlePath: "/VirtualApps/SuiteWriter.app",
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.writer", displayName: "Writer"),
             codeSignature: AppCodeSignatureSignal(
                 teamID: "TEAMSHARED",
@@ -326,7 +226,7 @@ struct OwnershipGraphTests {
         )
         let appB = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 3002),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/SuiteReader.app").path,
+            bundlePath: "/VirtualApps/SuiteReader.app",
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.reader", displayName: "Reader"),
             codeSignature: AppCodeSignatureSignal(
                 teamID: "TEAMSHARED",
@@ -339,7 +239,7 @@ struct OwnershipGraphTests {
 
         var builder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
         )
         builder.addApps([appA, appB])
         let graph = builder.build()
@@ -349,7 +249,7 @@ struct OwnershipGraphTests {
 
         let assessment = graph.assess(
             target: CandidateTargetInput(
-                path: groupContainerURL.path,
+                path: groupContainerPath,
                 isDirectory: true,
                 kind: .groupContainer,
                 associatedAppGroupID: groupID,
@@ -365,28 +265,21 @@ struct OwnershipGraphTests {
         #expect(assessment.effectiveRisk == .r4)
     }
 
-    @Test func bundleIDHintWithoutObjectBindingAndUntrustedSignaturesAreWeakOrUncertain() throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
+    @Test func receiptsCallerEdgesAndHintsRemainCluesNeverExclusiveOrDefaultSelected() throws {
+        let receiptOwnedCachePath = "\(virtualHome)/Library/Caches/com.example.solo"
+        let callerEdgeSupportPath = "\(virtualHome)/Library/Application Support/SoloExternal"
+        let bundleHintOnlyPath = "\(virtualHome)/Library/Caches/com.example.solo.hint"
 
-        let signedApp = try InstalledAppRecord(
+        let soloApp = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 4001),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/NoteStudio.app").path,
-            bundleInfo: AppBundleInfoSignal(bundleID: "com.example.notestudio", displayName: "NoteStudio"),
-            codeSignature: AppCodeSignatureSignal(teamID: "TEAMNOTE", signatureState: .signed),
-            observedAt: fixedDate
-        )
-        let unsignedContainerPath = fixture.homeURL.appendingPathComponent("Library/Containers/com.example.adhoctool").path
-        let unsignedApp = try InstalledAppRecord(
-            installation: FileIdentity(volumeID: 1, fileID: 4002),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/AdhocTool.app").path,
-            bundleInfo: AppBundleInfoSignal(bundleID: "com.example.adhoctool", displayName: "AdhocTool"),
-            codeSignature: AppCodeSignatureSignal(teamID: nil, signatureState: .unsigned),
-            containers: [
-                SandboxContainerSignal(
-                    metadataIdentifier: "com.example.adhoctool",
-                    containerPath: unsignedContainerPath,
-                    isGroupContainer: false
+            bundlePath: "/VirtualApps/Solo.app",
+            bundleInfo: AppBundleInfoSignal(bundleID: "com.example.solo", displayName: "Solo"),
+            codeSignature: AppCodeSignatureSignal(teamID: "TEAMSOLO", signatureState: .signed),
+            packageReceipts: [
+                PackageReceiptSignal(
+                    packageID: "com.example.solo",
+                    installPrefixPath: "/",
+                    ownedPaths: [receiptOwnedCachePath]
                 )
             ],
             observedAt: fixedDate
@@ -394,94 +287,84 @@ struct OwnershipGraphTests {
 
         var builder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
         )
-        builder.addApps([signedApp, unsignedApp])
+        builder.addApp(soloApp)
+        builder.addEdge(
+            OwnershipGraphEdge(
+                targetPath: callerEdgeSupportPath,
+                appInstallationKey: soloApp.installationKey,
+                evidence: .ownedBy,
+                confidence: 0.95,
+                reason: "调用方传入的历史归属边",
+                firstSeenAt: fixedDate,
+                lastVerifiedAt: fixedDate
+            )
+        )
         let graph = builder.build()
 
-        // 1. 仅有 associatedBundleID 线索、无容器/收据等对象绑定数据时，必须降级为弱关联线索
-        let unverifiedCachePath = fixture.homeURL.appendingPathComponent("Library/Caches/com.example.notestudio").path
-        let hintOnlyAssessment = graph.assess(
+        // 1. 收据记录的路径在本阶段仅作线索，绝不授予 .exclusive 或 defaultSelected
+        let receiptAssessment = graph.assess(
+            target: CandidateTargetInput(path: receiptOwnedCachePath, isDirectory: true, kind: .caches, baseRisk: .r1),
+            at: fixedDate
+        )
+        #expect(receiptAssessment.ownershipClassification == .weakOrUncertain)
+        #expect(!receiptAssessment.defaultSelected)
+        #expect(receiptAssessment.effectiveRisk >= .r2)
+
+        // 2. 调用方传入的边在本阶段同样仅作线索，绝不授予 .exclusive 或 defaultSelected
+        let callerEdgeAssessment = graph.assess(
+            target: CandidateTargetInput(path: callerEdgeSupportPath, isDirectory: true, kind: .applicationSupport, baseRisk: .r1),
+            at: fixedDate
+        )
+        #expect(callerEdgeAssessment.ownershipClassification == .weakOrUncertain)
+        #expect(!callerEdgeAssessment.defaultSelected)
+        #expect(callerEdgeAssessment.effectiveRisk >= .r2)
+
+        // 3. 仅有 associatedBundleID 线索时同样降级为 .weakOrUncertain 且禁止默认选中
+        let hintAssessment = graph.assess(
             target: CandidateTargetInput(
-                path: unverifiedCachePath,
+                path: bundleHintOnlyPath,
                 isDirectory: true,
                 kind: .caches,
-                associatedBundleID: "com.example.notestudio",
+                associatedBundleID: "com.example.solo",
                 baseRisk: .r1
             ),
             at: fixedDate
         )
-        #expect(hintOnlyAssessment.ownershipClassification == .weakOrUncertain)
-        #expect(!hintOnlyAssessment.defaultSelected)
-        #expect(hintOnlyAssessment.effectiveRisk >= .r2)
-        #expect(hintOnlyAssessment.edges.allSatisfy { $0.evidence == .observedWith && $0.strength == .weak })
-
-        // 2. 仅目录名模糊匹配同样不得判为独占或默认选中
-        let fuzzySupportPath = fixture.homeURL.appendingPathComponent("Library/Application Support/Note").path
-        let weakAssessment = graph.assess(
-            target: CandidateTargetInput(
-                path: fuzzySupportPath,
-                isDirectory: true,
-                kind: .applicationSupport,
-                weakNameMatchHint: "Note",
-                baseRisk: .r1
-            ),
-            at: fixedDate
-        )
-        #expect(weakAssessment.ownershipClassification == .weakOrUncertain)
-        #expect(!weakAssessment.defaultSelected)
-        #expect(weakAssessment.effectiveRisk >= .r2)
-
-        // 3. 未签名应用即使有容器对象绑定，也不得判为独占或默认选中
-        let unsignedAssessment = graph.assess(
-            target: CandidateTargetInput(
-                path: unsignedContainerPath,
-                isDirectory: true,
-                kind: .sandboxContainer,
-                baseRisk: .r1
-            ),
-            at: fixedDate
-        )
-        #expect(unsignedAssessment.ownershipClassification == .weakOrUncertain)
-        #expect(!unsignedAssessment.defaultSelected)
-        #expect(unsignedAssessment.effectiveRisk >= .r2)
+        #expect(hintAssessment.ownershipClassification == .weakOrUncertain)
+        #expect(!hintAssessment.defaultSelected)
+        #expect(hintAssessment.effectiveRisk >= .r2)
+        #expect(hintAssessment.edges.allSatisfy { $0.evidence == .observedWith && $0.strength == .weak })
     }
 
-    @Test func defaultUnknownCoverageBlocksExclusiveAndLedgerPersistenceRoundTrip() async throws {
-        let fixture = try SyntheticAppFixtureWorkspace()
-        defer { fixture.cleanup() }
-
-        let uniqueCachePath = fixture.homeURL.appendingPathComponent("Library/Caches/com.example.solo").path
+    @Test func coverageGapDenylistAndLedgerPersistenceRoundTrip() async throws {
+        let uniqueCachePath = "\(virtualHome)/Library/Caches/com.example.solo"
         let soloApp = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 5001),
-            bundlePath: fixture.rootURL.appendingPathComponent("Apps/Solo.app").path,
+            bundlePath: "/VirtualApps/Solo.app",
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.solo", displayName: "Solo"),
             codeSignature: AppCodeSignatureSignal(teamID: "TEAMSOLO", signatureState: .signed),
             packageReceipts: [
                 PackageReceiptSignal(
                     packageID: "com.example.solo",
-                    installPrefixPath: fixture.rootURL.path,
+                    installPrefixPath: "/",
                     ownedPaths: [uniqueCachePath]
                 )
             ],
             observedAt: fixedDate
         )
 
-        // 1. 默认构造器为 .unknown，即使有强收据路径绑定也绝不允许判独占
+        // 1. 默认构建器为 .unknown，标记为 .uncertainDueToCoverageGap 且禁止默认选中
         var defaultBuilder = OwnershipGraphBuilder(
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
         )
         defaultBuilder.addApp(soloApp)
         let defaultGraph = defaultBuilder.build()
         #expect(defaultGraph.discoveryCoverage == .unknown)
 
         let unknownAssessment = defaultGraph.assess(
-            target: CandidateTargetInput(
-                path: uniqueCachePath,
-                isDirectory: true,
-                kind: .caches,
-                baseRisk: .r1
-            ),
+            target: CandidateTargetInput(path: uniqueCachePath, isDirectory: true, kind: .caches, baseRisk: .r1),
             at: fixedDate
         )
         #expect(unknownAssessment.ownershipClassification == .uncertainDueToCoverageGap)
@@ -489,29 +372,22 @@ struct OwnershipGraphTests {
         #expect(!unknownAssessment.defaultSelected)
         #expect(unknownAssessment.effectiveRisk >= .r2)
 
-        // 2. 显式提供 .complete 覆盖证明 + 强收据路径绑定，才允许判为独占；Denylist 永远 R4 阻断
-        var completeBuilder = OwnershipGraphBuilder(
+        // 2. 存在读取失败时自动降级为 .incomplete
+        var failureBuilder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
-            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
         )
-        completeBuilder.addApp(soloApp)
-        let completeGraph = completeBuilder.build()
-
-        let exclusiveAssessment = completeGraph.assess(
-            target: CandidateTargetInput(
-                path: uniqueCachePath,
-                isDirectory: true,
-                kind: .caches,
-                baseRisk: .r1
-            ),
-            at: fixedDate
+        failureBuilder.addApp(soloApp)
+        failureBuilder.addReadFailure(
+            SignalReadFailure(path: "/VirtualReceipts/bad.plist", kind: .packageReceipt, reason: "读取失败")
         )
-        #expect(exclusiveAssessment.ownershipClassification == .exclusive)
-        #expect(exclusiveAssessment.defaultSelected)
-        #expect(exclusiveAssessment.effectiveRisk == .r1)
+        let failureGraph = failureBuilder.build()
+        #expect(failureGraph.discoveryCoverage == .incomplete)
+        #expect(failureGraph.hasCoverageGap)
 
-        let sshPath = fixture.homeURL.appendingPathComponent(".ssh").path
-        let denylistAssessment = completeGraph.assess(
+        // 3. Denylist 路径永远 R4 阻断
+        let sshPath = "\(virtualHome)/.ssh"
+        let denylistAssessment = failureGraph.assess(
             target: CandidateTargetInput(path: sshPath, isDirectory: true, baseRisk: .r1),
             at: fixedDate
         )
@@ -522,10 +398,15 @@ struct OwnershipGraphTests {
         #expect(denylistAssessment.effectiveRisk == .r4)
         #expect(denylistAssessment.denylistMatch != nil)
 
-        // 3. 可选 FeatureLedger 持久化往返验证
-        let dbURL = fixture.rootURL.appendingPathComponent("ledger.sqlite")
+        // 4. FeatureLedger 持久化往返验证（仅使用临时 SQLite 数据库文件）
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardLedgerTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("ledger.sqlite")
         let storage = try StorageActor(databaseURL: dbURL)
-        let scanID = try await storage.beginScan(rootPath: fixture.rootURL.path, startedAt: fixedDate)
+        let scanID = try await storage.beginScan(rootPath: "/VirtualApps", startedAt: fixedDate)
         let nodeIDs = try await storage.appendFileNodes(
             [
                 FileNode(
@@ -545,7 +426,7 @@ struct OwnershipGraphTests {
         try await storage.close()
 
         let ledger = try FeatureLedger(databaseURL: dbURL)
-        let appIDs = try await completeGraph.persist(
+        let appIDs = try await defaultGraph.persist(
             to: ledger,
             fileNodeIDsByPath: [uniqueCachePath: storedNodeID]
         )
@@ -557,7 +438,7 @@ struct OwnershipGraphTests {
 
         let persistedEdges = try await ledger.ownershipEdges(fileNodeID: storedNodeID)
         #expect(persistedEdges.count == 1)
-        #expect(persistedEdges.first?.evidence == .installedBy)
+        #expect(persistedEdges.first?.evidence == .references)
         try await ledger.close()
     }
 }

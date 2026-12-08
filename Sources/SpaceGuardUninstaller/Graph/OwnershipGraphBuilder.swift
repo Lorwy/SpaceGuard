@@ -147,16 +147,16 @@ public struct OwnershipGraphBuilder: Sendable {
                 )
             }
 
-            // 4. 生成安装包收据归属边
+            // 4. 生成安装包收据线索边（阶段稿仅作归属线索，待绑定目标对象身份后再提升强归属）
             for receipt in record.packageReceipts {
                 for ownedPath in receipt.ownedPaths {
                     allEdges.append(
                         OwnershipGraphEdge(
                             targetPath: ownedPath,
                             appInstallationKey: record.installationKey,
-                            evidence: .installedBy,
-                            confidence: 0.90,
-                            reason: "安装包收据 \(receipt.packageID)",
+                            evidence: .references,
+                            confidence: 0.65,
+                            reason: "安装包收据线索 \(receipt.packageID)（阶段稿未绑定目标对象身份，不授独占）",
                             firstSeenAt: record.observedAt,
                             lastVerifiedAt: record.observedAt
                         )

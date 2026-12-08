@@ -163,49 +163,22 @@ public struct OwnershipGraph: Sendable {
             )
         }
 
-        // 5. 判定是否具备有效强对象绑定归属
-        let strongEdges = resolvedEdges.filter { $0.strength == .strong }
-        guard let primaryKey = referencingApps.first, !strongEdges.isEmpty else {
-            return uncertainAssessment(
-                normalizedPath: normalizedPath,
-                target: target,
-                classification: .weakOrUncertain,
-                hasEvidenceGap: false,
-                edges: resolvedEdges,
-                referencingApps: referencingApps,
-                reasons: ["仅命中弱归属信号或缺少对象路径绑定强证据，不当作独占归属"]
-            )
+        // 5. 阶段稿保守规则：收据路径、调用方传入边、associatedBundleID、弱信号及不可信签名均只作线索，
+        // 绝不授予 .exclusive，defaultSelected 严格保持 false；待后续接入与当前对象身份 (volumeID, fileID) 绑定且覆盖完整的扫描证据后再提升。
+        var reasons: [String] = []
+        if let primaryKey = referencingApps.first, let appRecord = appsByKey[primaryKey], appRecord.identity.signatureState != .signed {
+            reasons.append("应用签名状态为 \(appRecord.identity.signatureState.rawValue)，无法确认完整代码签名归属，禁止默认选中")
         }
+        reasons.append("阶段交付仅将收据/外部边/关联信号留作归属线索（待后续接入与当前对象身份 (volumeID, fileID) 绑定且覆盖完整的扫描证据后再提升独占与默认选择）")
 
-        // 6. 签名不可信时（.unsigned / .invalid / .unknown）不当作独占归属
-        if let appRecord = appsByKey[primaryKey], appRecord.identity.signatureState != .signed {
-            return uncertainAssessment(
-                normalizedPath: normalizedPath,
-                target: target,
-                classification: .weakOrUncertain,
-                hasEvidenceGap: false,
-                edges: resolvedEdges,
-                referencingApps: referencingApps,
-                reasons: [
-                    "应用签名状态为 \(appRecord.identity.signatureState.rawValue)，无法确认完整代码签名归属，禁止默认选中"
-                ]
-            )
-        }
-
-        // 7. 覆盖完整、无共享冲突、强对象绑定证据且签名有效，才可判定为独占
-        return TargetOwnershipAssessment(
-            targetPath: normalizedPath,
-            isDirectory: target.isDirectory,
-            conflictState: .none,
-            ownershipClassification: .exclusive,
-            isBlockedFromSelection: false,
-            defaultSelected: target.baseRisk.allowsDefaultSelection,
-            effectiveRisk: target.baseRisk,
+        return uncertainAssessment(
+            normalizedPath: normalizedPath,
+            target: target,
+            classification: .weakOrUncertain,
             hasEvidenceGap: false,
-            denylistMatch: nil,
             edges: resolvedEdges,
             referencingApps: referencingApps,
-            reasons: ["覆盖完整且有强对象绑定证据，独占归属应用 \(primaryKey.bundleID)（volume=\(primaryKey.volumeID), inode=\(primaryKey.fileID)）"]
+            reasons: reasons
         )
     }
 
