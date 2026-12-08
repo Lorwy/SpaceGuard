@@ -1,0 +1,327 @@
+import Darwin
+import Foundation
+import SpaceGuardCore
+import SpaceGuardStorage
+
+/// 废纸篓不覆盖还原适配器协议。
+///
+/// 实现者仅执行原子/安全移动还原，**严禁**覆盖目标路径已存在的任何文件、目录或符号链接。
+public protocol UndoRestoreAdapting: Sendable {
+    /// 将废纸篓中的条目移动还原到原路径（绝不覆盖目标）。
+    /// - Parameters:
+    ///   - trashPath: 废纸篓内的源路径。
+    ///   - originalPath: 期望还原回的原绝对路径。
+    func restoreItem(from trashPath: String, to originalPath: String) throws
+}
+
+/// 阶段稿默认启用的显式停用还原适配器。
+///
+/// 真实系统还原适配器与实机绑定留待后续 PR 另验；本阶段仅提供无副作用的停用接口与协议抽象。
+public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
+    /// 创建默认停用的还原适配器。
+    public init() {}
+
+    public func restoreItem(from trashPath: String, to originalPath: String) throws {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "restoreItem(disabled)",
+            path: originalPath,
+            errnoCode: ENOTSUP
+        )
+    }
+}
+
+/// 还原目的地安全性校验协议（支持 POSIX 实测实现与无副作用测试替身注入）。
+public protocol UndoDestinationChecking: Sendable {
+    /// 校验目标路径不存在任何冲突条目，且其父目录真实存在、为非符号链接目录并具备写权限。
+    func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws
+}
+
+/// 基于 POSIX `lstat` 与 `access` 的严格目的地安全性校验器（严禁使用 `fileExists`）。
+public struct PosixUndoDestinationChecker: UndoDestinationChecking, Sendable {
+    /// 创建 POSIX 目的地校验器。
+    public init() {}
+
+    public func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {
+        // 1. 严禁使用 fileExists：仅当 lstat 明确返回 ENOENT 时确认无普通文件/目录/悬空符号链接冲突
+        var destStat = stat()
+        errno = 0
+        if lstat(originalPath, &destStat) == 0 {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+        let destErrno = errno
+        guard destErrno == ENOENT else {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+
+        // 2. 校验父目录真实存在、是实体目录（非符号链接）且当前进程可写可执行
+        let parentPath = URL(fileURLWithPath: originalPath).deletingLastPathComponent().path
+        var parentStat = stat()
+        errno = 0
+        guard lstat(parentPath, &parentStat) == 0 else {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+        guard (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+        guard access(parentPath, W_OK | X_OK) == 0 else {
+            throw SpaceGuardError.permissionDenied(path: parentPath, errnoCode: errno)
+        }
+    }
+}
+
+/// 冲突安全不覆盖撤销执行器。
+///
+/// 在还原前强制执行：
+/// 1. 操作终态核验与未决对账记录拦截（未决时不重做）；
+/// 2. 通过只读探针核对废纸篓对象当前 `(volumeID, fileID)`、`fileType`、`logicalBytes` 与原账本记录一致；
+/// 3. `HardcodedDenylist` 对原路径、父目录与废纸篓真实路径的多重护栏校验；
+/// 4. 目的地严格无冲突（`ENOENT`）与实体可写父目录校验；
+/// 5. 还原前先在 `ReconciliationJournal` 独占领取 `undoInFlight`，若还原异常或账本更新失败均保留未决暂停，
+///    仅在账本更新 `.restored` 成功后才结清未决记录。
+public actor UndoExecutorActor {
+    private var ledger: FeatureLedger?
+    private let restoreAdapter: any UndoRestoreAdapting
+    private let probe: any ReadOnlyTargetProbing
+    private let destinationChecker: any UndoDestinationChecking
+    private let reconciliationJournal: ReconciliationJournal
+    private let denylist: HardcodedDenylist
+    private let clock: @Sendable () -> Date
+    private var activeOperations: Set<UUID> = []
+    private let beforeLedgerCommitHook: (@Sendable () throws -> Void)?
+
+    /// 创建撤销执行器实例。
+    public init(
+        databaseURL: URL,
+        restoreAdapter: any UndoRestoreAdapting = DisabledUndoRestoreAdapter(),
+        probe: any ReadOnlyTargetProbing = PosixReadOnlyTargetProbe(),
+        destinationChecker: any UndoDestinationChecking = PosixUndoDestinationChecker(),
+        reconciliationJournal: ReconciliationJournal? = nil,
+        denylist: HardcodedDenylist = HardcodedDenylist(),
+        clock: @escaping @Sendable () -> Date = Date.init
+    ) throws {
+        self.ledger = try FeatureLedger(databaseURL: databaseURL)
+        self.restoreAdapter = restoreAdapter
+        self.probe = probe
+        self.destinationChecker = destinationChecker
+        self.reconciliationJournal = reconciliationJournal
+            ?? ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: databaseURL))
+        self.denylist = denylist
+        self.clock = clock
+        self.beforeLedgerCommitHook = nil
+    }
+
+    init(
+        databaseURL: URL,
+        restoreAdapter: any UndoRestoreAdapting,
+        probe: any ReadOnlyTargetProbing,
+        destinationChecker: any UndoDestinationChecking,
+        reconciliationJournal: ReconciliationJournal,
+        denylist: HardcodedDenylist,
+        clock: @escaping @Sendable () -> Date,
+        beforeLedgerCommitHook: (@Sendable () throws -> Void)?
+    ) throws {
+        self.ledger = try FeatureLedger(databaseURL: databaseURL)
+        self.restoreAdapter = restoreAdapter
+        self.probe = probe
+        self.destinationChecker = destinationChecker
+        self.reconciliationJournal = reconciliationJournal
+        self.denylist = denylist
+        self.clock = clock
+        self.beforeLedgerCommitHook = beforeLedgerCommitHook
+    }
+
+    /// 关闭底层账本数据库连接。
+    public func close() async throws {
+        guard let activeLedger = ledger else { return }
+        ledger = nil
+        try await activeLedger.close()
+    }
+
+    /// 从废纸篓安全还原指定事务中的单个已删除条目。
+    public func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+        let activeLedger = try requireLedger()
+
+        guard activeOperations.insert(operationID).inserted else {
+            throw SpaceGuardError.storageError(
+                reason: "操作 \(operationID.uuidString) 正在执行撤销中，拒绝并发重入"
+            )
+        }
+        defer { activeOperations.remove(operationID) }
+
+        // 1. 存在未决对账记录时禁止重做或撤销
+        let pendingReconciliations = try reconciliationJournal.records(forOperationID: operationID)
+        guard pendingReconciliations.isEmpty else {
+            throw SpaceGuardError.storageError(
+                reason: "操作 \(operationID.uuidString) 存在未决对账记录，禁止执行撤销还原"
+            )
+        }
+
+        guard let operation = try await activeLedger.operation(id: operationID) else {
+            throw SpaceGuardError.storageError(reason: "未找到操作记录: \(operationID.uuidString)")
+        }
+
+        guard operation.status != .pending else {
+            throw SpaceGuardError.storageError(reason: "操作仍处于 pending 状态，不允许执行撤销还原")
+        }
+
+        guard let manifestItem = operation.manifest.items.first(where: { $0.id == itemID }),
+              let outcome = operation.outcomes.first(where: { $0.itemID == itemID }) else {
+            throw SpaceGuardError.storageError(reason: "操作记录中不存在目标条目: \(itemID.uuidString)")
+        }
+
+        if outcome.status == .restored {
+            return outcome
+        }
+
+        guard outcome.status == .completed, let trashPath = outcome.trashPath else {
+            throw SpaceGuardError.storageError(reason: "目标条目不是已移入废纸篓状态或缺少废纸篓路径，无法还原")
+        }
+
+        let originalPath = manifestItem.canonicalPath
+        let isDirectory = (manifestItem.fileType == .directory)
+
+        // 2. 校验原路径、父目录与废纸篓路径均不命中硬编码 Denylist
+        let parentPath = URL(fileURLWithPath: originalPath).deletingLastPathComponent().path
+        try denylist.validateDeletable(path: originalPath, isDirectory: isDirectory)
+        try denylist.validateDeletable(path: parentPath, isDirectory: true)
+
+        // 3. 核对废纸篓中当前对象的真实身份（volumeID/fileID/fileType/logicalBytes）与原记录一致
+        try verifyTrashObjectIdentity(
+            manifestItem: manifestItem,
+            trashPath: trashPath,
+            isDirectory: isDirectory
+        )
+
+        // 4. 校验目的地无冲突（ENOENT）且父目录为实体可写目录
+        try destinationChecker.validateDestinationSafeForRestore(
+            originalPath: originalPath,
+            trashPath: trashPath
+        )
+
+        // 5. 还原前先独占领取 undoInFlight；任何还原异常或记账失败均保留未决暂停
+        try reconciliationJournal.claimInFlight(
+            operationID: operationID,
+            itemID: itemID,
+            originalPath: originalPath,
+            trashPath: trashPath,
+            initialState: .undoInFlight,
+            at: clock()
+        )
+
+        // 5.1 取得独占领取后必须重新读取权威账本；若已被其他实例还原记账，立即释放领取并幂等返回
+        guard let latestOperation = try await activeLedger.operation(id: operationID),
+              let latestOutcome = latestOperation.outcomes.first(where: { $0.itemID == itemID }) else {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            throw SpaceGuardError.storageError(reason: "重读权威账本失败，操作或条目不存在: \(itemID.uuidString)")
+        }
+        if latestOutcome.status == .restored {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            return latestOutcome
+        }
+        guard latestOperation.status != .pending,
+              latestOutcome.status == .completed,
+              latestOutcome.trashPath != nil else {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            throw SpaceGuardError.storageError(reason: "条目当前已不再处于可还原的 completed 状态，拒绝执行还原")
+        }
+
+        do {
+            try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
+        } catch {
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: operationID,
+                itemID: itemID,
+                originalPath: originalPath,
+                state: .unresolvedUndo,
+                trashPath: trashPath,
+                errorReason: "还原适配器执行异常，结果可能不明: \(error.localizedDescription)",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(itemID.uuidString) 还原阶段异常（\(error.localizedDescription)），已保留未决对账暂停状态"
+            )
+        }
+
+        do {
+            if let beforeLedgerCommitHook {
+                try beforeLedgerCommitHook()
+            }
+            try await activeLedger.recordRestoredOperationItem(operationID: operationID, itemID: itemID)
+        } catch {
+            try reconciliationJournal.markPendingReconciliation(
+                operationID: operationID,
+                itemID: itemID,
+                originalPath: originalPath,
+                state: .restoredPendingLedger,
+                trashPath: trashPath,
+                errorReason: "还原已执行但账本落盘失败: \(error.localizedDescription)",
+                at: clock()
+            )
+            throw SpaceGuardError.storageError(
+                reason: "条目 \(itemID.uuidString) 已调用还原但账本更新失败，已保留未决对账暂停状态"
+            )
+        }
+
+        try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+
+        return OperationItemOutcome(
+            itemID: itemID,
+            status: .restored,
+            trashPath: trashPath,
+            error: nil
+        )
+    }
+
+    // MARK: - 私有安全检查辅助
+
+    private func requireLedger() throws -> FeatureLedger {
+        guard let activeLedger = ledger else {
+            throw SpaceGuardError.storageError(reason: "UndoExecutorActor 数据库连接已关闭")
+        }
+        return activeLedger
+    }
+
+    private func verifyTrashObjectIdentity(
+        manifestItem: OperationManifestItem,
+        trashPath: String,
+        isDirectory: Bool
+    ) throws {
+        let trashProbeItem = OperationManifestItem(
+            id: manifestItem.id,
+            identity: manifestItem.identity,
+            canonicalPath: trashPath,
+            fileType: manifestItem.fileType,
+            logicalBytes: manifestItem.logicalBytes,
+            modifiedAt: manifestItem.modifiedAt,
+            riskLevel: manifestItem.riskLevel,
+            ruleID: manifestItem.ruleID
+        )
+
+        guard let observation = try probe.probe(item: trashProbeItem),
+              let resolvedTrashPath = observation.targetSnapshot.resolvedPath,
+              let observedIdentity = observation.targetSnapshot.observedIdentity,
+              let observedFileType = observation.targetSnapshot.observedFileType,
+              let observedLogicalBytes = observation.observedLogicalBytes else {
+            throw SpaceGuardError.toctouMismatch(
+                path: trashPath,
+                reason: "无法核验废纸篓对象实时身份或路径解析失败，拒绝还原"
+            )
+        }
+
+        try denylist.validateDeletable(
+            path: trashPath,
+            resolvedPath: resolvedTrashPath,
+            isDirectory: isDirectory
+        )
+
+        guard observedIdentity.isConfirmed,
+              observedIdentity == manifestItem.identity,
+              observedFileType == manifestItem.fileType,
+              observedLogicalBytes == manifestItem.logicalBytes else {
+            throw SpaceGuardError.toctouMismatch(
+                path: trashPath,
+                reason: "废纸篓对象身份、类型或字节大小与原删除记录不一致，拒绝还原"
+            )
+        }
+    }
+}
