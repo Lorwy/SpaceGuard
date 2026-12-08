@@ -67,11 +67,21 @@ let package = Package(
                 "SpaceGuardUninstaller",
                 "SpaceGuardDedupe",
                 "SpaceGuardAI"
+            ],
+            resources: [
+                .process("Resources")
             ]
         ),
         .testTarget(
             name: "SpaceGuardCoreTests",
             dependencies: ["SpaceGuardCore"]
+        ),
+        .testTarget(
+            name: "SpaceGuardAppTests",
+            dependencies: [
+                "SpaceGuardApp",
+                "SpaceGuardCore"
+            ]
         )
     ]
 )
