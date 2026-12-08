@@ -225,6 +225,43 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertNil(report.entries.first?.deltaBytes)
     }
 
+    func testBaselineGapPathProtectsDirectoryFromFalseAddition() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let engine = SnapshotDiffEngine()
+        let shieldedID = FileIdentity(volumeID: 1, fileID: 402)
+
+        // 基线声称拥有 completeDirectorySet（但不含 shieldedID），同时在 gapPaths 中记录了 /Users/test/Shielded
+        let baselineWithGapPath = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now.addingTimeInterval(-3600),
+            gapPaths: ["/Users/test/Shielded"],
+            snapshots: [],
+            verifiedRootAllocatedBytes: 1_000,
+            existenceEvidence: .completeDirectorySet([])
+        )
+
+        let current = makeBatch(
+            rootPath: "/Users/test",
+            volumeUUID: volumeA,
+            volumeID: 1,
+            capturedAt: now,
+            snapshots: [
+                DirectorySnapshot(identity: shieldedID, path: "/Users/test/Shielded/Cache", capturedAt: now, allocatedBytes: 5_000_000, fileCount: 10)
+            ],
+            verifiedRootAllocatedBytes: 6_000_000,
+            existenceEvidence: .completeDirectorySet([shieldedID])
+        )
+
+        let report = engine.compare(baseline: baselineWithGapPath, current: current, window: .oneHour)
+        XCTAssertTrue(report.comparability.isComparable)
+        XCTAssertEqual(report.entries.count, 1)
+        XCTAssertEqual(report.entries.first?.status, .unknown)
+        XCTAssertNil(report.entries.first?.deltaBytes)
+        XCTAssertTrue(report.topGrowthEntries(limit: 5).isEmpty)
+    }
+
     func testRecentAdditionsSeparatesThreeTimestampsAndIdentifiesOlderOrigin() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current

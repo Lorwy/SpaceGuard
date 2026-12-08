@@ -657,8 +657,10 @@ public struct SnapshotDiffEngine: Sendable {
 
             switch (baseSnap, currSnap) {
             case (nil, let curr?):
+                let normalizedPath = Self.normalizePath(curr.path)
+                let affectedByBaselineGaps = isPathAffectedByGaps(normalizedPath, gapPaths: baseline.gapPaths)
                 let confirmedAbsentInBaseline: Bool
-                if case let .completeDirectorySet(baselineIDs) = baseline.existenceEvidence {
+                if !affectedByBaselineGaps, case let .completeDirectorySet(baselineIDs) = baseline.existenceEvidence {
                     confirmedAbsentInBaseline = !baselineIDs.contains(identity)
                 } else {
                     confirmedAbsentInBaseline = false
@@ -668,7 +670,7 @@ public struct SnapshotDiffEngine: Sendable {
                     results.append(
                         DirectoryDiffEntry(
                             identity: identity,
-                            path: curr.path,
+                            path: normalizedPath,
                             status: .added,
                             baselineBytes: nil,
                             currentBytes: curr.allocatedBytes,
@@ -678,17 +680,20 @@ public struct SnapshotDiffEngine: Sendable {
                         )
                     )
                 } else {
+                    let note = affectedByBaselineGaps
+                        ? "基线在该路径存在覆盖缺口，不判定为新增"
+                        : "基线无该目录快照且缺少独立存在性证据（可能跨大小阈值进入快照），保守标为未知"
                     results.append(
                         DirectoryDiffEntry(
                             identity: identity,
-                            path: curr.path,
+                            path: normalizedPath,
                             status: .unknown,
                             baselineBytes: nil,
                             currentBytes: curr.allocatedBytes,
                             deltaBytes: nil,
                             baselineFileCount: nil,
                             currentFileCount: curr.fileCount,
-                            note: "基线无该目录快照且缺少独立存在性证据（可能跨大小阈值进入快照），保守标为未知"
+                            note: note
                         )
                     )
                 }
