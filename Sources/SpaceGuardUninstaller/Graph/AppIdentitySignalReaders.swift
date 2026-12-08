@@ -24,13 +24,48 @@ public protocol SandboxContainerReading: Sendable {
     func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal
 }
 
+/// 信号 4 读取结果：保留成功解析的收据与部分读取失败记录（绝不默默忽略失败）。
+public struct PackageReceiptBatchResult: Sendable, Equatable {
+    /// 成功解析的收据信号
+    public let receipts: [PackageReceiptSignal]
+    /// 解析过程中发生的部分读取失败记录
+    public let readFailures: [SignalReadFailure]
+
+    /// 创建收据批量读取结果。
+    public init(receipts: [PackageReceiptSignal], readFailures: [SignalReadFailure]) {
+        self.receipts = receipts
+        self.readFailures = readFailures
+    }
+}
+
+/// 单个应用副本多信号采集结果：保留已采集记录与部分信号读取失败/未验证根证据。
+public struct AppRecordCollectionResult: Sendable, Equatable {
+    /// 采集到的独立应用安装副本记录
+    public let record: InstalledAppRecord
+    /// 采集关联容器或收据期间发生的部分读取失败
+    public let readFailures: [SignalReadFailure]
+    /// 未能通过已验证根校验或发生跳过处理的路径列表
+    public let unverifiedRoots: [String]
+
+    /// 创建应用副本采集结果。
+    public init(
+        record: InstalledAppRecord,
+        readFailures: [SignalReadFailure] = [],
+        unverifiedRoots: [String] = []
+    ) {
+        self.record = record
+        self.readFailures = readFailures
+        self.unverifiedRoots = unverifiedRoots
+    }
+}
+
 /// 信号 4 读取器协议：只读解析安装包收据 `.plist`。
 public protocol PackageReceiptReading: Sendable {
     /// 读取单个收据 `.plist` 文件。
     func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal
 
-    /// 读取指定收据目录下全部 `.plist` 收据文件（例如 `/var/db/receipts` 或测试夹具目录）。
-    func readReceipts(fromDirectoryURL directoryURL: URL) throws -> [PackageReceiptSignal]
+    /// 读取指定收据目录下全部 `.plist` 收据文件，并显式返回所有部分读取失败记录。
+    func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult
 }
 
 // MARK: - 只读底层 POSIX 安全读取工具（不跟随符号链接 + 有界读取）
@@ -39,6 +74,30 @@ public protocol PackageReceiptReading: Sendable {
 enum SafeReadonlyFileIO {
     /// 单份 plist 元数据允许读取的最大字节数（2 MiB）
     static let defaultMaxPlistBytes = 2 * 1024 * 1024
+
+    /// 校验目标路径必须位于显式传入的已验证扫描根（`allowedRoots`）之内，防止越界读取未验证目录。
+    static func ensurePathWithinAllowedRoots(_ path: String, allowedRoots: [String]) throws -> String {
+        guard let normalizedPath = InstalledAppRecord.normalizeLexicalAbsolutePath(path) else {
+            throw SpaceGuardError.invalidPath(path: path, reason: "路径必须为合法绝对路径")
+        }
+        guard !allowedRoots.isEmpty else {
+            throw SpaceGuardError.invalidPath(
+                path: normalizedPath,
+                reason: "未提供已验证扫描根边界（allowedRootPaths 为空），拒绝读取本地路径"
+            )
+        }
+        let normalizedRoots = allowedRoots.compactMap { InstalledAppRecord.normalizeLexicalAbsolutePath($0) }
+        let isContained = normalizedRoots.contains { root in
+            root == "/" || normalizedPath == root || normalizedPath.hasPrefix(root + "/")
+        }
+        guard isContained else {
+            throw SpaceGuardError.invalidPath(
+                path: normalizedPath,
+                reason: "路径不在已验证扫描根范围内，拒绝越界读取"
+            )
+        }
+        return normalizedPath
+    }
 
     /// 检查路径是否非空、为绝对路径、非符号链接且具备非零 `(volumeID, fileID)`。
     /// - Parameters:
@@ -173,23 +232,30 @@ enum SafeReadonlyFileIO {
 
 // MARK: - 1. Info.plist 只读读取器
 
-/// 本地 `.app/Contents/Info.plist` 只读解析器（不跟随符号链接、有界读取）。
+/// 本地 `.app/Contents/Info.plist` 只读解析器（限定于已验证扫描根，不跟随符号链接、有界读取）。
 public struct LocalBundleInfoReader: BundleInfoReading {
     /// 允许读取的最大字节数
     public let maxBytes: Int
+    /// 已验证扫描根白名单；为空时拒绝本地读取
+    public let allowedRootPaths: [String]
 
     /// 创建本地 `Info.plist` 读取器。
-    public init(maxBytes: Int = 2 * 1024 * 1024) {
+    public init(allowedRootPaths: [String] = [], maxBytes: Int = 2 * 1024 * 1024) {
+        self.allowedRootPaths = allowedRootPaths
         self.maxBytes = maxBytes
     }
 
     /// 读取并解析 `.app/Contents/Info.plist`。
     public func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
+        let normalizedAppPath = try SafeReadonlyFileIO.ensurePathWithinAllowedRoots(
+            appURL.path,
+            allowedRoots: allowedRootPaths
+        )
         try SafeReadonlyFileIO.ensureNoSymlinkComponents(
-            fromBasePath: appURL.path,
+            fromBasePath: normalizedAppPath,
             relativeComponents: ["Contents", "Info.plist"]
         )
-        let infoPlistPath = appURL
+        let infoPlistPath = URL(fileURLWithPath: normalizedAppPath, isDirectory: true)
             .appendingPathComponent("Contents", isDirectory: true)
             .appendingPathComponent("Info.plist", isDirectory: false)
             .path
@@ -278,19 +344,25 @@ public struct LocalCodeSignatureReader: CodeSignatureReading {
 
 // MARK: - 3. 沙盒容器元数据只读读取器
 
-/// 本地沙盒容器 `.com.apple.containermanagerd.metadata.plist` 只读解析器。
+/// 本地沙盒容器 `.com.apple.containermanagerd.metadata.plist` 只读解析器（限定于已验证扫描根）。
 public struct LocalSandboxContainerReader: SandboxContainerReading {
     /// 允许读取的最大字节数
     public let maxBytes: Int
+    /// 已验证扫描根白名单；为空时拒绝本地读取
+    public let allowedRootPaths: [String]
 
     /// 创建本地沙盒容器元数据读取器。
-    public init(maxBytes: Int = 2 * 1024 * 1024) {
+    public init(allowedRootPaths: [String] = [], maxBytes: Int = 2 * 1024 * 1024) {
+        self.allowedRootPaths = allowedRootPaths
         self.maxBytes = maxBytes
     }
 
     /// 读取容器目录下的 `.com.apple.containermanagerd.metadata.plist`。
     public func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal {
-        let normalizedContainerPath = InstalledAppRecord.normalizeLexicalAbsolutePath(containerURL.path) ?? containerURL.path
+        let normalizedContainerPath = try SafeReadonlyFileIO.ensurePathWithinAllowedRoots(
+            containerURL.path,
+            allowedRoots: allowedRootPaths
+        )
         try SafeReadonlyFileIO.ensureNoSymlinkComponents(
             fromBasePath: normalizedContainerPath,
             relativeComponents: [".com.apple.containermanagerd.metadata.plist"]
@@ -315,19 +387,25 @@ public struct LocalSandboxContainerReader: SandboxContainerReading {
 
 // MARK: - 4. 安装包收据只读读取器
 
-/// 本地安装包收据（如 `/var/db/receipts/*.plist` 或测试夹具目录）只读解析器。
+/// 本地安装包收据（限定于已验证扫描根）只读解析器。
 public struct LocalPackageReceiptReader: PackageReceiptReading {
     /// 允许读取的最大字节数
     public let maxBytes: Int
+    /// 已验证扫描根白名单；为空时拒绝本地读取
+    public let allowedRootPaths: [String]
 
     /// 创建本地安装包收据读取器。
-    public init(maxBytes: Int = 2 * 1024 * 1024) {
+    public init(allowedRootPaths: [String] = [], maxBytes: Int = 2 * 1024 * 1024) {
+        self.allowedRootPaths = allowedRootPaths
         self.maxBytes = maxBytes
     }
 
     /// 读取单个收据 `.plist` 文件，提取包 ID、安装前缀与归属路径。
     public func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal {
-        let normalizedReceiptPath = InstalledAppRecord.normalizeLexicalAbsolutePath(receiptURL.path) ?? receiptURL.path
+        let normalizedReceiptPath = try SafeReadonlyFileIO.ensurePathWithinAllowedRoots(
+            receiptURL.path,
+            allowedRoots: allowedRootPaths
+        )
         let dict = try SafeReadonlyFileIO.readPropertyListDictionary(atPath: normalizedReceiptPath, maxBytes: maxBytes)
 
         let packageID = (dict["PackageIdentifier"] as? String)
@@ -371,9 +449,12 @@ public struct LocalPackageReceiptReader: PackageReceiptReading {
         )
     }
 
-    /// 只读遍历显式传入目录中的 `.plist` 收据文件（不跟随符号链接）。
-    public func readReceipts(fromDirectoryURL directoryURL: URL) throws -> [PackageReceiptSignal] {
-        let normalizedDir = InstalledAppRecord.normalizeLexicalAbsolutePath(directoryURL.path) ?? directoryURL.path
+    /// 只读遍历显式传入目录中的 `.plist` 收据文件（不跟随符号链接），并保留所有失败记录。
+    public func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
+        let normalizedDir = try SafeReadonlyFileIO.ensurePathWithinAllowedRoots(
+            directoryURL.path,
+            allowedRoots: allowedRootPaths
+        )
         _ = try SafeReadonlyFileIO.inspectNonSymlinkIdentity(atPath: normalizedDir, expectedDirectory: true)
 
         let entries: [String]
@@ -384,68 +465,105 @@ public struct LocalPackageReceiptReader: PackageReceiptReading {
         }
 
         var signals: [PackageReceiptSignal] = []
+        var readFailures: [SignalReadFailure] = []
         for name in entries where name.hasSuffix(".plist") {
             let fileURL = URL(fileURLWithPath: normalizedDir, isDirectory: true)
                 .appendingPathComponent(name, isDirectory: false)
-            if let signal = try? readReceipt(atURL: fileURL) {
+            do {
+                let signal = try readReceipt(atURL: fileURL)
                 signals.append(signal)
+            } catch {
+                readFailures.append(
+                    SignalReadFailure(
+                        path: fileURL.path,
+                        kind: .packageReceipt,
+                        reason: error.localizedDescription
+                    )
+                )
             }
         }
-        return signals
+        return PackageReceiptBatchResult(receipts: signals, readFailures: readFailures)
     }
 }
 
 // MARK: - 显式目录应用副本采集器
 
-/// 仅针对显式传入 `.app` URL 集合的多信号应用身份采集器（绝不扫描 `/Applications` 或用户目录）。
+/// 仅针对已验证扫描根内显式传入 `.app` URL 集合的多信号应用身份采集器（绝不扫描 `/Applications` 或用户目录）。
 public struct AppIdentitySignalCollector: Sendable {
     private let bundleInfoReader: any BundleInfoReading
     private let codeSignatureReader: any CodeSignatureReading
     private let containerReader: any SandboxContainerReading
     private let receiptReader: any PackageReceiptReading
+    private let allowedRootPaths: [String]
+
+    /// 使用默认只读读取器与已验证扫描根创建采集器。
+    public init(allowedRootPaths: [String]) {
+        self.allowedRootPaths = allowedRootPaths
+        self.bundleInfoReader = LocalBundleInfoReader(allowedRootPaths: allowedRootPaths)
+        self.codeSignatureReader = LocalCodeSignatureReader()
+        self.containerReader = LocalSandboxContainerReader(allowedRootPaths: allowedRootPaths)
+        self.receiptReader = LocalPackageReceiptReader(allowedRootPaths: allowedRootPaths)
+    }
 
     /// 创建多信号应用身份采集器，支持注入自定义测试探针。
     public init(
-        bundleInfoReader: any BundleInfoReading = LocalBundleInfoReader(),
-        codeSignatureReader: any CodeSignatureReading = LocalCodeSignatureReader(),
-        containerReader: any SandboxContainerReading = LocalSandboxContainerReader(),
-        receiptReader: any PackageReceiptReading = LocalPackageReceiptReader()
+        allowedRootPaths: [String] = [],
+        bundleInfoReader: any BundleInfoReading,
+        codeSignatureReader: any CodeSignatureReading,
+        containerReader: any SandboxContainerReading,
+        receiptReader: any PackageReceiptReading
     ) {
+        self.allowedRootPaths = allowedRootPaths
         self.bundleInfoReader = bundleInfoReader
         self.codeSignatureReader = codeSignatureReader
         self.containerReader = containerReader
         self.receiptReader = receiptReader
     }
 
-    /// 读取单个显式传入 `.app` 的完整身份记录，并关联匹配的容器与收据信号。
+    /// 读取单个显式传入 `.app` 的完整身份记录，保留部分容器读取失败与未验证根信息。
     public func collectAppRecord(
         atAppURL appURL: URL,
         candidateContainerURLs: [URL] = [],
         receipts: [PackageReceiptSignal] = [],
         observedAt: Date = Date()
-    ) throws -> InstalledAppRecord {
-        let fileIdentity = try SafeReadonlyFileIO.inspectNonSymlinkIdentity(atPath: appURL.path, expectedDirectory: true)
+    ) throws -> AppRecordCollectionResult {
+        let normalizedAppPath = try SafeReadonlyFileIO.ensurePathWithinAllowedRoots(
+            appURL.path,
+            allowedRoots: allowedRootPaths
+        )
+        let fileIdentity = try SafeReadonlyFileIO.inspectNonSymlinkIdentity(atPath: normalizedAppPath, expectedDirectory: true)
         let bundleInfo = try bundleInfoReader.readBundleInfo(atAppURL: appURL)
         let codeSignature = codeSignatureReader.readCodeSignature(atAppURL: appURL)
 
         var matchedContainers: [SandboxContainerSignal] = []
+        var readFailures: [SignalReadFailure] = []
+        var unverifiedRoots: [String] = []
+
         for containerURL in candidateContainerURLs {
-            guard let container = try? containerReader.readContainerMetadata(atContainerURL: containerURL) else {
-                continue
-            }
-            if container.metadataIdentifier == bundleInfo.bundleID
-                || codeSignature.applicationGroups.contains(container.metadataIdentifier) {
-                matchedContainers.append(container)
+            do {
+                let container = try containerReader.readContainerMetadata(atContainerURL: containerURL)
+                if container.metadataIdentifier == bundleInfo.bundleID
+                    || codeSignature.applicationGroups.contains(container.metadataIdentifier) {
+                    matchedContainers.append(container)
+                }
+            } catch {
+                readFailures.append(
+                    SignalReadFailure(
+                        path: containerURL.path,
+                        kind: .sandboxContainer,
+                        reason: error.localizedDescription
+                    )
+                )
+                unverifiedRoots.append(containerURL.path)
             }
         }
 
-        let normalizedAppPath = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
         let matchedReceipts = receipts.filter { receipt in
             receipt.packageID == bundleInfo.bundleID
                 || receipt.ownedPaths.contains(where: { $0 == normalizedAppPath || $0.hasPrefix(normalizedAppPath + "/") })
         }
 
-        return try InstalledAppRecord(
+        let record = try InstalledAppRecord(
             installation: fileIdentity,
             bundlePath: normalizedAppPath,
             bundleInfo: bundleInfo,
@@ -454,10 +572,15 @@ public struct AppIdentitySignalCollector: Sendable {
             packageReceipts: matchedReceipts,
             observedAt: observedAt
         )
+        return AppRecordCollectionResult(
+            record: record,
+            readFailures: readFailures,
+            unverifiedRoots: unverifiedRoots
+        )
     }
 
-    /// 从显式传入的收据目录加载收据列表（只读）。
-    public func loadReceipts(fromDirectoryURL directoryURL: URL) throws -> [PackageReceiptSignal] {
+    /// 从显式传入的收据目录加载收据列表及部分读取失败记录（只读）。
+    public func loadReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
         try receiptReader.readReceipts(fromDirectoryURL: directoryURL)
     }
 }

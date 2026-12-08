@@ -89,12 +89,23 @@ private struct SyntheticAppFixtureWorkspace {
         try data.write(to: receiptURL)
         return receiptURL
     }
+
+    func makeCollector(signatures: [String: AppCodeSignatureSignal]) -> AppIdentitySignalCollector {
+        let roots = [rootURL.path]
+        return AppIdentitySignalCollector(
+            allowedRootPaths: roots,
+            bundleInfoReader: LocalBundleInfoReader(allowedRootPaths: roots),
+            codeSignatureReader: StubCodeSignatureReader(signalsByBundlePath: signatures),
+            containerReader: LocalSandboxContainerReader(allowedRootPaths: roots),
+            receiptReader: LocalPackageReceiptReader(allowedRootPaths: roots)
+        )
+    }
 }
 
 struct OwnershipGraphTests {
     private let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
 
-    @Test func readonlySignalReadersParseSyntheticFixturesAndRejectSymlinksAndZeroIdentity() throws {
+    @Test func readonlySignalReadersEnforceAllowedRootsRejectSymlinksAndZeroIdentity() throws {
         let fixture = try SyntheticAppFixtureWorkspace()
         defer { fixture.cleanup() }
 
@@ -116,22 +127,31 @@ struct OwnershipGraphTests {
             ownedPaths: ["Apps/Alpha.app", "Home/Library/Application Support/Alpha/shared.dat"]
         )
 
-        let signatureStub = StubCodeSignatureReader(signalsByBundlePath: [
+        // 未配置已验证扫描根时必须拒绝本地读取
+        let unverifiedReader = LocalBundleInfoReader()
+        #expect(throws: SpaceGuardError.self) {
+            _ = try unverifiedReader.readBundleInfo(atAppURL: appURL)
+        }
+
+        let collector = fixture.makeCollector(signatures: [
             appURL.path: AppCodeSignatureSignal(
                 teamID: "TEAMALPHA1",
                 signatureState: .signed,
                 applicationGroups: ["group.com.example.alpha"]
             )
         ])
-        let collector = AppIdentitySignalCollector(codeSignatureReader: signatureStub)
-        let receipts = try collector.loadReceipts(fromDirectoryURL: fixture.receiptsURL)
-        let record = try collector.collectAppRecord(
+        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: fixture.receiptsURL)
+        #expect(receiptBatch.readFailures.isEmpty)
+
+        let collection = try collector.collectAppRecord(
             atAppURL: appURL,
             candidateContainerURLs: [containerURL],
-            receipts: receipts,
+            receipts: receiptBatch.receipts,
             observedAt: fixedDate
         )
+        let record = collection.record
 
+        #expect(collection.readFailures.isEmpty)
         #expect(record.identity.bundleID == "com.example.alpha")
         #expect(record.identity.teamID == "TEAMALPHA1")
         #expect(record.identity.name == "Alpha")
@@ -143,14 +163,14 @@ struct OwnershipGraphTests {
         #expect(record.containers.first?.metadataIdentifier == "com.example.alpha")
         #expect(record.packageReceipts.count == 1)
 
-        // 验证符号链接拦截：指向合法 .app 的符号链接必须被拒绝
+        // 符号链接拦截：指向合法 .app 的符号链接必须被拒绝
         let symlinkAppURL = fixture.rootURL.appendingPathComponent("Apps/AlphaAlias.app", isDirectory: true)
         try FileManager.default.createSymbolicLink(at: symlinkAppURL, withDestinationURL: appURL)
         #expect(throws: SpaceGuardError.self) {
             _ = try collector.collectAppRecord(atAppURL: symlinkAppURL)
         }
 
-        // 验证零身份拒绝：volumeID == 0 或 fileID == 0 必须抛出错误
+        // 零身份拒绝：volumeID == 0 或 fileID == 0 必须抛出错误
         #expect(throws: SpaceGuardError.self) {
             _ = try InstalledAppRecord(
                 installation: FileIdentity(volumeID: 0, fileID: 123),
@@ -167,6 +187,68 @@ struct OwnershipGraphTests {
                 codeSignature: AppCodeSignatureSignal(signatureState: .signed)
             )
         }
+    }
+
+    @Test func partialReadFailuresAreRetainedAndPreventExclusiveClassification() throws {
+        let fixture = try SyntheticAppFixtureWorkspace()
+        defer { fixture.cleanup() }
+
+        let appURL = try fixture.createAppBundle(
+            relativePath: "Apps/Beta.app",
+            bundleID: "com.example.beta",
+            displayName: "Beta"
+        )
+        let validContainerURL = try fixture.createSandboxContainer(
+            relativePath: "Home/Library/Containers/com.example.beta",
+            metadataIdentifier: "com.example.beta"
+        )
+        // 制造一个缺少 metadata.plist 的损坏容器目录，以及一个损坏的收据 plist
+        let brokenContainerURL = fixture.homeURL.appendingPathComponent("Library/Containers/com.example.broken", isDirectory: true)
+        try FileManager.default.createDirectory(at: brokenContainerURL, withIntermediateDirectories: true)
+        let brokenReceiptURL = fixture.receiptsURL.appendingPathComponent("broken.plist", isDirectory: false)
+        try Data("not a valid plist".utf8).write(to: brokenReceiptURL)
+
+        let collector = fixture.makeCollector(signatures: [
+            appURL.path: AppCodeSignatureSignal(teamID: "TEAMBETA", signatureState: .signed)
+        ])
+        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: fixture.receiptsURL)
+        #expect(receiptBatch.readFailures.count == 1)
+
+        let collection = try collector.collectAppRecord(
+            atAppURL: appURL,
+            candidateContainerURLs: [validContainerURL, brokenContainerURL],
+            receipts: receiptBatch.receipts,
+            observedAt: fixedDate
+        )
+        #expect(collection.readFailures.count == 1)
+        #expect(collection.unverifiedRoots == [brokenContainerURL.path])
+
+        // 即使构建器显式传入 .complete，只要存在读取失败或未验证根，也必须降级并禁止判独占
+        var builder = OwnershipGraphBuilder(
+            discoveryCoverage: .complete,
+            denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
+        )
+        builder.addCollectionResult(collection)
+        builder.addReceiptBatchFailures(receiptBatch)
+        let graph = builder.build()
+
+        #expect(graph.hasCoverageGap)
+        #expect(graph.discoveryCoverage == .incomplete)
+        #expect(graph.readFailures.count == 2)
+
+        let assessment = graph.assess(
+            target: CandidateTargetInput(
+                path: validContainerURL.path,
+                isDirectory: true,
+                kind: .sandboxContainer,
+                baseRisk: .r1
+            ),
+            at: fixedDate
+        )
+        #expect(assessment.ownershipClassification == .uncertainDueToCoverageGap)
+        #expect(assessment.hasEvidenceGap)
+        #expect(!assessment.defaultSelected)
+        #expect(assessment.effectiveRisk >= .r2)
     }
 
     @Test func duplicateBundleCopyBlocksSharedServiceDirectories() throws {
@@ -195,7 +277,6 @@ struct OwnershipGraphTests {
         builder.addApps([copy1, copy2])
         let graph = builder.build()
 
-        // 绝不合并同 Bundle ID 的第二副本
         #expect(graph.appsByKey.count == 2)
         #expect(graph.bundleIndex["com.example.editor"]?.count == 2)
 
@@ -228,7 +309,8 @@ struct OwnershipGraphTests {
             relativePath: "Home/Library/Group Containers/\(groupID)",
             metadataIdentifier: groupID
         )
-        let containerSignal = try LocalSandboxContainerReader().readContainerMetadata(atContainerURL: groupContainerURL)
+        let containerSignal = try LocalSandboxContainerReader(allowedRootPaths: [fixture.rootURL.path])
+            .readContainerMetadata(atContainerURL: groupContainerURL)
 
         let appA = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 3001),
@@ -283,7 +365,7 @@ struct OwnershipGraphTests {
         #expect(assessment.effectiveRisk == .r4)
     }
 
-    @Test func weakSignalsAndUntrustedSignaturesAreNeverExclusiveOrDefaultSelected() throws {
+    @Test func bundleIDHintWithoutObjectBindingAndUntrustedSignaturesAreWeakOrUncertain() throws {
         let fixture = try SyntheticAppFixtureWorkspace()
         defer { fixture.cleanup() }
 
@@ -294,11 +376,19 @@ struct OwnershipGraphTests {
             codeSignature: AppCodeSignatureSignal(teamID: "TEAMNOTE", signatureState: .signed),
             observedAt: fixedDate
         )
+        let unsignedContainerPath = fixture.homeURL.appendingPathComponent("Library/Containers/com.example.adhoctool").path
         let unsignedApp = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 4002),
             bundlePath: fixture.rootURL.appendingPathComponent("Apps/AdhocTool.app").path,
             bundleInfo: AppBundleInfoSignal(bundleID: "com.example.adhoctool", displayName: "AdhocTool"),
             codeSignature: AppCodeSignatureSignal(teamID: nil, signatureState: .unsigned),
+            containers: [
+                SandboxContainerSignal(
+                    metadataIdentifier: "com.example.adhoctool",
+                    containerPath: unsignedContainerPath,
+                    isGroupContainer: false
+                )
+            ],
             observedAt: fixedDate
         )
 
@@ -309,7 +399,24 @@ struct OwnershipGraphTests {
         builder.addApps([signedApp, unsignedApp])
         let graph = builder.build()
 
-        // 仅目录名模糊匹配：不得判为独占，不得默认选中
+        // 1. 仅有 associatedBundleID 线索、无容器/收据等对象绑定数据时，必须降级为弱关联线索
+        let unverifiedCachePath = fixture.homeURL.appendingPathComponent("Library/Caches/com.example.notestudio").path
+        let hintOnlyAssessment = graph.assess(
+            target: CandidateTargetInput(
+                path: unverifiedCachePath,
+                isDirectory: true,
+                kind: .caches,
+                associatedBundleID: "com.example.notestudio",
+                baseRisk: .r1
+            ),
+            at: fixedDate
+        )
+        #expect(hintOnlyAssessment.ownershipClassification == .weakOrUncertain)
+        #expect(!hintOnlyAssessment.defaultSelected)
+        #expect(hintOnlyAssessment.effectiveRisk >= .r2)
+        #expect(hintOnlyAssessment.edges.allSatisfy { $0.evidence == .observedWith && $0.strength == .weak })
+
+        // 2. 仅目录名模糊匹配同样不得判为独占或默认选中
         let fuzzySupportPath = fixture.homeURL.appendingPathComponent("Library/Application Support/Note").path
         let weakAssessment = graph.assess(
             target: CandidateTargetInput(
@@ -325,14 +432,12 @@ struct OwnershipGraphTests {
         #expect(!weakAssessment.defaultSelected)
         #expect(weakAssessment.effectiveRisk >= .r2)
 
-        // 未签名应用即使关联了 Bundle ID，也不得判为独占或默认选中
-        let adhocCachePath = fixture.homeURL.appendingPathComponent("Library/Caches/com.example.adhoctool").path
+        // 3. 未签名应用即使有容器对象绑定，也不得判为独占或默认选中
         let unsignedAssessment = graph.assess(
             target: CandidateTargetInput(
-                path: adhocCachePath,
+                path: unsignedContainerPath,
                 isDirectory: true,
-                kind: .caches,
-                associatedBundleID: "com.example.adhoctool",
+                kind: .sandboxContainer,
                 baseRisk: .r1
             ),
             at: fixedDate
@@ -342,7 +447,7 @@ struct OwnershipGraphTests {
         #expect(unsignedAssessment.effectiveRisk >= .r2)
     }
 
-    @Test func evidenceGapDenylistAndLedgerPersistenceRoundTrip() async throws {
+    @Test func defaultUnknownCoverageBlocksExclusiveAndLedgerPersistenceRoundTrip() async throws {
         let fixture = try SyntheticAppFixtureWorkspace()
         defer { fixture.cleanup() }
 
@@ -362,28 +467,29 @@ struct OwnershipGraphTests {
             observedAt: fixedDate
         )
 
-        // 1. 证据缺口（partialVolumes）禁止默认选中
-        var incompleteBuilder = OwnershipGraphBuilder(
-            discoveryCoverage: .partialVolumes,
+        // 1. 默认构造器为 .unknown，即使有强收据路径绑定也绝不允许判独占
+        var defaultBuilder = OwnershipGraphBuilder(
             denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
         )
-        incompleteBuilder.addApp(soloApp)
-        let incompleteGraph = incompleteBuilder.build()
-        let gapAssessment = incompleteGraph.assess(
+        defaultBuilder.addApp(soloApp)
+        let defaultGraph = defaultBuilder.build()
+        #expect(defaultGraph.discoveryCoverage == .unknown)
+
+        let unknownAssessment = defaultGraph.assess(
             target: CandidateTargetInput(
                 path: uniqueCachePath,
                 isDirectory: true,
                 kind: .caches,
-                associatedBundleID: "com.example.solo",
                 baseRisk: .r1
             ),
             at: fixedDate
         )
-        #expect(gapAssessment.hasEvidenceGap)
-        #expect(!gapAssessment.defaultSelected)
-        #expect(gapAssessment.effectiveRisk >= .r2)
+        #expect(unknownAssessment.ownershipClassification == .uncertainDueToCoverageGap)
+        #expect(unknownAssessment.hasEvidenceGap)
+        #expect(!unknownAssessment.defaultSelected)
+        #expect(unknownAssessment.effectiveRisk >= .r2)
 
-        // 2. 完整覆盖下独占 R1 缓存允许默认选中，而 Denylist 路径永远 R4 阻断
+        // 2. 显式提供 .complete 覆盖证明 + 强收据路径绑定，才允许判为独占；Denylist 永远 R4 阻断
         var completeBuilder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
             denylist: HardcodedDenylist(homeDirectory: fixture.homeURL.path)
@@ -396,7 +502,6 @@ struct OwnershipGraphTests {
                 path: uniqueCachePath,
                 isDirectory: true,
                 kind: .caches,
-                associatedBundleID: "com.example.solo",
                 baseRisk: .r1
             ),
             at: fixedDate

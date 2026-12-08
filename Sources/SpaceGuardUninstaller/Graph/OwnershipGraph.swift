@@ -22,11 +22,22 @@ public struct OwnershipGraph: Sendable {
     /// 按规范化目标路径索引的有向归属边
     public let edgesByTargetPath: [String: [OwnershipGraphEdge]]
 
-    /// 应用发现覆盖度（非 `.complete` 时产生证据缺口并禁止默认选中）
+    /// 应用发现覆盖度（非 `.complete` 时产生证据缺口并禁止判定独占或默认选中）
     public let discoveryCoverage: AppDiscoveryCoverage
+
+    /// 采集阶段保留的部分只读信号读取失败记录
+    public let readFailures: [SignalReadFailure]
+
+    /// 采集阶段保留的未验证或未覆盖路径根
+    public let unverifiedRoots: [String]
 
     /// 硬编码 Denylist 护栏（Layer 0 最高优先级拦截）
     public let denylist: HardcodedDenylist
+
+    /// 当前图是否存在覆盖缺口（覆盖状态非 `.complete`、存在读取失败或存在未验证根）。
+    public var hasCoverageGap: Bool {
+        discoveryCoverage != .complete || !readFailures.isEmpty || !unverifiedRoots.isEmpty
+    }
 
     /// 创建有向归属图实例（建议通过 `OwnershipGraphBuilder` 构建）。
     public init(
@@ -37,6 +48,8 @@ public struct OwnershipGraph: Sendable {
         edges: [OwnershipGraphEdge],
         edgesByTargetPath: [String: [OwnershipGraphEdge]],
         discoveryCoverage: AppDiscoveryCoverage,
+        readFailures: [SignalReadFailure] = [],
+        unverifiedRoots: [String] = [],
         denylist: HardcodedDenylist
     ) {
         self.appsByKey = appsByKey
@@ -46,12 +59,14 @@ public struct OwnershipGraph: Sendable {
         self.edges = edges
         self.edgesByTargetPath = edgesByTargetPath
         self.discoveryCoverage = discoveryCoverage
+        self.readFailures = readFailures
+        self.unverifiedRoots = unverifiedRoots
         self.denylist = denylist
     }
 
     /// 对单个候选路径执行只读归属与反向共享冲突评估。
     public func assess(target: CandidateTargetInput, at evaluationDate: Date = Date()) -> TargetOwnershipAssessment {
-        let hasEvidenceGap = discoveryCoverage != .complete
+        let hasEvidenceGap = hasCoverageGap
 
         // 1. Layer 0：硬编码 Denylist 与非法路径最高优先级阻断（永远 R4）
         if let hit = denylist.match(path: target.path, isDirectory: target.isDirectory) {
@@ -129,67 +144,68 @@ public struct OwnershipGraph: Sendable {
             )
         }
 
-        // 4. 判定是否具备有效强归属
+        // 4. 存在覆盖缺口、读取失败或未验证根时，严禁判为独占归属，必须明确标记不确定
+        if hasEvidenceGap {
+            var gapReasons = [
+                "存在应用发现覆盖缺口（coverage=\(discoveryCoverage.rawValue), 读取失败=\(readFailures.count), 未验证根=\(unverifiedRoots.count)），无法排除第二副本，禁止判定独占或默认选中"
+            ]
+            if let firstFailure = readFailures.first {
+                gapReasons.append("示例读取失败：\(firstFailure.path)（\(firstFailure.reason)）")
+            }
+            return uncertainAssessment(
+                normalizedPath: normalizedPath,
+                target: target,
+                classification: .uncertainDueToCoverageGap,
+                hasEvidenceGap: true,
+                edges: resolvedEdges,
+                referencingApps: referencingApps,
+                reasons: gapReasons
+            )
+        }
+
+        // 5. 判定是否具备有效强对象绑定归属
         let strongEdges = resolvedEdges.filter { $0.strength == .strong }
         guard let primaryKey = referencingApps.first, !strongEdges.isEmpty else {
-            var reasons = ["仅命中弱归属信号或缺少强证据，不当作独占归属"]
-            if hasEvidenceGap {
-                reasons.append("应用发现覆盖不完整（\(discoveryCoverage.rawValue)），禁止默认选中")
-            }
             return uncertainAssessment(
                 normalizedPath: normalizedPath,
                 target: target,
-                hasEvidenceGap: hasEvidenceGap,
+                classification: .weakOrUncertain,
+                hasEvidenceGap: false,
                 edges: resolvedEdges,
                 referencingApps: referencingApps,
-                reasons: reasons
+                reasons: ["仅命中弱归属信号或缺少对象路径绑定强证据，不当作独占归属"]
             )
         }
 
-        // 5. 签名不可信时（.unsigned / .invalid / .unknown）不当作独占归属
+        // 6. 签名不可信时（.unsigned / .invalid / .unknown）不当作独占归属
         if let appRecord = appsByKey[primaryKey], appRecord.identity.signatureState != .signed {
-            var reasons = [
-                "应用签名状态为 \(appRecord.identity.signatureState.rawValue)，无法确认完整代码签名归属，禁止默认选中"
-            ]
-            if hasEvidenceGap {
-                reasons.append("应用发现覆盖不完整（\(discoveryCoverage.rawValue)），无法排除第二副本")
-            }
             return uncertainAssessment(
                 normalizedPath: normalizedPath,
                 target: target,
-                hasEvidenceGap: hasEvidenceGap,
+                classification: .weakOrUncertain,
+                hasEvidenceGap: false,
                 edges: resolvedEdges,
                 referencingApps: referencingApps,
-                reasons: reasons
+                reasons: [
+                    "应用签名状态为 \(appRecord.identity.signatureState.rawValue)，无法确认完整代码签名归属，禁止默认选中"
+                ]
             )
         }
 
-        // 6. 独占强归属：若存在证据缺口仍强制禁止默认选中
-        var reasons = ["强证据独占归属应用 \(primaryKey.bundleID)（volume=\(primaryKey.volumeID), inode=\(primaryKey.fileID)）"]
-        let effectiveRisk: RiskLevel
-        let defaultSelected: Bool
-        if hasEvidenceGap {
-            effectiveRisk = target.baseRisk.elevated(to: .r2)
-            defaultSelected = false
-            reasons.append("存在应用发现证据缺口（\(discoveryCoverage.rawValue)），无法排除第二副本，禁止默认选中")
-        } else {
-            effectiveRisk = target.baseRisk
-            defaultSelected = effectiveRisk.allowsDefaultSelection
-        }
-
+        // 7. 覆盖完整、无共享冲突、强对象绑定证据且签名有效，才可判定为独占
         return TargetOwnershipAssessment(
             targetPath: normalizedPath,
             isDirectory: target.isDirectory,
             conflictState: .none,
             ownershipClassification: .exclusive,
             isBlockedFromSelection: false,
-            defaultSelected: defaultSelected,
-            effectiveRisk: effectiveRisk,
-            hasEvidenceGap: hasEvidenceGap,
+            defaultSelected: target.baseRisk.allowsDefaultSelection,
+            effectiveRisk: target.baseRisk,
+            hasEvidenceGap: false,
             denylistMatch: nil,
             edges: resolvedEdges,
             referencingApps: referencingApps,
-            reasons: reasons
+            reasons: ["覆盖完整且有强对象绑定证据，独占归属应用 \(primaryKey.bundleID)（volume=\(primaryKey.volumeID), inode=\(primaryKey.fileID)）"]
         )
     }
 
@@ -253,9 +269,9 @@ public struct OwnershipGraph: Sendable {
                     OwnershipGraphEdge(
                         targetPath: normalizedPath,
                         appInstallationKey: app.installationKey,
-                        evidence: .ownedBy,
-                        confidence: 0.85,
-                        reason: "候选路径声明关联 Bundle ID \(bundleID)",
+                        evidence: .observedWith,
+                        confidence: 0.45,
+                        reason: "仅作为候选关联线索（Bundle ID \(bundleID)），缺少对象路径绑定强证据",
                         firstSeenAt: date,
                         lastVerifiedAt: date
                     )
@@ -377,6 +393,7 @@ public struct OwnershipGraph: Sendable {
     private func uncertainAssessment(
         normalizedPath: String,
         target: CandidateTargetInput,
+        classification: OwnershipClassification,
         hasEvidenceGap: Bool,
         edges: [OwnershipGraphEdge],
         referencingApps: [AppInstallationKey],
@@ -386,7 +403,7 @@ public struct OwnershipGraph: Sendable {
             targetPath: normalizedPath,
             isDirectory: target.isDirectory,
             conflictState: .none,
-            ownershipClassification: .weakOrUncertain,
+            ownershipClassification: classification,
             isBlockedFromSelection: false,
             defaultSelected: false,
             effectiveRisk: target.baseRisk.elevated(to: .r2),

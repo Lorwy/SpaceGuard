@@ -6,15 +6,17 @@ import SpaceGuardStorage
 public struct OwnershipGraphBuilder: Sendable {
     private var appsByKey: [AppInstallationKey: InstalledAppRecord] = [:]
     private var extraEdges: [OwnershipGraphEdge] = []
+    private var readFailures: [SignalReadFailure] = []
+    private var unverifiedRoots: [String] = []
     private var discoveryCoverage: AppDiscoveryCoverage
     private var denylist: HardcodedDenylist
 
     /// 创建归属图构建器。
     /// - Parameters:
-    ///   - discoveryCoverage: 应用发现覆盖度（默认 `.complete`）。
+    ///   - discoveryCoverage: 应用发现覆盖度（默认 `.unknown`，必须显式提供完整覆盖证明才允许判独占）。
     ///   - denylist: 硬编码 Denylist 护栏实例。
     public init(
-        discoveryCoverage: AppDiscoveryCoverage = .complete,
+        discoveryCoverage: AppDiscoveryCoverage = .unknown,
         denylist: HardcodedDenylist = HardcodedDenylist()
     ) {
         self.discoveryCoverage = discoveryCoverage
@@ -24,6 +26,33 @@ public struct OwnershipGraphBuilder: Sendable {
     /// 设置应用发现覆盖度。
     public mutating func setDiscoveryCoverage(_ coverage: AppDiscoveryCoverage) {
         self.discoveryCoverage = coverage
+    }
+
+    /// 记录单条只读信号读取失败（将触发覆盖缺口，禁止判独占）。
+    public mutating func addReadFailure(_ failure: SignalReadFailure) {
+        readFailures.append(failure)
+    }
+
+    /// 批量记录只读信号读取失败。
+    public mutating func addReadFailures(_ failures: [SignalReadFailure]) {
+        readFailures.append(contentsOf: failures)
+    }
+
+    /// 记录未通过已验证根校验或未扫描的目录根（将触发覆盖缺口，禁止判独占）。
+    public mutating func addUnverifiedRoot(_ path: String) {
+        unverifiedRoots.append(path)
+    }
+
+    /// 注册 `AppRecordCollectionResult`，同时保留应用记录、部分读取失败与未验证根。
+    public mutating func addCollectionResult(_ result: AppRecordCollectionResult) {
+        addApp(result.record)
+        readFailures.append(contentsOf: result.readFailures)
+        unverifiedRoots.append(contentsOf: result.unverifiedRoots)
+    }
+
+    /// 记录 `PackageReceiptBatchResult` 中的部分读取失败。
+    public mutating func addReceiptBatchFailures(_ batch: PackageReceiptBatchResult) {
+        readFailures.append(contentsOf: batch.readFailures)
     }
 
     /// 注册一个独立应用安装副本（严格按 `(volumeID, fileID, bundleID)` 区分，绝不合并不同副本）。
@@ -141,6 +170,13 @@ public struct OwnershipGraphBuilder: Sendable {
             edgesByTargetPath[edge.targetPath, default: []].append(edge)
         }
 
+        let effectiveCoverage: AppDiscoveryCoverage
+        if (!readFailures.isEmpty || !unverifiedRoots.isEmpty) && discoveryCoverage == .complete {
+            effectiveCoverage = .incomplete
+        } else {
+            effectiveCoverage = discoveryCoverage
+        }
+
         return OwnershipGraph(
             appsByKey: appsByKey,
             bundleIndex: bundleIndex,
@@ -148,7 +184,9 @@ public struct OwnershipGraphBuilder: Sendable {
             teamIndex: teamIndex,
             edges: allEdges,
             edgesByTargetPath: edgesByTargetPath,
-            discoveryCoverage: discoveryCoverage,
+            discoveryCoverage: effectiveCoverage,
+            readFailures: readFailures,
+            unverifiedRoots: unverifiedRoots,
             denylist: denylist
         )
     }

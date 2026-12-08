@@ -245,14 +245,42 @@ public struct InstalledAppRecord: Sendable, Equatable {
 
 /// 应用发现覆盖度状态，用于判断是否可能存在未观测到的第二副本。
 public enum AppDiscoveryCoverage: String, Sendable, Hashable, Codable {
-    /// 覆盖完整，已扫描所有预期本地卷与应用目录
+    /// 未知状态（默认）：尚未取得完整覆盖证明，禁止判定独占归属
+    case unknown
+    /// 覆盖完整，已扫描所有预期本地卷与应用目录且无读取失败
     case complete
     /// 存在权限缺口（如缺少完全磁盘访问权限导致部分目录不可读）
     case partialPermissions
     /// 存在未扫描卷或外部卷不可达，无法排除同 Bundle ID 第二副本
     case partialVolumes
-    /// 其他原因导致发现不完整
+    /// 其他原因导致发现不完整（含部分信号读取失败或存在未验证根）
     case incomplete
+}
+
+/// 信号读取失败分类，用于保留部分读取失败证据而非默默忽略。
+public enum SignalReadFailureKind: String, Sendable, Hashable, Codable {
+    case bundleInfo
+    case codeSignature
+    case sandboxContainer
+    case packageReceipt
+    case directoryListing
+}
+
+/// 单条只读信号读取失败记录（保留失败路径与原因，触发覆盖缺口降级）。
+public struct SignalReadFailure: Sendable, Hashable, Codable {
+    /// 发生失败的路径
+    public let path: String
+    /// 失败信号类别
+    public let kind: SignalReadFailureKind
+    /// 失败原因说明
+    public let reason: String
+
+    /// 创建只读信号读取失败记录。
+    public init(path: String, kind: SignalReadFailureKind, reason: String) {
+        self.path = path
+        self.kind = kind
+        self.reason = reason
+    }
 }
 
 /// 归属证据强度分级。
@@ -329,12 +357,14 @@ public enum OwnershipConflictState: String, Sendable, Hashable, Codable {
 
 /// 归属分类结论。
 public enum OwnershipClassification: String, Sendable, Hashable, Codable {
-    /// 强证据归属单一已签名应用副本且无冲突
+    /// 强对象绑定证据归属单一已签名应用副本，且覆盖完整无冲突
     case exclusive
     /// 被多个独立安装副本共享（含同 Bundle ID 第二副本或共享 App Group）
     case shared
-    /// 仅命中弱归属信号，或关联应用签名状态不可信（`.unsigned` / `.invalid` / `.unknown`）
+    /// 仅命中弱归属信号/关联线索，或关联应用签名状态不可信（`.unsigned` / `.invalid` / `.unknown`）
     case weakOrUncertain
+    /// 存在发现覆盖缺口、读取失败或未验证根，无法排除第二副本，归属不确定
+    case uncertainDueToCoverageGap
     /// 命中 `HardcodedDenylist` 或路径非法
     case protected
 }
