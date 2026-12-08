@@ -2,7 +2,7 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
 
-/// 精确重复文件流水线输入候选条目（基于 `#3` `ScannedEntry` 提取关键安全与身份字段）。
+/// 精确重复文件流水线输入候选条目（基于 `#3` `ScannedEntry` 提取关键安全、身份与共享状态字段）。
 public struct DedupeCandidateEntry: Sendable, Hashable {
     /// 文件系统底层对象唯一标识 `(volumeID, fileID)`
     public let identity: FileIdentity
@@ -31,6 +31,12 @@ public struct DedupeCandidateEntry: Sendable, Hashable {
     /// 内容最后修改时间（`mtime`，用于读取前后防漂移复核与保留策略排序）
     public let modifiedAt: Date?
 
+    /// 可选硬链接计数（对应 `stat.st_nlink`；为 `nil` 时视为未知，不可直接断言可释放空间）
+    public let linkCount: UInt64?
+
+    /// APFS Clone / 共享块探测状态（默认 `.unknown`，未确认独占前不可断言可释放空间）
+    public let cloneStatus: CloneShareStatus
+
     /// 创建精确重复候选条目。
     /// - Parameters:
     ///   - identity: 文件系统底层唯一身份标识。
@@ -42,6 +48,8 @@ public struct DedupeCandidateEntry: Sendable, Hashable {
     ///   - permissionState: 权限状态。
     ///   - datalessState: 云占位状态。
     ///   - modifiedAt: 内容最后修改时间。
+    ///   - linkCount: 可选硬链接计数，默认 `nil`（未知）。
+    ///   - cloneStatus: APFS Clone / 共享块状态，默认 `.unknown`。
     public init(
         identity: FileIdentity,
         path: String,
@@ -51,7 +59,9 @@ public struct DedupeCandidateEntry: Sendable, Hashable {
         allocatedBytes: Int64,
         permissionState: PermissionState,
         datalessState: DatalessState,
-        modifiedAt: Date?
+        modifiedAt: Date?,
+        linkCount: UInt64? = nil,
+        cloneStatus: CloneShareStatus = .unknown
     ) {
         self.identity = identity
         self.path = path
@@ -62,6 +72,8 @@ public struct DedupeCandidateEntry: Sendable, Hashable {
         self.permissionState = permissionState
         self.datalessState = datalessState
         self.modifiedAt = modifiedAt
+        self.linkCount = linkCount
+        self.cloneStatus = cloneStatus
     }
 
     /// 从 `#3` 扫描条目 `ScannedEntry` 构建候选条目。
@@ -78,7 +90,9 @@ public struct DedupeCandidateEntry: Sendable, Hashable {
             allocatedBytes: scannedEntry.node.size.allocatedBytes,
             permissionState: scannedEntry.node.permissionState,
             datalessState: scannedEntry.datalessState,
-            modifiedAt: scannedEntry.node.timestamps.modifiedAt
+            modifiedAt: scannedEntry.node.timestamps.modifiedAt,
+            linkCount: scannedEntry.linkCount,
+            cloneStatus: scannedEntry.cloneStatus
         )
     }
 }
@@ -101,7 +115,7 @@ public enum DedupeSkipReason: String, Sendable, Hashable, Codable, CaseIterable 
     case denylistBlocked
     /// 读取前后发生身份/大小/mtime 漂移或出现 Dataless/权限异常
     case identityDrift
-    /// 底层内容读取失败
+    /// 底层内容读取失败或当前读取器已停用
     case readFailed
 }
 
@@ -141,11 +155,25 @@ public struct HardLinkCluster: Sendable, Hashable, Identifiable {
     /// 逻辑字节长度
     public let logicalBytes: Int64
 
-    /// 物理块占用字节数（同一硬链接簇仅计入 1 次物理占用）
+    /// 已观察到的物理块占用字节数（同一硬链接簇仅计入 1 次物理占用）
     public let allocatedBytes: Int64
 
     /// 内容最后修改时间
     public let modifiedAt: Date?
+
+    /// 观测到的硬链接总计数（`nil` 表示未知）
+    public let linkCount: UInt64?
+
+    /// APFS Clone / 共享块探测状态
+    public let cloneStatus: CloneShareStatus
+
+    /// 是否已明确确认独占且无链外硬链接（`cloneStatus == .exclusive` 且已观察路径数覆盖全部 `linkCount`）
+    public var isReclaimableKnown: Bool {
+        guard cloneStatus == .exclusive, let linkCount, linkCount >= 1 else {
+            return false
+        }
+        return UInt64(paths.count) >= linkCount
+    }
 
     /// 主展示路径（取字典序首个路径，确保展示顺序稳定）
     public var primaryPath: String {
@@ -159,7 +187,9 @@ public struct HardLinkCluster: Sendable, Hashable, Identifiable {
         resolvedPaths: [String],
         logicalBytes: Int64,
         allocatedBytes: Int64,
-        modifiedAt: Date?
+        modifiedAt: Date?,
+        linkCount: UInt64? = nil,
+        cloneStatus: CloneShareStatus = .unknown
     ) {
         self.identity = identity
         self.paths = paths
@@ -167,6 +197,8 @@ public struct HardLinkCluster: Sendable, Hashable, Identifiable {
         self.logicalBytes = logicalBytes
         self.allocatedBytes = allocatedBytes
         self.modifiedAt = modifiedAt
+        self.linkCount = linkCount
+        self.cloneStatus = cloneStatus
     }
 }
 
@@ -184,26 +216,31 @@ public struct DuplicateGroup: Sendable, Hashable, Identifiable {
     /// 组内包含的独立物理实体列表（保证包含 ≥ 2 个不同 `(volumeID, fileID)`）
     public let clusters: [HardLinkCluster]
 
-    /// 保守可释放字节估算（扣除硬链接重复后，至少保留 1 个物理实体）
-    public let estimatedReclaimableBytes: Int64
+    /// 已观察到的重复副本物理分配字节总量（扣除每组至少 1 份主副本，不代表确定可释放量）
+    public let observedDuplicateAllocatedBytes: Int64
+
+    /// 保守预计可释放字节数；仅当组内全部物理实体均确认独占（`.exclusive`）且无链外硬链接时给出，否则为 `nil`（未知）
+    public let estimatedReclaimableBytes: Int64?
 
     /// 创建精确重复文件组。
     public init(
         sha256Hex: String,
         logicalBytes: Int64,
         clusters: [HardLinkCluster],
-        estimatedReclaimableBytes: Int64
+        observedDuplicateAllocatedBytes: Int64,
+        estimatedReclaimableBytes: Int64?
     ) {
         self.sha256Hex = sha256Hex
         self.logicalBytes = logicalBytes
         self.clusters = clusters
+        self.observedDuplicateAllocatedBytes = observedDuplicateAllocatedBytes
         self.estimatedReclaimableBytes = estimatedReclaimableBytes
     }
 }
 
 /// 四级精确重复文件流水线的完整输出报告（只读分析结果）。
 public struct DedupePipelineReport: Sendable, Hashable {
-    /// 最终确认的精确重复文件组（按潜在可释放字节降序、SHA-256 升序稳定排序）
+    /// 最终确认的精确重复文件组（按保守可释放/已观察分配字节降序、SHA-256 升序稳定排序）
     public let groups: [DuplicateGroup]
 
     /// 各阶段被安全过滤或因漂移剔除的条目记录
@@ -227,8 +264,11 @@ public struct DedupePipelineReport: Sendable, Hashable {
     /// 因同 Size 桶内全部路径指向同一个 `(volumeID, fileID)` 硬链接而被消重排除的桶数
     public let hardLinkOnlyCollapsedCount: Int
 
-    /// 所有确认重复组的保守可释放字节总估算
-    public let totalEstimatedReclaimableBytes: Int64
+    /// 所有确认重复组的已观察冗余分配字节总和（不代表确定可释放）
+    public let totalObservedDuplicateAllocatedBytes: Int64
+
+    /// 所有确认重复组的保守可释放字节总估算；若存在任一共享未知或链外硬链接未明的组，则保守为 `nil`（未知）
+    public let totalEstimatedReclaimableBytes: Int64?
 
     /// 创建流水线报告。
     public init(
@@ -240,7 +280,8 @@ public struct DedupePipelineReport: Sendable, Hashable {
         stage3PreHashBucketCount: Int,
         stage4ConfirmedGroupCount: Int,
         hardLinkOnlyCollapsedCount: Int,
-        totalEstimatedReclaimableBytes: Int64
+        totalObservedDuplicateAllocatedBytes: Int64,
+        totalEstimatedReclaimableBytes: Int64?
     ) {
         self.groups = groups
         self.skippedEntries = skippedEntries
@@ -250,6 +291,7 @@ public struct DedupePipelineReport: Sendable, Hashable {
         self.stage3PreHashBucketCount = stage3PreHashBucketCount
         self.stage4ConfirmedGroupCount = stage4ConfirmedGroupCount
         self.hardLinkOnlyCollapsedCount = hardLinkOnlyCollapsedCount
+        self.totalObservedDuplicateAllocatedBytes = totalObservedDuplicateAllocatedBytes
         self.totalEstimatedReclaimableBytes = totalEstimatedReclaimableBytes
     }
 }

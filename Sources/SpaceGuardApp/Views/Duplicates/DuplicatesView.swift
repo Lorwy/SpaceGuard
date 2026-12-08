@@ -3,7 +3,7 @@ import SpaceGuardCore
 import SpaceGuardDedupe
 import SwiftUI
 
-/// 精确重复文件识别与保留策略界面（纯只读展示与策略勾选，严禁直接执行任何文件删除）。
+/// 精确重复文件识别与保留策略界面（纯只读展示与策略勾选，默认不勾选任何待移除项，严禁直接执行任何文件删除）。
 public struct DuplicatesView: View {
     @Bindable private var viewModel: DuplicatesViewModel
 
@@ -38,14 +38,14 @@ public struct DuplicatesView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("精确重复文件分析（只读模式）")
                         .font(.title3.weight(.semibold))
-                    Text("已通过大小分桶、硬链接消重、首尾预哈希与完整 SHA-256 四级校验；每组强制保留至少 1 份物理实体。")
+                    Text("已通过大小分桶、硬链接消重、首尾预哈希与完整 SHA-256 四级校验；默认不勾选任何待移除项，每组至少保留 1 份物理实体。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Picker("保留策略", selection: $viewModel.strategyOption) {
+                Picker("建议保留策略", selection: $viewModel.strategyOption) {
                     ForEach(RetentionStrategyOption.allCases) { option in
                         Text(option.displayName).tag(option)
                     }
@@ -61,14 +61,19 @@ public struct DuplicatesView: View {
                     subtitle: "硬链接已自动消重"
                 )
                 metricCard(
-                    title: "已选待清理副本",
-                    value: "\(viewModel.selectedRemovalClusterCount) 个物理实体",
-                    subtitle: "仅标记方案，不直接删除"
+                    title: "已观察冗余分配",
+                    value: viewModel.formattedTotalObservedAllocatedBytes,
+                    subtitle: "已选副本分配 \(viewModel.formattedSelectedObservedAllocatedBytes)"
                 )
                 metricCard(
-                    title: "潜在可释放空间",
+                    title: "已选待移除副本",
+                    value: "\(viewModel.selectedRemovalClusterCount) 个物理实体",
+                    subtitle: "仅记录方案，默认不勾选"
+                )
+                metricCard(
+                    title: "保守预计可释放",
                     value: viewModel.formattedSelectedReclaimableBytes,
-                    subtitle: "全组上限 \(viewModel.formattedTotalReclaimableBytes)"
+                    subtitle: "全组保守上限 \(viewModel.formattedTotalReclaimableBytes)"
                 )
             }
         }
@@ -119,7 +124,7 @@ public struct DuplicatesView: View {
                 .foregroundStyle(.secondary)
             Text("暂无精确重复文件组")
                 .font(.headline)
-            Text("请先执行扫描并运行四级去重流水线；同一物理文件的多个硬链接不会误报为重复。")
+            Text("请先注入已授权读取器并运行四级去重流水线；同一物理文件的多个硬链接不会误报为重复。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -152,6 +157,13 @@ private struct DuplicateGroupCard: View {
         viewModel.expandedGroupIDs.contains(group.id)
     }
 
+    private var reclaimableLabel: String {
+        guard let reclaimable = group.estimatedReclaimableBytes else {
+            return "可释放 未知"
+        }
+        return "可释放 \(ByteCountFormatter.string(fromByteCount: reclaimable, countStyle: .file))"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
@@ -165,7 +177,7 @@ private struct DuplicateGroupCard: View {
                         Text(URL(fileURLWithPath: group.clusters.first?.primaryPath ?? "").lastPathComponent)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("SHA-256: \(String(group.sha256Hex.prefix(16)))… · 单文件 \(ByteCountFormatter.string(fromByteCount: group.logicalBytes, countStyle: .file))")
+                        Text("SHA-256: \(String(group.sha256Hex.prefix(16)))… · 单文件 \(ByteCountFormatter.string(fromByteCount: group.logicalBytes, countStyle: .file)) · 已观察冗余 \(ByteCountFormatter.string(fromByteCount: group.observedDuplicateAllocatedBytes, countStyle: .file))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -175,9 +187,9 @@ private struct DuplicateGroupCard: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
-                    Text("可省 \(ByteCountFormatter.string(fromByteCount: group.estimatedReclaimableBytes, countStyle: .file))")
+                    Text(reclaimableLabel)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(group.estimatedReclaimableBytes == nil ? Color.secondary : Color.orange)
                 }
                 .contentShape(Rectangle())
             }
@@ -199,7 +211,7 @@ private struct DuplicateGroupCard: View {
     }
 
     private func clusterRow(_ cluster: HardLinkCluster) -> some View {
-        let isRetained = viewModel.isRetainedCluster(cluster.identity, in: group.id)
+        let isSuggestedRetained = viewModel.isSuggestedRetainedCluster(cluster.identity, in: group.id)
         let isSelected = viewModel.isSelectedForRemoval(cluster.identity, in: group.id)
         let canToggle = viewModel.canSelectForRemoval(clusterID: cluster.identity, in: group.id)
 
@@ -216,7 +228,7 @@ private struct DuplicateGroupCard: View {
             }
             .toggleStyle(.checkbox)
             .disabled(!canToggle)
-            .help(canToggle ? "标记为待清理候选（仅记录方案，不直接删除）" : "每组至少强制保留 1 个物理实体，不可全部勾选")
+            .help(canToggle ? "标记为待移除候选（仅记录方案，不直接删除）" : "每组至少保留 1 个物理实体，不可全部勾选")
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -225,13 +237,22 @@ private struct DuplicateGroupCard: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if isRetained {
-                        Text("强制保留")
+                    if isSuggestedRetained {
+                        Text("建议保留")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.green)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.green.opacity(0.14), in: Capsule())
+                    }
+
+                    if !cluster.isReclaimableKnown {
+                        Text("共享/链外未明")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
                     }
 
                     if cluster.paths.count > 1 {

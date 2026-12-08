@@ -2,9 +2,9 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
 
-/// 四级精确重复文件识别流水线 Actor（纯只读分析，严禁任何文件删除或云占位实体化）。
+/// 四级精确重复文件识别流水线 Actor（纯只读注入式分析，默认停用本地磁盘读取，严禁任何文件删除或云占位实体化）。
 public actor DedupePipelineActor {
-    /// 文件内容读取器（可注入测试替身）
+    /// 文件内容读取器（默认使用 `DisabledDedupeContentReader`，需显式注入已授权读取器或测试替身）
     private let contentReader: any DedupeContentReading
 
     /// 硬编码 Denylist 安全护栏
@@ -18,12 +18,12 @@ public actor DedupePipelineActor {
 
     /// 创建精确重复流水线 Actor。
     /// - Parameters:
-    ///   - contentReader: 内容读取器，默认使用 `LocalDedupeContentReader`。
+    ///   - contentReader: 内容读取器，默认使用 `DisabledDedupeContentReader()`（未注入已授权读取器前拒绝打开真实文件）。
     ///   - denylist: 硬编码 Denylist 实例，默认使用当前用户主目录初始化。
     ///   - sampleByteCount: 首尾采样字节数，默认 `4096`。
     ///   - streamChunkSize: 完整流式哈希分块大小，默认 `65536`。
     public init(
-        contentReader: any DedupeContentReading = LocalDedupeContentReader(),
+        contentReader: any DedupeContentReading = DisabledDedupeContentReader(),
         denylist: HardcodedDenylist = HardcodedDenylist(),
         sampleByteCount: Int = 4096,
         streamChunkSize: Int = 65_536
@@ -59,13 +59,22 @@ public actor DedupePipelineActor {
         )
 
         let sortedGroups = finalGroups.sorted { lhs, rhs in
-            if lhs.estimatedReclaimableBytes != rhs.estimatedReclaimableBytes {
-                return lhs.estimatedReclaimableBytes > rhs.estimatedReclaimableBytes
+            if lhs.observedDuplicateAllocatedBytes != rhs.observedDuplicateAllocatedBytes {
+                return lhs.observedDuplicateAllocatedBytes > rhs.observedDuplicateAllocatedBytes
             }
             return lhs.sha256Hex < rhs.sha256Hex
         }
 
-        let totalReclaimable = sortedGroups.reduce(Int64(0)) { $0 + $1.estimatedReclaimableBytes }
+        let totalObserved = sortedGroups.reduce(Int64(0)) { $0 + $1.observedDuplicateAllocatedBytes }
+        let totalReclaimable: Int64?
+        if sortedGroups.isEmpty {
+            totalReclaimable = 0
+        } else if sortedGroups.allSatisfy({ $0.estimatedReclaimableBytes != nil }) {
+            totalReclaimable = sortedGroups.reduce(Int64(0)) { $0 + ($1.estimatedReclaimableBytes ?? 0) }
+        } else {
+            // 存在共享未知或可能链外硬链接的组，保守将总可释放量置为 nil（未知）
+            totalReclaimable = nil
+        }
 
         return DedupePipelineReport(
             groups: sortedGroups,
@@ -76,6 +85,7 @@ public actor DedupePipelineActor {
             stage3PreHashBucketCount: stage3Buckets.count,
             stage4ConfirmedGroupCount: sortedGroups.count,
             hardLinkOnlyCollapsedCount: stage2Result.hardLinkOnlyCollapsedCount,
+            totalObservedDuplicateAllocatedBytes: totalObserved,
             totalEstimatedReclaimableBytes: totalReclaimable
         )
     }
@@ -83,7 +93,7 @@ public actor DedupePipelineActor {
     /// 便捷入口：从 `#3` `ScanResult` 转换候选条目并执行流水线。
     /// - Parameters:
     ///   - scanResult: `#3` 扫描输出结果。
-    ///   - resolvePath: 路径真实性解析闭包（默认使用 `URL.resolvingSymlinksInPath` 或由外部提供确认路径；返回 `nil` 时将在 Stage 1 安全跳过）。
+    ///   - resolvePath: 路径真实性解析闭包（由外部提供已验证的真实路径；返回 `nil` 时将在 Stage 1 安全跳过）。
     /// - Returns: 只读流水线分析报告。
     public func runPipeline(
         scanResult: ScanResult,
@@ -187,13 +197,18 @@ public actor DedupePipelineActor {
                 }
 
                 let maxAllocated = sortedGroup.map(\.allocatedBytes).max() ?? representative.allocatedBytes
+                let observedLinkCount = sortedGroup.compactMap(\.linkCount).max()
+                let aggregatedCloneStatus = aggregateCloneStatus(sortedGroup.map(\.cloneStatus))
+
                 let cluster = HardLinkCluster(
                     identity: identity,
                     paths: uniquePaths,
                     resolvedPaths: uniqueResolved,
                     logicalBytes: representative.logicalBytes,
                     allocatedBytes: max(0, maxAllocated),
-                    modifiedAt: representative.modifiedAt
+                    modifiedAt: representative.modifiedAt,
+                    linkCount: observedLinkCount,
+                    cloneStatus: aggregatedCloneStatus
                 )
                 clusters.append(ClusteredCandidate(cluster: cluster, representative: representative))
             }
@@ -213,6 +228,16 @@ public actor DedupePipelineActor {
             hardLinkOnlyCollapsedCount: hardLinkOnlyCollapsedCount,
             multiClusterBuckets: multiClusterBuckets
         )
+    }
+
+    private func aggregateCloneStatus(_ statuses: [CloneShareStatus]) -> CloneShareStatus {
+        if statuses.contains(.sharedClone) {
+            return .sharedClone
+        }
+        if !statuses.isEmpty && statuses.allSatisfy({ $0 == .exclusive }) {
+            return .exclusive
+        }
+        return .unknown
     }
 
     // MARK: - Stage 3: 首尾采样预哈希
@@ -279,17 +304,24 @@ public actor DedupePipelineActor {
             for (sha256Hex, clusters) in byFullHash where clusters.count >= 2 {
                 let sortedClusters = clusters.sorted { $0.primaryPath < $1.primaryPath }
                 let logicalBytes = sortedClusters.first?.logicalBytes ?? 0
-                // 保守可释放估算：扣除硬链接重复后，每组至少强制保留 1 个物理实体
+
+                // 已观察到的重复副本分配量：扣除至少保留 1 份主副本的物理占用
                 let totalAllocated = sortedClusters.reduce(Int64(0)) { $0 + $1.allocatedBytes }
                 let maxAllocated = sortedClusters.map(\.allocatedBytes).max() ?? 0
-                let reclaimable = max(0, totalAllocated - maxAllocated)
+                let observedDuplicateAllocated = max(0, totalAllocated - maxAllocated)
+
+                // 保守可释放量：只有当组内全部实体均确认独占（.exclusive）且无链外硬链接时才给出，否则置为 nil（未知）
+                let estimatedReclaimable: Int64? = sortedClusters.allSatisfy(\.isReclaimableKnown)
+                    ? observedDuplicateAllocated
+                    : nil
 
                 confirmedGroups.append(
                     DuplicateGroup(
                         sha256Hex: sha256Hex,
                         logicalBytes: logicalBytes,
                         clusters: sortedClusters,
-                        estimatedReclaimableBytes: reclaimable
+                        observedDuplicateAllocatedBytes: observedDuplicateAllocated,
+                        estimatedReclaimableBytes: estimatedReclaimable
                     )
                 )
             }
