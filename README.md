@@ -4,7 +4,7 @@
 先完整回答“**空间在哪里、文件属于谁、为什么出现、能不能删、删了怎么恢复**”，再以 **R0–R4 风险门禁 + `lstat` TOCTOU 复核 + 废纸篓事务** 安全执行；支持 **FSEvents + `libproc` 全天候后台写入雷达**、**动态工程与 Rust `target/`/Agent Git Worktree 专项治理**、**Ed25519 签名多语言规则库 OTA 热更**、**可选端内 AI Protocol v1**，并与 **PhotoHarbor** 通过双向 URL Scheme 协同联动。
 
 > [!NOTE]
-> 项目处于 **Phase 0 工程初始化阶段**：立项定稿（v1.3）、高保真交互原型、Swift 6.0 Monorepo 骨架与 18 张 GitHub Issue 任务卡已就绪。最新进度见 [GitHub Issues](https://github.com/Lorwy/SpaceGuard/issues)。
+> 项目处于 **Phase 0 工程初始化阶段**：立项定稿（v1.3）、高保真交互原型、Swift 6.0 Monorepo 骨架与 23 张 GitHub Issue 任务卡已建立。最新进度见 [GitHub Issues](https://github.com/Lorwy/SpaceGuard/issues)。
 
 ---
 
@@ -13,7 +13,7 @@
 - **[文档总览索引 (`docs/README.md`)](./docs/README.md)**
   1. **[01 — 产品与技术立项方案 (`01-SpaceGuard-立项方案.md`)](./docs/01-SpaceGuard-立项方案.md)**：痛点分析、竞品取舍、双端交互、七大核心算法、PhotoHarbor 联动、OTA 热更与 AI Protocol v1。
   2. **[02 — Swift 6 工程架构与模块契约 (`02-architecture-and-contracts.md`)](./docs/02-architecture-and-contracts.md)**：9 个库 Target + 1 个 App Target 无环拓扑、严格并发与零强解包规范、核心数据结构与安全契约。
-  3. **[03 — 工程拆分计划与 GitHub Issue 清单 (`03-implementation-plan-and-issues.md`)](./docs/03-implementation-plan-and-issues.md)**：全量 18 张原子化工程 Issue 卡片、依赖 DAG、`Owned Paths` 与硬性验收标准。
+  3. **[03 — 工程拆分计划与 GitHub Issue 清单 (`03-implementation-plan-and-issues.md`)](./docs/03-implementation-plan-and-issues.md)**：23 张工程 Issue 卡片、依赖 DAG、`Owned Paths` 与硬性验收标准。
 - **高保真交互原型**：**[prototype/index.html](./prototype/index.html)**（零后端、`file://` 直开体验）
 - **研发协作规范**：**[AGENTS.md](./AGENTS.md)** ｜ **[CONTRIBUTING.md](./CONTRIBUTING.md)**
 
@@ -27,7 +27,7 @@ SpaceGuard/
 ├── Rules/                              # 出厂内置声明式多语言规则包 (built-in-rules.json)
 ├── Sources/
 │   ├── SpaceGuardCore/                 # 公共契约模型、R0–R4 风险分级、HardcodedDenylist
-│   ├── SpaceGuardStorage/              # SQLite WAL 持久化 Actor 与 10 张核心表
+│   ├── SpaceGuardStorage/              # SQLite WAL 持久化 Actor 与 分阶段交付的扫描与功能账本
 │   ├── SpaceGuardScanner/              # 全盘只读扫盘、APFS 物理块/硬链接去重、TN3150 防护
 │   ├── SpaceGuardRadar/                # 全天候 FSEvents AsyncStream + libproc 突发进程反查
 │   ├── SpaceGuardRules/                # 多语言 JSON 规则引擎、动态工程发现与 Ed25519 OTA 热更
@@ -37,7 +37,7 @@ SpaceGuard/
 │   ├── SpaceGuardAI/                   # 可选端内实时 AI (Protocol v1, Local/Remote, Keychain)
 │   └── SpaceGuardApp/                  # SwiftUI + AppKit (NSOutlineView / Quick Look / MenuBarExtra)
 ├── Tests/                              # 单元测试与文件系统安全夹具
-├── docs/                               # 立项、架构契约与 18 张拆卡规范
+├── docs/                               # 立项、架构契约与 23 张拆卡规范
 ├── prototype/                          # 零依赖交互原型
 └── scripts/                            # GitHub Issue 同步脚本与代码重复率棘轮门禁
 ```
@@ -48,11 +48,11 @@ SpaceGuard/
 
 | 阶段 | 范围 | 状态 |
 | :--- | :--- | :--- |
-| **Phase 0（只读洞察底座）** | Core/Denylist（#1）、SQLite WAL（#2）、只读扫盘与 TN3150（#3）、App 壳层与菜单栏（#4）、Treemap/NSOutlineView（#5）、快照 Diff（#6） | `ISSUE-01` 开放认领，其余待解锁 |
-| **Phase 1（安全清理与雷达）** | 事务删除（#7）、动态规则/Rust/Worktree（#8）、Ed25519 OTA 热更（#9）、FSEvents+libproc 雷达（#10）、CleanUI 与 PhotoHarbor 联动（#11） | 待 Phase 0 解锁 |
-| **Phase 2（卸载与残留）** | 多信号身份图（#12）、废纸篓 Sentinel 与残留（#13）、卸载治理界面（#14） | 待解锁 |
-| **Phase 3（精确去重与 AI）** | SHA-256 精确去重（#15）、端内 AI Protocol v1（#16） | 待解锁 |
-| **Phase 4（性能与系统扩展）** | Apple Silicon `getattrlistbulk` 并发升级（#17）、最小白名单 XPC Helper 与 NL-to-SQL（#18） | 待解锁 |
+| **Phase 0（只读全盘洞察底座，6 张）** | Core 契约（#1）、扫描存储（#2）、只读扫描（#3）、App 壳层（#4）、空间地图（#5）、增长 Diff（#6） | #1 已合入，#2 / #4 前置已满足 |
+| **Phase 1（安全清理、规则与写入雷达，9 张）** | 删除预检（#7）、规则引擎（#8）、OTA（#9）、写入雷达（#10）、清理界面（#11）、功能账本（#20）、废纸篓执行（#21）、工程发现（#22）、PhotoHarbor 联动（#23） | #7 / #8 前置已满足，其余按依赖解锁 |
+| **Phase 2（软件完整卸载与残留扫描，3 张）** | 归属图（#12）、残留扫描（#13）、卸载界面（#14） | 按卡片依赖解锁 |
+| **Phase 3（精确重复与端内 AI，2 张）** | 只读去重（#15）、AI 解释（#16） | 按卡片依赖解锁 |
+| **Phase 4（性能调优与系统级扩展，3 张）** | 扫描性能（#17）、只读查询（#18）、只读 XPC（#24） | 按卡片依赖解锁 |
 
 ---
 
