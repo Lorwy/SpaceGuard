@@ -1,0 +1,222 @@
+import Foundation
+import Observation
+
+/// 应用界面语言偏好（三态：跟随系统 / 简体中文 / English）。
+enum AppLanguagePreference: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    case system
+    case zhHans = "zh-Hans"
+    case en
+
+    var id: String { rawValue }
+
+    /// 对应的多语言选项显示名称 key。
+    var displayKey: String {
+        switch self {
+        case .system:
+            return "settings.language.system"
+        case .zhHans:
+            return "settings.language.zh_hans"
+        case .en:
+            return "settings.language.en"
+        }
+    }
+
+    /// 根据系统首选语言列表解析当前生效的标准 Locale 标识符（仅输出 `"zh-Hans"` 或 `"en"`）。
+    func resolvedLocaleIdentifier(
+        systemLanguageCodes: [String] = Locale.preferredLanguages
+    ) -> String {
+        switch self {
+        case .zhHans:
+            return "zh-Hans"
+        case .en:
+            return "en"
+        case .system:
+            if let primary = systemLanguageCodes.first?.lowercased(),
+               primary.hasPrefix("zh") {
+                return "zh-Hans"
+            }
+            return "en"
+        }
+    }
+}
+
+/// 语言偏好持久化存储抽象，便于单元测试注入内存实现。
+protocol LanguagePreferenceStore: Sendable {
+    func loadPreference() -> AppLanguagePreference
+    func savePreference(_ preference: AppLanguagePreference)
+}
+
+/// 基于内存的语言偏好存储，用于单元测试隔离验证。
+final class InMemoryLanguagePreferenceStore: LanguagePreferenceStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedPreference: AppLanguagePreference
+
+    init(initial: AppLanguagePreference = .system) {
+        self.storedPreference = initial
+    }
+
+    func loadPreference() -> AppLanguagePreference {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedPreference
+    }
+
+    func savePreference(_ preference: AppLanguagePreference) {
+        lock.lock()
+        defer { lock.unlock() }
+        storedPreference = preference
+    }
+}
+
+/// 基于 `UserDefaults` 的语言偏好持久化实现。
+final class UserDefaultsLanguagePreferenceStore: LanguagePreferenceStore, @unchecked Sendable {
+    private let defaults: UserDefaults
+    private let storageKey: String
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = "SpaceGuard.LanguagePreference"
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+    }
+
+    func loadPreference() -> AppLanguagePreference {
+        guard let rawValue = defaults.string(forKey: storageKey),
+              let preference = AppLanguagePreference(rawValue: rawValue) else {
+            return .system
+        }
+        return preference
+    }
+
+    func savePreference(_ preference: AppLanguagePreference) {
+        defaults.set(preference.rawValue, forKey: storageKey)
+    }
+}
+
+/// `.xcstrings` 词典解析结果，支持按有效 Locale 标识符同步查表，实现应用内即时语言切换。
+struct LocalizedCatalog: Sendable {
+    let sourceLanguage: String
+    private let translationsByKey: [String: [String: String]]
+
+    init(sourceLanguage: String = "zh-Hans", translationsByKey: [String: [String: String]]) {
+        self.sourceLanguage = sourceLanguage
+        self.translationsByKey = translationsByKey
+    }
+
+    /// 从指定 Bundle 加载并解析 `Localizable.xcstrings`（默认读取 `Bundle.module`）。
+    static func load(from bundle: Bundle = .module) -> LocalizedCatalog {
+        guard let url = bundle.url(forResource: "Localizable", withExtension: "xcstrings"),
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(XCStringCatalogDocument.self, from: data) else {
+            return LocalizedCatalog(translationsByKey: [:])
+        }
+
+        var map: [String: [String: String]] = [:]
+        for (key, entry) in decoded.strings {
+            var localeValues: [String: String] = [:]
+            for (locale, localization) in entry.localizations {
+                localeValues[locale] = localization.stringUnit.value
+            }
+            map[key] = localeValues
+        }
+        return LocalizedCatalog(sourceLanguage: decoded.sourceLanguage, translationsByKey: map)
+    }
+
+    /// 全部已定义的词条 Key（按字典序排序）。
+    var allKeys: [String] {
+        translationsByKey.keys.sorted()
+    }
+
+    /// 查询指定 Key 在特定 Locale 下的文案，缺失时回退至 `sourceLanguage` 或 Key 本身。
+    func string(forKey key: String, localeIdentifier: String) -> String {
+        guard let entry = translationsByKey[key] else {
+            return key
+        }
+        if let exact = entry[localeIdentifier] {
+            return exact
+        }
+        if let fallback = entry[sourceLanguage] {
+            return fallback
+        }
+        return key
+    }
+
+    /// 检查给定 Locale 集合是否完整覆盖所有词条。
+    func missingKeys(for localeIdentifier: String) -> [String] {
+        allKeys.filter { key in
+            guard let entry = translationsByKey[key],
+                  let value = entry[localeIdentifier] else {
+                return true
+            }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+}
+
+private struct XCStringCatalogDocument: Decodable {
+    let sourceLanguage: String
+    let strings: [String: XCStringEntry]
+}
+
+private struct XCStringEntry: Decodable {
+    let localizations: [String: XCStringLocalization]
+}
+
+private struct XCStringLocalization: Decodable {
+    let stringUnit: XCStringUnit
+}
+
+private struct XCStringUnit: Decodable {
+    let state: String
+    let value: String
+}
+
+/// 主线程多语言控制器：管理三态语言设置并即时驱动 UI 文案刷新。
+@MainActor
+@Observable
+final class LocalizationController {
+    private let store: any LanguagePreferenceStore
+    private let catalog: LocalizedCatalog
+    private let systemLanguagesProvider: @Sendable () -> [String]
+
+    /// 当前用户选择的语言偏好（跟随系统 / 简体中文 / English）。
+    private(set) var preference: AppLanguagePreference
+
+    init(
+        store: any LanguagePreferenceStore = UserDefaultsLanguagePreferenceStore(),
+        catalog: LocalizedCatalog = LocalizedCatalog.load(),
+        systemLanguagesProvider: @escaping @Sendable () -> [String] = { Locale.preferredLanguages }
+    ) {
+        self.store = store
+        self.catalog = catalog
+        self.systemLanguagesProvider = systemLanguagesProvider
+        self.preference = store.loadPreference()
+    }
+
+    /// 当前生效的标准化 Locale 标识符（供 UI、规则引擎 `*_i18n` 与 AI Protocol v1 透传）。
+    var effectiveLocaleIdentifier: String {
+        preference.resolvedLocaleIdentifier(systemLanguageCodes: systemLanguagesProvider())
+    }
+
+    /// 供 SwiftUI `.environment(\.locale, ...)` 注入的 Locale 实例。
+    var locale: Locale {
+        Locale(identifier: effectiveLocaleIdentifier)
+    }
+
+    /// 更新语言偏好并立即持久化，触发观察者视图同步刷新。
+    func setPreference(_ newPreference: AppLanguagePreference) {
+        preference = newPreference
+        store.savePreference(newPreference)
+    }
+
+    /// 获取当前有效语言下的本地化文本。
+    func text(_ key: String) -> String {
+        catalog.string(forKey: key, localeIdentifier: effectiveLocaleIdentifier)
+    }
+
+    /// 获取底层词典中所有可用 Key。
+    func availableKeys() -> [String] {
+        catalog.allKeys
+    }
+}

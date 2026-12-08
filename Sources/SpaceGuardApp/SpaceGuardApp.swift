@@ -1,18 +1,23 @@
 import SwiftUI
-import SpaceGuardCore
 
-/// SpaceGuard macOS 原生应用入口（主窗口 + 顶部菜单栏快捷面板）。
+/// SpaceGuard macOS 原生应用入口（主窗口 + 顶部菜单栏只读哨兵）。
 @main
 struct SpaceGuardApp: App {
+    /// 主窗口 Scene 标识符。
+    static let mainWindowID = "spaceguard-main-window"
+
+    @State private var shellState = AppShellState()
+
     var body: some Scene {
-        WindowGroup("SpaceGuard") {
-            VStack(spacing: 12) {
-                Text("SpaceGuard")
-                    .font(.title2.bold())
-                Text("Core v\(SpaceGuardCoreModule.version)")
-                    .foregroundStyle(.secondary)
-            }
-            .frame(minWidth: 640, minHeight: 420)
+        WindowGroup(shellState.localization.text("app.name"), id: Self.mainWindowID) {
+            MainWindowView(shellState: shellState)
         }
+
+        MenuBarExtra {
+            MenuBarSentinelView(shellState: shellState)
+        } label: {
+            MenuBarLabelView(shellState: shellState)
+        }
+        .menuBarExtraStyle(.window)
     }
 }

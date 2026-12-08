@@ -1,0 +1,169 @@
+import Foundation
+import Observation
+import SpaceGuardCore
+
+/// 主窗口左侧固定 7 个导航视图（对应立项方案 §3.1）。
+enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case overview
+    case radar
+    case growth
+    case clean
+    case uninstall
+    case leftovers
+    case operations
+
+    var id: String { rawValue }
+
+    /// 导航标题多语言 Key。
+    var titleKey: String { "nav.\(rawValue).title" }
+
+    /// 导航副标题多语言 Key。
+    var subtitleKey: String { "nav.\(rawValue).subtitle" }
+
+    /// 只读占位骨架说明多语言 Key。
+    var placeholderKey: String { "nav.\(rawValue).placeholder" }
+
+    /// 对应的 SF Symbols 图标名。
+    var symbolName: String {
+        switch self {
+        case .overview:
+            return "gauge.with.dots.needle.33percent"
+        case .radar:
+            return "square.grid.3x3.topleft.filled"
+        case .growth:
+            return "chart.line.uptrend.xyaxis"
+        case .clean:
+            return "shippingbox"
+        case .uninstall:
+            return "trash.slash"
+        case .leftovers:
+            return "magnifyingglass.circle"
+        case .operations:
+            return "doc.on.doc"
+        }
+    }
+}
+
+/// 卷容量只读摘要（由外部扫描引擎注入，未注入时处于未扫描空态）。
+struct DiskCapacitySummary: Sendable, Hashable {
+    let totalBytes: UInt64
+    let availableBytes: UInt64
+    let usedBytes: UInt64
+    let warningThresholdBytes: UInt64
+
+    init(
+        totalBytes: UInt64,
+        availableBytes: UInt64,
+        usedBytes: UInt64,
+        warningThresholdBytes: UInt64 = 20 * 1_000_000_000
+    ) {
+        self.totalBytes = totalBytes
+        self.availableBytes = availableBytes
+        self.usedBytes = usedBytes
+        self.warningThresholdBytes = warningThresholdBytes
+    }
+
+    /// 可用空间是否低于预警阈值。
+    var isLowSpaceWarning: Bool {
+        availableBytes < warningThresholdBytes
+    }
+
+    /// 使用字节比率（`0.0 ... 1.0`）。
+    var usedRatio: Double {
+        guard totalBytes > 0 else {
+            return 0
+        }
+        return min(max(Double(usedBytes) / Double(totalBytes), 0), 1)
+    }
+
+    /// 格式化可用空间显示文本（例如 `42.6 GB`）。
+    func formattedAvailableSpace(locale: Locale = Locale(identifier: "en_US_POSIX")) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useTB, .useMB]
+        formatter.countStyle = .file
+        formatter.includesUnit = true
+        formatter.isAdaptive = true
+        let raw = formatter.string(fromByteCount: Int64(clamping: availableBytes))
+        _ = locale
+        return raw
+    }
+}
+
+/// 暴涨目录摘要条目（仅用于只读展示）。
+struct BurstDirectoryEntry: Identifiable, Sendable, Hashable {
+    let id: String
+    let path: String
+    let deltaBytes: UInt64
+    let processName: String?
+}
+
+/// 顶部菜单栏只读哨兵状态。
+struct MenuBarSentinelState: Sendable, Hashable {
+    var capacitySummary: DiskCapacitySummary?
+    var topBurstDirectories: [BurstDirectoryEntry]
+    var isRadarPaused: Bool
+
+    init(
+        capacitySummary: DiskCapacitySummary? = nil,
+        topBurstDirectories: [BurstDirectoryEntry] = [],
+        isRadarPaused: Bool = false
+    ) {
+        self.capacitySummary = capacitySummary
+        self.topBurstDirectories = topBurstDirectories
+        self.isRadarPaused = isRadarPaused
+    }
+
+    /// 是否处于低空间预警状态。
+    var isLowSpaceWarning: Bool {
+        capacitySummary?.isLowSpaceWarning ?? false
+    }
+
+    /// 菜单栏常驻标签显示的可用空间文本（未扫描时显示 `--`）。
+    @MainActor
+    func menuBarLabelText(using localization: LocalizationController) -> String {
+        guard let summary = capacitySummary else {
+            return localization.text("menubar.label.empty")
+        }
+        return summary.formattedAvailableSpace(locale: localization.locale)
+    }
+}
+
+/// 主窗口与菜单栏共享的全局外壳状态（全部支持注入初始状态以便单测验收）。
+@MainActor
+@Observable
+final class AppShellState {
+    var selectedDestination: AppDestination
+    var isShowingSettings: Bool
+    var sentinelState: MenuBarSentinelState
+    let localization: LocalizationController
+    let fdaChecker: FDAChecker
+
+    init(
+        selectedDestination: AppDestination = .overview,
+        isShowingSettings: Bool = false,
+        sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
+        localization: LocalizationController = LocalizationController(),
+        fdaChecker: FDAChecker = FDAChecker()
+    ) {
+        self.selectedDestination = selectedDestination
+        self.isShowingSettings = isShowingSettings
+        self.sentinelState = sentinelState
+        self.localization = localization
+        self.fdaChecker = fdaChecker
+    }
+
+    /// 切换当前主窗口导航视图。
+    func navigate(to destination: AppDestination) {
+        selectedDestination = destination
+    }
+
+    /// 切换后台写入雷达暂停状态（只读占位绑定）。
+    func toggleRadarPaused() {
+        sentinelState.isRadarPaused.toggle()
+    }
+
+    /// 注入或更新容量摘要（用于测试或后续 Phase 扫描结果对接）。
+    func updateCapacitySummary(_ summary: DiskCapacitySummary?) {
+        sentinelState.capacitySummary = summary
+    }
+}
