@@ -90,6 +90,10 @@ let package = Package(
         .testTarget(
             name: "SpaceGuardScannerTests",
             dependencies: ["SpaceGuardScanner", "SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .testTarget(
+            name: "SpaceGuardRulesTests",
+            dependencies: ["SpaceGuardRules", "SpaceGuardCore"]
         )
     ]
 )
