@@ -18,8 +18,11 @@ public struct DeletionCandidate: Sendable, Identifiable, Hashable {
     /// 扫描观测到的条目类型
     public let fileType: FileEntryType
 
-    /// 扫描观测到的逻辑字节大小
+    /// 扫描观测到的逻辑字节大小（仅用于 TOCTOU 复核，不等价于可释放物理空间）
     public let logicalBytes: Int64
+
+    /// 可信的保守预计可释放字节数（稀疏文件、克隆共享、硬链接或云占位无法保守估算时必须为 `nil`）
+    public let estimatedReclaimableBytes: Int64?
 
     /// 扫描观测到的修改时间（`mtime`）
     public let modifiedAt: Date?
@@ -44,6 +47,7 @@ public struct DeletionCandidate: Sendable, Identifiable, Hashable {
     ///   - resolvedPath: 可选的真实解析路径。
     ///   - fileType: 条目类型。
     ///   - logicalBytes: 逻辑字节大小。
+    ///   - estimatedReclaimableBytes: 可信的保守预计可释放字节数，默认 `nil`（未知）。
     ///   - modifiedAt: 修改时间（`mtime`）。
     ///   - riskLevel: 风险等级。
     ///   - ruleID: 命中规则标识。
@@ -56,6 +60,7 @@ public struct DeletionCandidate: Sendable, Identifiable, Hashable {
         resolvedPath: String? = nil,
         fileType: FileEntryType,
         logicalBytes: Int64,
+        estimatedReclaimableBytes: Int64? = nil,
         modifiedAt: Date? = nil,
         riskLevel: RiskLevel,
         ruleID: String? = nil,
@@ -68,6 +73,7 @@ public struct DeletionCandidate: Sendable, Identifiable, Hashable {
         self.resolvedPath = resolvedPath
         self.fileType = fileType
         self.logicalBytes = logicalBytes
+        self.estimatedReclaimableBytes = estimatedReclaimableBytes
         self.modifiedAt = modifiedAt
         self.riskLevel = riskLevel
         self.ruleID = ruleID

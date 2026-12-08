@@ -4,35 +4,35 @@ import SpaceGuardCore
 /// 执行前只读实时观测快照。
 ///
 /// 在核心契约 `ConfirmedTargetSnapshot`（`resolvedPath`、`observedIdentity`、`observedFileType`）基础上，
-/// 补充可选的实时逻辑字节数与修改时间（`mtime`），供只读执行前校验器执行更严格的 TOCTOU 漂移复核。
+/// 必须同时提供完整的 `observedLogicalBytes` 与 `observedModifiedAt` 实时证据；任意关键字段缺失均按 Fail-Closed 拒绝。
 public struct LiveTargetObservation: Sendable, Hashable {
     /// 核心实测快照（真实解析路径、卷/inode 身份、条目类型）
     public let targetSnapshot: ConfirmedTargetSnapshot
 
-    /// 实时 `lstat` 观测到的逻辑字节大小（若可观测）
+    /// 实时 `lstat` 观测到的逻辑字节大小（缺失时 Fail-Closed 拒绝）
     public let observedLogicalBytes: Int64?
 
-    /// 实时 `lstat` 观测到的修改时间（`mtime`，若可观测）
+    /// 实时 `lstat` 观测到的修改时间（`mtime`，缺失时 Fail-Closed 拒绝）
     public let observedModifiedAt: Date?
 
     /// 创建执行前只读实时观测快照。
     public init(
         targetSnapshot: ConfirmedTargetSnapshot,
-        observedLogicalBytes: Int64? = nil,
-        observedModifiedAt: Date? = nil
+        observedLogicalBytes: Int64?,
+        observedModifiedAt: Date?
     ) {
         self.targetSnapshot = targetSnapshot
         self.observedLogicalBytes = observedLogicalBytes
         self.observedModifiedAt = observedModifiedAt
     }
 
-    /// 便捷构造：直接传入全部观测字段。
+    /// 便捷构造：传入全部观测字段。
     public init(
         resolvedPath: String?,
         observedIdentity: FileIdentity?,
         observedFileType: FileEntryType?,
-        observedLogicalBytes: Int64? = nil,
-        observedModifiedAt: Date? = nil
+        observedLogicalBytes: Int64?,
+        observedModifiedAt: Date?
     ) {
         self.targetSnapshot = ConfirmedTargetSnapshot(
             resolvedPath: resolvedPath,
@@ -83,10 +83,12 @@ public struct StaticPreflightReport: Sendable, Hashable {
     }
 }
 
-/// 只读执行前校验通过后签发的执行许可值对象（供后续 `ISSUE-21` 真实废纸篓适配器消费）。
+/// 只读执行前校验通过后生成的**不可执行预检证据**。
 ///
-/// 本对象仅表示“已完成只读校验”，`PreflightVerifier` 本身绝不产生任何磁盘副作用。
-public struct VerifiedExecutionPermit: Sendable, Hashable {
+/// 重要安全语义边界：
+/// - 本结构仅表示“在采样时刻通过了只读预检与权威授权复核”，**绝不是**可直接执行删除的许可令牌；
+/// - 后续 `ISSUE-21` 真实执行器在调用废纸篓/原子文件系统操作前，仍必须独立守住原子执行与 TOCTOU 安全边界。
+public struct PreflightVerificationEvidence: Sendable, Hashable {
     /// 绑定的清单 ID
     public let manifestID: UUID
 
@@ -111,10 +113,16 @@ public struct VerifiedExecutionPermit: Sendable, Hashable {
     /// 确认一致的文件系统条目类型
     public let fileType: FileEntryType
 
-    /// 校验完成时间
+    /// 确认一致的逻辑字节大小
+    public let observedLogicalBytes: Int64
+
+    /// 确认一致的修改时间
+    public let observedModifiedAt: Date
+
+    /// 采样后完成权威复核的时间戳
     public let verifiedAt: Date
 
-    /// 创建只读执行前校验许可。
+    /// 创建只读预检证据（不可直接用于绕过执行器安全边界）。
     public init(
         manifestID: UUID,
         manifestFingerprint: String,
@@ -124,6 +132,8 @@ public struct VerifiedExecutionPermit: Sendable, Hashable {
         resolvedPath: String,
         identity: FileIdentity,
         fileType: FileEntryType,
+        observedLogicalBytes: Int64,
+        observedModifiedAt: Date,
         verifiedAt: Date
     ) {
         self.manifestID = manifestID
@@ -134,17 +144,24 @@ public struct VerifiedExecutionPermit: Sendable, Hashable {
         self.resolvedPath = resolvedPath
         self.identity = identity
         self.fileType = fileType
+        self.observedLogicalBytes = observedLogicalBytes
+        self.observedModifiedAt = observedModifiedAt
         self.verifiedAt = verifiedAt
     }
 }
 
 /// 三阶段职责分离的只读执行前校验器：
 /// 1. 阶段一（`staticPreflight`）：对不可变清单执行词法路径、Denylist 子树相交、风险等级与身份/ID 唯一性静态预检；
-/// 2. 阶段二（`verifyBeforeExecution`）：校验授权令牌绑定、有效期与取消状态，并结合实时观测快照核验卷/inode、路径、类型、大小与修改时间无漂移；
-/// 3. 阶段三（真实副作用隔离）：本校验器全程保持**纯只读**，绝不调用废纸篓、绝不修改磁盘内容、绝不申请提权；真实删除与撤销由后续 `ISSUE-21` 执行器负责。
+/// 2. 阶段二（`verifyBeforeExecution`）：向共享权威容器 `AuthorizationAuthority` 校验授权，执行完整实时采样后**再次以当前时钟向权威容器复检**，并核验全部字段无缺失、无漂移；
+/// 3. 阶段三（真实副作用隔离）：本校验器全程保持**纯只读**，仅产出不可执行的 `PreflightVerificationEvidence`，绝不调用废纸篓、绝不修改磁盘内容、绝不申请提权；真实原子执行与安全边界由后续 `ISSUE-21` 独立负责。
 public struct PreflightVerifier: Sendable {
+    private let clock: @Sendable () -> Date
+
     /// 创建只读执行前校验器。
-    public init() {}
+    /// - Parameter clock: 当前时间提供函数（默认 `Date.init`，测试可注入可变时钟以验证采样耗时超时）。
+    public init(clock: @escaping @Sendable () -> Date = Date.init) {
+        self.clock = clock
+    }
 
     /// 阶段一：静态清单预检（词法规范化、Denylist 与受保护子树相交、R0/R4 阻断、ID/身份/路径唯一性校验）。
     /// - Parameters:
@@ -189,106 +206,26 @@ public struct PreflightVerifier: Sendable {
         )
     }
 
-    /// 阶段二：只读执行前实时核验（使用调用方或执行器传入的 `LiveTargetObservation`）。
+    /// 阶段二：通过只读探针采样并向共享权威容器完成采样前后双时钟复检，产出不可执行的只读预检证据。
     /// - Parameters:
     ///   - manifest: 不可变事务清单。
-    ///   - authorization: 与清单强绑定的删除授权令牌。
+    ///   - authority: 共享权威授权状态容器（唯一真实来源）。
+    ///   - authorization: 调用方持有的授权令牌句柄。
     ///   - itemID: 待核验的清单条目唯一 ID。
-    ///   - liveObservation: 实时只读观测快照；任一关键字段缺失或发生漂移均 Fail-Closed 拒绝。
+    ///   - probe: 只读实时目标探针。
     ///   - denylist: 硬编码 Denylist 实例。
-    ///   - now: 当前时间（用于校验授权有效期）。
-    /// - Returns: 只读 `VerifiedExecutionPermit`（仅表示通过执行前校验，不触发任何磁盘操作）。
+    /// - Returns: 不可执行的只读预检证据 `PreflightVerificationEvidence`。
     public func verifyBeforeExecution(
         manifest: OperationManifest,
-        authorization: DeletionAuthorization,
-        itemID: UUID,
-        liveObservation: LiveTargetObservation?,
-        denylist: HardcodedDenylist = HardcodedDenylist(),
-        now: Date = Date()
-    ) throws -> VerifiedExecutionPermit {
-        // 1. 校验授权令牌与清单绑定、指纹一致、未过期、未取消且风险确认充分
-        try authorization.validate(for: itemID, in: manifest, now: now)
-
-        // 2. 执行核心契约级前置条件核验（条目存在且唯一、非 R0/R4、卷/inode 与文件类型一致、双路径 Denylist 复核）
-        try manifest.verifyExecutionPreconditions(
-            forItemID: itemID,
-            snapshot: liveObservation?.targetSnapshot,
-            denylist: denylist
-        )
-
-        guard let item = manifest.items.first(where: { $0.id == itemID }),
-              let observation = liveObservation,
-              let resolvedPath = observation.targetSnapshot.resolvedPath,
-              let observedIdentity = observation.targetSnapshot.observedIdentity,
-              let observedFileType = observation.targetSnapshot.observedFileType else {
-            throw SpaceGuardError.toctouMismatch(
-                path: "<item:\(itemID.uuidString)>",
-                reason: "实时观测信息不完整，拒绝放行"
-            )
-        }
-
-        // 3. 额外校验逻辑字节大小与修改时间（mtime）是否发生 TOCTOU 漂移
-        if let observedLogicalBytes = observation.observedLogicalBytes,
-           observedLogicalBytes != item.logicalBytes {
-            throw SpaceGuardError.toctouMismatch(
-                path: item.canonicalPath,
-                reason: "目标逻辑字节大小发生变更（清单记录 \(item.logicalBytes)，实测 \(observedLogicalBytes)）"
-            )
-        }
-
-        if let recordedModifiedAt = item.modifiedAt,
-           let observedModifiedAt = observation.observedModifiedAt,
-           abs(observedModifiedAt.timeIntervalSince(recordedModifiedAt)) > 0.001 {
-            throw SpaceGuardError.toctouMismatch(
-                path: item.canonicalPath,
-                reason: "目标修改时间（mtime）发生变更"
-            )
-        }
-
-        return VerifiedExecutionPermit(
-            manifestID: manifest.id,
-            manifestFingerprint: manifest.fingerprint,
-            authorizationID: authorization.id,
-            itemID: item.id,
-            canonicalPath: item.canonicalPath,
-            resolvedPath: resolvedPath,
-            identity: observedIdentity,
-            fileType: observedFileType,
-            verifiedAt: now
-        )
-    }
-
-    /// 阶段二便捷重载：直接接收核心 `ConfirmedTargetSnapshot`。
-    public func verifyBeforeExecution(
-        manifest: OperationManifest,
-        authorization: DeletionAuthorization,
-        itemID: UUID,
-        liveSnapshot: ConfirmedTargetSnapshot?,
-        denylist: HardcodedDenylist = HardcodedDenylist(),
-        now: Date = Date()
-    ) throws -> VerifiedExecutionPermit {
-        let observation = liveSnapshot.map { LiveTargetObservation(targetSnapshot: $0) }
-        return try verifyBeforeExecution(
-            manifest: manifest,
-            authorization: authorization,
-            itemID: itemID,
-            liveObservation: observation,
-            denylist: denylist,
-            now: now
-        )
-    }
-
-    /// 阶段二便捷重载：通过只读探针 `ReadOnlyTargetProbing` 采样后执行校验。
-    public func verifyBeforeExecution(
-        manifest: OperationManifest,
+        authority: AuthorizationAuthority,
         authorization: DeletionAuthorization,
         itemID: UUID,
         probe: any ReadOnlyTargetProbing,
-        denylist: HardcodedDenylist = HardcodedDenylist(),
-        now: Date = Date()
-    ) throws -> VerifiedExecutionPermit {
-        // 先校验授权与条目存在性，未通过前绝不触发探针调用
-        try authorization.validate(for: itemID, in: manifest, now: now)
+        denylist: HardcodedDenylist = HardcodedDenylist()
+    ) async throws -> PreflightVerificationEvidence {
+        // 1. 采样前先用当前时钟向权威容器校验授权（未通过前绝不触发探针调用）
+        let preProbeNow = clock()
+        try await authority.validate(authorization: authorization, for: itemID, in: manifest, now: preProbeNow)
 
         guard let item = manifest.items.first(where: { $0.id == itemID }) else {
             throw SpaceGuardError.toctouMismatch(
@@ -297,14 +234,95 @@ public struct PreflightVerifier: Sendable {
             )
         }
 
+        // 2. 执行只读实时采样
         let observation = try probe.probe(item: item)
-        return try verifyBeforeExecution(
+
+        // 3. 采样完成后必须再次获取当前时钟，并向权威容器复检授权（拦截采样期间过期或并发撤销）
+        let postProbeNow = clock()
+        try await authority.validate(authorization: authorization, for: itemID, in: manifest, now: postProbeNow)
+
+        // 4. 校验核心快照与全部补充观测字段完整且无漂移
+        return try validateObservationCompletenessAndMatch(
+            item: item,
             manifest: manifest,
             authorization: authorization,
-            itemID: itemID,
-            liveObservation: observation,
+            observation: observation,
             denylist: denylist,
-            now: now
+            verifiedAt: postProbeNow
+        )
+    }
+
+    private func validateObservationCompletenessAndMatch(
+        item: OperationManifestItem,
+        manifest: OperationManifest,
+        authorization: DeletionAuthorization,
+        observation: LiveTargetObservation?,
+        denylist: HardcodedDenylist,
+        verifiedAt: Date
+    ) throws -> PreflightVerificationEvidence {
+        try manifest.verifyExecutionPreconditions(
+            forItemID: item.id,
+            snapshot: observation?.targetSnapshot,
+            denylist: denylist
+        )
+
+        guard let observation,
+              let resolvedPath = observation.targetSnapshot.resolvedPath,
+              let observedIdentity = observation.targetSnapshot.observedIdentity,
+              let observedFileType = observation.targetSnapshot.observedFileType else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "实时观测核心字段缺失，拒绝通过预检"
+            )
+        }
+
+        guard let observedLogicalBytes = observation.observedLogicalBytes else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "缺少实时逻辑字节大小观测，拒绝通过预检"
+            )
+        }
+
+        guard observedLogicalBytes == item.logicalBytes else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "目标逻辑字节大小发生变更（清单记录 \(item.logicalBytes)，实测 \(observedLogicalBytes)）"
+            )
+        }
+
+        guard let recordedModifiedAt = item.modifiedAt else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "清单条目缺少基准修改时间（mtime），无法完成 TOCTOU 复核"
+            )
+        }
+
+        guard let observedModifiedAt = observation.observedModifiedAt else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "缺少实时修改时间（mtime）观测，拒绝通过预检"
+            )
+        }
+
+        guard abs(observedModifiedAt.timeIntervalSince(recordedModifiedAt)) <= 0.001 else {
+            throw SpaceGuardError.toctouMismatch(
+                path: item.canonicalPath,
+                reason: "目标修改时间（mtime）发生变更"
+            )
+        }
+
+        return PreflightVerificationEvidence(
+            manifestID: manifest.id,
+            manifestFingerprint: manifest.fingerprint,
+            authorizationID: authorization.id,
+            itemID: item.id,
+            canonicalPath: item.canonicalPath,
+            resolvedPath: resolvedPath,
+            identity: observedIdentity,
+            fileType: observedFileType,
+            observedLogicalBytes: observedLogicalBytes,
+            observedModifiedAt: observedModifiedAt,
+            verifiedAt: verifiedAt
         )
     }
 }

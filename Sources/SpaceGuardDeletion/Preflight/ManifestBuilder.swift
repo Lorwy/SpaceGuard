@@ -49,6 +49,7 @@ public extension OperationManifest {
 /// 不可变删除清单构建器。
 ///
 /// 仅绑定已明确选中的候选条目，并在构建阶段强制执行 `R0`/`R4`、`HardcodedDenylist`、路径规范化与身份唯一性门禁。
+/// 预计可释放空间仅在全部入选条目均具备可信保守估算值时汇总，否则严格保留 `nil`（未知），绝不以逻辑大小充当可释放空间。
 public enum ManifestBuilder {
     /// 将候选条目列表转换为不可变 `OperationManifest`。
     /// - Parameters:
@@ -69,7 +70,8 @@ public enum ManifestBuilder {
         var seenIDs = Set<UUID>()
         var seenIdentities = Set<FileIdentity>()
         var seenPaths = Set<String>()
-        var totalLogicalBytes: Int64 = 0
+        var totalEstimatedReclaimableBytes: Int64 = 0
+        var hasCompleteConservativeEstimate = true
 
         for candidate in candidates {
             // 未选中条目（含默认不选的不确定项）不进入不可变清单
@@ -77,7 +79,7 @@ public enum ManifestBuilder {
                 continue
             }
 
-            // 不确定项即使被误置选中标记，若未先消除不确定标记或未通过门禁也不应静默放行
+            // 不确定项即使被误置选中标记，也不应静默放行
             if candidate.isUncertaintyFlagged {
                 continue
             }
@@ -94,6 +96,22 @@ public enum ManifestBuilder {
                     path: candidate.canonicalPath,
                     reason: "候选条目的逻辑字节数不能为负数"
                 )
+            }
+
+            if let estimated = candidate.estimatedReclaimableBytes {
+                guard estimated >= 0 else {
+                    throw SpaceGuardError.invalidPath(
+                        path: candidate.canonicalPath,
+                        reason: "候选条目的预计可释放字节数不能为负数"
+                    )
+                }
+                if hasCompleteConservativeEstimate {
+                    let (nextEstimate, overflow) = totalEstimatedReclaimableBytes.addingReportingOverflow(estimated)
+                    totalEstimatedReclaimableBytes = overflow ? Int64.max : nextEstimate
+                }
+            } else {
+                // 任一条目无法给出可信保守释放量（如稀疏、共享、云占位），整体必须保守置为未知 `nil`
+                hasCompleteConservativeEstimate = false
             }
 
             guard let normalizedPath = denylist.normalizePath(candidate.canonicalPath) else {
@@ -130,9 +148,6 @@ public enum ManifestBuilder {
                 )
             }
 
-            let (nextTotal, overflow) = totalLogicalBytes.addingReportingOverflow(candidate.logicalBytes)
-            totalLogicalBytes = overflow ? Int64.max : nextTotal
-
             manifestItems.append(
                 OperationManifestItem(
                     id: candidate.id,
@@ -147,12 +162,15 @@ public enum ManifestBuilder {
             )
         }
 
+        let estimatedReclaimableBytes: Int64? =
+            (manifestItems.isEmpty || !hasCompleteConservativeEstimate) ? nil : totalEstimatedReclaimableBytes
+
         let manifest = OperationManifest(
             id: manifestID,
             createdAt: createdAt,
             operationType: operationType,
             items: manifestItems,
-            estimatedReclaimableBytes: manifestItems.isEmpty ? nil : totalLogicalBytes
+            estimatedReclaimableBytes: estimatedReclaimableBytes
         )
         try manifest.preflightValidate(denylist: denylist)
         return manifest

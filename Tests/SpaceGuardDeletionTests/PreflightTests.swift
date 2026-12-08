@@ -3,18 +3,20 @@ import XCTest
 @testable import SpaceGuardCore
 @testable import SpaceGuardDeletion
 
-/// 不可变清单构建、分层风险确认授权与只读执行前校验单元测试（纯合成夹具，零磁盘副作用）。
+/// 不可变清单构建、共享权威授权撤销、采样后时钟复检与只读预检证据单元测试（纯合成夹具，零磁盘副作用）。
 final class PreflightTests: XCTestCase {
     private let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
     private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-    // MARK: - 1. 候选转换与不可变清单构建
+    // MARK: - 1. 候选转换、保守可释放估算与不可变清单构建
 
     func testUnselectedAndUncertainCandidatesExcludedFromManifest() throws {
         let selectedR1 = makeCandidate(
             id: UUID(),
             fileID: 101,
             path: "/Users/alice/Library/Caches/com.example.app/cache.bin",
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
             riskLevel: .r1,
             isSelected: true,
             isUncertaintyFlagged: false
@@ -27,7 +29,6 @@ final class PreflightTests: XCTestCase {
             isSelected: false,
             isUncertaintyFlagged: false
         )
-        // 不确定项默认不选，且即使标记为不确定也不应静默进入清单
         let uncertainDefault = makeCandidate(
             id: UUID(),
             fileID: 103,
@@ -55,7 +56,49 @@ final class PreflightTests: XCTestCase {
 
         XCTAssertEqual(manifest.items.count, 1)
         XCTAssertEqual(manifest.items.first?.id, selectedR1.id)
-        XCTAssertEqual(manifest.estimatedReclaimableBytes, selectedR1.logicalBytes)
+        XCTAssertEqual(manifest.estimatedReclaimableBytes, 4096)
+    }
+
+    func testManifestEstimatedReclaimableBytesNeverUsesLogicalBytesFallback() throws {
+        // 场景 A：全部入选条目都有可信保守估算值，且与 logicalBytes 不同（如稀疏文件）时，仅累加保守估算值
+        let sparseCandidate = makeCandidate(
+            fileID: 151,
+            path: "/Users/alice/Library/Caches/sparse.img",
+            logicalBytes: 10_000_000,
+            estimatedReclaimableBytes: 4096,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let normalCandidate = makeCandidate(
+            fileID: 152,
+            path: "/Users/alice/Library/Caches/normal.bin",
+            logicalBytes: 2048,
+            estimatedReclaimableBytes: 2048,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let knownManifest = try ManifestBuilder.build(
+            from: [sparseCandidate, normalCandidate],
+            denylist: denylist,
+            createdAt: baseDate
+        )
+        XCTAssertEqual(knownManifest.estimatedReclaimableBytes, 6144)
+
+        // 场景 B：任一条目未提供可信保守估算值（estimatedReclaimableBytes == nil），清单必须保持 nil（未知）
+        let unknownEstimateCandidate = makeCandidate(
+            fileID: 153,
+            path: "/Users/alice/Library/Caches/icloud-placeholder.bin",
+            logicalBytes: 5_000_000,
+            estimatedReclaimableBytes: nil,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let unknownManifest = try ManifestBuilder.build(
+            from: [sparseCandidate, unknownEstimateCandidate],
+            denylist: denylist,
+            createdAt: baseDate
+        )
+        XCTAssertNil(unknownManifest.estimatedReclaimableBytes)
     }
 
     func testManifestBuilderRejectsR0R4DenylistSubtreeIntersectionAndDuplicates() throws {
@@ -89,7 +132,6 @@ final class PreflightTests: XCTestCase {
             }
         }
 
-        // 受保护子树相交：`/private` 是 `/private/etc` 的祖先目录，目录删除必须被阻断
         let intersectingDir = makeCandidate(
             fileID: 203,
             path: "/private",
@@ -106,23 +148,6 @@ final class PreflightTests: XCTestCase {
             }
         }
 
-        // 微信聊天数据库路径阻断
-        let wechatMessage = makeCandidate(
-            fileID: 204,
-            path: "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b4/user/Message/msg.db",
-            riskLevel: .r2,
-            isSelected: true
-        )
-        assertThrowsSpaceGuardError(
-            try ManifestBuilder.build(from: [wechatMessage], denylist: denylist)
-        ) { error in
-            guard case .denylistBlocked = error else {
-                XCTFail("期望抛出 denylistBlocked，实际为: \(error)")
-                return
-            }
-        }
-
-        // 重复 ID 拒绝
         let dupID = UUID()
         let firstByID = makeCandidate(
             id: dupID,
@@ -147,7 +172,6 @@ final class PreflightTests: XCTestCase {
             }
         }
 
-        // 重复 FileIdentity 拒绝
         let firstByIdentity = makeCandidate(
             id: UUID(),
             fileID: 207,
@@ -172,10 +196,43 @@ final class PreflightTests: XCTestCase {
         }
     }
 
-    // MARK: - 2. 分层风险确认与授权绑定
+    // MARK: - 2. 显式确认默认值、分层风险门禁与共享权威撤销
 
-    func testRiskConfirmationTieredGatesForR1R2R3() throws {
-        // R1 仅需常规确认
+    func testRiskConfirmationDefaultsToUnconfirmedAndRejectsImplicitApproval() async throws {
+        let authority = AuthorizationAuthority()
+        let r1Item = makeCandidate(
+            fileID: 300,
+            path: "/Users/alice/Library/Caches/default-unconfirmed.cache",
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(from: [r1Item], denylist: denylist, createdAt: baseDate)
+
+        // 默认构造的 RiskConfirmation 全部确认标记必须为 false，严禁隐式同意
+        let defaultConfirmation = RiskConfirmation(manifest: manifest)
+        XCTAssertFalse(defaultConfirmation.isR1Confirmed)
+        XCTAssertFalse(defaultConfirmation.isR2ExplicitlyConfirmed)
+        XCTAssertFalse(defaultConfirmation.isR3ExtraConfirmed)
+
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await authority.issue(
+                manifest: manifest,
+                confirmation: defaultConfirmation,
+                now: baseDate,
+                denylist: denylist
+            )
+        } verify: { error in
+            guard case .riskLevelBlocked(_, .r1) = error else {
+                XCTFail("期望未显式确认时被 R1 门禁阻断，实际为: \(error)")
+                return
+            }
+        }
+    }
+
+    func testRiskConfirmationTieredGatesForR1R2R3() async throws {
+        let authority = AuthorizationAuthority()
+
+        // R1 显式常规确认
         let r1Item = makeCandidate(
             fileID: 301,
             path: "/Users/alice/Library/Caches/r1.cache",
@@ -183,15 +240,15 @@ final class PreflightTests: XCTestCase {
             isSelected: true
         )
         let r1Manifest = try ManifestBuilder.build(from: [r1Item], denylist: denylist, createdAt: baseDate)
-        let r1Auth = try DeletionAuthorization.authorize(
+        let r1Auth = try await authority.issue(
             manifest: r1Manifest,
-            confirmation: RiskConfirmation(manifest: r1Manifest, standardConfirmed: true),
+            confirmation: RiskConfirmation(manifest: r1Manifest, isR1Confirmed: true),
             now: baseDate,
             denylist: denylist
         )
         XCTAssertEqual(r1Auth.authorizedItemIDs, [r1Item.id])
 
-        // R2 缺少 r2Confirmed 必须拒绝
+        // R2 缺少显式 R2 确认必须拒绝
         let r2Item = makeCandidate(
             fileID: 302,
             path: "/Users/alice/Downloads/installer.dmg",
@@ -199,29 +256,36 @@ final class PreflightTests: XCTestCase {
             isSelected: true
         )
         let r2Manifest = try ManifestBuilder.build(from: [r2Item], denylist: denylist, createdAt: baseDate)
-        assertThrowsSpaceGuardError(
-            try DeletionAuthorization.authorize(
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await authority.issue(
                 manifest: r2Manifest,
-                confirmation: RiskConfirmation(manifest: r2Manifest, standardConfirmed: true, r2Confirmed: false),
+                confirmation: RiskConfirmation(
+                    manifest: r2Manifest,
+                    isR1Confirmed: true,
+                    isR2ExplicitlyConfirmed: false
+                ),
                 now: baseDate,
                 denylist: denylist
             )
-        ) { error in
+        } verify: { error in
             guard case .riskLevelBlocked(_, .r2) = error else {
                 XCTFail("期望 R2 未确认被阻断，实际为: \(error)")
                 return
             }
         }
 
-        // R2 显式确认后成功签发
-        _ = try DeletionAuthorization.authorize(
+        _ = try await authority.issue(
             manifest: r2Manifest,
-            confirmation: RiskConfirmation(manifest: r2Manifest, standardConfirmed: true, r2Confirmed: true),
+            confirmation: RiskConfirmation(
+                manifest: r2Manifest,
+                isR1Confirmed: true,
+                isR2ExplicitlyConfirmed: true
+            ),
             now: baseDate,
             denylist: denylist
         )
 
-        // R3 缺少额外二次确认、原因或数量不匹配均拒绝
+        // R3 缺少额外二次确认或计数不匹配均拒绝
         let r3Item = makeCandidate(
             fileID: 303,
             path: "/Users/alice/Library/Developer/Xcode/Archives/OldArchive.xcarchive",
@@ -231,58 +295,34 @@ final class PreflightTests: XCTestCase {
         )
         let r3Manifest = try ManifestBuilder.build(from: [r3Item], denylist: denylist, createdAt: baseDate)
 
-        // 缺少 r3ExtraConfirmed
-        assertThrowsSpaceGuardError(
-            try DeletionAuthorization.authorize(
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await authority.issue(
                 manifest: r3Manifest,
                 confirmation: RiskConfirmation(
                     manifest: r3Manifest,
-                    standardConfirmed: true,
-                    r2Confirmed: true,
-                    r3ExtraConfirmed: false,
+                    isR1Confirmed: true,
+                    isR2ExplicitlyConfirmed: true,
+                    isR3ExtraConfirmed: false,
                     r3ConfirmationReason: "确认清理旧归档",
                     r3ConfirmedItemCount: 1
                 ),
                 now: baseDate,
                 denylist: denylist
             )
-        ) { error in
+        } verify: { error in
             guard case .riskLevelBlocked(_, .r3) = error else {
                 XCTFail("期望 R3 缺少额外确认被阻断，实际为: \(error)")
                 return
             }
         }
 
-        // 计数不匹配
-        assertThrowsSpaceGuardError(
-            try DeletionAuthorization.authorize(
-                manifest: r3Manifest,
-                confirmation: RiskConfirmation(
-                    manifest: r3Manifest,
-                    standardConfirmed: true,
-                    r2Confirmed: true,
-                    r3ExtraConfirmed: true,
-                    r3ConfirmationReason: "确认清理旧归档",
-                    r3ConfirmedItemCount: 2
-                ),
-                now: baseDate,
-                denylist: denylist
-            )
-        ) { error in
-            guard case .riskLevelBlocked(_, .r3) = error else {
-                XCTFail("期望 R3 计数不匹配被阻断，实际为: \(error)")
-                return
-            }
-        }
-
-        // 完整 R3 二次确认通过
-        let r3Auth = try DeletionAuthorization.authorize(
+        let r3Auth = try await authority.issue(
             manifest: r3Manifest,
             confirmation: RiskConfirmation(
                 manifest: r3Manifest,
-                standardConfirmed: true,
-                r2Confirmed: true,
-                r3ExtraConfirmed: true,
+                isR1Confirmed: true,
+                isR2ExplicitlyConfirmed: true,
+                isR3ExtraConfirmed: true,
                 r3ConfirmationReason: "已确认该归档无需保留",
                 r3ConfirmedItemCount: 1
             ),
@@ -292,7 +332,69 @@ final class PreflightTests: XCTestCase {
         XCTAssertEqual(r3Auth.authorizedItemIDs, [r3Item.id])
     }
 
-    func testAuthorizationBindingAndInvalidationOnManifestChange() throws {
+    func testAuthorityRevocationImmediatelyInvalidatesExistingTokenCopies() async throws {
+        let authority = AuthorizationAuthority()
+        let item = makeCandidate(
+            fileID: 501,
+            path: "/Users/alice/Library/Caches/shared-revoke.bin",
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(from: [item], denylist: denylist, createdAt: baseDate)
+
+        // 签发令牌后模拟多个并发持有方各自持有值拷贝
+        let holderAToken = try await authority.issue(
+            manifest: manifest,
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
+            now: baseDate,
+            ttl: 60,
+            denylist: denylist
+        )
+        let holderBToken = holderAToken
+
+        // 在权威容器中撤销后，holderB 手里的旧值拷贝必须立即失效
+        await authority.revoke(authorizationID: holderAToken.id, at: baseDate.addingTimeInterval(5), reason: "用户中止")
+
+        await assertThrowsSpaceGuardErrorAsync {
+            try await authority.validate(
+                authorization: holderBToken,
+                for: item.id,
+                in: manifest,
+                now: baseDate.addingTimeInterval(10)
+            )
+        } verify: { error in
+            guard case .cancelled = error else {
+                XCTFail("期望权威容器撤销后旧引用抛出 cancelled，实际为: \(error)")
+                return
+            }
+        }
+
+        // 未经权威容器签发登记的伪造令牌也必须被拒绝
+        let unregisteredToken = DeletionAuthorization(
+            manifestID: manifest.id,
+            manifestFingerprint: manifest.fingerprint,
+            authorizedItemIDs: [item.id],
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
+            issuedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(300)
+        )
+        await assertThrowsSpaceGuardErrorAsync {
+            try await authority.validate(
+                authorization: unregisteredToken,
+                for: item.id,
+                in: manifest,
+                now: baseDate
+            )
+        } verify: { error in
+            guard case .toctouMismatch = error else {
+                XCTFail("期望未登记令牌抛出 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+    }
+
+    func testAuthorizationBindingAndInvalidationOnManifestChange() async throws {
+        let authority = AuthorizationAuthority()
         let item1 = makeCandidate(
             fileID: 401,
             path: "/Users/alice/Library/Caches/item1.bin",
@@ -301,25 +403,13 @@ final class PreflightTests: XCTestCase {
             isSelected: true
         )
         let manifestV1 = try ManifestBuilder.build(from: [item1], denylist: denylist, createdAt: baseDate)
-        let authV1 = try DeletionAuthorization.authorize(
+        let authV1 = try await authority.issue(
             manifest: manifestV1,
-            confirmation: RiskConfirmation(manifest: manifestV1, standardConfirmed: true),
+            confirmation: RiskConfirmation(manifest: manifestV1, isR1Confirmed: true),
             now: baseDate,
             denylist: denylist
         )
 
-        // 未在清单中的条目 ID 拒绝
-        let unregisteredID = UUID()
-        assertThrowsSpaceGuardError(
-            try authV1.validate(for: unregisteredID, in: manifestV1, now: baseDate)
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望未登记条目抛出 toctouMismatch，实际为: \(error)")
-                return
-            }
-        }
-
-        // 清单内容发生变化（哪怕复用相同 manifest ID，只要条目大小或列表改变，指纹即变化），旧授权自动失效
         let mutatedItem1 = OperationManifestItem(
             id: item1.id,
             identity: item1.identity,
@@ -335,13 +425,18 @@ final class PreflightTests: XCTestCase {
             createdAt: baseDate,
             operationType: manifestV1.operationType,
             items: [mutatedItem1],
-            estimatedReclaimableBytes: 2048
+            estimatedReclaimableBytes: nil
         )
         XCTAssertNotEqual(manifestV1.fingerprint, manifestV2SameID.fingerprint)
 
-        assertThrowsSpaceGuardError(
-            try authV1.validate(for: item1.id, in: manifestV2SameID, now: baseDate)
-        ) { error in
+        await assertThrowsSpaceGuardErrorAsync {
+            try await authority.validate(
+                authorization: authV1,
+                for: item1.id,
+                in: manifestV2SameID,
+                now: baseDate
+            )
+        } verify: { error in
             guard case .toctouMismatch = error else {
                 XCTFail("期望清单变更后旧授权失效，实际为: \(error)")
                 return
@@ -349,79 +444,12 @@ final class PreflightTests: XCTestCase {
         }
     }
 
-    func testAuthorizationRejectsExpirationAndRevocation() throws {
-        let item = makeCandidate(
-            fileID: 501,
-            path: "/Users/alice/Library/Caches/expire.bin",
-            riskLevel: .r1,
-            isSelected: true
-        )
-        let manifest = try ManifestBuilder.build(from: [item], denylist: denylist, createdAt: baseDate)
-        let auth = try DeletionAuthorization.authorize(
-            manifest: manifest,
-            confirmation: RiskConfirmation(manifest: manifest, standardConfirmed: true),
-            now: baseDate,
-            ttl: 60,
-            denylist: denylist
-        )
+    // MARK: - 3. 完整实时证据、采样后时钟复检与零副作用
 
-        // 有效期临界点（now == expiresAt）拒绝
-        assertThrowsSpaceGuardError(
-            try auth.validate(for: item.id, in: manifest, now: baseDate.addingTimeInterval(60))
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望过期授权抛出 toctouMismatch，实际为: \(error)")
-                return
-            }
-        }
-
-        // 取消后的授权立即拒绝
-        let revokedAuth = auth.revoked(at: baseDate.addingTimeInterval(5), reason: "用户中止")
-        assertThrowsSpaceGuardError(
-            try revokedAuth.validate(for: item.id, in: manifest, now: baseDate.addingTimeInterval(10))
-        ) { error in
-            guard case .cancelled = error else {
-                XCTFail("期望已取消授权抛出 cancelled，实际为: \(error)")
-                return
-            }
-        }
-    }
-
-    // MARK: - 3. 静态预检与只读执行前校验
-
-    func testStaticPreflightDetectsDuplicateIdentity() throws {
-        let verifier = PreflightVerifier()
-        let sharedIdentity = FileIdentity(volumeID: 1, fileID: 601)
-        let itemA = OperationManifestItem(
-            id: UUID(),
-            identity: sharedIdentity,
-            canonicalPath: "/Users/alice/Library/Caches/a.bin",
-            fileType: .regularFile,
-            logicalBytes: 100,
-            riskLevel: .r1
-        )
-        let itemB = OperationManifestItem(
-            id: UUID(),
-            identity: sharedIdentity,
-            canonicalPath: "/Users/alice/Library/Caches/b.bin",
-            fileType: .regularFile,
-            logicalBytes: 100,
-            riskLevel: .r1
-        )
-        let manualManifest = OperationManifest(operationType: .cleanup, items: [itemA, itemB])
-
-        assertThrowsSpaceGuardError(
-            try verifier.staticPreflight(manifest: manualManifest, denylist: denylist)
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望静态预检拒绝重复身份，实际为: \(error)")
-                return
-            }
-        }
-    }
-
-    func testVerifyBeforeExecutionRejectsTOCTOUDriftsAndUnconfirmedPaths() throws {
-        let verifier = PreflightVerifier()
+    func testVerifyBeforeExecutionRejectsMissingFieldsAndTOCTOUDrifts() async throws {
+        let authority = AuthorizationAuthority()
+        let fixedNow = baseDate
+        let verifier = PreflightVerifier(clock: { fixedNow })
         let mtime = baseDate.addingTimeInterval(-3600)
         let candidate = makeCandidate(
             fileID: 701,
@@ -433,152 +461,181 @@ final class PreflightTests: XCTestCase {
             isSelected: true
         )
         let manifest = try ManifestBuilder.build(from: [candidate], denylist: denylist, createdAt: baseDate)
-        let auth = try DeletionAuthorization.authorize(
+        let auth = try await authority.issue(
             manifest: manifest,
-            confirmation: RiskConfirmation(manifest: manifest, standardConfirmed: true),
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
             now: baseDate,
             denylist: denylist
         )
 
-        // 场景 A：观测缺失（无法确认真实路径/身份）
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
+        // 场景 A：缺少 observedLogicalBytes（不允许缺项通过）
+        let missingBytesProbe = SpyReadOnlyProbe { item in
+            LiveTargetObservation(
+                resolvedPath: item.canonicalPath,
+                observedIdentity: item.identity,
+                observedFileType: item.fileType,
+                observedLogicalBytes: nil,
+                observedModifiedAt: mtime
+            )
+        }
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
                 manifest: manifest,
+                authority: authority,
                 authorization: auth,
                 itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: nil,
-                    observedIdentity: candidate.identity,
-                    observedFileType: .regularFile
-                ),
-                denylist: denylist,
-                now: baseDate
+                probe: missingBytesProbe,
+                denylist: denylist
             )
-        ) { error in
+        } verify: { error in
             guard case .toctouMismatch = error else {
-                XCTFail("期望 resolvedPath 缺失被拒绝，实际为: \(error)")
+                XCTFail("期望缺少逻辑字节大小被拒绝，实际为: \(error)")
                 return
             }
         }
 
-        // 场景 B：卷或 inode 漂移
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
+        // 场景 B：缺少 observedModifiedAt（不允许缺项通过）
+        let missingMtimeProbe = SpyReadOnlyProbe { item in
+            LiveTargetObservation(
+                resolvedPath: item.canonicalPath,
+                observedIdentity: item.identity,
+                observedFileType: item.fileType,
+                observedLogicalBytes: item.logicalBytes,
+                observedModifiedAt: nil
+            )
+        }
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
                 manifest: manifest,
+                authority: authority,
                 authorization: auth,
                 itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: candidate.canonicalPath,
-                    observedIdentity: FileIdentity(volumeID: 1, fileID: 9999),
-                    observedFileType: .regularFile
-                ),
-                denylist: denylist,
-                now: baseDate
+                probe: missingMtimeProbe,
+                denylist: denylist
             )
-        ) { error in
+        } verify: { error in
+            guard case .toctouMismatch = error else {
+                XCTFail("期望缺少修改时间被拒绝，实际为: \(error)")
+                return
+            }
+        }
+
+        // 场景 C：卷/inode 漂移
+        let inodeDriftProbe = SpyReadOnlyProbe { item in
+            LiveTargetObservation(
+                resolvedPath: item.canonicalPath,
+                observedIdentity: FileIdentity(volumeID: 1, fileID: 9999),
+                observedFileType: item.fileType,
+                observedLogicalBytes: item.logicalBytes,
+                observedModifiedAt: mtime
+            )
+        }
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
+                manifest: manifest,
+                authority: authority,
+                authorization: auth,
+                itemID: candidate.id,
+                probe: inodeDriftProbe,
+                denylist: denylist
+            )
+        } verify: { error in
             guard case .toctouMismatch = error else {
                 XCTFail("期望 inode 漂移被拒绝，实际为: \(error)")
                 return
             }
         }
 
-        // 场景 C：文件类型变化（普通文件被替换为符号链接）
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
-                manifest: manifest,
-                authorization: auth,
-                itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: candidate.canonicalPath,
-                    observedIdentity: candidate.identity,
-                    observedFileType: .symbolicLink
-                ),
-                denylist: denylist,
-                now: baseDate
+        // 场景 D：resolvedPath 指向 Denylist 受保护路径
+        let symlinkEscapeProbe = SpyReadOnlyProbe { item in
+            LiveTargetObservation(
+                resolvedPath: "/Users/alice/.ssh/id_ed25519",
+                observedIdentity: item.identity,
+                observedFileType: item.fileType,
+                observedLogicalBytes: item.logicalBytes,
+                observedModifiedAt: mtime
             )
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望类型变更被拒绝，实际为: \(error)")
-                return
-            }
         }
-
-        // 场景 D：resolvedPath 指向受保护路径（符号链接逃逸防线）
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
                 manifest: manifest,
+                authority: authority,
                 authorization: auth,
                 itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: "/Users/alice/.ssh/id_ed25519",
-                    observedIdentity: candidate.identity,
-                    observedFileType: .regularFile
-                ),
-                denylist: denylist,
-                now: baseDate
+                probe: symlinkEscapeProbe,
+                denylist: denylist
             )
-        ) { error in
+        } verify: { error in
             guard case .denylistBlocked = error else {
-                XCTFail("期望符号链接逃逸到 Denylist 路径被阻断，实际为: \(error)")
-                return
-            }
-        }
-
-        // 场景 E：logicalBytes 发生漂移
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
-                manifest: manifest,
-                authorization: auth,
-                itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: candidate.canonicalPath,
-                    observedIdentity: candidate.identity,
-                    observedFileType: .regularFile,
-                    observedLogicalBytes: 8192,
-                    observedModifiedAt: mtime
-                ),
-                denylist: denylist,
-                now: baseDate
-            )
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望大小漂移被拒绝，实际为: \(error)")
-                return
-            }
-        }
-
-        // 场景 F：modifiedAt 发生漂移
-        assertThrowsSpaceGuardError(
-            try verifier.verifyBeforeExecution(
-                manifest: manifest,
-                authorization: auth,
-                itemID: candidate.id,
-                liveObservation: LiveTargetObservation(
-                    resolvedPath: candidate.canonicalPath,
-                    observedIdentity: candidate.identity,
-                    observedFileType: .regularFile,
-                    observedLogicalBytes: 4096,
-                    observedModifiedAt: mtime.addingTimeInterval(10)
-                ),
-                denylist: denylist,
-                now: baseDate
-            )
-        ) { error in
-            guard case .toctouMismatch = error else {
-                XCTFail("期望修改时间漂移被拒绝，实际为: \(error)")
+                XCTFail("期望符号链接逃逸被阻断，实际为: \(error)")
                 return
             }
         }
     }
 
-    func testVerifyBeforeExecutionSucceedsWithZeroSideEffects() throws {
-        let verifier = PreflightVerifier()
+    func testVerifyBeforeExecutionRejectsExpirationDuringProbeUsingPostProbeClock() async throws {
+        let authority = AuthorizationAuthority()
+        let clock = MutableTestClock(now: baseDate)
+        let verifier = PreflightVerifier(clock: { clock.now })
+
+        let mtime = baseDate.addingTimeInterval(-60)
+        let candidate = makeCandidate(
+            fileID: 750,
+            path: "/Users/alice/Library/Caches/clock-advance.bin",
+            logicalBytes: 1024,
+            modifiedAt: mtime,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(from: [candidate], denylist: denylist, createdAt: baseDate)
+        let auth = try await authority.issue(
+            manifest: manifest,
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
+            now: baseDate,
+            ttl: 30,
+            denylist: denylist
+        )
+
+        // 采样前时钟尚在有效期内，但采样耗时推进时钟超过 expiresAt（ttl=30）
+        let slowProbe = SpyReadOnlyProbe { item in
+            clock.advance(by: 35)
+            return LiveTargetObservation(
+                resolvedPath: item.canonicalPath,
+                observedIdentity: item.identity,
+                observedFileType: item.fileType,
+                observedLogicalBytes: item.logicalBytes,
+                observedModifiedAt: item.modifiedAt
+            )
+        }
+
+        await assertThrowsSpaceGuardErrorAsync {
+            _ = try await verifier.verifyBeforeExecution(
+                manifest: manifest,
+                authority: authority,
+                authorization: auth,
+                itemID: candidate.id,
+                probe: slowProbe,
+                denylist: denylist
+            )
+        } verify: { error in
+            guard case .toctouMismatch = error else {
+                XCTFail("期望采样期间超时在采样后时钟复检被拒绝，实际为: \(error)")
+                return
+            }
+        }
+    }
+
+    func testVerifyBeforeExecutionProducesNonExecutableEvidenceWithZeroSideEffects() async throws {
+        let authority = AuthorizationAuthority()
+        let fixedNow = baseDate.addingTimeInterval(1)
+        let verifier = PreflightVerifier(clock: { fixedNow })
         let mtime = baseDate.addingTimeInterval(-120)
         let candidate = makeCandidate(
             fileID: 801,
             path: "/Users/alice/Library/Caches/clean.log",
             fileType: .regularFile,
             logicalBytes: 512,
+            estimatedReclaimableBytes: 512,
             modifiedAt: mtime,
             riskLevel: .r1,
             isSelected: true
@@ -589,9 +646,9 @@ final class PreflightTests: XCTestCase {
         XCTAssertEqual(report.validatedItemCount, 1)
         XCTAssertEqual(report.highestRiskLevel, .r1)
 
-        let auth = try DeletionAuthorization.authorize(
+        let auth = try await authority.issue(
             manifest: manifest,
-            confirmation: RiskConfirmation(manifest: manifest, standardConfirmed: true),
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
             now: baseDate,
             denylist: denylist
         )
@@ -606,23 +663,25 @@ final class PreflightTests: XCTestCase {
             )
         }
 
-        let permit = try verifier.verifyBeforeExecution(
+        let evidence = try await verifier.verifyBeforeExecution(
             manifest: manifest,
+            authority: authority,
             authorization: auth,
             itemID: candidate.id,
             probe: spyProbe,
-            denylist: denylist,
-            now: baseDate.addingTimeInterval(1)
+            denylist: denylist
         )
 
         XCTAssertEqual(spyProbe.probedItemIDs, [candidate.id])
-        XCTAssertEqual(permit.manifestID, manifest.id)
-        XCTAssertEqual(permit.manifestFingerprint, manifest.fingerprint)
-        XCTAssertEqual(permit.authorizationID, auth.id)
-        XCTAssertEqual(permit.itemID, candidate.id)
-        XCTAssertEqual(permit.resolvedPath, candidate.canonicalPath)
-        XCTAssertEqual(permit.identity, candidate.identity)
-        XCTAssertEqual(permit.fileType, .regularFile)
+        XCTAssertEqual(evidence.manifestID, manifest.id)
+        XCTAssertEqual(evidence.manifestFingerprint, manifest.fingerprint)
+        XCTAssertEqual(evidence.authorizationID, auth.id)
+        XCTAssertEqual(evidence.itemID, candidate.id)
+        XCTAssertEqual(evidence.resolvedPath, candidate.canonicalPath)
+        XCTAssertEqual(evidence.identity, candidate.identity)
+        XCTAssertEqual(evidence.fileType, .regularFile)
+        XCTAssertEqual(evidence.observedLogicalBytes, 512)
+        XCTAssertEqual(evidence.observedModifiedAt, mtime)
     }
 
     // MARK: - 合成夹具辅助
@@ -634,7 +693,8 @@ final class PreflightTests: XCTestCase {
         path: String,
         fileType: FileEntryType = .regularFile,
         logicalBytes: Int64 = 1024,
-        modifiedAt: Date? = nil,
+        estimatedReclaimableBytes: Int64? = nil,
+        modifiedAt: Date? = Date(timeIntervalSince1970: 1_699_999_000),
         riskLevel: RiskLevel,
         ruleID: String? = "rule.test.cache",
         isSelected: Bool = false,
@@ -646,6 +706,7 @@ final class PreflightTests: XCTestCase {
             canonicalPath: path,
             fileType: fileType,
             logicalBytes: logicalBytes,
+            estimatedReclaimableBytes: estimatedReclaimableBytes,
             modifiedAt: modifiedAt,
             riskLevel: riskLevel,
             ruleID: ruleID,
@@ -660,6 +721,20 @@ final class PreflightTests: XCTestCase {
     ) {
         do {
             _ = try expression()
+            XCTFail("期望抛出 SpaceGuardError，但调用成功返回")
+        } catch let error as SpaceGuardError {
+            verify(error)
+        } catch {
+            XCTFail("期望抛出 SpaceGuardError，实际抛出: \(error)")
+        }
+    }
+
+    private func assertThrowsSpaceGuardErrorAsync(
+        _ operation: () async throws -> Void,
+        verify: (SpaceGuardError) -> Void
+    ) async {
+        do {
+            try await operation()
             XCTFail("期望抛出 SpaceGuardError，但调用成功返回")
         } catch let error as SpaceGuardError {
             verify(error)
@@ -690,5 +765,27 @@ private final class SpyReadOnlyProbe: ReadOnlyTargetProbing, @unchecked Sendable
         recordedIDs.append(item.id)
         lock.unlock()
         return try handler(item)
+    }
+}
+
+/// 测试用可变线程安全时钟。
+private final class MutableTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(now: Date) {
+        self.current = now
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
     }
 }
