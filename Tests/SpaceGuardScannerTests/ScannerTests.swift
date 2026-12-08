@@ -481,10 +481,57 @@ struct ScannerTests {
         let idleState = await scanner.state
         #expect(idleState == .idle)
 
-        // 验证可立即发起下一次扫描并正常完成
-        let nextResult = try await ScannerActor().scan(rootURL: root)
+        // 使用同一个 ScannerActor 实例紧接着发起第 2 轮扫描，验证不会被第 1 轮延迟取消串台影响
+        let nextResult = try await scanner.scan(rootURL: root)
         #expect(nextResult.status == .completed)
         #expect(nextResult.coverageScope == .complete)
+        #expect(nextResult.isBaselineSnapshotEligible == true)
+    }
+
+    @Test("最后一轮进度回调挂起期间取消不发布完整基线快照")
+    func cancellingDuringFinalProgressCallbackNeverPublishesBaselineSnapshots() async throws {
+        let root = try makeTempDirectory(prefix: "final-progress-cancel")
+        let dbDir = try makeTempDirectory(prefix: "final-progress-db")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: dbDir)
+        }
+
+        try Data(repeating: 0x2A, count: 4096).write(to: root.appendingPathComponent("sample.dat"))
+
+        let dbURL = dbDir.appendingPathComponent("spaceguard.sqlite")
+        let storage = try StorageActor(databaseURL: dbURL)
+        defer { Task { try? await storage.close() } }
+
+        let scanner = ScannerActor()
+        let taskBox = TaskCancelBox()
+
+        let scanTask = Task {
+            try await scanner.scan(
+                rootURL: root,
+                configuration: ScanConfiguration(yieldIntervalDirectories: 1),
+                storage: storage
+            ) { _ in
+                // 在最后一轮进度回调挂起点取消外层 Task
+                taskBox.cancelHeldTask()
+                await Task.yield()
+            }
+        }
+        taskBox.hold(scanTask)
+
+        let result = try await scanTask.value
+        #expect(result.status == .cancelled)
+        #expect(result.coverageScope == .partialCancelled)
+        #expect(result.isBaselineSnapshotEligible == false)
+        #expect(result.snapshots.isEmpty)
+
+        let scanID = try #require(result.scanID)
+        let storedScan = try await storage.scan(id: scanID)
+        #expect(storedScan?.status == .cancelled)
+
+        let rootID = try sampleIdentityForTest(at: root.path)
+        let storedSnapshots = try await storage.snapshots(for: rootID)
+        #expect(storedSnapshots.isEmpty)
     }
     private func sampleIdentityForTest(at path: String) throws -> FileIdentity {
         switch LocalPosixFileSystemSampler().sampleMetadata(at: path, observedAt: Date()) {
@@ -523,6 +570,24 @@ struct ScannerTests {
 }
 
 // MARK: - 测试辅助工具与注入适配器
+
+private final class TaskCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<ScanResult, Error>?
+
+    func hold(_ task: Task<ScanResult, Error>) {
+        lock.lock()
+        self.task = task
+        lock.unlock()
+    }
+
+    func cancelHeldTask() {
+        lock.lock()
+        let target = task
+        lock.unlock()
+        target?.cancel()
+    }
+}
 
 private final class PolicyRecorder: @unchecked Sendable {
     private let lock = NSLock()

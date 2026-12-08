@@ -382,4 +382,36 @@ public struct ScanResult: Sendable, Hashable {
         self.zeroByteFileCount = zeroByteFileCount
         self.hardLinkDuplicateCount = hardLinkDuplicateCount
     }
+
+    /// 返回降级为取消终态的副本（清空基线快照并补充 `.cancelled` 原因，绝不污染完整基线）。
+    public func downgradedToCancelled(finishedAt: Date) -> ScanResult {
+        var updatedReasons = coverageReasons
+        updatedReasons.insert(.cancelled)
+        return ScanResult(
+            scanID: scanID,
+            rootPath: rootPath,
+            rootVolumeID: rootVolumeID,
+            status: .cancelled,
+            coverageScope: .partialCancelled,
+            coverageReasons: updatedReasons,
+            startedAt: startedAt,
+            finishedAt: finishedAt,
+            entries: entries,
+            snapshots: [],
+            gaps: gaps,
+            totalLogicalBytes: totalLogicalBytes,
+            deduplicatedAllocatedBytes: deduplicatedAllocatedBytes,
+            estimatedReclaimableBytes: estimatedReclaimableBytes,
+            knownReclaimableBytes: knownReclaimableBytes,
+            hasUnknownReclaimableItems: hasUnknownReclaimableItems,
+            inaccessibleCount: inaccessibleCount,
+            datalessFileCount: datalessFileCount,
+            datalessSkippedCount: datalessSkippedCount,
+            datalessUnknownCount: datalessUnknownCount,
+            volumeBoundaryCount: volumeBoundaryCount,
+            symlinkSkippedCount: symlinkSkippedCount,
+            zeroByteFileCount: zeroByteFileCount,
+            hardLinkDuplicateCount: hardLinkDuplicateCount
+        )
+    }
 }

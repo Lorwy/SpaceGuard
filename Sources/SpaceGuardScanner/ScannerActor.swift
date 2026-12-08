@@ -21,7 +21,8 @@ public actor ScannerActor {
 
     private var cancelRequested = false
     private var pauseRequested = false
-    private var resumeContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var currentGeneration: UInt64 = 0
+    private var resumeContinuations: [UUID: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)] = [:]
 
     /// 创建扫盘引擎实例。
     /// - Parameter sampler: 文件系统只读采样器，默认使用 `LocalPosixFileSystemSampler`。
@@ -117,6 +118,8 @@ public actor ScannerActor {
         }
 
         state = .running
+        currentGeneration &+= 1
+        let scanGeneration = currentGeneration
         cancelRequested = false
         pauseRequested = false
 
@@ -124,7 +127,7 @@ public actor ScannerActor {
             state = .idle
             cancelRequested = false
             pauseRequested = false
-            resumeAllWaiters()
+            resumeAllWaiters(for: scanGeneration)
         }
 
         let startedAt = Date()
@@ -140,8 +143,9 @@ public actor ScannerActor {
         }
 
         do {
-            let result = try await runTraversal(
+            var result = try await runTraversal(
                 scanID: scanID,
+                generation: scanGeneration,
                 rootPath: rootPath,
                 isSubtreeRescan: isSubtreeRescan,
                 startedAt: startedAt,
@@ -149,6 +153,11 @@ public actor ScannerActor {
                 storage: storage,
                 onProgress: onProgress
             )
+
+            // 基线提交点前最终复核取消，确保最后挂起期间取消的扫描绝不发布完整基线快照
+            if isCancelled(generation: scanGeneration) && result.status != .cancelled && result.status != .failed {
+                result = result.downgradedToCancelled(finishedAt: Date())
+            }
 
             if let storage, let scanID {
                 // 仅可比对的完整扫描才允许发布并持久化为目录增长基线快照
@@ -179,6 +188,7 @@ public actor ScannerActor {
 
     private func runTraversal(
         scanID: Int64?,
+        generation: UInt64,
         rootPath: String,
         isSubtreeRescan: Bool,
         startedAt: Date,
@@ -212,32 +222,20 @@ public actor ScannerActor {
             let rootVolumeID = rootMetadata.identity.volumeID
             accumulator.rootVolumeID = rootVolumeID
 
-            // 若根本身是符号链接或非目录，仅记录自身节点而不跟随
-            if rootMetadata.fileType != .directory {
+            // 若根本身是符号链接/非目录或已确认为云占位目录，仅记录自身节点而不入队枚举
+            if rootMetadata.fileType != .directory || rootMetadata.datalessState == .dataless {
                 accumulator.recordSampledEntry(rootMetadata, parentPath: nil)
                 if rootMetadata.fileType == .symbolicLink {
                     accumulator.recordSymlinkSkipped(path: rootMetadata.path)
+                } else if rootMetadata.fileType == .directory && rootMetadata.datalessState == .dataless {
+                    accumulator.recordDatalessDirectorySkipped(path: rootMetadata.path)
                 }
                 try await accumulator.flushIfNeeded(force: true, storage: storage)
+                let cancelledAfterFlush = isCancelled(generation: generation)
                 return accumulator.buildResult(
                     rootVolumeID: rootVolumeID,
-                    status: .completed,
-                    cancelled: false,
-                    failed: false,
-                    finishedAt: Date(),
-                    snapshotMinBytes: configuration.snapshotMinAllocatedBytes
-                )
-            }
-
-            // TN3150：若根目录本身已确认为云占位目录，绝不入队枚举
-            if rootMetadata.datalessState == .dataless {
-                accumulator.recordSampledEntry(rootMetadata, parentPath: nil)
-                accumulator.recordDatalessDirectorySkipped(path: rootMetadata.path)
-                try await accumulator.flushIfNeeded(force: true, storage: storage)
-                return accumulator.buildResult(
-                    rootVolumeID: rootVolumeID,
-                    status: .completed,
-                    cancelled: false,
+                    status: cancelledAfterFlush ? .cancelled : .completed,
+                    cancelled: cancelledAfterFlush,
                     failed: false,
                     finishedAt: Date(),
                     snapshotMinBytes: configuration.snapshotMinAllocatedBytes
@@ -251,9 +249,9 @@ public actor ScannerActor {
             var processedDirs = 0
 
             while !queue.isEmpty {
-                await waitIfPaused()
+                await waitIfPaused(generation: generation)
 
-                if isCancelledOrTaskCancelled() {
+                if isCancelled(generation: generation) {
                     try await accumulator.flushIfNeeded(force: true, storage: storage)
                     return accumulator.buildResult(
                         rootVolumeID: rootVolumeID,
@@ -372,10 +370,12 @@ public actor ScannerActor {
                 await onProgress(finalProgress)
             }
 
+            // 最终挂起（节点落盘与最后一轮进度回调）完成后再次复核取消，防止基线被已取消扫描污染
+            let cancelledAtEnd = isCancelled(generation: generation)
             return accumulator.buildResult(
                 rootVolumeID: rootVolumeID,
-                status: .completed,
-                cancelled: false,
+                status: cancelledAtEnd ? .cancelled : .completed,
+                cancelled: cancelledAtEnd,
                 failed: false,
                 finishedAt: Date(),
                 snapshotMinBytes: configuration.snapshotMinAllocatedBytes
@@ -383,53 +383,71 @@ public actor ScannerActor {
         }
     }
 
-    // MARK: - 暂停与取消控制（含外层 Task 取消安全单次唤醒）
+    // MARK: - 暂停与取消控制（绑定扫描代次 + 单次精确唤醒）
 
-    private func isCancelledOrTaskCancelled() -> Bool {
-        cancelRequested || Task.isCancelled
+    private func isCancelled(generation: UInt64) -> Bool {
+        (generation == currentGeneration && cancelRequested) || Task.isCancelled
     }
 
-    private func waitIfPaused() async {
-        while pauseRequested && !cancelRequested && !Task.isCancelled {
+    private func waitIfPaused(generation: UInt64) async {
+        while generation == currentGeneration && pauseRequested && !isCancelled(generation: generation) {
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
-                    self.registerPauseContinuation(id: waiterID, continuation: continuation)
+                    self.registerPauseContinuation(id: waiterID, generation: generation, continuation: continuation)
                 }
             } onCancel: {
                 Task {
-                    await self.cancelPauseWaiter(id: waiterID)
+                    await self.cancelPauseWaiter(id: waiterID, generation: generation)
                 }
             }
         }
     }
 
-    private func registerPauseContinuation(id: UUID, continuation: CheckedContinuation<Void, Never>) {
-        // 若注册瞬间已不再处于暂停态或外层 Task 已取消，立即单次唤醒，避免永久挂起
-        guard pauseRequested && !cancelRequested && !Task.isCancelled else {
+    private func registerPauseContinuation(
+        id: UUID,
+        generation: UInt64,
+        continuation: CheckedContinuation<Void, Never>
+    ) {
+        // 若代次已变更、不再处于暂停态或已取消，立即单次唤醒，避免永久挂起
+        guard generation == currentGeneration, pauseRequested, !isCancelled(generation: generation) else {
             continuation.resume()
             return
         }
-        resumeContinuations[id] = continuation
+        resumeContinuations[id] = (generation: generation, continuation: continuation)
     }
 
-    private func cancelPauseWaiter(id: UUID) {
+    private func cancelPauseWaiter(id: UUID, generation: UInt64) {
+        // 先核对代次与 waiter 是否仍活跃：已完成或已移除的旧 waiter 绝不修改状态或唤醒其他 waiter
+        guard generation == currentGeneration,
+              let entry = resumeContinuations.removeValue(forKey: id)
+        else {
+            return
+        }
         cancelRequested = true
         pauseRequested = false
         if state == .paused || state == .running {
             state = .cancelling
         }
-        if let continuation = resumeContinuations.removeValue(forKey: id) {
-            continuation.resume()
-        }
-        resumeAllWaiters()
+        entry.continuation.resume()
     }
 
-    private func resumeAllWaiters() {
+    private func resumeAllWaiters(for generation: UInt64? = nil) {
+        if let generation {
+            let matchingIDs = resumeContinuations.compactMap { key, value in
+                value.generation == generation ? key : nil
+            }
+            for id in matchingIDs {
+                if let entry = resumeContinuations.removeValue(forKey: id) {
+                    entry.continuation.resume()
+                }
+            }
+            return
+        }
         let waiters = resumeContinuations
         resumeContinuations.removeAll()
-        for (_, continuation) in waiters {
-            continuation.resume()
+        for (_, entry) in waiters {
+            entry.continuation.resume()
         }
     }
 
