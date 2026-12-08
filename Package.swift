@@ -106,6 +106,10 @@ let package = Package(
         .testTarget(
             name: "SpaceGuardUninstallerTests",
             dependencies: ["SpaceGuardUninstaller", "SpaceGuardCore", "SpaceGuardStorage"]
+        ),
+        .testTarget(
+            name: "SpaceGuardDedupeTests",
+            dependencies: ["SpaceGuardDedupe", "SpaceGuardCore", "SpaceGuardScanner"]
         )
     ]
 )
