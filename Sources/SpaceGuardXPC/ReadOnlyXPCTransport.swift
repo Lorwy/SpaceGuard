@@ -26,6 +26,8 @@ public struct DisabledReadOnlyXPCTransport: ReadOnlyXPCTransport {
 }
 
 /// 内存回环传输替身，用于端到端注入测试闭环与延迟/故障模拟。
+///
+/// 支持 Swift 结构化并发协同取消（`Task.sleep` 响应取消并映射为 `.requestTimedOut`）。
 public struct InMemoryLoopbackXPCTransport: ReadOnlyXPCTransport {
     private let service: ReadOnlyXPCService
     private let simulatedDelayNanoseconds: UInt64

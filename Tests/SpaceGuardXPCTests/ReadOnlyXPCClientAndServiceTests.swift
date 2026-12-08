@@ -120,4 +120,70 @@ final class ReadOnlyXPCClientAndServiceTests: XCTestCase {
         XCTAssertEqual(filteredCacheItems, ["/Users/demo/Library/Caches/AppA"])
         XCTAssertFalse(helperAvailability.isAvailable)
     }
+
+    func testConfigurationChangeDuringAsyncPermissionReadAbortsBeforeTransportSend() async {
+        final class Box: @unchecked Sendable {
+            weak var client: ReadOnlyXPCClient?
+        }
+        let box = Box()
+
+        let service = ReadOnlyXPCService(
+            validator: ReadOnlyXPCServerValidator(trustedIdentities: [XPCTestFixtures.validIdentity]),
+            dataSource: StubReadOnlyXPCDataSource()
+        )
+        let transport = RecordingReadOnlyXPCTransport(
+            inner: InMemoryLoopbackXPCTransport(service: service)
+        )
+        let store = ControllableXPCPermissionStore(initialState: .granted) {
+            // 模拟在异步读取权限挂起期间，外部并发关闭了全局功能开关。
+            if let client = box.client {
+                await client.updateConfiguration(.disabledDefault)
+            }
+        }
+
+        let client = ReadOnlyXPCClient(
+            configuration: XPCTestFixtures.makeEnabledConfiguration(),
+            clientIdentity: XPCTestFixtures.validIdentity,
+            permissionStore: store,
+            transport: transport
+        )
+        box.client = client
+
+        let result = await client.queryHelperStatus()
+        XCTAssertEqual(result, .failure(.featureDisabled))
+
+        let sendCount = await transport.sendCount
+        XCTAssertEqual(sendCount, 0, "挂起期间配置被禁用后，绝不应继续调用传输层发送请求")
+    }
+
+    func testPermissionRevocationDuringTransportSuspensionBlocksResponse() async {
+        final class Box: @unchecked Sendable {
+            weak var client: ReadOnlyXPCClient?
+        }
+        let box = Box()
+
+        let service = ReadOnlyXPCService(
+            validator: ReadOnlyXPCServerValidator(trustedIdentities: [XPCTestFixtures.validIdentity]),
+            dataSource: StubReadOnlyXPCDataSource()
+        )
+        let transport = RecordingReadOnlyXPCTransport(
+            inner: InMemoryLoopbackXPCTransport(service: service)
+        ) {
+            // 模拟在传输挂起期间，权限被显式撤销。
+            if let client = box.client {
+                await client.revokePermission()
+            }
+        }
+        let store = InMemoryXPCPermissionStore(initialState: .granted)
+        let client = ReadOnlyXPCClient(
+            configuration: XPCTestFixtures.makeEnabledConfiguration(),
+            clientIdentity: XPCTestFixtures.validIdentity,
+            permissionStore: store,
+            transport: transport
+        )
+        box.client = client
+
+        let result = await client.listLocalAPFSSnapshots()
+        XCTAssertEqual(result, .failure(.permissionRevoked))
+    }
 }

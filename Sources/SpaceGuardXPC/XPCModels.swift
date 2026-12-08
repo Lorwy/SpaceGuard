@@ -87,6 +87,9 @@ public enum ReadOnlyXPCOperation: String, Sendable, Codable, CaseIterable, Equat
 ///
 /// 用于客户端声明自身身份及服务端对等端进行签名白名单校验，
 /// 显式拒绝空字符串、纯空白或占位符身份。
+///
+/// > Note: 本阶段仅作为注入替身携带的身份字段契约，**并非生产级 `SecCode` / `audit_token_t` 真实代码签名校验**；
+/// > 真实双侧代码签名与权威系统授权验证留待真实签名环境验收阶段接入。
 public struct XPCClientIdentity: Sendable, Equatable, Hashable, Codable {
     /// Apple 开发者 Team ID（例如 10 位字母数字标识）。
     public let teamID: String

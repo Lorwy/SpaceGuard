@@ -33,6 +33,73 @@ struct StubReadOnlyXPCDataSource: ReadOnlyXPCDataSource {
     }
 }
 
+/// 支持在 `currentState()` 异步挂起期间注入并发状态变更的可控权限存储替身。
+actor ControllableXPCPermissionStore: XPCPermissionStore {
+    private var state: XPCPermissionState
+    private let onBeforeRead: (@Sendable () async -> Void)?
+
+    init(
+        initialState: XPCPermissionState = .granted,
+        onBeforeRead: (@Sendable () async -> Void)? = nil
+    ) {
+        self.state = initialState
+        self.onBeforeRead = onBeforeRead
+    }
+
+    func currentState() async -> XPCPermissionState {
+        if let onBeforeRead {
+            await onBeforeRead()
+        }
+        return state
+    }
+
+    @discardableResult
+    func grant(reauthorizeAfterRevocation: Bool = false) async -> XPCPermissionState {
+        if state == .revoked && !reauthorizeAfterRevocation {
+            return state
+        }
+        state = .granted
+        return state
+    }
+
+    @discardableResult
+    func deny() async -> XPCPermissionState {
+        if state != .revoked {
+            state = .denied
+        }
+        return state
+    }
+
+    @discardableResult
+    func revoke() async -> XPCPermissionState {
+        state = .revoked
+        return state
+    }
+}
+
+/// 可记录调用次数并支持挂起回调的传输替身。
+actor RecordingReadOnlyXPCTransport: ReadOnlyXPCTransport {
+    private let inner: any ReadOnlyXPCTransport
+    private let onDuringSend: (@Sendable () async -> Void)?
+    private(set) var sendCount: Int = 0
+
+    init(
+        inner: any ReadOnlyXPCTransport,
+        onDuringSend: (@Sendable () async -> Void)? = nil
+    ) {
+        self.inner = inner
+        self.onDuringSend = onDuringSend
+    }
+
+    func send(_ request: ReadOnlyXPCRequest) async -> Result<ReadOnlyXPCResponse, ReadOnlyXPCError> {
+        sendCount += 1
+        if let onDuringSend {
+            await onDuringSend()
+        }
+        return await inner.send(request)
+    }
+}
+
 /// 测试用合法签名身份与客户端构造辅助集合。
 enum XPCTestFixtures {
     static let validIdentity = XPCClientIdentity(

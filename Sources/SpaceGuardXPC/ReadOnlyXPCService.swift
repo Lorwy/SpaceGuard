@@ -10,6 +10,9 @@ public protocol ReadOnlyXPCDataSource: Sendable {
 }
 
 /// 服务端校验器，负责对入站 XPC 请求执行白名单操作校验、客户端签名身份校验与响应上限校验。
+///
+/// > Note: 本阶段校验的是请求载荷携带的替身 `XPCClientIdentity` 字段，**不查询权威系统权限，也不是生产级 `SecCode` / `audit_token_t` 双侧代码签名校验**；
+/// > 真实双侧代码签名与系统级授权验证留待真实签名环境验收阶段实现。
 public struct ReadOnlyXPCServerValidator: Sendable {
     /// 服务端允许访问的受信任客户端签名身份集合。
     public let trustedIdentities: Set<XPCClientIdentity>
@@ -54,7 +57,8 @@ public struct ReadOnlyXPCServerValidator: Sendable {
 
 /// 最小只读 XPC 服务端执行器。
 ///
-/// 仅开放有穷只读操作，严格执行服务端白名单与客户端签名身份双侧校验。
+/// 仅开放有穷只读操作，严格执行服务端白名单与客户端替身身份校验。
+/// 本阶段为纯注入替身实现，不注册真实 LaunchDaemon/SMAppService，不执行真实系统权限或签名校验。
 public actor ReadOnlyXPCService {
     private let validator: ReadOnlyXPCServerValidator
     private let dataSource: any ReadOnlyXPCDataSource
