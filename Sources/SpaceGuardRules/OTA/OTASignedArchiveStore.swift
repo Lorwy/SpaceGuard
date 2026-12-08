@@ -84,18 +84,15 @@ public struct OTASignedArchiveStore: Sendable {
         self.archiveURL = archiveURL
     }
 
-    /// 从磁盘读取单一持久化档案，严格区分「文件确实不存在」与「读取/解码失败」。
+    /// 从磁盘读取单一持久化档案，不依赖 `fileExists` 预判，直接按实际读取错误区分「确实不存在」与「不可访问/读取失败」。
     public func load() throws -> OTASignedArchiveLoadResult {
-        guard FileManager.default.fileExists(atPath: archiveURL.path) else {
-            return .notFound
-        }
         let data: Data
         do {
             data = try Data(contentsOf: archiveURL)
-        } catch let error as NSError
-            where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
-            return .notFound
         } catch {
+            if Self.isDefiniteFileNotFoundError(error) {
+                return .notFound
+            }
             throw SpaceGuardError.storageError(
                 reason: "读取 OTA 持久化档案失败: \(error.localizedDescription)"
             )
@@ -130,5 +127,21 @@ public struct OTASignedArchiveStore: Sendable {
                 reason: "原子写入 OTA 持久化档案失败: \(error.localizedDescription)"
             )
         }
+    }
+
+    /// 仅当系统明确报告文件不存在（`NSFileReadNoSuchFileError` 且底层非权限错误，或 `POSIXError.ENOENT`）时返回 `true`。
+    private static func isDefiniteFileNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == ENOENT {
+            return true
+        }
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain {
+                return underlying.code == ENOENT
+            }
+            return true
+        }
+        return false
     }
 }

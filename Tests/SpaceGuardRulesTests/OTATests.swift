@@ -709,15 +709,60 @@ struct OTATests {
         }
         #expect((try? Data(contentsOf: archiveURL)) == corruptedBytes)
 
-        // 2. 显式可信恢复后解除锁定并正常安装 v1
-        try await corruptedManager.resetCorruptedArchiveAfterTrustedRecovery()
-        #expect(await !corruptedManager.isArchivePausedForRecovery())
-        await fetcher.setPayload(payloadV1)
-        _ = try await corruptedManager.applyUpdate()
-        #expect(await corruptedManager.activeOTAVersion() == "v1")
+        // 2. 独立正常安装 v1 后验证两类不可恢复场景：
+        // (a) 档案不可访问（chmod 000）：不得误判为首次运行，必须锁定并保留原档案与水位；恢复权限后可完整恢复
+        let (permDir, permArchiveURL) = try makeTempArchiveURL()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permArchiveURL.path)
+            try? FileManager.default.removeItem(at: permDir)
+        }
 
-        // 3. 篡改档案防倒退水位（highestPublishedAt 回拨）或索引键不一致：重启后必须锁定并拒绝合法 v2
-        let store = OTASignedArchiveStore(archiveURL: archiveURL)
+        let permFetcher = MockOTAFetcher(payload: payloadV1)
+        let normalManager = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        _ = try await normalManager.applyUpdate()
+        #expect(await normalManager.activeOTAVersion() == "v1")
+
+        // 设为不可读（chmod 000）
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: permArchiveURL.path)
+        await permFetcher.setPayload(payloadV2)
+
+        let unreadableManager = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await unreadableManager.isArchivePausedForRecovery())
+        #expect(await unreadableManager.activeOTAVersion() == nil)
+        #expect(await unreadableManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/BuiltinOnly/item")).disposition == .candidate)
+        await #expect(throws: SpaceGuardError.self) {
+            try await unreadableManager.applyUpdate()
+        }
+
+        // 恢复读取权限后重启：原档案 v1 与防倒退水位丝毫未损
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permArchiveURL.path)
+        let restoredAfterPermission = try OTAManagerActor(
+            archiveURL: permArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: permFetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        #expect(await !restoredAfterPermission.isArchivePausedForRecovery())
+        #expect(await restoredAfterPermission.activeOTAVersion() == "v1")
+
+        // (b) 篡改档案防倒退水位（highestPublishedAt 回拨）：重启后必须锁定并拒绝合法 v2，不覆写磁盘原档案
+        let store = OTASignedArchiveStore(archiveURL: permArchiveURL)
         guard case let .loaded(validState) = try store.load() else {
             Issue.record("预期应成功读取有效档案")
             return
@@ -725,15 +770,14 @@ struct OTATests {
         var inconsistentState = validState
         inconsistentState.highestPublishedAt = baseDate.addingTimeInterval(-100)
         try store.save(inconsistentState)
-        let inconsistentDiskBytes = try Data(contentsOf: archiveURL)
+        let inconsistentDiskBytes = try Data(contentsOf: permArchiveURL)
 
-        await fetcher.setPayload(payloadV2)
         let lockedManager = try OTAManagerActor(
-            archiveURL: archiveURL,
+            archiveURL: permArchiveURL,
             homeDirectory: otaFixtureHome,
             publicKey: keyPair.publicKey,
             builtinPack: builtinPack,
-            fetcher: fetcher,
+            fetcher: permFetcher,
             clock: { baseDate.addingTimeInterval(30) }
         )
         #expect(await lockedManager.isArchivePausedForRecovery())
@@ -742,7 +786,7 @@ struct OTATests {
         await #expect(throws: SpaceGuardError.self) {
             try await lockedManager.applyUpdate()
         }
-        #expect((try? Data(contentsOf: archiveURL)) == inconsistentDiskBytes)
+        #expect((try? Data(contentsOf: permArchiveURL)) == inconsistentDiskBytes)
     }
 
     @Test func antiRollbackRejectsOlderOrReplayedVersionsOnApplyUpdate() async throws {

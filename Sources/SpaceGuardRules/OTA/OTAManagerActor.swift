@@ -258,30 +258,6 @@ public actor OTAManagerActor {
         activeExpiresAt = verified.manifest.expiresAt
     }
 
-    /// 在确认安全风险后，显式清除已损坏档案并解除锁定，使管理器恢复为可写基线状态。
-    public func resetCorruptedArchiveAfterTrustedRecovery() throws {
-        guard !isTransitioning else {
-            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发恢复")
-        }
-        isTransitioning = true
-        defer { isTransitioning = false }
-
-        let baselineEngine = try validator.validateAndBuildEngine(
-            builtinPack: builtinPack,
-            localPack: localPack,
-            otaPack: nil
-        )
-        let cleanState = OTASignedArchiveState()
-        try archiveStore.save(cleanState)
-
-        archiveState = cleanState
-        currentEngine = baselineEngine
-        currentOTAPack = nil
-        activeExpiresAt = nil
-        isArchiveLocked = false
-        archiveLockReason = nil
-    }
-
     /// 使用当前生效的四层规则引擎对扫描观察结果进行分类。
     /// 调用前自动核查活跃 OTA 有效期，一旦过期立即失效并退回 `local + builtin` 基线。
     public func classify(_ observation: RuleObservation) -> RuleClassification {
