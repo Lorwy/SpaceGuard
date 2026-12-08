@@ -1,73 +1,73 @@
 {
-  "packVersion": "v2026.12.08",
   "schemaVersion": 1,
+  "packVersion": "v2026.12.09",
   "rules": [
     {
-      "id": "dev.rust.target.stale",
+      "id": "system.user-cache.review",
       "schemaVersion": 1,
+      "packVersion": "v2026.12.09",
       "title_i18n": {
-        "zh-Hans": "过期 Rust target 构建产物",
-        "en": "Stale Rust target/ Build Artifacts"
+        "zh-Hans": "用户缓存目录（需确认）",
+        "en": "User cache directory (review required)"
       },
-      "match": {
-        "dirName": "target",
-        "requiresSibling": "Cargo.toml"
-      },
-      "owner": "org.rust-lang.cargo",
-      "regenerable": true,
-      "risk": "R1",
-      "preconditions": ["no_active_cargo_process", "stale_days >= 14"],
-      "action": "cargo_sweep_or_trash",
-      "defaultSelected": false,
-      "evidence": ["Cargo.toml sibling", ".fingerprint mtime"],
       "notes_i18n": {
-        "zh-Hans": "仅清理超过 14 天未命中的旧构建指纹或移入废纸篓，保留热编译缓存",
-        "en": "Only sweeps stale fingerprints >14 days or moves to Trash, preserving hot build cache"
-      }
+        "zh-Hans": "系统缓存位置仅是线索，不能据此确认可再生、可释放空间或安全清理。",
+        "en": "The standard cache location is only a signal; it does not establish regeneration, reclaimable space or cleanup safety."
+      },
+      "category": "cache",
+      "match": {
+        "path": "~/Library/Caches",
+        "scope": "children",
+        "entryType": "directory"
+      },
+      "regenerable": false,
+      "risk": "R2",
+      "defaultSelected": false
+    },
+    {
+      "id": "system.application-data.read-only",
+      "schemaVersion": 1,
+      "packVersion": "v2026.12.09",
+      "title_i18n": {
+        "zh-Hans": "应用支持数据（只读）",
+        "en": "Application support data (read-only)"
+      },
+      "notes_i18n": {
+        "zh-Hans": "这里可能含用户工作、设置或应用状态；不因子目录名字像缓存就视为可再生。",
+        "en": "This location may contain user work, settings or app state. Cache-like folder names do not establish regeneration."
+      },
+      "category": "userData",
+      "match": {
+        "path": "~/Library/Application Support",
+        "scope": "descendants",
+        "entryType": "any"
+      },
+      "regenerable": false,
+      "risk": "R0",
+      "defaultSelected": false
     },
     {
       "id": "dev.xcode.derived-data",
       "schemaVersion": 1,
+      "packVersion": "v2026.12.09",
       "title_i18n": {
-        "zh-Hans": "Xcode DerivedData 索引缓存",
-        "en": "Xcode DerivedData Build Index"
+        "zh-Hans": "Xcode 构建缓存（需确认）",
+        "en": "Xcode build cache (review required)"
       },
-      "match": {
-        "path": "~/Library/Developer/Xcode/DerivedData/*"
+      "notes_i18n": {
+        "zh-Hans": "只标识标准 DerivedData 位置，不证明当前构建是否正在使用，也不涵盖归档。",
+        "en": "Identifies the standard DerivedData location only. This does not establish whether it is in use and does not include archives."
       },
       "owner": "com.apple.dt.Xcode",
-      "regenerable": true,
-      "risk": "R1",
-      "preconditions": ["no_active_xcode_process"],
-      "action": "trash",
-      "defaultSelected": false,
-      "evidence": ["known developer path"],
-      "notes_i18n": {
-        "zh-Hans": "可完全再生，重新打开项目后会重建索引",
-        "en": "Fully regenerable; Xcode rebuilds index when reopening projects"
-      }
-    },
-    {
-      "id": "app.wechat.media-cache",
-      "schemaVersion": 1,
-      "title_i18n": {
-        "zh-Hans": "微信图片与视频缓存（不含聊天数据库）",
-        "en": "WeChat Media Cache (Chat DB Excluded)"
-      },
+      "category": "cache",
       "match": {
-        "path": "~/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/*/*/Message/MessageTemp/*"
+        "path": "~/Library/Developer/Xcode/DerivedData",
+        "scope": "children",
+        "entryType": "directory"
       },
-      "owner": "com.tencent.xinWeChat",
       "regenerable": true,
-      "risk": "R1",
-      "preconditions": [],
-      "action": "trash",
-      "defaultSelected": false,
-      "evidence": ["split media temp directory"],
-      "notes_i18n": {
-        "zh-Hans": "仅清理可重下临时媒体缓存，绝不触碰聊天记录数据库",
-        "en": "Clears re-downloadable temp media cache only; never touches chat databases"
-      }
+      "risk": "R2",
+      "defaultSelected": false
     }
   ]
 }
