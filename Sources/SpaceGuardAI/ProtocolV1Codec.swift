@@ -1,22 +1,15 @@
 import Foundation
 import SpaceGuardCore
 
-/// Protocol v1 请求构建与响应强校验编解码器。
+/// Protocol v1 请求构建与响应强校验编解码器（仅产出结构化类别与粗粒度统计，绝不泄漏真实目录或文件名）。
 public enum ProtocolV1Codec {
-    /// 构建严格脱敏的 Protocol v1 请求信封。
-    /// - Parameters:
-    ///   - rawPath: 原始目标路径（仅支持绝对路径或 `~/...`）。
-    ///   - homeDirectory: 当前用户主目录绝对路径，用于执行 `~` 前缀脱敏与校验。
-    ///   - locale: 当前界面语言标识。
-    ///   - nodeType: 条目类型。
-    ///   - allocatedBytes: 实际磁盘占用字节数。
-    ///   - logicalBytes: 逻辑字节数。
-    ///   - fileCount: 包含文件数量。
-    ///   - extensionHistogram: 扩展名计数分布。
-    ///   - sampleEntries: 子项名称列表（自动清洗并截断至最多 20 项，绝不含路径分隔符）。
-    ///   - timestamps: 四时间维度集合。
-    ///   - gitStatusSummary: 可选 Git 状态摘要。
-    /// - Returns: 已脱敏且 `fileContentsRead == false` 的请求信封。
+    /// 受控允许透传的通用文件扩展名桶（其余一律归类为 `other`）
+    private static let allowedExtensionBuckets: Set<String> = [
+        "cache", "log", "tmp", "o", "a", "dylib", "swiftmodule",
+        "json", "sqlite", "db", "bin", "tar", "gz", "zip"
+    ]
+
+    /// 构建严格结构化脱敏的 Protocol v1 请求信封。
     public static func buildRequestEnvelope(
         rawPath: String,
         homeDirectory: String,
@@ -30,85 +23,147 @@ public enum ProtocolV1Codec {
         timestamps: TimestampSet,
         gitStatusSummary: AIGitStatusSummary?
     ) throws -> AIRequestEnvelopeV1 {
-        let maskedPath = try maskAndValidatePath(rawPath, homeDirectory: homeDirectory)
-        let sanitizedEntries = sanitizeSampleEntries(sampleEntries)
+        let maskedCategory = try classifyAndMaskPath(rawPath, homeDirectory: homeDirectory)
+        let structuredHistogram = sanitizeExtensionHistogram(extensionHistogram)
+        let structuredSamples = summarizeSampleEntryBuckets(
+            sampleEntries: sampleEntries,
+            fileCount: max(0, fileCount),
+            allocatedBytes: allocatedBytes
+        )
         let safeFileCount = max(0, fileCount)
 
         return AIRequestEnvelopeV1(
             locale: locale,
-            maskedPath: maskedPath,
+            maskedPath: maskedCategory.rawValue,
             nodeType: nodeType,
             allocatedBytes: allocatedBytes,
             logicalBytes: logicalBytes,
             fileCount: safeFileCount,
-            extensionHistogram: extensionHistogram,
-            sampleEntries: sanitizedEntries,
+            extensionHistogram: structuredHistogram,
+            sampleEntries: structuredSamples,
             timestamps: timestamps,
             gitStatusSummary: gitStatusSummary
         )
     }
 
-    /// 将路径中的用户主目录前缀强制脱敏为 `~`，并拒绝任何非法字符或未脱敏用户目录泄漏。
-    public static func maskAndValidatePath(_ rawPath: String, homeDirectory: String) throws -> String {
+    /// 公共路径验证与规范化 helper，避免重复逻辑。
+    private static func normalizeTargetAndHome(
+        _ rawPath: String,
+        homeDirectory: String
+    ) throws -> (normalizedTarget: String, normalizedHome: String) {
         guard !rawPath.isEmpty,
               !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !rawPath.contains("\0"),
               !rawPath.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw AIInterpreterError.invalidInputPath(reason: "路径为空、含 NUL 字节或控制字符")
+            throw AIInterpreterError.invalidInputPath(reason: "路径包含非法字符")
         }
 
         let denylist = HardcodedDenylist(homeDirectory: homeDirectory)
         guard let normalizedHome = denylist.homeDirectory,
               let normalizedTarget = denylist.normalizePath(rawPath) else {
-            throw AIInterpreterError.invalidInputPath(reason: "无法规范化路径或主目录配置无效")
+            throw AIInterpreterError.invalidInputPath(reason: "路径规范化失败")
         }
-
-        let masked: String
-        if normalizedTarget == normalizedHome {
-            masked = "~"
-        } else if normalizedTarget.hasPrefix(normalizedHome + "/") {
-            masked = "~" + String(normalizedTarget.dropFirst(normalizedHome.count))
-        } else {
-            masked = normalizedTarget
-        }
-
-        // 防止路径中残留未脱敏的真实用户主目录或 `/Users/<username>` 片段
-        let homeComponents = URL(fileURLWithPath: normalizedHome).pathComponents
-        if masked.contains(normalizedHome) {
-            throw AIInterpreterError.invalidInputPath(reason: "脱敏后路径仍包含真实用户主目录")
-        }
-        if homeComponents.count >= 3, homeComponents[1] == "Users" {
-            let userPrefix = "/Users/" + homeComponents[2]
-            if masked == userPrefix || masked.hasPrefix(userPrefix + "/") {
-                throw AIInterpreterError.invalidInputPath(reason: "脱敏后路径仍包含未脱敏的用户名路径")
-            }
-        }
-
-        return masked
+        return (normalizedTarget, normalizedHome)
     }
 
-    /// 清洗抽样条目名称：仅保留纯文件名，移除空项与含路径分隔符/控制字符的条目，并限制最多 20 项。
-    public static func sanitizeSampleEntries(_ entries: [String]) -> [String] {
-        var result: [String] = []
-        result.reserveCapacity(min(entries.count, 20))
-        for raw in entries {
-            guard result.count < 20 else { break }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  !trimmed.contains("\0"),
-                  !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-                continue
+    /// 将输入路径映射为受控结构化路径类别（`AIPathCategory`），彻底剥离个人用户名、项目名与具体子目录名。
+    public static func classifyAndMaskPath(_ rawPath: String, homeDirectory: String) throws -> AIPathCategory {
+        let (normalizedTarget, normalizedHome) = try normalizeTargetAndHome(rawPath, homeDirectory: homeDirectory)
+
+        let relativeToHome: String?
+        if normalizedTarget == normalizedHome {
+            relativeToHome = ""
+        } else if normalizedTarget.hasPrefix(normalizedHome + "/") {
+            relativeToHome = String(normalizedTarget.dropFirst(normalizedHome.count + 1))
+        } else {
+            relativeToHome = nil
+        }
+
+        guard let rel = relativeToHome else {
+            return .systemOrRootLocation
+        }
+        let lowered = rel.lowercased()
+        if lowered.hasPrefix("library/caches/") || lowered == "library/caches" {
+            return .userLibraryCache
+        }
+        if lowered.hasPrefix("library/logs/") || lowered == "library/logs" {
+            return .userLibraryLogs
+        }
+        if lowered.hasPrefix("library/containers/") || lowered == "library/containers" {
+            return .userLibraryContainer
+        }
+        if lowered.hasPrefix(".codex") || lowered.hasPrefix(".claude") || lowered.hasPrefix(".gemini") {
+            return .userAgentWorkspace
+        }
+        if lowered.contains("target") || lowered.contains("deriveddata") || lowered.contains("node_modules") || lowered.hasPrefix("projects/") {
+            return .userDevBuildArtifact
+        }
+        return .userSubdirectory
+    }
+
+    /// 兼容调用的轻量脱敏辅助：仅做本地 `~` 规则路径规范化与校验（不用于外部 AI 请求体）。
+    public static func maskPathForLocalRule(_ rawPath: String, homeDirectory: String) throws -> String {
+        let (normalizedTarget, normalizedHome) = try normalizeTargetAndHome(rawPath, homeDirectory: homeDirectory)
+        if normalizedTarget == normalizedHome {
+            return "~"
+        }
+        if normalizedTarget.hasPrefix(normalizedHome + "/") {
+            return "~" + String(normalizedTarget.dropFirst(normalizedHome.count))
+        }
+        return normalizedTarget
+    }
+
+    /// 仅保留受控扩展名桶，将任意非常规或自定义扩展名折叠为 `"other"`，最多保留 10 个桶。
+    public static func sanitizeExtensionHistogram(_ raw: [String: Int]) -> [String: Int] {
+        var result: [String: Int] = [:]
+        for (ext, count) in raw where count > 0 {
+            let normalized = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bucket = allowedExtensionBuckets.contains(normalized) ? normalized : "other"
+            result[bucket, default: 0] += count
+        }
+        if result.count > 10 {
+            let sorted = result.sorted { $0.value > $1.value }
+            var bounded: [String: Int] = [:]
+            for (index, pair) in sorted.enumerated() {
+                if index < 9 {
+                    bounded[pair.key] = pair.value
+                } else {
+                    bounded["other", default: 0] += pair.value
+                }
             }
-            let component = URL(fileURLWithPath: trimmed).lastPathComponent
-            guard !component.isEmpty, component != "/", component != ".", component != ".." else {
-                continue
-            }
-            result.append(component)
+            return bounded
         }
         return result
     }
 
-    /// 将 Protocol v1 请求信封编码为 UTF-8 JSON 数据。
+    /// 将样本条目压缩为有界、结构化的粗粒度统计标签（绝不发送任何真实文件名，最多 20 项）。
+    public static func summarizeSampleEntryBuckets(
+        sampleEntries: [String],
+        fileCount: Int,
+        allocatedBytes: UInt64
+    ) -> [String] {
+        let countBucket: String
+        switch fileCount {
+        case 0: countBucket = "files:0"
+        case 1...10: countBucket = "files:1-10"
+        case 11...100: countBucket = "files:11-100"
+        case 101...1000: countBucket = "files:101-1000"
+        default: countBucket = "files:1000+"
+        }
+
+        let sizeBucket: String
+        switch allocatedBytes {
+        case 0: sizeBucket = "size:0"
+        case 1..<(10 * 1024 * 1024): sizeBucket = "size:<10MB"
+        case (10 * 1024 * 1024)..<(500 * 1024 * 1024): sizeBucket = "size:10MB-500MB"
+        default: sizeBucket = "size:500MB+"
+        }
+
+        let sampleCountBucket = "sample_bucket_count:\(min(sampleEntries.count, 20))"
+        return [countBucket, sizeBucket, sampleCountBucket]
+    }
+
+    /// 将 Protocol v1 请求信封编码为确定性 UTF-8 JSON 数据（用于预览与实际发送使用同一字节序列）。
     public static func encodeRequestEnvelope(
         _ envelope: AIRequestEnvelopeV1,
         prettyPrinted: Bool = true
@@ -123,21 +178,12 @@ public enum ProtocolV1Codec {
         return try encoder.encode(envelope)
     }
 
-    /// 将 Protocol v1 请求信封编码为可读 JSON 字符串（用于发送前折叠预览）。
-    public static func encodeRequestEnvelopeJSONString(_ envelope: AIRequestEnvelopeV1) throws -> String {
-        let data = try encodeRequestEnvelope(envelope, prettyPrinted: true)
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "请求信封 UTF-8 编码失败")
-        }
-        return text
-    }
-
-    /// 对 AI 响应 JSON 数据执行强校验解码，拒绝缺失字段、非法枚举、越界置信度及错误 Schema 版本。
+    /// 对 AI 响应 JSON 数据执行强校验解码，对外仅返回固定脱敏错误文案。
     public static func decodeResponse(_ data: Data) throws -> AIResponseSchemaV1 {
         guard !data.isEmpty,
               !data.contains(0),
               String(data: data, encoding: .utf8) != nil else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "响应体为空或非合法 UTF-8 JSON")
+            throw AIInterpreterError.invalidResponseJSON(reason: "响应体非合法 UTF-8 JSON")
         }
         let decoder = JSONDecoder()
         do {
@@ -145,14 +191,14 @@ public enum ProtocolV1Codec {
         } catch let error as AIInterpreterError {
             throw error
         } catch {
-            throw AIInterpreterError.invalidResponseJSON(reason: error.localizedDescription)
+            throw AIInterpreterError.invalidResponseJSON(reason: "响应结构校验失败")
         }
     }
 
     /// 对 AI 响应 JSON 字符串执行强校验解码。
     public static func decodeResponse(from jsonString: String) throws -> AIResponseSchemaV1 {
         guard let data = jsonString.data(using: .utf8) else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "响应字符串无法转换为 UTF-8 数据")
+            throw AIInterpreterError.invalidResponseJSON(reason: "响应文本编码无效")
         }
         return try decodeResponse(data)
     }

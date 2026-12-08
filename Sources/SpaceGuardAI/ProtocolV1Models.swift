@@ -19,6 +19,17 @@ public enum AILocale: String, Sendable, Hashable, Codable, CaseIterable {
     case en = "en"
 }
 
+/// 结构化路径类别标签（用于彻底脱敏，绝不向模型发送真实个人目录名、项目名或仓库名）。
+public enum AIPathCategory: String, Sendable, Hashable, Codable, CaseIterable {
+    case userLibraryCache = "~/Library/Caches/<bucket>"
+    case userLibraryLogs = "~/Library/Logs/<bucket>"
+    case userLibraryContainer = "~/Library/Containers/<bucket>"
+    case userAgentWorkspace = "~/.agent/<workspace>"
+    case userDevBuildArtifact = "~/Projects/<dev_build>"
+    case userSubdirectory = "~/<user_subdirectory>"
+    case systemOrRootLocation = "/<system_location>"
+}
+
 /// 端内 AI 提供方配置（不含明文密钥，仅保留 Keychain 账户引用）。
 public struct AIProviderConfiguration: Sendable, Hashable, Codable {
     /// 运行模式（默认 `.off`）
@@ -42,12 +53,6 @@ public struct AIProviderConfiguration: Sendable, Hashable, Codable {
     )
 
     /// 初始化 AI 提供方配置。
-    /// - Parameters:
-    ///   - mode: 运行模式，默认 `.off`。
-    ///   - endpointURL: 服务端点 URL。
-    ///   - modelName: 模型标识名称。
-    ///   - keychainAccount: 远端模式下的 Keychain 账户引用名。
-    ///   - timeoutSeconds: 超时秒数；若为 `nil`，本地模式默认 30s，远端模式默认 15s。
     public init(
         mode: AIProviderMode = .off,
         endpointURL: URL? = nil,
@@ -68,11 +73,11 @@ public struct AIProviderConfiguration: Sendable, Hashable, Codable {
     }
 }
 
-/// 端内 AI 解释器结构化错误域，严格区分关闭/未配置、未授权、输入非法、JSON 异常、超时、传输错误与策略阻断。
+/// 端内 AI 解释器结构化错误域（对外统一使用本地固定脱敏文案，严禁透传上游原始错误或路径片段）。
 public enum AIInterpreterError: Error, Sendable, Hashable, LocalizedError {
     /// AI 解释器处于关闭状态或配置不完整
     case disabledOrUnconfigured(reason: String)
-    /// 尚未获得用户显式触发授权
+    /// 尚未获得用户显式授权，或授权快照与当前请求/端点/配置代次不匹配
     case consentRequired
     /// 输入路径无法安全脱敏或包含非法字符
     case invalidInputPath(reason: String)
@@ -82,31 +87,31 @@ public enum AIInterpreterError: Error, Sendable, Hashable, LocalizedError {
     case timeout(seconds: TimeInterval)
     /// 传输层网络或端点连接失败
     case networkFailure(reason: String)
-    /// 安全门禁策略阻断（如命中 Denylist 或 R4/R0 不可沉淀为清理规则）
+    /// 安全门禁策略阻断
     case policyBlocked(reason: String)
 
-    /// 面向界面诊断与日志的可读错误说明。
+    /// 面向界面诊断与日志的本地固定脱敏错误说明（不含任何个人路径或上游原始响应文本）。
     public var errorDescription: String? {
         switch self {
-        case let .disabledOrUnconfigured(reason):
-            return "AI 解释器未启用或配置不完整：\(reason)"
+        case .disabledOrUnconfigured:
+            return "AI 解释器未启用或配置不完整。"
         case .consentRequired:
-            return "必须由用户显式发起并授权后才可发送脱敏元数据。"
-        case let .invalidInputPath(reason):
-            return "输入路径无法脱敏或非法：\(reason)"
-        case let .invalidResponseJSON(reason):
-            return "AI 响应 JSON 校验失败：\(reason)"
+            return "必须由用户基于当前预览与端点配置显式授权后才可继续。"
+        case .invalidInputPath:
+            return "输入路径不符合脱敏校验规则，已拒绝构建请求。"
+        case .invalidResponseJSON:
+            return "模型响应不符合 Protocol v1 强校验结构。"
         case let .timeout(seconds):
             return "AI 请求超时（\(Int(seconds)) 秒）。"
-        case let .networkFailure(reason):
-            return "AI 传输失败：\(reason)"
+        case .networkFailure:
+            return "AI 传输失败，请检查本地或远端服务连通性。"
         case let .policyBlocked(reason):
             return "安全策略已阻断操作：\(reason)"
         }
     }
 }
 
-/// 脱敏后的 Git 状态摘要（仅传递布尔状态与分支名，绝不传递仓库文件内容）。
+/// 脱敏后的 Git 状态摘要（仅传递布尔状态，绝不传递分支名、仓库名或文件内容）。
 public struct AIGitStatusSummary: Sendable, Codable, Hashable {
     /// 是否为 Git 仓库或 Worktree
     public let isGitRepository: Bool
@@ -114,30 +119,26 @@ public struct AIGitStatusSummary: Sendable, Codable, Hashable {
     public let isDirty: Bool
     /// 是否存在尚未推送至远端的本地提交
     public let hasUnpushedCommits: Bool
-    /// 当前分支名称（可选）
-    public let branch: String?
 
-    /// 创建 Git 状态摘要。
+    /// 创建脱敏 Git 状态摘要。
     public init(
         isGitRepository: Bool,
         isDirty: Bool,
-        hasUnpushedCommits: Bool,
-        branch: String? = nil
+        hasUnpushedCommits: Bool
     ) {
         self.isGitRepository = isGitRepository
         self.isDirty = isDirty
         self.hasUnpushedCommits = hasUnpushedCommits
-        self.branch = branch
     }
 }
 
-/// Protocol v1 标准脱敏请求信封：绝不读取任何文件内容，`fileContentsRead` 恒为 `false`。
+/// Protocol v1 标准脱敏请求信封：仅使用有界结构化类别与粗粒度统计，`fileContentsRead` 恒为 `false`。
 public struct AIRequestEnvelopeV1: Sendable, Codable, Hashable {
     /// 协议版本号（固定为 `"1.0"`）
     public let protocolVersion: String
     /// 当前界面语言
     public let locale: AILocale
-    /// 脱敏后路径（用户主目录强制替换为 `~`）
+    /// 结构化脱敏路径类别（绝不含用户真实目录名、项目名或仓库名）
     public let maskedPath: String
     /// 文件系统条目类型
     public let nodeType: FileEntryType
@@ -147,18 +148,18 @@ public struct AIRequestEnvelopeV1: Sendable, Codable, Hashable {
     public let logicalBytes: UInt64
     /// 包含的文件数量
     public let fileCount: Int
-    /// 扩展名分布直方图
+    /// 受控有界扩展名分布统计（仅保留受控扩展名桶与 `other`）
     public let extensionHistogram: [String: Int]
-    /// 抽样条目名称列表（最多 20 项，仅条目名不含路径）
+    /// 有界结构化条目类别统计（最多 20 项，绝不含真实文件名）
     public let sampleEntries: [String]
     /// 四时间维度元数据
     public let timestamps: TimestampSet
-    /// Git 仓库/Worktree 状态摘要
+    /// 脱敏 Git 状态摘要（仅布尔标志）
     public let gitStatusSummary: AIGitStatusSummary?
     /// 硬编码声明：是否读取过任何文件内容（恒为 `false`）
     public let fileContentsRead: Bool
 
-    /// 内部构建入口，确保经由脱敏校验后创建。
+    /// 内部构建入口，确保经由结构化脱敏校验后创建。
     init(
         locale: AILocale,
         maskedPath: String,
@@ -295,16 +296,16 @@ public struct AIResponseSchemaV1: Sendable, Codable, Hashable {
         evidenceBasis: [String] = []
     ) throws {
         guard schemaVersion == "1.0" else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "schemaVersion 必须为 1.0")
+            throw AIInterpreterError.invalidResponseJSON(reason: "schemaVersion 不匹配")
         }
         let trimmedOwner = ownerApp.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPurpose = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedConsequence = deleteConsequence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedOwner.isEmpty, !trimmedPurpose.isEmpty, !trimmedConsequence.isEmpty else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "ownerApp、purpose 与 deleteConsequence 不可为空")
+            throw AIInterpreterError.invalidResponseJSON(reason: "必填说明字段为空")
         }
         guard confidence.isFinite, (0.0...1.0).contains(confidence) else {
-            throw AIInterpreterError.invalidResponseJSON(reason: "confidence 必须为 0.0...1.0 之间的有限数值")
+            throw AIInterpreterError.invalidResponseJSON(reason: "confidence 越界")
         }
 
         self.schemaVersion = schemaVersion

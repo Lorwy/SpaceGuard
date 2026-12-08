@@ -2,72 +2,81 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardRules
 
-/// 本地规则自沉淀结果，包含符合 `RulePackParser` Schema v1 的 JSON 数据与已强校验的规则包模型。
-public struct DistilledLocalRuleResult: Sendable, Equatable {
-    /// 可直接持久化为 Layer 1 本地规则文件的 UTF-8 JSON 数据
-    public let jsonData: Data
-    /// 经 `RulePackParser.parse(..., source: .local)` 强校验通过的规则包对象
-    public let rulePack: DeclarativeRulePack
-    /// 沉淀后的规则定义（`defaultSelected` 恒为 `false`）
-    public var rule: CleanupRuleDefinition { rulePack.rules[0] }
+/// 本地规则草稿状态（阶段稿仅展示不可直接生效的只读草稿，未通过真实目标绑定验证前严禁产出可加载规则）。
+public enum AIRuleDraftStatus: Sendable, Equatable {
+    /// 未验证目标绑定或缺乏可信证据：仅提供不可被清理规则引擎加载的只读草稿预览
+    case unverifiedReadOnlyPreview(reason: String)
+    /// 已通过目标绑定与可信证据校验的只读草稿（`defaultSelected` 恒为 `false`，且不自动激活写入规则库）
+    case verifiedReadOnlyDraft
 }
 
-/// 将经过客户端安全门禁评估的 AI 解释结果沉淀为 Layer 1 本地声明式 JSON 规则。
+/// 本地规则自沉淀草稿结果（强制绑定同一份 `AIRiskGateEvaluation` 证据）。
+public struct DistilledLocalRuleDraft: Sendable, Equatable {
+    /// 草稿状态
+    public let status: AIRuleDraftStatus
+    /// 是否允许被清理规则引擎加载（未验证目标绑定时严格为 `false`；阶段稿一律不自动激活）
+    public let isLoadableByRuleEngine: Bool
+    /// 草稿 JSON 预览数据
+    public let jsonData: Data
+    /// 仅当目标与可信证据均已验证通过时才附带通过 `RulePackParser.parse(..., source: .local)` 校验的规则包，否则为 `nil`
+    public let validatedRulePack: DeclarativeRulePack?
+    /// 默认勾选状态（恒为 `false`）
+    public let defaultSelected: Bool = false
+}
+
+/// 将绑定同一份可信证据的 `AIRiskGateEvaluation` 沉淀为只读本地规则草稿。
 public enum LocalRuleDistiller {
-    /// 生成并校验 Layer 1 本地规则包。
+    /// 基于已绑定目标和可信证据的评估结果生成只读规则草稿。
     /// - Parameters:
-    ///   - evaluation: 经 `AIRiskPolicyGate` 校验后的评估结果。
-    ///   - rawPath: 目标原始路径。
-    ///   - isDirectory: 目标是否为目录。
+    ///   - evaluation: 强绑定了 `targetContext` 的客户端安全门禁评估结果。
     ///   - denylist: 硬编码不可删保护清单。
     ///   - packVersion: 规则包版本号（默认 `"1.0.0"`）。
-    /// - Returns: 已通过 `RulePackParser.parse(..., source: .local)` 强校验的本地规则结果。
-    public static func distill(
-        evaluation: AIRiskGateEvaluation,
-        rawPath: String,
-        isDirectory: Bool = true,
+    /// - Returns: 只读规则草稿结果；未验证目标绑定/可信证据时仅返回不可加载预览，不产出可被清理规则引擎加载的候选。
+    public static func distillDraft(
+        from evaluation: AIRiskGateEvaluation,
         denylist: HardcodedDenylist,
         packVersion: String = "1.0.0"
-    ) throws -> DistilledLocalRuleResult {
-        // 1. 绝不允许命中硬编码 Denylist 的目标沉淀为可清理规则
-        if let hit = evaluation.denylistMatch ?? denylist.match(path: rawPath, isDirectory: isDirectory) {
+    ) throws -> DistilledLocalRuleDraft {
+        let context = evaluation.targetContext
+
+        // 1. 绝不允许命中硬编码 Denylist 的目标沉淀为清理规则或草稿
+        if let hit = evaluation.denylistMatch ?? denylist.match(path: context.rawPath, isDirectory: context.isDirectory) {
             throw AIInterpreterError.policyBlocked(
-                reason: "目标命中硬编码 Denylist（\(hit.matchedRule)），禁止沉淀为本地清理规则"
+                reason: "目标命中硬编码 Denylist（\(hit.matchedRule)），禁止生成本地清理规则草稿"
             )
         }
 
         // 2. 绝不允许 R4（不可删红线）或 R0（只读展示）沉淀为可清理规则
         guard evaluation.effectiveRisk != .r4 && evaluation.effectiveRisk != .r0 else {
             throw AIInterpreterError.policyBlocked(
-                reason: "最终风险等级为 \(evaluation.effectiveRisk.rawValue)，不允许沉淀为可清理规则"
+                reason: "最终风险等级为 \(evaluation.effectiveRisk.rawValue)，不允许生成可清理规则草稿"
             )
         }
 
         // 3. 验证目标路径必须可精确匹配且不含通配符/非法片段
         let home = denylist.homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
-        let maskedPath = try ProtocolV1Codec.maskAndValidatePath(rawPath, homeDirectory: home)
-        guard maskedPath != "~", maskedPath != "/" else {
-            throw AIInterpreterError.policyBlocked(reason: "根目录或用户主目录不可作为可清理规则目标")
+        let localRulePath = try ProtocolV1Codec.maskPathForLocalRule(context.rawPath, homeDirectory: home)
+        guard localRulePath != "~", localRulePath != "/" else {
+            throw AIInterpreterError.policyBlocked(reason: "根目录或用户主目录不可作为规则草稿目标")
         }
-        guard !maskedPath.contains(where: { "*?[]{}\\".contains($0) }) else {
-            throw AIInterpreterError.policyBlocked(reason: "路径包含通配符或不可精确匹配字符，禁止沉淀规则")
+        guard !localRulePath.contains(where: { "*?[]{}\\".contains($0) }) else {
+            throw AIInterpreterError.policyBlocked(reason: "路径包含通配符或不可精确匹配字符，禁止生成规则草稿")
         }
 
         let mappedCategory = mapCategory(evaluation.response.category)
         let isRegenerable = (mappedCategory == .cache)
-        // RulePackParser 要求 R1 必须为可再生缓存；若非缓存类别则保守提升为 R2
         let ruleRisk: RiskLevel = (evaluation.effectiveRisk == .r1 && !isRegenerable) ? .r2 : evaluation.effectiveRisk
 
-        let ruleID = makeRuleID(from: maskedPath)
+        let ruleID = makeRuleID(from: localRulePath)
         let ownerToken = makeOptionalToken(from: evaluation.response.ownerApp)
         let titleZh = truncatedText("\(evaluation.response.ownerApp) - \(evaluation.response.purpose)", limit: 256)
         let titleEn = truncatedText("\(evaluation.response.ownerApp) - \(evaluation.response.category.rawValue)", limit: 256)
         let notesZh = truncatedText(
-            "AI 解释沉淀（默认不勾选）：\(evaluation.response.purpose)。删除后果：\(evaluation.response.deleteConsequence)",
+            "AI 只读规则草稿（默认不勾选）：\(evaluation.response.purpose)。删除后果：\(evaluation.response.deleteConsequence)",
             limit: 1_024
         )
         let notesEn = truncatedText(
-            "Distilled from AI explanation (defaultSelected=false): \(evaluation.response.purpose). Consequence: \(evaluation.response.deleteConsequence)",
+            "AI read-only rule draft (defaultSelected=false): \(evaluation.response.purpose). Consequence: \(evaluation.response.deleteConsequence)",
             limit: 1_024
         )
 
@@ -85,13 +94,13 @@ public enum LocalRuleDistiller {
             ],
             "category": mappedCategory.rawValue,
             "match": [
-                "path": maskedPath,
+                "path": localRulePath,
                 "scope": RuleScope.exact.rawValue,
-                "entryType": (isDirectory ? RuleEntryType.directory : RuleEntryType.regularFile).rawValue
+                "entryType": (context.isDirectory ? RuleEntryType.directory : RuleEntryType.regularFile).rawValue
             ],
             "regenerable": isRegenerable,
             "risk": ruleRisk.rawValue,
-            // 铁律：AI 沉淀的本地规则强制默认不勾选
+            // 铁律：AI 生成的规则草稿强制默认不勾选
             "defaultSelected": false
         ]
         if let ownerToken {
@@ -109,9 +118,30 @@ public enum LocalRuleDistiller {
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
 
-        // 4. 必须经 RulePackParser.parse(..., source: .local) 强校验通过
+        // 4. 在真正验证目标绑定与可信证据之前，仅展示不可生效的只读草稿，绝不产出可被清理规则引擎加载的候选
+        let hasVerifiedEvidence = context.hasVerifiedTargetBinding
+            && context.hasTrustedEvidence
+            && !context.hasUntrustedEvidence
+            && !context.hasUnknownPermission
+            && !context.hasUnknownOwnershipOrResidency
+
+        guard hasVerifiedEvidence else {
+            return DistilledLocalRuleDraft(
+                status: .unverifiedReadOnlyPreview(reason: "目标尚未完成真实绑定验证或缺少可信本地证据，仅可作为只读草稿展示，不可被规则引擎加载"),
+                isLoadableByRuleEngine: false,
+                jsonData: jsonData,
+                validatedRulePack: nil
+            )
+        }
+
+        // 5. 已验证绑定与可信证据时校验 Schema 合规性，但仍作为只读草稿返回（不写入生效规则目录）
         let parsedPack = try RulePackParser.parse(jsonData, source: .local)
-        return DistilledLocalRuleResult(jsonData: jsonData, rulePack: parsedPack)
+        return DistilledLocalRuleDraft(
+            status: .verifiedReadOnlyDraft,
+            isLoadableByRuleEngine: false,
+            jsonData: jsonData,
+            validatedRulePack: parsedPack
+        )
     }
 
     private static func mapCategory(_ category: AICategoryV1) -> RuleCategory {
@@ -125,12 +155,12 @@ public enum LocalRuleDistiller {
         }
     }
 
-    private static func makeRuleID(from maskedPath: String) -> String {
-        let slug = sanitizeTokenCharacters(maskedPath.lowercased())
-        let prefix = "ai.local."
+    private static func makeRuleID(from path: String) -> String {
+        let slug = sanitizeTokenCharacters(path.lowercased())
+        let prefix = "ai.draft."
         let maxSlugCount = max(1, 120 - prefix.utf8.count)
         let boundedSlug = String(slug.prefix(maxSlugCount))
-        return boundedSlug.isEmpty ? "ai.local.custom-rule" : prefix + boundedSlug
+        return boundedSlug.isEmpty ? "ai.draft.custom-rule" : prefix + boundedSlug
     }
 
     private static func makeOptionalToken(from raw: String) -> String? {

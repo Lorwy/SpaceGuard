@@ -4,7 +4,7 @@ import SpaceGuardAI
 import SpaceGuardCore
 import SpaceGuardRules
 
-/// 端内 AI 解释器界面状态管理 ViewModel（默认关闭，仅提供只读解释与规则沉淀预览，严禁直接删除）。
+/// 端内 AI 解释器界面状态管理 ViewModel（默认关闭，预览、授权与发送强绑定，仅展示只读规则草稿，严禁直接删除）。
 @MainActor
 @Observable
 public final class AIInterpreterViewModel {
@@ -20,22 +20,36 @@ public final class AIInterpreterViewModel {
     public var locale: AILocale = .zhHans
     /// 是否正在执行连通性测试或解释请求
     public private(set) var isBusy: Bool = false
-    /// 连通性诊断状态文本与类型
+    /// 连通性诊断状态
     public private(set) var connectivityDiagnostic: AIConnectivityDiagnostic?
-    /// 发送前脱敏 Request Envelope 预览 JSON 字符串
-    public private(set) var requestEnvelopePreviewJSON: String = ""
-    /// 预览中的脱敏路径
-    public private(set) var previewMaskedPath: String = ""
+    /// 发送前强绑定的请求预览快照（预览与发送使用同一份字节序列）
+    public private(set) var preparedPreview: AIPreparedRequestPreview?
     /// 最近一次经过客户端风险门禁覆写后的解释评估结果
     public private(set) var evaluation: AIRiskGateEvaluation?
-    /// 最近一次沉淀为 Layer 1 本地规则的只读 JSON 预览
-    public private(set) var distilledRuleJSONPreview: String?
-    /// 错误提示信息（严格区分关闭/未配置、未授权、超时、JSON 异常与传输错误）
+    /// 最近一次只读规则草稿结果（未验证目标绑定时绝不产出可加载规则）
+    public private(set) var distilledDraft: DistilledLocalRuleDraft?
+    /// 错误提示信息（本地固定脱敏文案）
     public private(set) var errorMessage: String?
 
     private let interpreter: AIInterpreterActor
     private let denylist: HardcodedDenylist
     private let homeDirectory: String
+
+    /// 预览中的脱敏路径类别
+    public var previewMaskedPath: String {
+        preparedPreview?.envelope.maskedPath ?? ""
+    }
+
+    /// 预览 JSON 字符串
+    public var requestEnvelopePreviewJSON: String {
+        preparedPreview?.jsonPreview ?? ""
+    }
+
+    /// 只读规则草稿 JSON 预览文本
+    public var distilledRuleJSONPreview: String? {
+        guard let distilledDraft else { return nil }
+        return String(data: distilledDraft.jsonData, encoding: .utf8)
+    }
 
     /// 初始化 ViewModel（默认注入停用适配器与内存 Keychain 替身）。
     public init(
@@ -48,8 +62,9 @@ public final class AIInterpreterViewModel {
         self.homeDirectory = homeDirectory
     }
 
-    /// 同步界面配置到 `AIInterpreterActor`。
-    public func applyConfiguration() async {
+    /// 同步界面配置到 `AIInterpreterActor` 并返回当前配置代次。
+    @discardableResult
+    public func applyConfiguration() async -> UInt64 {
         let trimmedURL = endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedURL = trimmedURL.isEmpty ? nil : URL(string: trimmedURL)
         let account: String? = (mode == .remote && !keychainAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -62,80 +77,85 @@ public final class AIInterpreterViewModel {
             modelName: modelName,
             keychainAccount: account
         )
-        await interpreter.updateConfiguration(config)
+        return await interpreter.updateConfiguration(config)
     }
 
-    /// 测试当前配置连通性并更新诊断状态。
-    public func testConnectivity() async {
+    /// 独立授权的连通性诊断：必须由用户显式点击授权（`userConsentGranted == true`）。
+    public func testConnectivity(userConsentGranted: Bool = true) async {
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
-        await applyConfiguration()
-        let diagnostic = await interpreter.diagnoseConnectivity()
+        let generation = await applyConfiguration()
+        let diagnostic = await interpreter.diagnoseConnectivity(
+            consentGranted: userConsentGranted,
+            expectedGeneration: generation
+        )
         connectivityDiagnostic = diagnostic
     }
 
-    /// 在发送前生成脱敏 Request Envelope 折叠预览（绝不触发网络，绝不读取文件内容）。
+    /// 在发送前生成并锁定脱敏请求预览快照（预览即实际发送内容）。
     public func prepareEnvelopePreview(for target: AITargetSafetyContext) async {
         errorMessage = nil
         do {
-            let preview = try await interpreter.previewRequestEnvelope(
+            preparedPreview = try await interpreter.previewRequestEnvelope(
                 for: target,
                 locale: locale,
                 homeDirectory: homeDirectory
             )
-            previewMaskedPath = preview.envelope.maskedPath
-            requestEnvelopePreviewJSON = preview.jsonPreview
         } catch {
-            previewMaskedPath = ""
-            requestEnvelopePreviewJSON = ""
+            preparedPreview = nil
             errorMessage = error.localizedDescription
         }
     }
 
-    /// 在用户显式点击发起且授权后，发送脱敏元数据并展示客户端覆写后的只读解释结果。
+    /// 在用户显式确认当前预览后发起只读解释：严格绑定预览 SHA-256、端点与配置代次。
     public func explainTarget(_ target: AITargetSafetyContext, userConsentGranted: Bool) async {
         isBusy = true
         errorMessage = nil
         evaluation = nil
-        distilledRuleJSONPreview = nil
+        distilledDraft = nil
         defer { isBusy = false }
 
-        await applyConfiguration()
+        _ = await applyConfiguration()
         await prepareEnvelopePreview(for: target)
 
+        guard userConsentGranted else {
+            errorMessage = AIInterpreterError.consentRequired.localizedDescription
+            return
+        }
+        guard let preview = preparedPreview else {
+            if errorMessage == nil {
+                errorMessage = AIInterpreterError.invalidInputPath(reason: "无法生成脱敏预览").localizedDescription
+            }
+            return
+        }
+
+        let consentGrant = preview.issueConsentGrant()
         do {
-            let result = try await interpreter.explain(
-                target: target,
-                locale: locale,
-                homeDirectory: homeDirectory,
-                userConsentGranted: userConsentGranted
+            evaluation = try await interpreter.explain(
+                preparedPreview: preview,
+                consentGrant: consentGrant,
+                homeDirectory: homeDirectory
             )
-            evaluation = result
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    /// 生成「沉淀为 Layer 1 本地规则（默认不勾选）」的只读 JSON 预览，绝不执行删除或自动勾选。
-    public func previewDistilledLocalRule(for target: AITargetSafetyContext) {
+    /// 基于强绑定了目标与可信证据的 `evaluation` 生成只读规则草稿预览（绝不直接删除，未验证绑定时不可加载）。
+    public func previewDistilledLocalRule() {
         errorMessage = nil
-        distilledRuleJSONPreview = nil
+        distilledDraft = nil
         guard let evaluation else {
-            errorMessage = "请先完成 AI 解释后再预览规则沉淀。"
+            errorMessage = "请先完成 AI 解释后再预览规则草稿。"
             return
         }
         do {
-            let distilled = try LocalRuleDistiller.distill(
-                evaluation: evaluation,
-                rawPath: target.rawPath,
-                isDirectory: target.isDirectory,
+            distilledDraft = try LocalRuleDistiller.distillDraft(
+                from: evaluation,
                 denylist: denylist
             )
-            if let text = String(data: distilled.jsonData, encoding: .utf8) {
-                distilledRuleJSONPreview = text
-            }
         } catch {
             errorMessage = error.localizedDescription
         }

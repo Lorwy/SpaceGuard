@@ -2,7 +2,7 @@ import SpaceGuardAI
 import SpaceGuardCore
 import SwiftUI
 
-/// 端内实时 AI 解释器配置与只读解释界面（默认关闭，仅提供只读解释与规则沉淀预览，严禁任何删除按钮）。
+/// 端内实时 AI 解释器配置与只读解释界面（默认关闭，预览与发送强绑定，仅提供只读规则草稿，严禁任何删除按钮）。
 public struct AIInterpreterView: View {
     @Bindable private var viewModel: AIInterpreterViewModel
     private let targetContext: AITargetSafetyContext
@@ -28,8 +28,8 @@ public struct AIInterpreterView: View {
                 if let evaluation = viewModel.evaluation {
                     evaluationCard(evaluation)
                 }
-                if let ruleJSON = viewModel.distilledRuleJSONPreview {
-                    distilledRuleSection(ruleJSON)
+                if let draft = viewModel.distilledDraft, let ruleJSON = viewModel.distilledRuleJSONPreview {
+                    distilledRuleSection(draft: draft, jsonText: ruleJSON)
                 }
             }
             .padding(20)
@@ -71,8 +71,8 @@ public struct AIInterpreterView: View {
                 }
 
                 HStack {
-                    Button("测试连通性") {
-                        Task { await viewModel.testConnectivity() }
+                    Button("授权并测试连通性") {
+                        Task { await viewModel.testConnectivity(userConsentGranted: true) }
                     }
                     .disabled(viewModel.isBusy)
 
@@ -86,7 +86,7 @@ public struct AIInterpreterView: View {
     }
 
     private var envelopePreviewSection: some View {
-        GroupBox("发送前脱敏信封预览") {
+        GroupBox("发送前脱敏信封预览（预览即实际发送内容）") {
             DisclosureGroup(
                 isExpanded: $isEnvelopeExpanded,
                 content: {
@@ -104,7 +104,7 @@ public struct AIInterpreterView: View {
                 },
                 label: {
                     HStack {
-                        Text("脱敏路径：\(viewModel.previewMaskedPath.isEmpty ? "-" : viewModel.previewMaskedPath)")
+                        Text("脱敏类别：\(viewModel.previewMaskedPath.isEmpty ? "-" : viewModel.previewMaskedPath)")
                             .font(.callout)
                         Spacer()
                         Text("fileContentsRead: false")
@@ -119,7 +119,7 @@ public struct AIInterpreterView: View {
 
     private var actionSection: some View {
         HStack(spacing: 12) {
-            Button("发送脱敏元数据并解释") {
+            Button("授权发送脱敏元数据并解释") {
                 Task {
                     await viewModel.explainTarget(targetContext, userConsentGranted: true)
                 }
@@ -128,8 +128,8 @@ public struct AIInterpreterView: View {
             .disabled(viewModel.isBusy || viewModel.mode == .off)
 
             if viewModel.evaluation != nil {
-                Button("沉淀为 Layer 1 本地规则（默认不勾选）") {
-                    viewModel.previewDistilledLocalRule(for: targetContext)
+                Button("生成只读规则草稿预览（默认不勾选）") {
+                    viewModel.previewDistilledLocalRule()
                 }
                 .buttonStyle(.bordered)
             }
@@ -146,6 +146,9 @@ public struct AIInterpreterView: View {
         case let .disabledOrUnconfigured(msg):
             label = "未配置/关闭：\(msg)"
             color = .secondary
+        case let .consentRequired(msg):
+            label = "未授权：\(msg)"
+            color = .orange
         case let .timeout(seconds):
             label = "超时（\(Int(seconds))s）"
             color = .orange
@@ -206,9 +209,17 @@ public struct AIInterpreterView: View {
         }
     }
 
-    private func distilledRuleSection(_ jsonText: String) -> some View {
-        GroupBox("Layer 1 本地规则沉淀预览（defaultSelected = false）") {
-            DisclosureGroup("查看已校验规则 JSON", isExpanded: $isDistilledRuleExpanded) {
+    private func distilledRuleSection(draft: DistilledLocalRuleDraft, jsonText: String) -> some View {
+        let subtitle: String
+        switch draft.status {
+        case let .unverifiedReadOnlyPreview(reason):
+            subtitle = "仅只读草稿（不可被规则引擎加载）：\(reason)"
+        case .verifiedReadOnlyDraft:
+            subtitle = "已校验草稿（defaultSelected = false，不自动写入生效规则库）"
+        }
+
+        return GroupBox("规则草稿预览（\(subtitle)）") {
+            DisclosureGroup("查看草稿 JSON", isExpanded: $isDistilledRuleExpanded) {
                 ScrollView(.horizontal) {
                     Text(jsonText)
                         .font(.system(.caption, design: .monospaced))
