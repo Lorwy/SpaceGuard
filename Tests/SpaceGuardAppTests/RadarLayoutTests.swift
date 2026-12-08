@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Quartz
 import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
@@ -563,13 +564,43 @@ final class RadarLayoutTests: XCTestCase {
 
         let coordinator = QuickLookCoordinator(liveVerifier: ScannerQuickLookLiveVerifier(sampler: sampler))
 
-        // 初审通过
-        let initialDecision = coordinator.previewIfAllowed(exactNode)
-        XCTAssertTrue(initialDecision.isAllowed)
-        XCTAssertNotNil(coordinator.currentPreviewURL)
-        XCTAssertEqual(coordinator.numberOfPreviewItems(in: nil), 1)
+        // 默认系统面板保守禁用，不登记真实 URL
+        XCTAssertFalse(coordinator.isSystemPanelEnabled)
 
-        // 在系统回调 previewItemAt 前，文件漂移为云占位且 inode 发生变化
+        // 注入假面板验证完整生命周期：允许 -> 漂移撤销 -> 换选中/退出清理（绝不打开真实系统面板）
+        @MainActor
+        final class MockPanelController: QuickLookPanelControlling {
+            var presentCount = 0
+            var reloadCount = 0
+            var closeCount = 0
+            func present(dataSource: any QLPreviewPanelDataSource, delegate: any QLPreviewPanelDelegate) { presentCount += 1 }
+            func reload() { reloadCount += 1 }
+            func close() { closeCount += 1 }
+        }
+
+        let mockPanel = MockPanelController()
+        let panelCoordinator = QuickLookCoordinator(
+            liveVerifier: ScannerQuickLookLiveVerifier(sampler: sampler),
+            isSystemPanelEnabled: true,
+            panelController: mockPanel
+        )
+
+        // 初审通过并登记假面板
+        let initialDecision = panelCoordinator.previewIfAllowed(exactNode)
+        XCTAssertTrue(initialDecision.isAllowed)
+        XCTAssertNotNil(panelCoordinator.currentPreviewURL)
+        XCTAssertEqual(mockPanel.presentCount, 1)
+        XCTAssertEqual(panelCoordinator.numberOfPreviewItems(in: nil), 1)
+
+        // 切换选中项时自动清理并关闭假面板
+        let viewModel = RadarViewModel(rootNode: makeSyntheticTree(), quickLookCoordinator: panelCoordinator)
+        viewModel.selectNode(id: "cache-file")
+        XCTAssertNil(panelCoordinator.currentPreviewURL)
+        XCTAssertEqual(mockPanel.closeCount, 1)
+
+        // 重新登记后，在系统回调前发生状态漂移（变为云占位且 inode 变化）
+        XCTAssertTrue(panelCoordinator.previewIfAllowed(exactNode).isAllowed)
+        XCTAssertEqual(mockPanel.presentCount, 2)
         sampler.update(
             PosixSampledMetadata(
                 path: path,
@@ -587,10 +618,125 @@ final class RadarLayoutTests: XCTestCase {
             )
         )
 
-        // 系统数据源回调时必须立即撤销并拒绝交付
-        XCTAssertNil(coordinator.previewPanel(nil, previewItemAt: 0))
-        XCTAssertNil(coordinator.currentPreviewURL)
-        XCTAssertEqual(coordinator.numberOfPreviewItems(in: nil), 0)
-        XCTAssertEqual(coordinator.lastDecision?.isAllowed, false)
+        // 数据源回调不重入关面板，直接返回 0 / nil 并清除内部 URL
+        XCTAssertNil(panelCoordinator.previewPanel(nil, previewItemAt: 0))
+        XCTAssertNil(panelCoordinator.currentPreviewURL)
+        XCTAssertEqual(panelCoordinator.numberOfPreviewItems(in: nil), 0)
+        XCTAssertEqual(panelCoordinator.lastDecision?.isAllowed, false)
+
+        // 主动复核在漂移时触发关闭面板
+        sampler.update(
+            PosixSampledMetadata(
+                path: path,
+                name: "live-check.txt",
+                identity: originalIdentity,
+                fileType: .regularFile,
+                logicalBytes: 4096,
+                allocatedBytes: 4096,
+                linkCount: 1,
+                timestamps: TimestampSet(firstSeenAt: now),
+                flags: 0,
+                datalessState: .local,
+                cloneStatus: .exclusive,
+                permissionState: .accessible
+            )
+        )
+        XCTAssertTrue(panelCoordinator.previewIfAllowed(exactNode).isAllowed)
+        sampler.update(
+            PosixSampledMetadata(
+                path: path,
+                name: "live-check.txt",
+                identity: FileIdentity(volumeID: 1, fileID: 8888),
+                fileType: .symbolicLink,
+                logicalBytes: 4096,
+                allocatedBytes: 0,
+                linkCount: 1,
+                timestamps: TimestampSet(firstSeenAt: now),
+                flags: 0,
+                datalessState: .local,
+                cloneStatus: .exclusive,
+                permissionState: .accessible
+            )
+        )
+        XCTAssertEqual(panelCoordinator.revalidateActivePreview()?.isAllowed, false)
+        XCTAssertEqual(mockPanel.closeCount, 2)
+    }
+
+    // MARK: - 8. 硬链接去重口径统一与原始路径和区分测试
+
+    func testBuildTreeDeduplicatesHardLinksAcrossSubdirectoriesConsistentWithScanResult() {
+        let now = Date(timeIntervalSince1970: 1_700_020_000)
+        let sharedID = FileIdentity(volumeID: 1, fileID: 777)
+
+        let dir1 = ScannedEntry(
+            node: FileNode(name: "A", path: "/tmp/HL/A", identity: FileIdentity(volumeID: 1, fileID: 10), fileType: .directory, size: .zero, timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+            linkCount: 2, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+        )
+        let dir2 = ScannedEntry(
+            node: FileNode(name: "B", path: "/tmp/HL/B", identity: FileIdentity(volumeID: 1, fileID: 11), fileType: .directory, size: .zero, timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+            linkCount: 2, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+        )
+        let link1 = ScannedEntry(
+            node: FileNode(name: "h1.bin", path: "/tmp/HL/A/h1.bin", identity: sharedID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 10_000, allocatedBytes: 8_192), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+            linkCount: 2, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .unknown
+        )
+        let link2 = ScannedEntry(
+            node: FileNode(name: "h2.bin", path: "/tmp/HL/B/h2.bin", identity: sharedID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 10_000, allocatedBytes: 8_192), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+            linkCount: 2, isDuplicateHardLink: true, datalessState: .local, cloneStatus: .unknown
+        )
+
+        let scanResult = ScanResult(
+            scanID: 2, rootPath: "/tmp/HL", rootVolumeID: 1, status: .completed,
+            coverageScope: .complete, coverageReasons: [],
+            startedAt: now, finishedAt: now,
+            entries: [dir1, dir2, link1, link2],
+            snapshots: [], gaps: [],
+            totalLogicalBytes: 20_000, deduplicatedAllocatedBytes: 8_192,
+            estimatedReclaimableBytes: nil, knownReclaimableBytes: 0, hasUnknownReclaimableItems: true,
+            inaccessibleCount: 0, datalessFileCount: 0, datalessSkippedCount: 0, datalessUnknownCount: 0,
+            volumeBoundaryCount: 0, symlinkSkippedCount: 0, zeroByteFileCount: 0, hardLinkDuplicateCount: 1
+        )
+
+        let root = RadarTreeNode.buildTree(from: scanResult)
+        XCTAssertEqual(root?.size.allocatedBytes, 8_192, "根节点去重物理占用必须与 ScanResult.deduplicatedAllocatedBytes 一致")
+        XCTAssertEqual(root?.rawPathAllocatedBytes, 16_384, "原始路径物理块之和应独立保留以作区分")
+    }
+
+    // MARK: - 9. 扫描代次隔离与大目录截断提示测试
+
+    @MainActor
+    func testRadarViewModelScanGenerationAdvancesOnCancelAndLoad() {
+        let viewModel = RadarViewModel()
+        let gen0 = viewModel.currentScanGeneration
+        viewModel.cancelScan()
+        XCTAssertGreaterThan(viewModel.currentScanGeneration, gen0)
+
+        let gen1 = viewModel.currentScanGeneration
+        viewModel.loadTree(makeSyntheticTree())
+        XCTAssertGreaterThan(viewModel.currentScanGeneration, gen1)
+    }
+
+    func testOutlineRowItemTruncationNoticeAndPagination() {
+        let children = (0..<5).map { idx in
+            makeFileNode(id: "c-\(idx)", name: "item-\(idx)", path: "/paged/item-\(idx)", allocatedBytes: 4096)
+        }
+        let pagedRoot = makeFileNode(
+            id: "paged-root",
+            name: "paged",
+            path: "/paged",
+            allocatedBytes: Int64(5 * 4096),
+            entryType: .directory,
+            children: children
+        )
+
+        let wrapper = RadarOutlineRowItem(node: pagedRoot, pageSize: 3)
+        XCTAssertEqual(wrapper.childCount, 4, "3 条可见子节点 + 1 条截断提示行")
+        let notice = wrapper.child(at: 3)
+        XCTAssertTrue(notice.isTruncationNotice)
+        XCTAssertEqual(notice.remainingHiddenCount, 2)
+
+        wrapper.loadNextPage()
+        XCTAssertEqual(wrapper.childCount, 5, "加载下一批后全部 5 项可见且无截断提示")
+        XCTAssertFalse(wrapper.child(at: 4).isTruncationNotice)
     }
 }

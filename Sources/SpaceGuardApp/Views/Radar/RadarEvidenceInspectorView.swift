@@ -135,11 +135,11 @@ public struct RadarEvidenceInspectorView: View {
 
     private func quickLookSection(for node: RadarTreeNode, policyDecision: QuickLookPreviewDecision) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Quick Look 只读预览")
+            Text(isEnglish ? "Quick Look Safety Gate" : "Quick Look 只读安全门禁")
                 .font(.subheadline.weight(.semibold))
 
             Button(action: onTriggerQuickLook) {
-                Label("Quick Look 预览", systemImage: "eye")
+                Label(isEnglish ? "Verify Quick Look Eligibility" : "校验 Quick Look 安全门禁", systemImage: "lock.shield")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -151,7 +151,9 @@ public struct RadarEvidenceInspectorView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else {
-                Text("已通过安全门禁：仅对已确认可访问且本地驻留的普通文件执行只读预览。")
+                Text(isEnglish
+                    ? "Gate passed. Note: system-level QLPreviewPanel delivery is conservatively disabled at this stage; only read-only gate verification is active."
+                    : "已通过只读安全门禁校验。现阶段仅开放只读安全门禁预览校验，系统级文件预览面板已保守禁用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

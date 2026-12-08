@@ -20,8 +20,11 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     /// 条目类型（普通文件 / 目录 / 符号链接等）
     public let entryType: FileEntryType
 
-    /// 四口径空间占用度量（逻辑大小 / 物理占用 / 保守可回收估算）
+    /// 四口径空间占用度量（目录节点的 `allocatedBytes` 采用 `(volumeID, fileID)` 硬链接去重口径）
     public let size: SizeMetrics
+
+    /// 未去重的原始路径物理块之和（仅目录节点在存在聚合时记录，与 `size.allocatedBytes` 去重口径严格区分）
+    public let rawPathAllocatedBytes: Int64?
 
     /// 四时间维度（`createdAt` / `modifiedAt` / `accessedAt` / `firstSeenAt` 严格分离）
     public let timestamps: TimestampSet
@@ -54,6 +57,7 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         path: String,
         entryType: FileEntryType,
         size: SizeMetrics,
+        rawPathAllocatedBytes: Int64? = nil,
         timestamps: TimestampSet,
         permissionState: PermissionState,
         datalessState: DatalessState,
@@ -67,6 +71,7 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         self.path = path
         self.entryType = entryType
         self.size = size
+        self.rawPathAllocatedBytes = rawPathAllocatedBytes
         self.timestamps = timestamps
         self.permissionState = permissionState
         self.datalessState = datalessState
@@ -99,7 +104,8 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
 
     /// 从 `#3` 完整 `ScanResult` 的扁平条目列表组装整棵层级目录树。
     ///
-    /// 按父路径关系重建目录层级，自底向上聚合目录的双口径大小（`allocatedBytes` / `logicalBytes`），
+    /// 按父路径关系重建目录层级，自底向上沿用 `#3` 的 `(volumeID, fileID)` 硬链接去重口径
+    /// 聚合目录物理占用（`allocatedBytes`），同时在 `rawPathAllocatedBytes` 中独立保留原始路径物理块之和，
     /// 并保守保留未知可回收估算、权限状态与云占位状态。
     /// - Parameter scanResult: `#3` 扫盘输出报告。
     /// - Returns: 组装完成的空间地图根节点；若扫描无任何条目则返回 `nil`。
@@ -128,7 +134,13 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
             entriesByPath: entriesByPath,
             childrenByParent: childrenByParent,
             fallbackDate: scanResult.startedAt
-        )
+        ).node
+    }
+
+    private struct SubtreeBuildOutput {
+        let node: RadarTreeNode
+        let uniqueFileBytesByIdentity: [FileIdentity: Int64]
+        let rawPathAllocatedBytes: Int64
     }
 
     private static func buildSubtree(
@@ -136,41 +148,86 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         entriesByPath: [String: ScannedEntry],
         childrenByParent: [String: [String]],
         fallbackDate: Date
-    ) -> RadarTreeNode {
+    ) -> SubtreeBuildOutput {
         let childPaths = childrenByParent[path] ?? []
-        let builtChildren = childPaths
-            .map { buildSubtree(at: $0, entriesByPath: entriesByPath, childrenByParent: childrenByParent, fallbackDate: fallbackDate) }
-            .sorted { lhs, rhs in
-                if lhs.size.allocatedBytes != rhs.size.allocatedBytes {
-                    return lhs.size.allocatedBytes > rhs.size.allocatedBytes
+        let childOutputs = childPaths.map {
+            buildSubtree(at: $0, entriesByPath: entriesByPath, childrenByParent: childrenByParent, fallbackDate: fallbackDate)
+        }
+
+        var mergedUniqueFiles: [FileIdentity: Int64] = [:]
+        var rawAllocatedSum: Int64 = 0
+        for childOutput in childOutputs {
+            rawAllocatedSum += childOutput.rawPathAllocatedBytes
+            for (identity, bytes) in childOutput.uniqueFileBytesByIdentity {
+                if mergedUniqueFiles[identity] == nil {
+                    mergedUniqueFiles[identity] = bytes
                 }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
+        }
+
+        let sortedChildren = childOutputs.map(\.node).sorted { lhs, rhs in
+            if lhs.size.allocatedBytes != rhs.size.allocatedBytes {
+                return lhs.size.allocatedBytes > rhs.size.allocatedBytes
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
 
         guard let entry = entriesByPath[path] else {
-            let aggregated = aggregateDirectorySize(ownSize: .zero, children: builtChildren)
+            let deduplicatedBytes = mergedUniqueFiles.values.reduce(0, +)
+            let aggregated = aggregateDirectorySize(
+                ownSize: .zero,
+                deduplicatedAllocatedBytes: deduplicatedBytes,
+                children: sortedChildren
+            )
             let displayName = (path as NSString).lastPathComponent.isEmpty ? path : (path as NSString).lastPathComponent
-            return RadarTreeNode(
+            let node = RadarTreeNode(
                 identity: FileIdentity(volumeID: 0, fileID: 0),
                 name: displayName,
                 path: path,
                 entryType: .directory,
                 size: aggregated,
+                rawPathAllocatedBytes: rawAllocatedSum,
                 timestamps: TimestampSet(firstSeenAt: fallbackDate),
                 permissionState: .accessible,
                 datalessState: .local,
                 cloneStatus: .unknown,
                 isResolvedFileURLConfirmed: false,
-                children: builtChildren
+                children: sortedChildren
+            )
+            return SubtreeBuildOutput(
+                node: node,
+                uniqueFileBytesByIdentity: mergedUniqueFiles,
+                rawPathAllocatedBytes: rawAllocatedSum
             )
         }
 
         let node = entry.node
         let resolvedSize: SizeMetrics
-        if node.fileType == .directory, !builtChildren.isEmpty {
-            resolvedSize = aggregateDirectorySize(ownSize: node.size, children: builtChildren)
+        let nodeRawAllocated: Int64?
+
+        if node.fileType == .directory {
+            let ownAllocated = max(0, node.size.allocatedBytes)
+            let deduplicatedBytes = ownAllocated + mergedUniqueFiles.values.reduce(0, +)
+            let totalRaw = ownAllocated + rawAllocatedSum
+            if !sortedChildren.isEmpty {
+                resolvedSize = aggregateDirectorySize(
+                    ownSize: node.size,
+                    deduplicatedAllocatedBytes: deduplicatedBytes,
+                    children: sortedChildren
+                )
+            } else {
+                resolvedSize = node.size
+            }
+            nodeRawAllocated = totalRaw
+            rawAllocatedSum = totalRaw
         } else {
+            let ownAllocated = max(0, node.size.allocatedBytes)
             resolvedSize = node.size
+            nodeRawAllocated = nil
+            rawAllocatedSum = ownAllocated
+            if node.identity.volumeID != 0 || node.identity.fileID != 0 {
+                mergedUniqueFiles[node.identity] = ownAllocated
+            }
         }
 
         let isConfirmedFile = node.fileType == .regularFile
@@ -178,29 +235,38 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
             && entry.datalessState == .local
             && path.hasPrefix("/")
 
-        return RadarTreeNode(
+        let builtNode = RadarTreeNode(
             identity: node.identity,
             name: node.name.isEmpty ? (path as NSString).lastPathComponent : node.name,
             path: path,
             entryType: node.fileType,
             size: resolvedSize,
+            rawPathAllocatedBytes: nodeRawAllocated,
             timestamps: node.timestamps,
             permissionState: node.permissionState,
             datalessState: entry.datalessState,
             cloneStatus: entry.cloneStatus,
             isResolvedFileURLConfirmed: isConfirmedFile,
-            children: builtChildren
+            children: sortedChildren
+        )
+
+        return SubtreeBuildOutput(
+            node: builtNode,
+            uniqueFileBytesByIdentity: mergedUniqueFiles,
+            rawPathAllocatedBytes: rawAllocatedSum
         )
     }
 
-    private static func aggregateDirectorySize(ownSize: SizeMetrics, children: [RadarTreeNode]) -> SizeMetrics {
+    private static func aggregateDirectorySize(
+        ownSize: SizeMetrics,
+        deduplicatedAllocatedBytes: Int64,
+        children: [RadarTreeNode]
+    ) -> SizeMetrics {
         var totalLogical = max(0, ownSize.logicalBytes)
-        var totalAllocated = max(0, ownSize.allocatedBytes)
         var reclaimableSum: Int64? = ownSize.estimatedReclaimableBytes
 
         for child in children {
             totalLogical += max(0, child.size.logicalBytes)
-            totalAllocated += max(0, child.size.allocatedBytes)
             if let current = reclaimableSum, let childReclaimable = child.size.estimatedReclaimableBytes {
                 reclaimableSum = current + childReclaimable
             } else {
@@ -210,7 +276,7 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
 
         return SizeMetrics(
             logicalBytes: totalLogical,
-            allocatedBytes: totalAllocated,
+            allocatedBytes: deduplicatedAllocatedBytes,
             estimatedReclaimableBytes: reclaimableSum,
             actualFreedBytes: ownSize.actualFreedBytes
         )

@@ -31,6 +31,12 @@ public final class RadarViewModel {
     /// 最近一次扫描错误信息
     public private(set) var scanErrorMessage: String?
 
+    /// 单调递增的扫描代次标识，防止已取消或过期旧任务回写状态
+    public private(set) var currentScanGeneration: UInt64 = 0
+
+    /// 关联的 Quick Look 协调器（用于切换目录/改选中/退出时自动清理预览）
+    public weak var quickLookCoordinator: QuickLookCoordinator?
+
     private var activeScanner: ScannerActor?
     private var activeScanTask: Task<Void, Never>?
 
@@ -58,9 +64,12 @@ public final class RadarViewModel {
     }
 
     /// 创建空间地图状态控制器。
-    /// - Parameter rootNode: 可选初始目录树根节点。
-    public init(rootNode: RadarTreeNode? = nil) {
+    /// - Parameters:
+    ///   - rootNode: 可选初始目录树根节点。
+    ///   - quickLookCoordinator: 可选关联的 Quick Look 协调器。
+    public init(rootNode: RadarTreeNode? = nil, quickLookCoordinator: QuickLookCoordinator? = nil) {
         self.rootNode = rootNode
+        self.quickLookCoordinator = quickLookCoordinator
         if let rootNode {
             self.breadcrumbStack = [rootNode]
             self.selectedNodeID = rootNode.children.first?.id ?? rootNode.id
@@ -70,9 +79,32 @@ public final class RadarViewModel {
         }
     }
 
-    /// 加载或替换空间地图目录树并重置面包屑到根节点。
-    /// - Parameter root: 新的目录树根节点（传 `nil` 清空为空态）。
+    /// 加载或替换空间地图目录树、推进扫描代次并清理已有预览状态。
     public func loadTree(_ root: RadarTreeNode?) {
+        currentScanGeneration &+= 1
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        activeScanner = nil
+        isScanning = false
+        scanProgress = nil
+        applyLoadedTree(root)
+    }
+
+    /// 从 `#3 ScanResult` 自动组装层级目录树并同步覆盖范围摘要。
+    public func loadScanResult(_ result: ScanResult) {
+        currentScanGeneration &+= 1
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        activeScanner = nil
+        isScanning = false
+        scanProgress = nil
+        coverageSummary = RadarScanCoverageSummary(scanResult: result)
+        scanErrorMessage = nil
+        applyLoadedTree(RadarTreeNode.buildTree(from: result))
+    }
+
+    private func applyLoadedTree(_ root: RadarTreeNode?) {
+        quickLookCoordinator?.clearPreview()
         rootNode = root
         lastQuickLookDecision = nil
         if let root {
@@ -84,20 +116,16 @@ public final class RadarViewModel {
         }
     }
 
-    /// 从 `#3 ScanResult` 自动组装层级目录树并同步覆盖范围摘要。
-    /// - Parameter result: `#3` 扫盘输出报告。
-    public func loadScanResult(_ result: ScanResult) {
-        coverageSummary = RadarScanCoverageSummary(scanResult: result)
-        scanErrorMessage = nil
-        loadTree(RadarTreeNode.buildTree(from: result))
-    }
-
     /// 对用户明确选定的目录发起 `#3 ScannerActor` 只读扫描并展示结果（绝不自动扫描敏感目录）。
-    /// - Parameters:
-    ///   - url: 用户选定的根目录 URL。
-    ///   - scanner: 扫盘引擎实例，默认新建 `ScannerActor()`。
     public func scanDirectory(at url: URL, scanner: ScannerActor = ScannerActor()) async {
         activeScanTask?.cancel()
+        if let previousScanner = activeScanner {
+            Task { await previousScanner.cancel() }
+        }
+
+        currentScanGeneration &+= 1
+        let generation = currentScanGeneration
+        quickLookCoordinator?.clearPreview()
         activeScanner = scanner
         isScanning = true
         scanProgress = nil
@@ -107,38 +135,51 @@ public final class RadarViewModel {
             do {
                 let result = try await scanner.scan(rootURL: url) { [weak self] progress in
                     await MainActor.run {
-                        self?.scanProgress = progress
+                        guard let self, self.currentScanGeneration == generation else { return }
+                        self.scanProgress = progress
                     }
                 }
-                loadScanResult(result)
+                guard self.currentScanGeneration == generation else { return }
+                self.coverageSummary = RadarScanCoverageSummary(scanResult: result)
+                self.scanErrorMessage = nil
+                self.applyLoadedTree(RadarTreeNode.buildTree(from: result))
             } catch {
-                scanErrorMessage = error.localizedDescription
+                guard self.currentScanGeneration == generation else { return }
+                self.scanErrorMessage = error.localizedDescription
             }
-            isScanning = false
-            activeScanner = nil
+            guard self.currentScanGeneration == generation else { return }
+            self.isScanning = false
+            self.activeScanner = nil
+            self.activeScanTask = nil
         }
         activeScanTask = task
         await task.value
     }
 
-    /// 取消当前正在进行的只读扫描。
+    /// 取消当前正在进行的只读扫描并立即推进代次，确保旧任务绝不再回写任何状态。
     public func cancelScan() {
+        currentScanGeneration &+= 1
         let scanner = activeScanner
         activeScanTask?.cancel()
+        activeScanTask = nil
+        activeScanner = nil
+        isScanning = false
+        scanProgress = nil
         Task {
             await scanner?.cancel()
         }
     }
 
-    /// 选中指定节点（同步 Treemap、`NSOutlineView` 与右侧检视器）。
-    /// - Parameter id: 目标节点 ID；传 `nil` 清空选中。
+    /// 选中指定节点（同步 Treemap、`NSOutlineView`、右侧检视器，并清理前序预览）。
     public func selectNode(id: String?) {
+        if selectedNodeID != id {
+            quickLookCoordinator?.clearPreview()
+        }
         selectedNodeID = id
         lastQuickLookDecision = nil
     }
 
     /// 下钻进入指定目录节点并更新面包屑路径。
-    /// - Parameter nodeID: 目标目录节点 ID。
     public func drillDown(to nodeID: String) {
         guard let rootNode,
               let target = rootNode.findNode(id: nodeID),
@@ -146,17 +187,18 @@ public final class RadarViewModel {
               let path = rootNode.breadcrumbPath(to: nodeID) else {
             return
         }
+        quickLookCoordinator?.clearPreview()
         breadcrumbStack = path
         selectedNodeID = target.children.first?.id ?? target.id
         lastQuickLookDecision = nil
     }
 
     /// 点击面包屑回退到指定上级目录节点。
-    /// - Parameter nodeID: 面包屑中的目标节点 ID。
     public func navigateToBreadcrumb(nodeID: String) {
         guard let index = breadcrumbStack.firstIndex(where: { $0.id == nodeID }) else {
             return
         }
+        quickLookCoordinator?.clearPreview()
         breadcrumbStack = Array(breadcrumbStack.prefix(index + 1))
         if let current = breadcrumbStack.last {
             selectedNodeID = current.children.first?.id ?? current.id
@@ -169,6 +211,7 @@ public final class RadarViewModel {
         guard breadcrumbStack.count > 1 else {
             return
         }
+        quickLookCoordinator?.clearPreview()
         breadcrumbStack.removeLast()
         if let current = breadcrumbStack.last {
             selectedNodeID = current.children.first?.id ?? current.id
@@ -200,8 +243,9 @@ public final class RadarViewModel {
         return decision
     }
 
-    /// 通过 `QuickLookCoordinator` 对选中节点执行受实时复核门禁保护的 Quick Look 预览。
+    /// 通过 `QuickLookCoordinator` 对选中节点执行受实时复核门禁保护的 Quick Look 校验/预览。
     public func triggerQuickLookForSelected(using coordinator: QuickLookCoordinator) {
+        quickLookCoordinator = coordinator
         guard let node = selectedNode else {
             lastQuickLookDecision = nil
             return
@@ -225,7 +269,7 @@ public struct SpaceRadarMapView: View {
         RadarLocalization.isEnglish(localization)
     }
 
-    /// 创建全盘空间地图主视图（支持注入外部 ViewModel 与主窗口语言控制器）。
+    /// 创建全盘空间地图主视图（支持注入外部 ViewModel）。
     public init(viewModel: RadarViewModel) {
         self.externalViewModel = viewModel
         self._ownedViewModel = State(initialValue: viewModel)
@@ -299,6 +343,12 @@ public struct SpaceRadarMapView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .onAppear {
+            viewModel.quickLookCoordinator = quickLookCoordinator
+        }
+        .onDisappear {
+            quickLookCoordinator.clearPreview()
         }
     }
 

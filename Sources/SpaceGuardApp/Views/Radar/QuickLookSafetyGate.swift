@@ -44,12 +44,12 @@ public enum QuickLookDenialReason: Sendable, Hashable {
 
 /// Quick Look 预览安全门禁裁决结果。
 public enum QuickLookPreviewDecision: Sendable, Hashable {
-    /// 允许对已确认安全的本地普通文件执行只读预览
+    /// 已通过只读安全门禁校验（系统面板是否开放由协调器策略决定）
     case allowed(url: URL)
     /// 门禁拦截，绝不触发任何文件读取或云占位下载
     case denied(reasons: [QuickLookDenialReason], summary: String)
 
-    /// 是否允许打开 Quick Look 预览。
+    /// 是否通过安全门禁校验。
     public var isAllowed: Bool {
         if case .allowed = self {
             return true
@@ -57,7 +57,7 @@ public enum QuickLookPreviewDecision: Sendable, Hashable {
         return false
     }
 
-    /// 被拒绝时的中文说明；允许时返回 `nil`。
+    /// 被拒绝时的中文说明；通过时返回 `nil`。
     public var denialMessage: String? {
         if case .denied(_, let summary) = self {
             return summary
@@ -69,8 +69,6 @@ public enum QuickLookPreviewDecision: Sendable, Hashable {
 /// Quick Look 预览静态门禁策略（基于扫描节点快照的快速预检）。
 public enum QuickLookPreviewPolicy {
     /// 评估指定树节点是否满足静态安全门禁。
-    /// - Parameter node: 空间地图只读树节点。
-    /// - Returns: 安全门禁裁决结果。
     public static func evaluate(_ node: RadarTreeNode) -> QuickLookPreviewDecision {
         var reasons: [QuickLookDenialReason] = []
 
@@ -104,7 +102,7 @@ public enum QuickLookPreviewPolicy {
 
 /// Quick Look 交付前实时证据复核器抽象（支持真实 POSIX 采样器与测试替身注入）。
 public protocol QuickLookLiveVerifier: Sendable {
-    /// 在向系统 `QLPreviewPanel` 交付前实时复核目标文件的身份、类型、权限、云占位状态与路径一致性。
+    /// 实时复核目标文件的身份、类型、权限、云占位状态与路径一致性。
     func verify(node: RadarTreeNode) -> QuickLookPreviewDecision
 }
 
@@ -112,8 +110,6 @@ public protocol QuickLookLiveVerifier: Sendable {
 public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
     private let sampler: any FileSystemSampling
 
-    /// 创建基于只读采样器的实时复核器。
-    /// - Parameter sampler: 文件系统采样器，默认使用 `LocalPosixFileSystemSampler()`。
     public init(sampler: any FileSystemSampling = LocalPosixFileSystemSampler()) {
         self.sampler = sampler
     }
@@ -159,68 +155,119 @@ public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
     }
 }
 
-/// `QLPreviewPanel` 只读预览协调器（每次向系统交付前均执行实时证据复核）。
+/// 可注入的 Quick Look 面板控制器抽象（用于隔离真实 `QLPreviewPanel` 与测试假面板）。
+@MainActor
+public protocol QuickLookPanelControlling: AnyObject {
+    /// 打开或展示预览面板
+    func present(dataSource: any QLPreviewPanelDataSource, delegate: any QLPreviewPanelDelegate)
+    /// 刷新面板数据源
+    func reload()
+    /// 关闭并退出预览面板
+    func close()
+}
+
+/// 保守禁用的空面板控制器：现阶段绝不触碰真实系统 `QLPreviewPanel`。
+@MainActor
+public final class DisabledQuickLookPanelController: QuickLookPanelControlling {
+    public init() {}
+    public func present(dataSource: any QLPreviewPanelDataSource, delegate: any QLPreviewPanelDelegate) {}
+    public func reload() {}
+    public func close() {}
+}
+
+/// `QLPreviewPanel` 只读预览协调器。
+///
+/// 现阶段默认 `isSystemPanelEnabled == false`，仅执行只读安全门禁预览校验并保留裁决结果，
+/// 绝不向系统 `QLPreviewPanel` 打开或交付真实文件 URL；在测试中可注入假面板控制器验证完整生命周期。
 @MainActor
 public final class QuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private let liveVerifier: any QuickLookLiveVerifier
+    private let panelController: any QuickLookPanelControlling
 
-    /// 当前待预览节点（每次数据源回调时再次实时复核）
-    private var pendingNode: RadarTreeNode?
+    /// 是否启用面板交付（生产环境默认 `false` 保守禁用系统级文件预览面板）
+    public let isSystemPanelEnabled: Bool
 
-    /// 当前已通过实时复核的预览文件 URL（未通过或被撤销时为 `nil`）
+    /// 当前待预览节点（每次复核时校验）
+    private(set) var pendingNode: RadarTreeNode?
+
+    /// 当前已登记的预览文件 URL（禁用系统面板、未通过或被撤销时为 `nil`）
     private(set) var currentPreviewURL: URL?
 
     /// 最近一次门禁裁决结果（用于在界面上展示拦截或撤销原因）
     private(set) var lastDecision: QuickLookPreviewDecision?
 
     /// 创建 Quick Look 预览协调器。
-    /// - Parameter liveVerifier: 交付前实时复核器，默认使用 `ScannerQuickLookLiveVerifier()`。
-    public init(liveVerifier: any QuickLookLiveVerifier = ScannerQuickLookLiveVerifier()) {
+    /// - Parameters:
+    ///   - liveVerifier: 实时元数据复核器，默认使用 `ScannerQuickLookLiveVerifier()`。
+    ///   - isSystemPanelEnabled: 是否开放面板交付，默认 `false` 保守禁用真实系统面板。
+    ///   - panelController: 可注入的面板控制器（默认使用保守禁用控制器）。
+    public init(
+        liveVerifier: any QuickLookLiveVerifier = ScannerQuickLookLiveVerifier(),
+        isSystemPanelEnabled: Bool = false,
+        panelController: (any QuickLookPanelControlling)? = nil
+    ) {
         self.liveVerifier = liveVerifier
+        self.isSystemPanelEnabled = isSystemPanelEnabled
+        self.panelController = panelController ?? DisabledQuickLookPanelController()
         super.init()
     }
 
-    /// 在执行静态门禁与实时证据复核后尝试打开 `QLPreviewPanel`；任一环节不通过均立即拒绝。
-    /// - Parameter node: 待预览节点。
-    /// - Returns: 本次门禁裁决结果。
+    /// 执行安全门禁实时校验；仅当 `isSystemPanelEnabled == true` 且校验通过时才登记并打开面板。
     @discardableResult
     public func previewIfAllowed(_ node: RadarTreeNode) -> QuickLookPreviewDecision {
         let decision = liveVerifier.verify(node: node)
         lastDecision = decision
 
+        guard isSystemPanelEnabled else {
+            // 系统级面板保守禁用：仅保留校验结果，绝不登记或交付 URL 给系统面板
+            pendingNode = nil
+            currentPreviewURL = nil
+            return decision
+        }
+
         switch decision {
         case .allowed(let url):
             pendingNode = node
             currentPreviewURL = url
-            presentPreviewPanel()
+            panelController.present(dataSource: self, delegate: self)
         case .denied:
-            revokePreview(with: decision)
+            clearPreview(keepingDecision: decision)
         }
         return decision
     }
 
-    /// 关闭当前 `QLPreviewPanel` 并清空只读数据源。
-    public func clearPreview() {
-        pendingNode = nil
-        currentPreviewURL = nil
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
-            panel.reloadData()
-            panel.orderOut(nil)
+    /// 主动在回调之外重新校验当前激活的预览项；一旦漂移则立即撤销并关闭面板。
+    @discardableResult
+    public func revalidateActivePreview() -> QuickLookPreviewDecision? {
+        guard let node = pendingNode else {
+            return nil
         }
+        let decision = liveVerifier.verify(node: node)
+        lastDecision = decision
+        if !decision.isAllowed {
+            clearPreview(keepingDecision: decision)
+        }
+        return decision
     }
 
-    private func revokePreview(with decision: QuickLookPreviewDecision) {
+    /// 主动清理或撤销当前预览状态并关闭面板（切换目录、改选中项、视图退出时调用）。
+    public func clearPreview() {
+        clearPreview(keepingDecision: lastDecision)
+    }
+
+    private func clearPreview(keepingDecision decision: QuickLookPreviewDecision?) {
+        let hadActivePanel = (pendingNode != nil || currentPreviewURL != nil)
         pendingNode = nil
         currentPreviewURL = nil
         lastDecision = decision
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
-            panel.reloadData()
-            panel.orderOut(nil)
+        if isSystemPanelEnabled && hadActivePanel {
+            panelController.close()
         }
     }
 
-    private func verifyPendingNodeForDelivery() -> URL? {
-        guard let node = pendingNode else {
+    /// 数据源回调内只读复核：严禁在回调内同步调用 `reload()` 或 `close()` 避免重入。
+    private func verifyPendingNodeForDeliveryWithoutPanelMutation() -> URL? {
+        guard isSystemPanelEnabled, let node = pendingNode else {
             currentPreviewURL = nil
             return nil
         }
@@ -231,29 +278,20 @@ public final class QuickLookCoordinator: NSObject, @preconcurrency QLPreviewPane
             currentPreviewURL = url
             return url
         case .denied:
-            revokePreview(with: decision)
+            pendingNode = nil
+            currentPreviewURL = nil
             return nil
         }
-    }
-
-    private func presentPreviewPanel() {
-        guard let panel = QLPreviewPanel.shared() else {
-            return
-        }
-        panel.dataSource = self
-        panel.delegate = self
-        panel.reloadData()
-        panel.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - QLPreviewPanelDataSource
 
     public func numberOfPreviewItems(in panel: QLPreviewPanel?) -> Int {
-        verifyPendingNodeForDelivery() == nil ? 0 : 1
+        verifyPendingNodeForDeliveryWithoutPanelMutation() == nil ? 0 : 1
     }
 
     public func previewPanel(_ panel: QLPreviewPanel?, previewItemAt index: Int) -> (any QLPreviewItem)? {
-        guard index == 0, let verifiedURL = verifyPendingNodeForDelivery() else {
+        guard index == 0, let verifiedURL = verifyPendingNodeForDeliveryWithoutPanelMutation() else {
             return nil
         }
         return verifiedURL as NSURL

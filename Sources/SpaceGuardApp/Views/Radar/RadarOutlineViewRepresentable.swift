@@ -1,18 +1,31 @@
 import AppKit
+import SpaceGuardCore
+import SpaceGuardScanner
 import SwiftUI
 
 /// `NSOutlineView` 惰性虚拟化行包装对象。
 ///
 /// 初始化时绝不递归整棵目录树，仅在 `NSOutlineView` 真正展开某节点并请求子项时
-/// 才按需创建该层直接子节点，并对单目录超大子节点数量施加有界门禁。
+/// 才按需创建该层直接子节点；当单目录子项超出当前展示上限时，追加明确告知剩余项数量的提示行
+/// 并支持分页继续加载，绝不静默截断。
 public final class RadarOutlineRowItem: NSObject {
-    /// 单目录直接子节点渲染上限（防止极端百万级目录一次性分配过多行对象）
-    public static let maxDirectChildrenPerNode = 10_000
+    /// 单目录默认每批展示的子项上限
+    public static let defaultPageSize = 10_000
 
     /// 绑定的只读树节点
     public let node: RadarTreeNode
 
-    /// 已按需创建的直接子节点缓存；未展开前保持为 `nil`
+    /// 是否为“剩余未展示项”提示占位行
+    public let isTruncationNotice: Bool
+
+    /// 若为截断提示行，记录当前尚未展示的剩余子项数
+    public let remainingHiddenCount: Int
+
+    /// 指向所属父行包装对象（仅截断提示行持有，用于点击加载下一批）
+    weak var parentRow: RadarOutlineRowItem?
+
+    private let pageSize: Int
+    private var visibleLimit: Int
     private var cachedChildren: [RadarOutlineRowItem]?
 
     /// 当前节点是否已触发直接子节点实例化
@@ -20,22 +33,62 @@ public final class RadarOutlineRowItem: NSObject {
         cachedChildren != nil
     }
 
-    /// 直接子节点数量（受 `maxDirectChildrenPerNode` 上限保护，不触发子节点实例化）
+    /// 当前可见的直接子节点数量（若被分页截断，末尾额外包含 1 条提示占位行）
     public var childCount: Int {
-        min(node.children.count, Self.maxDirectChildrenPerNode)
+        if isTruncationNotice {
+            return 0
+        }
+        let total = node.children.count
+        if total > visibleLimit {
+            return visibleLimit + 1
+        }
+        return total
     }
 
-    /// 创建单个节点的惰性行包装对象（时间与空间复杂度均为 O(1)）。
-    public init(node: RadarTreeNode) {
+    /// 创建普通节点的惰性行包装对象（时间与空间复杂度均为 O(1)）。
+    public init(node: RadarTreeNode, pageSize: Int = RadarOutlineRowItem.defaultPageSize) {
         self.node = node
+        self.isTruncationNotice = false
+        self.remainingHiddenCount = 0
+        self.pageSize = max(1, pageSize)
+        self.visibleLimit = max(1, pageSize)
         self.cachedChildren = nil
         super.init()
     }
 
-    /// 按需获取指定索引的直接子节点（首次访问时仅实例化当前层直接子节点，绝不递归后代）。
+    private init(truncationRemainingCount: Int, parentRow: RadarOutlineRowItem, pageSize: Int) {
+        self.node = RadarTreeNode(
+            id: "\(parentRow.node.id)::truncation::\(truncationRemainingCount)",
+            identity: FileIdentity(volumeID: 0, fileID: 0),
+            name: "… 还有 \(truncationRemainingCount) 项未展示（点击加载下一批）",
+            path: parentRow.node.path,
+            entryType: .unknown,
+            size: .zero,
+            timestamps: parentRow.node.timestamps,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false
+        )
+        self.isTruncationNotice = true
+        self.remainingHiddenCount = truncationRemainingCount
+        self.parentRow = parentRow
+        self.pageSize = pageSize
+        self.visibleLimit = pageSize
+        self.cachedChildren = nil
+        super.init()
+    }
+
+    /// 按需获取指定索引的直接子节点（首次访问时仅实例化当前可见批次，绝不递归后代）。
     public func child(at index: Int) -> RadarOutlineRowItem {
         let materialized = materializeDirectChildrenIfNeeded()
         return materialized[index]
+    }
+
+    /// 加载下一批被分页折叠的剩余子项。
+    public func loadNextPage() {
+        visibleLimit += pageSize
+        cachedChildren = nil
     }
 
     /// 统计当前节点及其已惰性展开子树中已实际创建的行对象总数（用于单测验证惰性门禁）。
@@ -48,7 +101,7 @@ public final class RadarOutlineRowItem: NSObject {
 
     /// 仅在已惰性展开的行对象中查找目标节点（绝不为了选中同步而强制展开未访问子树）。
     func findMaterializedRow(nodeID: String) -> RadarOutlineRowItem? {
-        if node.id == nodeID {
+        if !isTruncationNotice, node.id == nodeID {
             return self
         }
         guard let cachedChildren else {
@@ -66,8 +119,20 @@ public final class RadarOutlineRowItem: NSObject {
         if let cachedChildren {
             return cachedChildren
         }
-        let limit = min(node.children.count, Self.maxDirectChildrenPerNode)
-        let items = node.children.prefix(limit).map { RadarOutlineRowItem(node: $0) }
+        let total = node.children.count
+        let sliceCount = min(total, visibleLimit)
+        var items = node.children.prefix(sliceCount).map {
+            RadarOutlineRowItem(node: $0, pageSize: pageSize)
+        }
+        if total > sliceCount {
+            items.append(
+                RadarOutlineRowItem(
+                    truncationRemainingCount: total - sliceCount,
+                    parentRow: self,
+                    pageSize: pageSize
+                )
+            )
+        }
         cachedChildren = items
         return items
     }
@@ -78,7 +143,6 @@ final class RadarSpaceOutlineView: NSOutlineView {
     var onSpaceKeyPressed: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
-        // 空格键 keyCode == 49
         if event.keyCode == 49 {
             onSpaceKeyPressed?()
             return
@@ -89,22 +153,11 @@ final class RadarSpaceOutlineView: NSOutlineView {
 
 /// 桥接 AppKit `NSOutlineView` 的虚拟化目录树视图（四时间分列 + 双口径大小列）。
 public struct RadarOutlineViewRepresentable: NSViewRepresentable {
-    /// 当前目录树根节点
     public let rootNode: RadarTreeNode?
-
-    /// 当前选中的节点 ID
     public let selectedNodeID: String?
-
-    /// 是否使用英文界面标题
     public let isEnglish: Bool
-
-    /// 选中节点回调
     public let onSelectNode: (String?) -> Void
-
-    /// 双击目录节点下钻回调
     public let onDrillDown: (String) -> Void
-
-    /// 按下空格键请求 Quick Look 门禁预览的回调
     public let onRequestQuickLook: () -> Void
 
     private enum ColumnID: String, CaseIterable {
@@ -137,7 +190,6 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         }
     }
 
-    /// 创建 AppKit 目录树桥接视图。
     public init(
         rootNode: RadarTreeNode?,
         selectedNodeID: String?,
@@ -266,6 +318,11 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
                   let rowItem = outlineView.item(atRow: clickedRow) as? RadarOutlineRowItem else {
                 return
             }
+            if rowItem.isTruncationNotice, let parentRow = rowItem.parentRow {
+                parentRow.loadNextPage()
+                outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
+                return
+            }
             if rowItem.node.isDirectory {
                 parent.onDrillDown(rowItem.node.id)
             }
@@ -294,7 +351,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         }
 
         public func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-            guard let rowItem = item as? RadarOutlineRowItem else {
+            guard let rowItem = item as? RadarOutlineRowItem, !rowItem.isTruncationNotice else {
                 return false
             }
             return rowItem.node.isDirectory && rowItem.childCount > 0
@@ -317,9 +374,11 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
                 cellView = makeCellView(identifier: cellID, alignment: column == .allocated || column == .logical ? .right : .left)
             }
 
-            cellView.textField?.stringValue = cellText(for: rowItem.node, column: column)
+            cellView.textField?.stringValue = cellText(for: rowItem, column: column)
             if column == .name {
-                let symbolName = rowItem.node.isDirectory ? "folder.fill" : "doc.fill"
+                let symbolName = rowItem.isTruncationNotice
+                    ? "ellipsis.circle"
+                    : (rowItem.node.isDirectory ? "folder.fill" : "doc.fill")
                 cellView.imageView?.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
             }
             return cellView
@@ -329,6 +388,11 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             guard !isSyncingSelection, let outlineView else { return }
             let selectedRow = outlineView.selectedRow
             if selectedRow >= 0, let rowItem = outlineView.item(atRow: selectedRow) as? RadarOutlineRowItem {
+                if rowItem.isTruncationNotice, let parentRow = rowItem.parentRow {
+                    parentRow.loadNextPage()
+                    outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
+                    return
+                }
                 parent.onSelectNode(rowItem.node.id)
             } else {
                 parent.onSelectNode(nil)
@@ -374,7 +438,16 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             return cell
         }
 
-        private func cellText(for node: RadarTreeNode, column: ColumnID) -> String {
+        private func cellText(for rowItem: RadarOutlineRowItem, column: ColumnID) -> String {
+            if rowItem.isTruncationNotice {
+                guard column == .name else {
+                    return RadarFormatting.missingPlaceholder
+                }
+                return parent.isEnglish
+                    ? "… \(rowItem.remainingHiddenCount) more items not shown (click to load more)"
+                    : "… 还有 \(rowItem.remainingHiddenCount) 项未展示（点击加载下一批）"
+            }
+            let node = rowItem.node
             switch column {
             case .name:
                 return node.name

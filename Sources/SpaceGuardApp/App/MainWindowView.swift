@@ -14,13 +14,8 @@ struct MainWindowView: View {
             SidebarView(shellState: shellState)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 290)
         } detail: {
-            if shellState.selectedDestination == .radar {
-                SpaceRadarMapView(localization: localization)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
-                detailContent(for: shellState.selectedDestination)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
+            detailContent(for: shellState.selectedDestination)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
