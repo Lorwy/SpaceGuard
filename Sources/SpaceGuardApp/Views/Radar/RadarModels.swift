@@ -140,6 +140,8 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     private struct SubtreeBuildOutput {
         let node: RadarTreeNode
         let uniqueFileBytesByIdentity: [FileIdentity: Int64]
+        let unidentifiedRegularAllocatedBytes: Int64
+        let accessibleRegularLogicalBytes: Int64
         let rawPathAllocatedBytes: Int64
     }
 
@@ -155,9 +157,13 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         }
 
         var mergedUniqueFiles: [FileIdentity: Int64] = [:]
+        var unidentifiedRegularAllocatedSum: Int64 = 0
+        var accessibleRegularLogicalSum: Int64 = 0
         var rawAllocatedSum: Int64 = 0
         for childOutput in childOutputs {
             rawAllocatedSum += childOutput.rawPathAllocatedBytes
+            unidentifiedRegularAllocatedSum += childOutput.unidentifiedRegularAllocatedBytes
+            accessibleRegularLogicalSum += childOutput.accessibleRegularLogicalBytes
             for (identity, bytes) in childOutput.uniqueFileBytesByIdentity {
                 if mergedUniqueFiles[identity] == nil {
                     mergedUniqueFiles[identity] = bytes
@@ -173,9 +179,10 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         }
 
         guard let entry = entriesByPath[path] else {
-            let deduplicatedBytes = mergedUniqueFiles.values.reduce(0, +)
+            let deduplicatedBytes = mergedUniqueFiles.values.reduce(0, +) + unidentifiedRegularAllocatedSum
             let aggregated = aggregateDirectorySize(
                 ownSize: .zero,
+                logicalBytes: accessibleRegularLogicalSum,
                 deduplicatedAllocatedBytes: deduplicatedBytes,
                 children: sortedChildren
             )
@@ -197,6 +204,8 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
             return SubtreeBuildOutput(
                 node: node,
                 uniqueFileBytesByIdentity: mergedUniqueFiles,
+                unidentifiedRegularAllocatedBytes: unidentifiedRegularAllocatedSum,
+                accessibleRegularLogicalBytes: accessibleRegularLogicalSum,
                 rawPathAllocatedBytes: rawAllocatedSum
             )
         }
@@ -206,27 +215,31 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         let nodeRawAllocated: Int64?
 
         if node.fileType == .directory {
+            // 与 #3 ScannerActor 严格对齐：目录自身块不计入去重统计，仅汇总子树内可访问普通文件
             let ownAllocated = max(0, node.size.allocatedBytes)
-            let deduplicatedBytes = ownAllocated + mergedUniqueFiles.values.reduce(0, +)
+            let deduplicatedBytes = mergedUniqueFiles.values.reduce(0, +) + unidentifiedRegularAllocatedSum
             let totalRaw = ownAllocated + rawAllocatedSum
-            if !sortedChildren.isEmpty {
-                resolvedSize = aggregateDirectorySize(
-                    ownSize: node.size,
-                    deduplicatedAllocatedBytes: deduplicatedBytes,
-                    children: sortedChildren
-                )
-            } else {
-                resolvedSize = node.size
-            }
+            resolvedSize = aggregateDirectorySize(
+                ownSize: node.size,
+                logicalBytes: accessibleRegularLogicalSum,
+                deduplicatedAllocatedBytes: deduplicatedBytes,
+                children: sortedChildren
+            )
             nodeRawAllocated = totalRaw
             rawAllocatedSum = totalRaw
         } else {
             let ownAllocated = max(0, node.size.allocatedBytes)
+            let ownLogical = max(0, node.size.logicalBytes)
             resolvedSize = node.size
             nodeRawAllocated = nil
             rawAllocatedSum = ownAllocated
-            if node.identity.volumeID != 0 || node.identity.fileID != 0 {
-                mergedUniqueFiles[node.identity] = ownAllocated
+            if node.permissionState == .accessible && node.fileType == .regularFile {
+                accessibleRegularLogicalSum = ownLogical
+                if node.identity.volumeID != 0 || node.identity.fileID != 0 {
+                    mergedUniqueFiles[node.identity] = ownAllocated
+                } else {
+                    unidentifiedRegularAllocatedSum = ownAllocated
+                }
             }
         }
 
@@ -253,20 +266,21 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         return SubtreeBuildOutput(
             node: builtNode,
             uniqueFileBytesByIdentity: mergedUniqueFiles,
+            unidentifiedRegularAllocatedBytes: unidentifiedRegularAllocatedSum,
+            accessibleRegularLogicalBytes: accessibleRegularLogicalSum,
             rawPathAllocatedBytes: rawAllocatedSum
         )
     }
 
     private static func aggregateDirectorySize(
         ownSize: SizeMetrics,
+        logicalBytes: Int64,
         deduplicatedAllocatedBytes: Int64,
         children: [RadarTreeNode]
     ) -> SizeMetrics {
-        var totalLogical = max(0, ownSize.logicalBytes)
         var reclaimableSum: Int64? = ownSize.estimatedReclaimableBytes
 
         for child in children {
-            totalLogical += max(0, child.size.logicalBytes)
             if let current = reclaimableSum, let childReclaimable = child.size.estimatedReclaimableBytes {
                 reclaimableSum = current + childReclaimable
             } else {
@@ -275,7 +289,7 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         }
 
         return SizeMetrics(
-            logicalBytes: totalLogical,
+            logicalBytes: logicalBytes,
             allocatedBytes: deduplicatedAllocatedBytes,
             estimatedReclaimableBytes: reclaimableSum,
             actualFreedBytes: ownSize.actualFreedBytes

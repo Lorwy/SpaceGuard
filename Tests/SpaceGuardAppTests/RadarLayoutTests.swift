@@ -702,6 +702,69 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(root?.rawPathAllocatedBytes, 16_384, "原始路径物理块之和应独立保留以作区分")
     }
 
+    func testBuildTreeMatchesScanResultDeduplicatedBytesForMixedEntries() {
+        let now = Date(timeIntervalSince1970: 1_700_025_000)
+        let sharedID = FileIdentity(volumeID: 1, fileID: 500)
+        let zeroID = FileIdentity(volumeID: 0, fileID: 0)
+
+        let entries: [ScannedEntry] = [
+            // 目录自身带 4096 元数据块：不计入 deduplicatedAllocatedBytes，仅计入 rawPathAllocatedBytes
+            ScannedEntry(
+                node: FileNode(name: "Mix", path: "/tmp/Mix", identity: FileIdentity(volumeID: 1, fileID: 10), fileType: .directory, size: SizeMetrics(logicalBytes: 512, allocatedBytes: 4096), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 2, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+            ),
+            // 可访问普通文件 + 硬链接副本（只计 1 次 8192）
+            ScannedEntry(
+                node: FileNode(name: "a1.bin", path: "/tmp/Mix/a1.bin", identity: sharedID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 10_000, allocatedBytes: 8_192), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 2, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .unknown
+            ),
+            ScannedEntry(
+                node: FileNode(name: "a2.bin", path: "/tmp/Mix/a2.bin", identity: sharedID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 10_000, allocatedBytes: 8_192), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 2, isDuplicateHardLink: true, datalessState: .local, cloneStatus: .unknown
+            ),
+            // 2 个身份为零但可访问的普通文件：不去重，各自累计 4096 + 2048 = 6144
+            ScannedEntry(
+                node: FileNode(name: "z1.bin", path: "/tmp/Mix/z1.bin", identity: zeroID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 3_000, allocatedBytes: 4_096), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+            ),
+            ScannedEntry(
+                node: FileNode(name: "z2.bin", path: "/tmp/Mix/z2.bin", identity: zeroID, fileType: .regularFile, size: SizeMetrics(logicalBytes: 1_500, allocatedBytes: 2_048), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+            ),
+            // 符号链接与不可达 .denied 条目：均不计入 deduplicatedAllocatedBytes，仅留在 rawPathAllocatedBytes
+            ScannedEntry(
+                node: FileNode(name: "sym", path: "/tmp/Mix/sym", identity: FileIdentity(volumeID: 1, fileID: 601), fileType: .symbolicLink, size: SizeMetrics(logicalBytes: 32, allocatedBytes: 4_096), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .accessible),
+                linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .exclusive
+            ),
+            ScannedEntry(
+                node: FileNode(name: "secret.dat", path: "/tmp/Mix/secret.dat", identity: FileIdentity(volumeID: 1, fileID: 602), fileType: .regularFile, size: SizeMetrics(logicalBytes: 9_999, allocatedBytes: 16_384), timestamps: TimestampSet(firstSeenAt: now), lastSeenAt: now, permissionState: .denied),
+                linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .unknown
+            )
+        ]
+
+        // #3 口径：8192 + 4096 + 2048 = 14_336；逻辑大小：10_000 + 10_000 + 3_000 + 1_500 = 24_500
+        let expectedDeduplicated: Int64 = 14_336
+        let expectedLogical: Int64 = 24_500
+        let expectedRaw: Int64 = 4096 + 8192 + 8192 + 4096 + 2048 + 4096 + 16384
+
+        let scanResult = ScanResult(
+            scanID: 3, rootPath: "/tmp/Mix", rootVolumeID: 1, status: .completed,
+            coverageScope: .partialWithGaps, coverageReasons: [.hasInaccessiblePaths],
+            startedAt: now, finishedAt: now,
+            entries: entries, snapshots: [], gaps: [],
+            totalLogicalBytes: expectedLogical,
+            deduplicatedAllocatedBytes: expectedDeduplicated,
+            estimatedReclaimableBytes: nil, knownReclaimableBytes: 6_144, hasUnknownReclaimableItems: true,
+            inaccessibleCount: 1, datalessFileCount: 0, datalessSkippedCount: 0, datalessUnknownCount: 0,
+            volumeBoundaryCount: 0, symlinkSkippedCount: 1, zeroByteFileCount: 0, hardLinkDuplicateCount: 1
+        )
+
+        let root = RadarTreeNode.buildTree(from: scanResult)
+        XCTAssertEqual(root?.size.allocatedBytes, scanResult.deduplicatedAllocatedBytes, "根节点物理占用必须与 ScanResult.deduplicatedAllocatedBytes 完全一致")
+        XCTAssertEqual(root?.size.logicalBytes, scanResult.totalLogicalBytes, "根节点逻辑大小必须与 ScanResult.totalLogicalBytes 完全一致")
+        XCTAssertEqual(root?.rawPathAllocatedBytes, expectedRaw, "原始路径块之和应包含所有条目并独立保留")
+    }
+
     // MARK: - 9. 扫描代次隔离与大目录截断提示测试
 
     @MainActor
