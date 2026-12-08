@@ -699,6 +699,48 @@ final class ExecutionTests: XCTestCase {
         try await undoB.close()
     }
 
+    func testAuthorizationExpirationAfterLedgerReloadReleasesClaimAndSkipsAdapter() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/expire-after-reload.bin"
+        env.fs.putFile(path: filePath, fileID: 950, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        // 前 3 次时钟调用（采样前、采样后、claimInFlight）未过期；
+        // 第 4 次（reloadOperation 返回后、调用 moveToTrash 前的复核）推进到过期时间（+600s > 300s TTL）
+        let steppingClock = SteppingClock(
+            dates: [
+                Self.baseDate,
+                Self.baseDate,
+                Self.baseDate,
+                Self.baseDate.addingTimeInterval(600)
+            ]
+        )
+
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { steppingClock.next() }
+        )
+
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        // 绝不调用适配器，释放当前 inFlight 领取，条目记为 skipped
+        XCTAssertTrue(env.trashAdapter.movedPaths.isEmpty)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+        XCTAssertEqual(result.operation.outcomes.first?.status, .skipped)
+        XCTAssertEqual(result.operation.status, .cancelled)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -1002,5 +1044,25 @@ private final class CancellationFlag: @unchecked Sendable {
 
     func cancel() {
         lock.withLock { cancelled = true }
+    }
+}
+
+private final class SteppingClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var dates: [Date]
+    private var lastDate: Date
+
+    init(dates: [Date]) {
+        self.dates = dates
+        self.lastDate = dates.last ?? Date()
+    }
+
+    func next() -> Date {
+        lock.withLock {
+            guard !dates.isEmpty else { return lastDate }
+            let value = dates.removeFirst()
+            lastDate = value
+            return value
+        }
     }
 }

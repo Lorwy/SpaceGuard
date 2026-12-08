@@ -336,6 +336,31 @@ public actor DeletionExecutorActor {
             return (resolvedOutcome, resolvedOutcome.status == .skipped)
         }
 
+        // 2.2 重读权威账本异步挂起返回后、调用适配器前，再次以当前时钟复核取消状态与授权有效性
+        do {
+            guard !Task.isCancelled, !(cancellationCheck?() ?? false) else {
+                throw SpaceGuardError.cancelled
+            }
+            try await authority.validate(
+                authorization: authorization,
+                for: item.id,
+                in: manifest,
+                now: clock()
+            )
+        } catch {
+            // 尚未调用适配器（未产生任何副作用），仅安全释放本条 inFlight 领取并记为 skipped
+            try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
+            let isCancelledOrRevoked = (error as? SpaceGuardError) == .cancelled
+            let skippedOutcome = OperationItemOutcome(
+                itemID: item.id,
+                status: .skipped,
+                trashPath: nil,
+                error: error.localizedDescription
+            )
+            try await commitOutcome(skippedOutcome, operationID: manifest.id, ledger: ledger)
+            return (skippedOutcome, isCancelledOrRevoked)
+        }
+
         // 3. 调用废纸篓适配器；无论抛出异常或去向不明，均保留未决对账暂停状态（禁止清除或重试）
         let trashPath: String
         do {
