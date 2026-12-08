@@ -137,12 +137,19 @@ public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
         self.estimatedReclaimableBytes = estimatedReclaimableBytes
     }
 
-    /// 清单入队前词法预检：逐项拒绝 `R0`/`R4` 风险等级以及命中 `HardcodedDenylist` 的条目。
+    /// 清单入队前词法预检：校验清单条目 ID 唯一性，并逐项拒绝 `R0`/`R4` 风险等级以及命中 `HardcodedDenylist` 的条目。
     ///
     /// 注意：本方法仅做词法与策略预检，不替代执行器在真实删除前的 `lstat` 身份与路径核验。
     /// - Parameter denylist: 用于校验的硬编码 Denylist 实例。
     public func preflightValidate(denylist: HardcodedDenylist = HardcodedDenylist()) throws {
+        var seenIDs = Set<UUID>()
         for item in items {
+            guard seenIDs.insert(item.id).inserted else {
+                throw SpaceGuardError.toctouMismatch(
+                    path: item.canonicalPath,
+                    reason: "清单内存在重复条目 ID: \(item.id.uuidString)"
+                )
+            }
             guard item.riskLevel.isDeletable else {
                 throw SpaceGuardError.riskLevelBlocked(
                     path: item.canonicalPath,
@@ -156,16 +163,33 @@ public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
         }
     }
 
-    /// 单条目执行许可门禁契约：要求实测快照完整且与清单记录的卷、条目身份及类型一致，并通过双路径 Denylist 复核。
+    /// 按当前清单内唯一条目 ID 执行契约级前置条件核验。
+    ///
+    /// 本方法会确认条目必须唯一登记在当前不可变清单中，并核验实测快照与清单记录的卷、条目身份及类型一致及双路径 Denylist 复核；
+    /// **仍非原子文件系统执行许可**（真实原子执行与 TOCTOU 闭环由后续 `SpaceGuardDeletion` 在废纸篓操作时完成）。
     /// - Parameters:
-    ///   - item: 清单中的目标条目。
+    ///   - itemID: 当前清单内待核验的条目唯一 ID。
     ///   - snapshot: 执行器实时观测到的目标快照；任一解析字段缺失均 Fail-Closed 拒绝。
     ///   - denylist: 硬编码 Denylist 实例。
     public func verifyExecutionPreconditions(
-        for item: OperationManifestItem,
+        forItemID itemID: UUID,
         snapshot: ConfirmedTargetSnapshot?,
         denylist: HardcodedDenylist = HardcodedDenylist()
     ) throws {
+        let matchedItems = items.filter { $0.id == itemID }
+        guard !matchedItems.isEmpty else {
+            throw SpaceGuardError.toctouMismatch(
+                path: snapshot?.resolvedPath ?? "<unregistered:\(itemID.uuidString)>",
+                reason: "目标条目未在当前不可变清单中登记"
+            )
+        }
+        guard matchedItems.count == 1, let item = matchedItems.first else {
+            throw SpaceGuardError.toctouMismatch(
+                path: matchedItems.first?.canonicalPath ?? "<duplicate:\(itemID.uuidString)>",
+                reason: "当前清单存在重复条目 ID，无法唯一核验: \(itemID.uuidString)"
+            )
+        }
+
         guard item.riskLevel.isDeletable else {
             throw SpaceGuardError.riskLevelBlocked(
                 path: item.canonicalPath,
@@ -179,7 +203,7 @@ public struct OperationManifest: Sendable, Hashable, Codable, Identifiable {
               let observedFileType = snapshot.observedFileType else {
             throw SpaceGuardError.toctouMismatch(
                 path: item.canonicalPath,
-                reason: "真实路径、卷或条目身份未能确认，拒绝授予执行许可"
+                reason: "真实路径、卷或条目身份未能确认，拒绝通过前置条件核验"
             )
         }
 

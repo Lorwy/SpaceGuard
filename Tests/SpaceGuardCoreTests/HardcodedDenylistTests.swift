@@ -157,11 +157,11 @@ final class HardcodedDenylistTests: XCTestCase {
     }
 
     func testInvalidHomeDirectoryFailsClosedForAllChecks() {
-        let invalidHomes = ["", "   ", "/Users/a\0b", "relative/home"]
+        let invalidHomes = ["", "   ", "/Users/a\0b", "relative/home", "/", "///", "/tmp/.."]
         for home in invalidHomes {
             let invalidDenylist = HardcodedDenylist(homeDirectory: home)
-            XCTAssertFalse(invalidDenylist.hasValidHomeDirectory)
-            XCTAssertNil(invalidDenylist.homeDirectory)
+            XCTAssertFalse(invalidDenylist.hasValidHomeDirectory, "预期无效 home 配置被拒绝: \(home)")
+            XCTAssertNil(invalidDenylist.homeDirectory, "预期无效 home 置为 nil: \(home)")
             XCTAssertNil(invalidDenylist.normalizePath("/tmp/safe-cache"))
             XCTAssertTrue(invalidDenylist.isBlocked(path: "/tmp/safe-cache"))
             XCTAssertNotNil(invalidDenylist.match(path: "/tmp/safe-cache"))

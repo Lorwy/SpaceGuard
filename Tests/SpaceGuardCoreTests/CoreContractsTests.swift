@@ -106,7 +106,7 @@ final class CoreContractsTests: XCTestCase {
         )
         XCTAssertNoThrow(try validManifest.preflightValidate(denylist: denylist))
 
-        // 执行许可核验：完整且一致的实测快照应通过
+        // 前置条件核验：完整且一致的实测快照应通过
         let confirmedSnapshot = ConfirmedTargetSnapshot(
             resolvedPath: "/Users/alice/Library/Caches/com.example.app",
             observedIdentity: identity,
@@ -114,13 +114,69 @@ final class CoreContractsTests: XCTestCase {
         )
         XCTAssertNoThrow(
             try validManifest.verifyExecutionPreconditions(
-                for: validItem,
+                forItemID: validItem.id,
                 snapshot: confirmedSnapshot,
                 denylist: denylist
             )
         )
 
-        // 执行许可核验：实测快照缺失或任意关键字段为 nil 时必须 Fail-Closed 拒绝
+        // 前置条件核验：未登记条目 ID 必须拒绝
+        let unregisteredID = UUID()
+        XCTAssertThrowsError(
+            try validManifest.verifyExecutionPreconditions(
+                forItemID: unregisteredID,
+                snapshot: confirmedSnapshot,
+                denylist: denylist
+            )
+        ) { error in
+            guard case .toctouMismatch = error as? SpaceGuardError else {
+                XCTFail("预期未登记条目抛出 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        // 前置条件核验与预检：重复条目 ID 必须拒绝
+        let duplicateID = UUID()
+        let dupItem1 = OperationManifestItem(
+            id: duplicateID,
+            identity: identity,
+            canonicalPath: "/Users/alice/Library/Caches/com.example.app1",
+            fileType: .directory,
+            logicalBytes: 512,
+            riskLevel: .r1
+        )
+        let dupItem2 = OperationManifestItem(
+            id: duplicateID,
+            identity: FileIdentity(volumeID: 1, fileID: 43),
+            canonicalPath: "/Users/alice/Library/Caches/com.example.app2",
+            fileType: .directory,
+            logicalBytes: 512,
+            riskLevel: .r1
+        )
+        let duplicateManifest = OperationManifest(
+            operationType: .trash,
+            items: [dupItem1, dupItem2]
+        )
+        XCTAssertThrowsError(try duplicateManifest.preflightValidate(denylist: denylist)) { error in
+            guard case .toctouMismatch = error as? SpaceGuardError else {
+                XCTFail("预期重复 ID 预检抛出 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(
+            try duplicateManifest.verifyExecutionPreconditions(
+                forItemID: duplicateID,
+                snapshot: confirmedSnapshot,
+                denylist: denylist
+            )
+        ) { error in
+            guard case .toctouMismatch = error as? SpaceGuardError else {
+                XCTFail("预期重复 ID 核验抛出 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        // 前置条件核验：实测快照缺失或任意关键字段为 nil 时必须 Fail-Closed 拒绝
         let incompleteSnapshots: [ConfirmedTargetSnapshot?] = [
             nil,
             ConfirmedTargetSnapshot(resolvedPath: nil, observedIdentity: identity, observedFileType: .directory),
@@ -130,7 +186,7 @@ final class CoreContractsTests: XCTestCase {
         for snapshot in incompleteSnapshots {
             XCTAssertThrowsError(
                 try validManifest.verifyExecutionPreconditions(
-                    for: validItem,
+                    forItemID: validItem.id,
                     snapshot: snapshot,
                     denylist: denylist
                 )
@@ -142,7 +198,7 @@ final class CoreContractsTests: XCTestCase {
             }
         }
 
-        // 执行许可核验：身份或类型发生漂移时必须拒绝
+        // 前置条件核验：身份或类型发生漂移时必须拒绝
         let driftedIdentity = ConfirmedTargetSnapshot(
             resolvedPath: validItem.canonicalPath,
             observedIdentity: FileIdentity(volumeID: 1, fileID: 99),
@@ -150,7 +206,7 @@ final class CoreContractsTests: XCTestCase {
         )
         XCTAssertThrowsError(
             try validManifest.verifyExecutionPreconditions(
-                for: validItem,
+                forItemID: validItem.id,
                 snapshot: driftedIdentity,
                 denylist: denylist
             )
@@ -161,7 +217,7 @@ final class CoreContractsTests: XCTestCase {
             }
         }
 
-        // 执行许可核验：真实路径解析指向 Denylist 时必须阻断
+        // 前置条件核验：真实路径解析指向 Denylist 时必须阻断
         let symlinkedToProtected = ConfirmedTargetSnapshot(
             resolvedPath: "/Users/alice/.ssh",
             observedIdentity: identity,
@@ -169,7 +225,7 @@ final class CoreContractsTests: XCTestCase {
         )
         XCTAssertThrowsError(
             try validManifest.verifyExecutionPreconditions(
-                for: validItem,
+                forItemID: validItem.id,
                 snapshot: symlinkedToProtected,
                 denylist: denylist
             )

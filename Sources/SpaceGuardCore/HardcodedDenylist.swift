@@ -254,7 +254,10 @@ public struct HardcodedDenylist: Sendable, Hashable {
               rawHome.hasPrefix("/") else {
             return nil
         }
-        return normalizeAbsoluteLexicalPath(rawHome)
+        guard let normalized = normalizeAbsoluteLexicalPath(rawHome), normalized != "/" else {
+            return nil
+        }
+        return normalized
     }
 
     private func resolveRulePath(_ template: String) -> String? {
