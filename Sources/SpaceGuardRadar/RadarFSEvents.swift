@@ -37,6 +37,14 @@ public enum RadarFSEvents {
                         since: since, input: input)
         return RadarFSEventSubscription(box: box, owner: owner)
     }
+
+    /// 将底层订阅完全交给会话；不向外暴露可并行读取或取消的第二个句柄。
+    static func captureInput(scope: RadarVolumeScope, device: Int32,
+                             resume: RadarResumeMode, capacity: Int = 64) throws -> RadarCaptureInput {
+        let subscription = try start(scope: scope, device: device, resume: resume, capacity: capacity)
+        return RadarCaptureInput(read: { await subscription.readForCapture() },
+                                 cancelAndWait: { await subscription.cancelAndWait() })
+    }
 }
 
 /// 单消费端异步订阅。主动取消或释放订阅都会解除系统监听；迟到回调不再投递。
@@ -66,6 +74,12 @@ public final class RadarFSEventSubscription: Sendable {
         await owner.waitUntilStopped()
         box.finish()
         return box.stoppedBecause
+    }
+
+    fileprivate func readForCapture() async -> RadarCaptureInput.Read {
+        if let signal = await box.next() { return .signal(signal) }
+        // 会话独占且不取消消费任务。正常的 nil 来自 cancelAndWait；原生丢失先交付信号。
+        return .stopped
     }
 
     deinit { cancel() }
