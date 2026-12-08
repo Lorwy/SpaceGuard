@@ -2,7 +2,7 @@ import SpaceGuardAI
 import SpaceGuardCore
 import SwiftUI
 
-/// 端内实时 AI 解释器配置与只读解释界面（默认关闭，预览与发送强绑定，仅提供只读规则草稿，严禁任何删除按钮）。
+/// 端内实时 AI 解释器配置与只读解释界面（最小阶段仅提供离线模拟与只读草稿预览，严禁任何外部发送或删除按钮）。
 public struct AIInterpreterView: View {
     @Bindable private var viewModel: AIInterpreterViewModel
     private let targetContext: AITargetSafetyContext
@@ -41,9 +41,9 @@ public struct AIInterpreterView: View {
 
     private var headerBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("端内实时 AI 解释器（Protocol v1 · 只读脱敏）")
+            Text("端内实时 AI 解释器（Protocol v1 · 离线模拟与只读脱敏）")
                 .font(.title2.bold())
-            Text("主路径由内置规则与 OTA 规则覆盖；AI 仅作可选解释辅助，绝不读取文件内容、绝不拥有删除权限。")
+            Text("主路径由内置规则与 OTA 规则覆盖；当前为纯本地离线模拟阶段，绝不读取文件内容、绝不外发网络请求、绝不拥有删除权限。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -71,8 +71,8 @@ public struct AIInterpreterView: View {
                 }
 
                 HStack {
-                    Button("授权并测试连通性") {
-                        Task { await viewModel.testConnectivity(userConsentGranted: true) }
+                    Button("离线模拟连通性检查") {
+                        Task { await viewModel.testConnectivityOfflineSimulation() }
                     }
                     .disabled(viewModel.isBusy)
 
@@ -86,7 +86,7 @@ public struct AIInterpreterView: View {
     }
 
     private var envelopePreviewSection: some View {
-        GroupBox("发送前脱敏信封预览（预览即实际发送内容）") {
+        GroupBox("脱敏信封预览（结构化类别与粗粒度统计）") {
             DisclosureGroup(
                 isExpanded: $isEnvelopeExpanded,
                 content: {
@@ -119,16 +119,16 @@ public struct AIInterpreterView: View {
 
     private var actionSection: some View {
         HStack(spacing: 12) {
-            Button("授权发送脱敏元数据并解释") {
+            Button("运行离线模拟解释") {
                 Task {
-                    await viewModel.explainTarget(targetContext, userConsentGranted: true)
+                    await viewModel.explainTargetOfflineSimulation(targetContext)
                 }
             }
             .buttonStyle(.borderedProminent)
             .disabled(viewModel.isBusy || viewModel.mode == .off)
 
             if viewModel.evaluation != nil {
-                Button("生成只读规则草稿预览（默认不勾选）") {
+                Button("生成只读规则草稿预览（不可加载）") {
                     viewModel.previewDistilledLocalRule()
                 }
                 .buttonStyle(.bordered)
@@ -146,8 +146,8 @@ public struct AIInterpreterView: View {
         case let .disabledOrUnconfigured(msg):
             label = "未配置/关闭：\(msg)"
             color = .secondary
-        case let .consentRequired(msg):
-            label = "未授权：\(msg)"
+        case let .staleConfiguration(msg):
+            label = "代次已变更：\(msg)"
             color = .orange
         case let .timeout(seconds):
             label = "超时（\(Int(seconds))s）"
@@ -156,7 +156,7 @@ public struct AIInterpreterView: View {
             label = "JSON 异常：\(msg)"
             color = .red
         case let .networkFailure(msg):
-            label = "传输失败：\(msg)"
+            label = "模拟失败：\(msg)"
             color = .red
         }
         return Text(label)
@@ -209,17 +209,13 @@ public struct AIInterpreterView: View {
         }
     }
 
-    private func distilledRuleSection(draft: DistilledLocalRuleDraft, jsonText: String) -> some View {
-        let subtitle: String
-        switch draft.status {
-        case let .unverifiedReadOnlyPreview(reason):
-            subtitle = "仅只读草稿（不可被规则引擎加载）：\(reason)"
-        case .verifiedReadOnlyDraft:
-            subtitle = "已校验草稿（defaultSelected = false，不自动写入生效规则库）"
-        }
+    private func distilledRuleSection(draft: AIRuleDraftPreview, jsonText: String) -> some View {
+        let stateLabel = draft.verificationState == .verifiedEvidenceBound
+            ? "已绑定证据 · 仅只读草稿（不可被规则引擎加载）"
+            : "未验证目标绑定 · 仅只读草稿（不可被规则引擎加载）"
 
-        return GroupBox("规则草稿预览（\(subtitle)）") {
-            DisclosureGroup("查看草稿 JSON", isExpanded: $isDistilledRuleExpanded) {
+        return GroupBox("独立只读规则草稿（\(stateLabel)）") {
+            DisclosureGroup("查看独立草稿 JSON（\(draft.draftFormat)）", isExpanded: $isDistilledRuleExpanded) {
                 ScrollView(.horizontal) {
                     Text(jsonText)
                         .font(.system(.caption, design: .monospaced))

@@ -2,9 +2,8 @@ import Foundation
 import Observation
 import SpaceGuardAI
 import SpaceGuardCore
-import SpaceGuardRules
 
-/// 端内 AI 解释器界面状态管理 ViewModel（默认关闭，预览、授权与发送强绑定，仅展示只读规则草稿，严禁直接删除）。
+/// 端内 AI 解释器界面状态管理 ViewModel（最小阶段仅运行纯本地离线模拟与脱敏预览，绝不外发网络请求或执行删除）。
 @MainActor
 @Observable
 public final class AIInterpreterViewModel {
@@ -18,16 +17,18 @@ public final class AIInterpreterViewModel {
     public var keychainAccount: String = ""
     /// 当前界面语言
     public var locale: AILocale = .zhHans
-    /// 是否正在执行连通性测试或解释请求
+    /// 是否正在执行离线模拟诊断或解释
     public private(set) var isBusy: Bool = false
-    /// 连通性诊断状态
+    /// 离线模拟连通性诊断状态
     public private(set) var connectivityDiagnostic: AIConnectivityDiagnostic?
-    /// 发送前强绑定的请求预览快照（预览与发送使用同一份字节序列）
+    /// 发送前强绑定的请求预览快照
     public private(set) var preparedPreview: AIPreparedRequestPreview?
     /// 最近一次经过客户端风险门禁覆写后的解释评估结果
     public private(set) var evaluation: AIRiskGateEvaluation?
-    /// 最近一次只读规则草稿结果（未验证目标绑定时绝不产出可加载规则）
-    public private(set) var distilledDraft: DistilledLocalRuleDraft?
+    /// 最近一次只读规则草稿结果（与 RulePack 完全不兼容，绝不加载生效）
+    public private(set) var distilledDraft: AIRuleDraftPreview?
+    /// 只读规则草稿 JSON 预览文本
+    public private(set) var distilledRuleJSONPreview: String?
     /// 错误提示信息（本地固定脱敏文案）
     public private(set) var errorMessage: String?
 
@@ -45,13 +46,7 @@ public final class AIInterpreterViewModel {
         preparedPreview?.jsonPreview ?? ""
     }
 
-    /// 只读规则草稿 JSON 预览文本
-    public var distilledRuleJSONPreview: String? {
-        guard let distilledDraft else { return nil }
-        return String(data: distilledDraft.jsonData, encoding: .utf8)
-    }
-
-    /// 初始化 ViewModel（默认注入停用适配器与内存 Keychain 替身）。
+    /// 初始化 ViewModel（默认注入停用离线模拟器与内存 Keychain 替身）。
     public init(
         interpreter: AIInterpreterActor = AIInterpreterActor(),
         denylist: HardcodedDenylist = HardcodedDenylist(),
@@ -80,21 +75,17 @@ public final class AIInterpreterViewModel {
         return await interpreter.updateConfiguration(config)
     }
 
-    /// 独立授权的连通性诊断：必须由用户显式点击授权（`userConsentGranted == true`）。
-    public func testConnectivity(userConsentGranted: Bool = true) async {
+    /// 纯本地离线模拟连通性诊断（强制绑定当前配置代次）。
+    public func testConnectivityOfflineSimulation() async {
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
         let generation = await applyConfiguration()
-        let diagnostic = await interpreter.diagnoseConnectivity(
-            consentGranted: userConsentGranted,
-            expectedGeneration: generation
-        )
-        connectivityDiagnostic = diagnostic
+        connectivityDiagnostic = await interpreter.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
     }
 
-    /// 在发送前生成并锁定脱敏请求预览快照（预览即实际发送内容）。
+    /// 在解释前生成脱敏请求预览快照（纯本地结构化脱敏）。
     public func prepareEnvelopePreview(for target: AITargetSafetyContext) async {
         errorMessage = nil
         do {
@@ -109,21 +100,18 @@ public final class AIInterpreterViewModel {
         }
     }
 
-    /// 在用户显式确认当前预览后发起只读解释：严格绑定预览 SHA-256、端点与配置代次。
-    public func explainTarget(_ target: AITargetSafetyContext, userConsentGranted: Bool) async {
+    /// 执行纯本地离线模拟解释（绑定当前配置代次与预览内容，不触发外部网络请求）。
+    public func explainTargetOfflineSimulation(_ target: AITargetSafetyContext) async {
         isBusy = true
         errorMessage = nil
         evaluation = nil
         distilledDraft = nil
+        distilledRuleJSONPreview = nil
         defer { isBusy = false }
 
-        _ = await applyConfiguration()
+        let generation = await applyConfiguration()
         await prepareEnvelopePreview(for: target)
 
-        guard userConsentGranted else {
-            errorMessage = AIInterpreterError.consentRequired.localizedDescription
-            return
-        }
         guard let preview = preparedPreview else {
             if errorMessage == nil {
                 errorMessage = AIInterpreterError.invalidInputPath(reason: "无法生成脱敏预览").localizedDescription
@@ -131,11 +119,10 @@ public final class AIInterpreterViewModel {
             return
         }
 
-        let consentGrant = preview.issueConsentGrant()
         do {
-            evaluation = try await interpreter.explain(
+            evaluation = try await interpreter.explainOfflineSimulation(
                 preparedPreview: preview,
-                consentGrant: consentGrant,
+                expectedGeneration: generation,
                 homeDirectory: homeDirectory
             )
         } catch {
@@ -143,19 +130,19 @@ public final class AIInterpreterViewModel {
         }
     }
 
-    /// 基于强绑定了目标与可信证据的 `evaluation` 生成只读规则草稿预览（绝不直接删除，未验证绑定时不可加载）。
+    /// 基于强绑定了目标与可信证据的 `evaluation` 生成独立只读草稿预览（绝不可被规则引擎加载）。
     public func previewDistilledLocalRule() {
         errorMessage = nil
         distilledDraft = nil
+        distilledRuleJSONPreview = nil
         guard let evaluation else {
-            errorMessage = "请先完成 AI 解释后再预览规则草稿。"
+            errorMessage = "请先完成离线模拟解释后再预览规则草稿。"
             return
         }
         do {
-            distilledDraft = try LocalRuleDistiller.distillDraft(
-                from: evaluation,
-                denylist: denylist
-            )
+            let result = try LocalRuleDistiller.distillDraft(from: evaluation, denylist: denylist)
+            distilledDraft = result.draft
+            distilledRuleJSONPreview = String(data: result.jsonData, encoding: .utf8)
         } catch {
             errorMessage = error.localizedDescription
         }

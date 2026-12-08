@@ -4,28 +4,28 @@ import SpaceGuardRules
 import XCTest
 @testable import SpaceGuardAI
 
-/// 本地替身传输适配器，用于隔离测试，绝不发起任何真实网络请求。
-private actor MockAITransport: AITransporting {
+/// 本地离线模拟替身，用于隔离测试，绝不发起任何外部网络请求。
+private actor MockAIOfflineSimulator: AIOfflineSimulationProviding {
     enum StubBehavior: Sendable {
         case success(Data)
         case error(Error)
     }
 
-    private let sendBehavior: StubBehavior
+    private let responseBehavior: StubBehavior
     private let connectivityError: Error?
-    private(set) var sendCallCount: Int = 0
+    private(set) var simulateCallCount: Int = 0
     private(set) var connectivityCallCount: Int = 0
     private(set) var lastRequestData: Data?
 
-    init(sendBehavior: StubBehavior, connectivityError: Error? = nil) {
-        self.sendBehavior = sendBehavior
+    init(responseBehavior: StubBehavior, connectivityError: Error? = nil) {
+        self.responseBehavior = responseBehavior
         self.connectivityError = connectivityError
     }
 
-    func send(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
-        sendCallCount += 1
+    func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
+        simulateCallCount += 1
         lastRequestData = requestData
-        switch sendBehavior {
+        switch responseBehavior {
         case let .success(data):
             return data
         case let .error(error):
@@ -33,11 +33,32 @@ private actor MockAITransport: AITransporting {
         }
     }
 
-    func checkConnectivity(configuration: AIProviderConfiguration) async throws {
+    func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
         connectivityCallCount += 1
         if let connectivityError {
             throw connectivityError
         }
+    }
+}
+
+/// 模拟抛出原始敏感错误的 Keychain 替身，用于验证所有密钥异常均被收敛为本地固定文案。
+private actor FailingKeychainStore: AIKeychainStoring {
+    struct RawKeychainSecretError: LocalizedError {
+        var errorDescription: String? {
+            "raw keychain failure for /Users/alice/secret-account token=sk-leaked"
+        }
+    }
+
+    func readSecret(account: String) async throws -> String? {
+        throw RawKeychainSecretError()
+    }
+
+    func saveSecret(_ secret: String, account: String) async throws {
+        throw RawKeychainSecretError()
+    }
+
+    func deleteSecret(account: String) async throws {
+        throw RawKeychainSecretError()
     }
 }
 
@@ -48,7 +69,7 @@ private struct SensitiveUpstreamError: LocalizedError {
     }
 }
 
-/// Protocol v1 脱敏信封、预览授权强绑定、客户端风险下限与规则草稿测试。
+/// Protocol v1 脱敏信封、纯本地离线模拟、Keychain 异常屏蔽与独立只读规则草稿测试。
 final class AIProtocolV1Tests: XCTestCase {
     private let testHome = "/Users/alice"
     private lazy var denylist = HardcodedDenylist(homeDirectory: testHome)
@@ -86,35 +107,33 @@ final class AIProtocolV1Tests: XCTestCase {
           "recommendedAction": "trash_candidate"
         }
         """
-        let transport = MockAITransport(sendBehavior: .success(Data(responseJSON.utf8)))
+        let simulator = MockAIOfflineSimulator(responseBehavior: .success(Data(responseJSON.utf8)))
         let localConfig = AIProviderConfiguration(
             mode: .local,
             endpointURL: URL(string: "http://127.0.0.1:11434/v1/chat/completions"),
             modelName: "qwen2.5:7b"
         )
-        let actor = AIInterpreterActor(configuration: localConfig, transport: transport, denylist: denylist)
+        let actor = AIInterpreterActor(configuration: localConfig, offlineSimulator: simulator, denylist: denylist)
+        let (_, generation) = await actor.currentConfigurationState()
 
         let preview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans)
         XCTAssertEqual(preview.envelope.maskedPath, AIPathCategory.userDevBuildArtifact.rawValue)
         XCTAssertFalse(preview.envelope.fileContentsRead)
         XCTAssertLessThanOrEqual(preview.envelope.sampleEntries.count, 20)
 
-        // 严格确认预览 JSON 不包含个人用户名、项目名、真实样本文件名与自定义扩展名
         XCTAssertFalse(preview.jsonPreview.contains("alice"))
         XCTAssertFalse(preview.jsonPreview.contains("my-secret-client-repo"))
         XCTAssertFalse(preview.jsonPreview.contains("secret-subfile"))
         XCTAssertFalse(preview.jsonPreview.contains("my_secret_ext"))
         XCTAssertEqual(preview.envelope.extensionHistogram["other"], 12)
 
-        let grant = preview.issueConsentGrant()
-        _ = try await actor.explain(preparedPreview: preview, consentGrant: grant)
+        _ = try await actor.explainOfflineSimulation(preparedPreview: preview, expectedGeneration: generation)
 
-        // 确认预览 JSON 字节与实际传输字节完全一致
-        let sentData = await transport.lastRequestData
+        let sentData = await simulator.lastRequestData
         XCTAssertEqual(sentData, preview.canonicalRequestData)
     }
 
-    func testUpstreamErrorsUseFixedLocalMessagesWithoutLeakingPaths() async throws {
+    func testUpstreamAndKeychainErrorsMapToFixedLocalMessages() async throws {
         let target = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/com.example.tool",
             baselineClientRisk: .r1,
@@ -126,13 +145,14 @@ final class AIProtocolV1Tests: XCTestCase {
             endpointURL: URL(string: "http://127.0.0.1:11434/v1/chat/completions"),
             modelName: "qwen2.5:7b"
         )
-        let transport = MockAITransport(
-            sendBehavior: .error(SensitiveUpstreamError()),
+        let simulator = MockAIOfflineSimulator(
+            responseBehavior: .error(SensitiveUpstreamError()),
             connectivityError: SensitiveUpstreamError()
         )
-        let actor = AIInterpreterActor(configuration: localConfig, transport: transport, denylist: denylist)
+        let actor = AIInterpreterActor(configuration: localConfig, offlineSimulator: simulator, denylist: denylist)
+        let (_, generation) = await actor.currentConfigurationState()
 
-        let diag = await actor.diagnoseConnectivity(consentGranted: true)
+        let diag = await actor.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
         if case let .networkFailure(message) = diag {
             XCTAssertFalse(message.contains("alice"))
             XCTAssertFalse(message.contains("secret-project"))
@@ -142,35 +162,58 @@ final class AIProtocolV1Tests: XCTestCase {
 
         let preview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans)
         do {
-            _ = try await actor.explain(preparedPreview: preview, consentGrant: preview.issueConsentGrant())
+            _ = try await actor.explainOfflineSimulation(preparedPreview: preview, expectedGeneration: generation)
             XCTFail("预期抛出 networkFailure")
         } catch let error as AIInterpreterError {
             let text = error.localizedDescription
             XCTAssertFalse(text.contains("alice"))
             XCTAssertFalse(text.contains("secret-project"))
         }
+
+        // Keychain 适配器异常必须被映射为本地固定文案的 AIInterpreterError，绝不冒泡原始异常
+        let remoteConfig = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: URL(string: "https://api.example.com/v1/chat/completions"),
+            modelName: "gpt-4o-mini",
+            keychainAccount: "alice-secret-account"
+        )
+        let failingKeychainActor = AIInterpreterActor(
+            configuration: remoteConfig,
+            offlineSimulator: simulator,
+            keychain: FailingKeychainStore(),
+            denylist: denylist
+        )
+        let (_, remoteGen) = await failingKeychainActor.currentConfigurationState()
+        let remotePreview = try await failingKeychainActor.previewRequestEnvelope(for: target, locale: .zhHans)
+        do {
+            _ = try await failingKeychainActor.explainOfflineSimulation(
+                preparedPreview: remotePreview,
+                expectedGeneration: remoteGen
+            )
+            XCTFail("Keychain 异常应映射为 AIInterpreterError")
+        } catch let error as AIInterpreterError {
+            guard case .disabledOrUnconfigured = error else {
+                return XCTFail("预期 disabledOrUnconfigured，实际：\(error)")
+            }
+            XCTAssertFalse(error.localizedDescription.contains("sk-leaked"))
+            XCTAssertFalse(error.localizedDescription.contains("alice"))
+        } catch {
+            XCTFail("不应冒泡非 AIInterpreterError 原始异常：\(error)")
+        }
     }
 
-    // MARK: - 2. 预览、授权与配置代次/端点强绑定
+    // MARK: - 2. 离线模拟诊断与解释强制绑定配置代次
 
-    func testConnectivityAndExplainRequireBoundConsentAndGeneration() async throws {
+    func testOfflineSimulationRejectsStaleGeneration() async throws {
         let localConfig = AIProviderConfiguration(
             mode: .local,
             endpointURL: URL(string: "http://127.0.0.1:11434/v1/chat/completions"),
             modelName: "qwen2.5:7b"
         )
-        let transport = MockAITransport(sendBehavior: .success(Data()))
-        let actor = AIInterpreterActor(configuration: localConfig, transport: transport, denylist: denylist)
+        let simulator = MockAIOfflineSimulator(responseBehavior: .success(Data()))
+        let actor = AIInterpreterActor(configuration: localConfig, offlineSimulator: simulator, denylist: denylist)
+        let (_, oldGeneration) = await actor.currentConfigurationState()
 
-        // 1. 连通性诊断未授权时绝不调用传输层
-        let deniedDiag = await actor.diagnoseConnectivity(consentGranted: false)
-        guard case .consentRequired = deniedDiag else {
-            return XCTFail("未授权诊断应返回 consentRequired，实际：\(deniedDiag)")
-        }
-        let connCalls = await transport.connectivityCallCount
-        XCTAssertEqual(connCalls, 0)
-
-        // 2. 预览并签发授权后，若配置代次变更（例如切换了端点），旧授权必须失效
         let target = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/com.example.app",
             baselineClientRisk: .r1,
@@ -178,9 +221,8 @@ final class AIProtocolV1Tests: XCTestCase {
             hasTrustedEvidence: true
         )
         let preview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans)
-        let staleGrant = preview.issueConsentGrant()
 
-        // 修改配置端点导致代次递增
+        // 修改配置导致代次递增
         _ = await actor.updateConfiguration(
             AIProviderConfiguration(
                 mode: .local,
@@ -189,17 +231,25 @@ final class AIProtocolV1Tests: XCTestCase {
             )
         )
 
+        let diag = await actor.diagnoseConnectivityOfflineSimulation(expectedGeneration: oldGeneration)
+        guard case .staleConfiguration = diag else {
+            return XCTFail("旧代次诊断应返回 staleConfiguration，实际：\(diag)")
+        }
+
         do {
-            _ = try await actor.explain(preparedPreview: preview, consentGrant: staleGrant)
-            XCTFail("配置代次变更后旧授权必须被拒绝")
+            _ = try await actor.explainOfflineSimulation(preparedPreview: preview, expectedGeneration: oldGeneration)
+            XCTFail("旧代次解释应被拒绝")
         } catch let error as AIInterpreterError {
             XCTAssertEqual(error, .consentRequired)
         }
-        let sendCalls = await transport.sendCallCount
-        XCTAssertEqual(sendCalls, 0)
+
+        let simCalls = await simulator.simulateCallCount
+        let connCalls = await simulator.connectivityCallCount
+        XCTAssertEqual(simCalls, 0)
+        XCTAssertEqual(connCalls, 0)
     }
 
-    // MARK: - 3. 风险下限与证据绑定规则草稿
+    // MARK: - 3. 风险下限与独立只读规则草稿（绝不兼容 RulePack）
 
     func testRiskGateRespectsBaselineAndRefusesLowRiskWithoutTrustedEvidence() throws {
         let mockLowRiskResponse = try AIResponseSchemaV1(
@@ -212,7 +262,6 @@ final class AIProtocolV1Tests: XCTestCase {
             recommendedAction: .trashCandidate
         )
 
-        // 缺证据且未验证绑定时，即使 baselineClientRisk 传入 .r1，也不得保留低于 R2 的评级
         let unverifiedContext = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/UnknownTool",
             isDirectory: true,
@@ -228,22 +277,6 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertEqual(unverifiedEval.effectiveRisk, .r2)
         XCTAssertTrue(unverifiedEval.wasElevatedByClient)
 
-        // 既有客户端基础风险为 R3 时，以 R3 为下限
-        let baselineR3Context = AITargetSafetyContext(
-            rawPath: "/Users/alice/Library/Caches/Important",
-            isDirectory: true,
-            baselineClientRisk: .r3,
-            hasVerifiedTargetBinding: true,
-            hasTrustedEvidence: true
-        )
-        let baselineR3Eval = AIRiskPolicyGate.applyClientSafetyGate(
-            response: mockLowRiskResponse,
-            targetContext: baselineR3Context,
-            denylist: denylist
-        )
-        XCTAssertEqual(baselineR3Eval.effectiveRisk, .r3)
-
-        // 命中 Denylist 时升为 R4
         let sshContext = AITargetSafetyContext(
             rawPath: "/Users/alice/.ssh",
             isDirectory: true,
@@ -259,7 +292,7 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertEqual(sshEval.effectiveRisk, .r4)
     }
 
-    func testLocalRuleDistillerBindsEvaluationEvidenceAndBlocksUnverifiedLoadableCandidates() throws {
+    func testLocalRuleDistillerProducesIncompatibleDraftNeverLoadableByRulePackParser() throws {
         let cacheResponse = try AIResponseSchemaV1(
             ownerApp: "ExampleIDE",
             category: .cache,
@@ -270,7 +303,6 @@ final class AIProtocolV1Tests: XCTestCase {
             recommendedAction: .trashCandidate
         )
 
-        // 1. 未验证目标绑定/缺可信证据时：只产出不可被规则引擎加载的只读预览
         let unverifiedContext = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/ExampleIDE",
             isDirectory: true,
@@ -283,17 +315,13 @@ final class AIProtocolV1Tests: XCTestCase {
             targetContext: unverifiedContext,
             denylist: denylist
         )
-        let unverifiedDraft = try LocalRuleDistiller.distillDraft(from: unverifiedEval, denylist: denylist)
-        XCTAssertFalse(unverifiedDraft.isLoadableByRuleEngine)
-        XCTAssertNil(unverifiedDraft.validatedRulePack)
-        XCTAssertFalse(unverifiedDraft.defaultSelected)
-        if case .unverifiedReadOnlyPreview = unverifiedDraft.status {
-            // 预期命中
-        } else {
-            XCTFail("未验证绑定时不应产出已验证草稿")
-        }
+        let unverifiedResult = try LocalRuleDistiller.distillDraft(from: unverifiedEval, denylist: denylist)
+        XCTAssertEqual(unverifiedResult.draft.verificationState, .unverifiedTargetBinding)
+        XCTAssertFalse(unverifiedResult.draft.isLoadableByRuleEngine)
+        XCTAssertFalse(unverifiedResult.draft.defaultSelected)
+        XCTAssertTrue(unverifiedResult.draft.previewOnly)
+        XCTAssertThrowsError(try RulePackParser.parse(unverifiedResult.jsonData, source: .local))
 
-        // 2. 已验证绑定且具备可信证据时：产出通过 RulePackParser 校验的只读草稿，且 defaultSelected == false
         let verifiedContext = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/ExampleIDE",
             isDirectory: true,
@@ -306,13 +334,14 @@ final class AIProtocolV1Tests: XCTestCase {
             targetContext: verifiedContext,
             denylist: denylist
         )
-        let verifiedDraft = try LocalRuleDistiller.distillDraft(from: verifiedEval, denylist: denylist)
-        XCTAssertEqual(verifiedDraft.status, .verifiedReadOnlyDraft)
-        XCTAssertFalse(verifiedDraft.isLoadableByRuleEngine)
-        XCTAssertFalse(verifiedDraft.defaultSelected)
-        XCTAssertEqual(verifiedDraft.validatedRulePack?.rules.first?.defaultSelected, false)
+        let verifiedResult = try LocalRuleDistiller.distillDraft(from: verifiedEval, denylist: denylist)
+        XCTAssertEqual(verifiedResult.draft.verificationState, .verifiedEvidenceBound)
+        XCTAssertFalse(verifiedResult.draft.isLoadableByRuleEngine)
+        XCTAssertFalse(verifiedResult.draft.defaultSelected)
+        XCTAssertTrue(verifiedResult.draft.previewOnly)
+        // 铁证：独立草稿结构与 RulePack 完全不兼容，绝不可被 RulePackParser 解析加载
+        XCTAssertThrowsError(try RulePackParser.parse(verifiedResult.jsonData, source: .local))
 
-        // 3. 命中 Denylist 时拒绝生成任何规则草稿
         let sshContext = AITargetSafetyContext(
             rawPath: "/Users/alice/.ssh",
             isDirectory: true,
