@@ -571,6 +571,134 @@ final class ExecutionTests: XCTestCase {
         try await undoActor.close()
     }
 
+    // MARK: - 8. 多实例并发与领取后重读权威账本幂等回归
+
+    func testMultiInstanceDeletionExecutorsDoNotDoubleTrashAndReturnIdempotently() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/multi-del.bin"
+        env.fs.putFile(path: filePath, fileID: 901, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executorA = try makeExecutor(env: env, authority: authority)
+        let executorB = try makeExecutor(env: env, authority: authority)
+
+        // 两个独立执行器实例共享同一数据库与对账日志并发执行同一清单：
+        // 至少 1 个成功完成，另一个要么重读权威账本后幂等返回，要么在飞行窗口被独占领取锁拒绝
+        var completedResults: [DeletionExecutionResult] = []
+        var contentionErrors: [Error] = []
+        await withTaskGroup(of: Result<DeletionExecutionResult, Error>.self) { group in
+            group.addTask {
+                do { return .success(try await executorA.execute(manifest: manifest, authorization: auth)) }
+                catch { return .failure(error) }
+            }
+            group.addTask {
+                do { return .success(try await executorB.execute(manifest: manifest, authorization: auth)) }
+                catch { return .failure(error) }
+            }
+            for await outcome in group {
+                switch outcome {
+                case let .success(res): completedResults.append(res)
+                case let .failure(err): contentionErrors.append(err)
+                }
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(completedResults.count, 1)
+        XCTAssertTrue(completedResults.allSatisfy { $0.operation.status == .completed })
+        for err in contentionErrors {
+            guard let sgErr = err as? SpaceGuardError, case .storageError = sgErr else {
+                XCTFail("并发竞争仅允许独占领取/主键冲突保护报错，实际为: \(err)")
+                return
+            }
+        }
+        // 适配器仅被调用 1 次，绝不重复移入废纸篓
+        XCTAssertEqual(env.trashAdapter.movedPaths, [filePath])
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 已记账后另一实例再次进入执行仍幂等返回，不重复调用适配器
+        let replay = try await executorB.execute(manifest: manifest, authorization: auth)
+        XCTAssertEqual(replay.operation.status, .completed)
+        XCTAssertEqual(env.trashAdapter.movedPaths, [filePath])
+
+        try await executorA.close()
+        try await executorB.close()
+    }
+
+    func testMultiInstanceUndoExecutorsDoNotDoubleRestoreAndReturnIdempotently() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/multi-undo.bin"
+        env.fs.putFile(path: filePath, fileID: 902, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        _ = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        let countingUndoAdapter = CountingUndoRestoreAdapter(inner: env.undoAdapter)
+        let undoA = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingUndoAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            denylist: env.denylist
+        )
+        let undoB = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingUndoAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            denylist: env.denylist
+        )
+
+        let itemID = manifest.items[0].id
+        var restoredOutcomes: [OperationItemOutcome] = []
+        var contentionErrors: [Error] = []
+        await withTaskGroup(of: Result<OperationItemOutcome, Error>.self) { group in
+            group.addTask {
+                do { return .success(try await undoA.restore(operationID: manifest.id, itemID: itemID)) }
+                catch { return .failure(error) }
+            }
+            group.addTask {
+                do { return .success(try await undoB.restore(operationID: manifest.id, itemID: itemID)) }
+                catch { return .failure(error) }
+            }
+            for await outcome in group {
+                switch outcome {
+                case let .success(res): restoredOutcomes.append(res)
+                case let .failure(err): contentionErrors.append(err)
+                }
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(restoredOutcomes.count, 1)
+        XCTAssertTrue(restoredOutcomes.allSatisfy { $0.status == .restored })
+        for err in contentionErrors {
+            guard let sgErr = err as? SpaceGuardError, case .storageError = sgErr else {
+                XCTFail("并发竞争仅允许 undoInFlight 独占领取保护报错，实际为: \(err)")
+                return
+            }
+        }
+        // 还原适配器仅被调用 1 次，后到实例重读权威账本后幂等返回
+        XCTAssertEqual(countingUndoAdapter.restoreCount, 1)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 再次调用依然幂等返回且计数不变
+        let idempotentAgain = try await undoB.restore(operationID: manifest.id, itemID: itemID)
+        XCTAssertEqual(idempotentAgain.status, .restored)
+        XCTAssertEqual(countingUndoAdapter.restoreCount, 1)
+
+        try await undoA.close()
+        try await undoB.close()
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -812,6 +940,25 @@ private struct InMemoryUndoRestoreAdapter: UndoRestoreAdapting {
 
     func restoreItem(from trashPath: String, to originalPath: String) throws {
         try fs.move(from: trashPath, to: originalPath)
+    }
+}
+
+private final class CountingUndoRestoreAdapter: UndoRestoreAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let inner: any UndoRestoreAdapting
+    private var count = 0
+
+    init(inner: any UndoRestoreAdapting) {
+        self.inner = inner
+    }
+
+    var restoreCount: Int {
+        lock.withLock { count }
+    }
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        try inner.restoreItem(from: trashPath, to: originalPath)
+        lock.withLock { count += 1 }
     }
 }
 

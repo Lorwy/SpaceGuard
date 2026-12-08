@@ -187,6 +187,14 @@ public actor DeletionExecutorActor {
         }
 
         storedOperation = try await reloadOperation(id: manifest.id, ledger: activeLedger)
+        guard storedOperation.status == .pending else {
+            let remainingRecords = try reconciliationJournal.records(forOperationID: manifest.id)
+            return DeletionExecutionResult(
+                operation: storedOperation,
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: remainingRecords
+            )
+        }
         let finalStatus = computeFinalStatus(outcomes: storedOperation.outcomes, wasCancelled: wasCancelled)
         let observedDelta = computeObservedVolumeDelta(
             beforeAvailableBytes: beforeAvailableBytes,
@@ -241,7 +249,22 @@ public actor DeletionExecutorActor {
         }
 
         _ = try preflightVerifier.staticPreflight(manifest: manifest, denylist: denylist)
-        try await ledger.storeOperationManifest(manifest)
+        do {
+            try await ledger.storeOperationManifest(manifest)
+        } catch {
+            // 多实例并发初始化同一 manifest.id 时可能触发主键冲突；若已由对端登记相同清单，直接复用
+            if let racedExisting = try? await ledger.operation(id: manifest.id) {
+                guard racedExisting.manifest.fingerprint == manifest.fingerprint,
+                      racedExisting.manifest == manifest else {
+                    throw SpaceGuardError.toctouMismatch(
+                        path: "<manifest:\(manifest.id.uuidString)>",
+                        reason: "已持久化清单与当前传入清单内容或指纹不一致，拒绝复用操作 ID"
+                    )
+                }
+                return racedExisting
+            }
+            throw error
+        }
         return try await reloadOperation(id: manifest.id, ledger: ledger)
     }
 
@@ -298,6 +321,20 @@ public actor DeletionExecutorActor {
             originalPath: verifiedPath,
             at: clock()
         )
+
+        // 2.1 取得独占领取后必须重新读取权威账本；若已被其他实例记账，立即释放领取并幂等返回
+        let authoritativeOp = try await reloadOperation(id: manifest.id, ledger: ledger)
+        let authoritativeOutcome = authoritativeOp.outcomes.first(where: { $0.itemID == item.id })
+        if authoritativeOp.status != .pending || authoritativeOutcome?.status != .pending {
+            try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
+            let resolvedOutcome = authoritativeOutcome ?? OperationItemOutcome(
+                itemID: item.id,
+                status: .skipped,
+                trashPath: nil,
+                error: "操作已由其他实例终态"
+            )
+            return (resolvedOutcome, resolvedOutcome.status == .skipped)
+        }
 
         // 3. 调用废纸篓适配器；无论抛出异常或去向不明，均保留未决对账暂停状态（禁止清除或重试）
         let trashPath: String

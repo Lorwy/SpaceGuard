@@ -169,6 +169,10 @@ public actor UndoExecutorActor {
             throw SpaceGuardError.storageError(reason: "操作记录中不存在目标条目: \(itemID.uuidString)")
         }
 
+        if outcome.status == .restored {
+            return outcome
+        }
+
         guard outcome.status == .completed, let trashPath = outcome.trashPath else {
             throw SpaceGuardError.storageError(reason: "目标条目不是已移入废纸篓状态或缺少废纸篓路径，无法还原")
         }
@@ -203,6 +207,23 @@ public actor UndoExecutorActor {
             initialState: .undoInFlight,
             at: clock()
         )
+
+        // 5.1 取得独占领取后必须重新读取权威账本；若已被其他实例还原记账，立即释放领取并幂等返回
+        guard let latestOperation = try await activeLedger.operation(id: operationID),
+              let latestOutcome = latestOperation.outcomes.first(where: { $0.itemID == itemID }) else {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            throw SpaceGuardError.storageError(reason: "重读权威账本失败，操作或条目不存在: \(itemID.uuidString)")
+        }
+        if latestOutcome.status == .restored {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            return latestOutcome
+        }
+        guard latestOperation.status != .pending,
+              latestOutcome.status == .completed,
+              latestOutcome.trashPath != nil else {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            throw SpaceGuardError.storageError(reason: "条目当前已不再处于可还原的 completed 状态，拒绝执行还原")
+        }
 
         do {
             try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
