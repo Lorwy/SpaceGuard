@@ -1,0 +1,330 @@
+import Foundation
+import SpaceGuardCore
+
+/// 残留排序不是删除授权；L1 也必须经过预览，L2–L4 不计入推荐量。
+enum LeftoverConfidence: String, Sendable {
+    case l1, l2, l3, l4
+}
+
+enum LeftoverReason: Sendable, Equatable {
+    case verifiedHistoricalOwner
+    case nameOrPathOnly
+    case insufficientEvidence
+    case ambiguousOwnership
+    case incompleteCoverage
+    case outsideAppDataScope
+    case cliToolchain
+    case protectedTarget
+    case installedApp
+    case activeReference
+    case sharingConflict
+}
+
+struct LeftoverDecision: Sendable, Equatable {
+    let confidence: LeftoverConfidence
+    let reason: LeftoverReason
+
+    var suggestsPreview: Bool { confidence == .l1 }
+    var defaultSelected: Bool { false }
+}
+
+/// 仅代表已注入的对象证据。调用方必须事先验证卷世代和真实对象，不能拿同名路径补认。
+struct LeftoverObjectSnapshot: Sendable, Equatable {
+    let identity: FileIdentity
+    let volumeGeneration: UUID
+    let createdAt: Date
+    let entryType: FileEntryType
+    let isDataless: Bool
+
+    var isSupported: Bool {
+        identity.volumeID != 0 && identity.fileID != 0
+            && createdAt.timeIntervalSinceReferenceDate.isFinite
+            && !isDataless && (entryType == .directory || entryType == .regularFile)
+    }
+}
+
+/// 来自经验证的历史归属，引用精确捕获事件和目标原始路径，不承认单独的路径线索。
+struct LeftoverHistoricalBinding: Sendable {
+    let trashEventID: LeftoverTrashEvent.ID
+    let owner: AppInstallationKey
+    let exactPath: String
+    let object: LeftoverObjectSnapshot
+}
+
+enum LeftoverOwnershipClue: Sendable {
+    case none
+    case nameOrPath
+    case verified(LeftoverHistoricalBinding)
+}
+
+/// “已排除”必须来自同轮有覆盖证明的观察；缺失不能从空列表推断。
+enum LeftoverReferenceState: Sendable {
+    case absent, present, unknown
+}
+
+struct LeftoverNegativeEvidence: Sendable {
+    var runningProcess: LeftoverReferenceState = .unknown
+    var startupItem: LeftoverReferenceState = .unknown
+    var otherProductReference: LeftoverReferenceState = .unknown
+
+    var hasKnownReference: Bool {
+        runningProcess == .present || startupItem == .present || otherProductReference == .present
+    }
+
+    var isComplete: Bool {
+        runningProcess == .absent && startupItem == .absent && otherProductReference == .absent
+    }
+}
+
+struct LeftoverCandidate: Sendable {
+    let target: CandidateTargetInput
+    var current: LeftoverObjectSnapshot?
+    /// 当前对象和反证来自同一轮已验证观测。调用方仍须辨别目录、挂载和路径组件，禁止以词法路径代替真实验证。
+    var observedAt: Date?
+    var ownership: LeftoverOwnershipClue = .none
+    var executableName: String?
+    var references = LeftoverNegativeEvidence()
+}
+
+/// 注入源明确观察到 App 被移入废纸篓；不从路径或名称推断、也不访问系统废纸篓。
+struct LeftoverTrashEvent: Sendable, Equatable {
+    struct ID: Sendable, Hashable {
+        let sourceGeneration: UUID
+        let sequence: UInt64
+    }
+
+    let id: ID
+    let installation: InstalledAppRecord
+    let observedAt: Date
+}
+
+/// 同一输入批次内的有限去重账本。不同流世代的序号不互相覆盖。
+struct LeftoverTrashHistory: Sendable {
+    enum IngestResult: Sendable, Equatable {
+        case recorded, duplicate, conflict, invalid, capacityExceeded
+    }
+
+    private enum Admission: Sendable {
+        case event(LeftoverTrashEvent)
+        case conflict
+    }
+
+    private let limit: Int
+    private var admissions: [LeftoverTrashEvent.ID: Admission] = [:]
+    private(set) var hasOverflow = false
+
+    init(limit: Int = 1_024) {
+        self.limit = max(0, limit)
+    }
+
+    mutating func ingest(_ event: LeftoverTrashEvent) -> IngestResult {
+        if let existing = admissions[event.id] {
+            if case let .event(original) = existing, original == event {
+                return .duplicate
+            }
+            // 两份事实争用一个身份时，撤回先到证据，且不允许以后重放恢复这份证据。
+            admissions[event.id] = .conflict
+            return .conflict
+        }
+
+        guard event.id.sequence > 0,
+              event.observedAt.timeIntervalSinceReferenceDate.isFinite,
+              event.installation.observedAt.timeIntervalSinceReferenceDate.isFinite,
+              event.observedAt >= event.installation.observedAt,
+              event.installation.bundlePath.lowercased().hasSuffix(".app"),
+              (event.installation.bundlePath.split(separator: "/").last?.count ?? 0) > 4 else {
+            return .invalid
+        }
+        guard admissions.count < limit else {
+            hasOverflow = true
+            return .capacityExceeded
+        }
+        admissions[event.id] = .event(event)
+        return .recorded
+    }
+
+    func event(for id: LeftoverTrashEvent.ID) -> LeftoverTrashEvent? {
+        guard case let .event(event) = admissions[id] else { return nil }
+        return event
+    }
+}
+
+/// 注入态判定是只读函数，不扫描、访问文件、询问进程或执行清理。
+struct LeftoverClassifier: Sendable {
+    let graph: OwnershipGraph
+
+    func classify(_ candidate: LeftoverCandidate, against history: LeftoverTrashHistory) -> LeftoverDecision {
+        let target = candidate.target
+        let assessment = graph.assess(target: target)
+        let path = assessment.targetPath
+        let historical = historicalBinding(for: candidate.ownership)
+        let historicalEvent = historical.flatMap { history.event(for: $0.trashEventID) }
+
+        // 明确反证优先于未知覆盖、历史强证据与路径名字。
+        let couldBeDirectory = target.isDirectory || candidate.current?.entryType != .regularFile
+        if assessment.conflictState == .denylistProtected || target.baseRisk == .r4
+            || graph.denylist.isBlocked(path: target.path, isDirectory: couldBeDirectory) {
+            return .init(confidence: .l4, reason: .protectedTarget)
+        }
+        let executableNames = [
+            candidate.executableName,
+            historicalEvent?.installation.bundleInfo.executableName,
+            couldBeDirectory ? nil : path.split(separator: "/").last.map(String.init)
+        ].compactMap { $0 }
+        if LeftoverPathPolicy.isProtectedToolchain(
+            path: path, directory: couldBeDirectory, home: graph.denylist.homeDirectory,
+            names: executableNames
+        ) {
+            return .init(confidence: .l4, reason: .cliToolchain)
+        }
+        if assessment.conflictState == .sharedAppGroup || assessment.conflictState == .sharedComponent
+            || target.associatedAppGroupID != nil {
+            return .init(confidence: .l4, reason: .sharingConflict)
+        }
+        if assessment.conflictState == .duplicateBundleCopy
+            || hasInstalledCopy(of: target.associatedBundleID)
+            || hasInstalledCopy(of: historicalEvent?.installation.identity.bundleID) {
+            return .init(confidence: .l4, reason: .installedApp)
+        }
+        let graphReference = knownGraphReference(to: assessment, couldBeDirectory: couldBeDirectory)
+        if candidate.references.hasKnownReference || graphReference == .strong {
+            return .init(confidence: .l4, reason: .activeReference)
+        }
+        if target.kind == .groupContainer || target.kind == .launchAgent || target.kind == .privilegedHelper {
+            return .init(confidence: .l4, reason: .protectedTarget)
+        }
+        guard !assessment.hasEvidenceGap, candidate.references.isComplete, !history.hasOverflow else {
+            return .init(confidence: .l3, reason: .incompleteCoverage)
+        }
+        guard LeftoverPathPolicy.isScopedAppData(path: path, home: graph.denylist.homeDirectory),
+              target.baseRisk == .r1 || target.baseRisk == .r2 else {
+            return .init(confidence: .l3, reason: .outsideAppDataScope)
+        }
+        guard assessment.edges.isEmpty, assessment.referencingApps.isEmpty,
+              graphReference == nil else {
+            return .init(confidence: .l3, reason: .ambiguousOwnership)
+        }
+        if let current = candidate.current,
+           !current.isSupported || current.entryType != (target.isDirectory ? .directory : .regularFile) {
+            return .init(confidence: .l3, reason: .insufficientEvidence)
+        }
+        switch candidate.ownership {
+        case .none:
+            return .init(confidence: .l3, reason: .insufficientEvidence)
+        case .nameOrPath:
+            return .init(confidence: .l2, reason: .nameOrPathOnly)
+        case let .verified(binding):
+            guard let current = candidate.current,
+                  let observedAt = candidate.observedAt,
+                  observedAt.timeIntervalSinceReferenceDate.isFinite,
+                  let event = historicalEvent,
+                  event.observedAt <= observedAt,
+                  current.createdAt <= event.observedAt,
+                  current == binding.object,
+                  current.entryType == (target.isDirectory ? .directory : .regularFile),
+                  event.installation.installationKey == binding.owner,
+                  event.installation.codeSignature.trustedTeamID != nil,
+                  target.associatedBundleID.map({ $0 == binding.owner.bundleID }) ?? true,
+                  target.associatedTeamID.map({ $0 == event.installation.codeSignature.trustedTeamID }) ?? true,
+                  LeftoverPathPolicy.isLiteralAbsolute(target.path),
+                  binding.exactPath.utf8.elementsEqual(target.path.utf8) else {
+                return .init(confidence: .l3, reason: .ambiguousOwnership)
+            }
+            return .init(confidence: .l1, reason: .verifiedHistoricalOwner)
+        }
+    }
+
+    private func historicalBinding(for evidence: LeftoverOwnershipClue) -> LeftoverHistoricalBinding? {
+        guard case let .verified(binding) = evidence else { return nil }
+        return binding
+    }
+
+    private func hasInstalledCopy(of bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        let folded = bundleID.lowercased()
+        return graph.bundleIndex.keys.contains { $0.lowercased() == folded }
+    }
+
+    private func knownGraphReference(
+        to assessment: TargetOwnershipAssessment,
+        couldBeDirectory: Bool
+    ) -> OwnershipEvidenceStrength? {
+        // 仅负向证据保守比较大小写；路径相似从来不能证明历史对象的身份。
+        let path = assessment.targetPath.lowercased()
+        let prefix = path + "/"
+        var foundWeak = false
+        for edge in graph.edges where graph.appsByKey[edge.appInstallationKey] != nil {
+            let currentPath = edge.targetPath.lowercased()
+            guard currentPath == path || path.hasPrefix(currentPath + "/")
+                || (couldBeDirectory && currentPath.hasPrefix(prefix)) else { continue }
+            if edge.strength == .strong { return .strong }
+            foundWeak = true
+        }
+        if assessment.edges.contains(where: {
+            $0.strength == .strong && graph.appsByKey[$0.appInstallationKey] != nil
+        }) { return .strong }
+        return foundWeak ? .weak : nil
+    }
+}
+
+private enum LeftoverPathPolicy {
+    // 英文工具名仅匹配注入的可执行名，不对任意数据目录做名字模糊搜索。
+    private static let executableNames: Set<String> = [
+        "git", "brew", "xcode-select", "xcodebuild", "swift", "clang",
+        "python", "python2", "python3", "pip", "pip2", "pip3", "pyenv",
+        "node", "npm", "npx", "pnpm", "yarn", "corepack", "deno", "bun",
+        "cargo", "rustc", "rustup", "mise", "volta", "uv"
+    ]
+    private static let systemToolRoots = [
+        "/opt/homebrew", "/usr/local/homebrew", "/usr/local/cellar", "/usr/local/caskroom",
+        "/library/developer/commandlinetools", "/library/frameworks/python.framework"
+    ]
+    private static let userToolRoots = [
+        ".cargo", ".rustup", ".pyenv", ".nvm", ".npm", ".node-gyp", ".volta", ".asdf", ".deno", ".bun",
+        ".local/share/mise", ".local/share/pipx", ".local/pipx", ".config/git", ".gitconfig",
+        "library/caches/homebrew", "library/caches/pip",
+        "library/application support/volta", "library/python"
+    ]
+    private static let appDataRoots = [
+        "/library/application support/", "/library/caches/", "/library/preferences/", "/library/containers/",
+        "/library/logs/", "/library/saved application state/"
+    ]
+
+    static func isProtectedToolchain(path: String, directory: Bool, home: String?, names: [String]) -> Bool {
+        if names.contains(where: { name in
+            let lower = name.lowercased()
+            return executableNames.contains(lower) || isVersionedPython(lower)
+        }) { return true }
+        let path = path.lowercased()
+        if systemToolRoots.contains(where: { overlaps(path, $0, directory: directory) }) { return true }
+        guard let home else { return false }
+        let prefix = home.lowercased() + "/"
+        return userToolRoots.contains { overlaps(path, prefix + $0, directory: directory) }
+    }
+
+    static func isScopedAppData(path: String, home: String?) -> Bool {
+        let lower = path.lowercased()
+        return appDataRoots.contains { root in
+            lower.hasPrefix(root) || home.map { lower.hasPrefix($0.lowercased() + root) } == true
+        }
+    }
+
+    static func isLiteralAbsolute(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.contains("\0")
+            && path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+                !$0.isEmpty && $0 != "." && $0 != ".."
+            }
+    }
+
+    private static func overlaps(_ path: String, _ root: String, directory: Bool) -> Bool {
+        path == root || path.hasPrefix(root + "/") || (directory && root.hasPrefix(path + "/"))
+    }
+
+    private static func isVersionedPython(_ name: String) -> Bool {
+        let components = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 2,
+              let major = components.first, ["python2", "python3", "pip2", "pip3"].contains(major),
+              let minor = components.last, !minor.isEmpty else { return false }
+        return minor.utf8.allSatisfy { (48...57).contains($0) }
+    }
+}
