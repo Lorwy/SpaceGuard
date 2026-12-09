@@ -87,6 +87,16 @@ struct RadarHistoryDelivery {
         return RadarHistoryEvidence(stream: stream, status: status)
     }
 
+    /// 只约束续读：已知传输故障不得继续交给采集消费者。没有故障不等于历史留存完整。
+    var continuationLoss: RadarLossReason? {
+        guard case .after = stream.resume, let reason else { return nil }
+        switch reason {
+        case let .loss(loss): return loss
+        case .stoppedWithoutMarker: return .unexpectedStop
+        case .duplicateMarker, .unexpectedMarker, .eventOrder, .deliveryOrder: return .invalidEvent
+        }
+    }
+
     mutating func offer(_ batch: RadarNativeBatch) -> Int? {
         guard reason == nil else { return nil }
         guard case let .after(lowerBound) = stream.resume else {

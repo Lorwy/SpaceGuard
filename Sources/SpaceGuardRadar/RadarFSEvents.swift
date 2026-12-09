@@ -81,9 +81,7 @@ public final class RadarFSEventSubscription: Sendable {
     var historyEvidence: RadarHistoryEvidence? { box.historyEvidence }
 
     fileprivate func readForCapture() async -> RadarCaptureInput.Read {
-        if let signal = await box.next() { return .signal(signal) }
-        // 会话独占且不取消消费任务。正常的 nil 来自 cancelAndWait；原生丢失先交付信号。
-        return .stopped
+        await box.readForCapture()
     }
 
     deinit { cancel() }
@@ -147,39 +145,49 @@ final class RadarSignalMailbox: @unchecked Sendable {
             return false
         }
         let historyBatch = batch.flatMap { history?.offer($0) }
-        guard let signal else {
+        let checkedSignal = history?.continuationLoss.map(RadarSignal.historyLost) ?? signal
+        guard let checkedSignal else {
             lock.unlock()
             return true
         }
-        var item = Pending(signal: signal, historyBatch: historyBatch)
-        if case let .historyLost(reason) = signal {
-            ended = true
-            loss = reason
+        var item = Pending(signal: checkedSignal, historyBatch: historyBatch)
+        if case let .historyLost(reason) = checkedSignal {
+            item = terminate(reason)
         } else if pending.count >= capacity {
-            item = Pending(signal: .historyLost(.consumerBackpressure), historyBatch: nil)
-            ended = true
-            loss = .consumerBackpressure
-        }
-        if let loss {
-            pending.removeAll()
-            history?.invalidate(.loss(loss))
+            item = terminate(.consumerBackpressure)
         }
         let receiver = waiting
         waiting = nil
         if receiver == nil { pending.append(item) }
-        else { history?.deliver(item.historyBatch) }
+        else { item = deliver(item) }
         let keepOpen = !ended
         lock.unlock()
         receiver?.resume(returning: item.signal)
         return keepOpen
     }
 
+    // 调用方持锁。已交付的事实由 Tracker 保留；未交付队列被一个终止缺口取代。
+    private func terminate(_ reason: RadarLossReason) -> Pending {
+        ended = true
+        loss = reason
+        pending.removeAll()
+        history?.invalidate(.loss(reason))
+        return Pending(signal: .historyLost(reason), historyBatch: nil)
+    }
+
+    private func deliver(_ item: Pending) -> Pending {
+        guard let ticket = item.historyBatch else { return item }
+        history?.deliver(ticket)
+        if let reason = history?.continuationLoss { return terminate(reason) }
+        return item
+    }
+
     func next() async -> RadarSignal? {
         await withCheckedContinuation { receiver in
             lock.lock()
             if !pending.isEmpty {
-                let item = pending.removeFirst()
-                history?.deliver(item.historyBatch)
+                let queued = pending.removeFirst()
+                let item = deliver(queued)
                 lock.unlock()
                 receiver.resume(returning: item.signal)
             } else if ended || waiting != nil {
@@ -190,6 +198,12 @@ final class RadarSignalMailbox: @unchecked Sendable {
                 lock.unlock()
             }
         }
+    }
+
+    func readForCapture() async -> RadarCaptureInput.Read {
+        if let signal = await next() { return .signal(signal) }
+        // 会话独占且不取消消费任务；停止缺口另由 cancelAndWait 返回。
+        return .stopped
     }
 
     var stoppedBecause: RadarLossReason? { lock.withLock { loss } }
@@ -224,6 +238,7 @@ final class RadarSignalMailbox: @unchecked Sendable {
             history?.invalidate(.loss(.stoppedWithPending))
         }
         history?.finish()
+        if loss == nil { loss = history?.continuationLoss }
         pending.removeAll()
         let receiver = waiting
         waiting = nil

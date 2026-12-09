@@ -96,6 +96,33 @@ private actor ScriptedRadarInput {
     }
 }
 
+/// 用真实原生邮箱模拟一个续读源，不创建 CoreServices 订阅。
+private actor CaptureHistoryFixture {
+    let source: RadarHistoryStream
+    let box: RadarSignalMailbox
+    let reachedSecondRead = CaptureGate()
+    private var reads = 0
+
+    init(scope: RadarVolumeScope, resume: RadarResumeMode) {
+        let source = RadarHistoryStream(scope: scope, device: 7, resume: resume)
+        self.source = source
+        box = RadarSignalMailbox(capacity: 4, history: source)
+    }
+
+    nonisolated var input: RadarCaptureInput {
+        RadarCaptureInput(read: { await self.read() }, cancelAndWait: { [box] in
+            box.finish()
+            return box.stoppedBecause
+        })
+    }
+
+    private func read() async -> RadarCaptureInput.Read {
+        reads += 1
+        if reads == 2 { await reachedSecondRead.release() }
+        return await box.readForCapture()
+    }
+}
+
 private struct CaptureFixture: Sendable {
     let directory: URL
     let scope: RadarVolumeScope
@@ -113,6 +140,20 @@ private struct CaptureFixture: Sendable {
 
     func tracker() throws -> RadarLiveTracker {
         try RadarLiveTracker(scope: scope, journalDirectory: directory)
+    }
+
+    func openCleanlyStoppedHistory() async throws -> (RadarCaptureSession, CaptureHistoryFixture) {
+        let tracker = try tracker()
+        try await tracker.beginCapture()
+        _ = try await tracker.ingest(.changes([event(7)]))
+        try await tracker.finishCapture()
+        let history = CaptureHistoryFixture(scope: scope, resume: .after(6))
+        let session = RadarCaptureSession(tracker: tracker) { _, resume in
+            #expect(resume == .after(6))
+            return history.input
+        }
+        try await session.start()
+        return (session, history)
     }
 
     func state() throws -> RadarJournalState {
@@ -176,6 +217,45 @@ struct RadarCaptureSessionTests {
         let unchanged = await first.calls()
         #expect(unchanged == firstCalls)
         #expect(await second.stopCalls == 1)
+    }
+
+    @Test func exclusiveResumeViolationTerminatesCaptureWithoutAdvancingStoredCursor() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, history) = try await fixture.openCleanlyStoppedHistory()
+
+        var bad = RadarNativeBatch()
+        bad.changes = [fixture.event(6), fixture.event(20)]
+        let allowed = history.box.offerNative(bad, source: history.source)
+        #expect(!allowed)
+        let final: RadarProgress?
+        if allowed {
+            // 旧实现错误交付。等会话消费违约批再收束，使负对照不依赖调度。
+            try #require(await history.reachedSecondRead.wait())
+            final = try await session.stop()
+        } else {
+            final = try await session.waitForEnd()
+        }
+        #expect(final?.lastEventID == 7 && final?.pendingChanges == [fixture.event(7)])
+        #expect(final?.requiresRescan == .invalidEvent && final?.resumeMode == nil)
+        let saved = try fixture.state()
+        #expect(!saved.captureOpen && saved.loss == .invalidEvent && saved.cursor?.eventID == 7)
+        await #expect(throws: SpaceGuardError.self) { try await session.start() }
+    }
+
+    @Test func stopWithoutHistoricalBoundaryMarksGapButKeepsDeliveredPendingFacts() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, history) = try await fixture.openCleanlyStoppedHistory()
+        var allowed = RadarNativeBatch()
+        allowed.changes = [fixture.event(8)]
+        #expect(history.box.offerNative(allowed, source: history.source))
+        try #require(await history.reachedSecondRead.wait())
+        let closed = try await session.stop()
+        #expect(closed?.lastEventID == 8 && closed?.pendingChanges == [fixture.event(7), fixture.event(8)])
+        #expect(closed?.requiresRescan == .unexpectedStop && closed?.resumeMode == nil)
+        let saved = try fixture.state()
+        #expect(!saved.captureOpen && saved.loss == .unexpectedStop && saved.cursor?.eventID == 8)
     }
 
     @Test func failedOpenIsDurablyUncleanAndNeverLeavesAnActiveCapture() async throws {
