@@ -180,6 +180,159 @@ private actor MockOTAFetcher: OTAFetching {
     }
 }
 
+private actor ControlledTransactionService: CleanTransactionServicing {
+    private var heldPreflightManifestIDs: Set<UUID> = []
+    private var preflightContinuations: [UUID: CheckedContinuation<StaticPreflightReport, Error>] = [:]
+    private var preflightWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var preflightCounts: [UUID: Int] = [:]
+
+    private var shouldHoldAuthorization = false
+    private var authContinuation: CheckedContinuation<DeletionAuthorization, Error>?
+    private var authStartedWaiter: CheckedContinuation<Void, Never>?
+    private var fixedAuthorization: DeletionAuthorization?
+    private var revokedIDs: [UUID] = []
+
+    private var shouldHoldExecution = false
+    private var execContinuation: CheckedContinuation<DeletionExecutionResult, Error>?
+    private var execStartedWaiter: CheckedContinuation<Void, Never>?
+    private var latestCancellationCheck: (@Sendable () -> Bool)?
+    private var execCount = 0
+
+    func holdNextPreflight(for manifestID: UUID) {
+        heldPreflightManifestIDs.insert(manifestID)
+    }
+
+    func waitUntilPreflightStarted(for manifestID: UUID) async {
+        if preflightContinuations[manifestID] != nil { return }
+        await withCheckedContinuation { continuation in
+            preflightWaiters[manifestID] = continuation
+        }
+    }
+
+    func resumeHeldPreflight(for manifestID: UUID, result: Result<StaticPreflightReport, Error>) {
+        guard let continuation = preflightContinuations.removeValue(forKey: manifestID) else { return }
+        continuation.resume(with: result)
+    }
+
+    func preflightCount(for manifestID: UUID) -> Int {
+        preflightCounts[manifestID, default: 0]
+    }
+
+    func setFixedAuthorization(_ auth: DeletionAuthorization) {
+        fixedAuthorization = auth
+    }
+
+    func holdNextAuthorization() {
+        shouldHoldAuthorization = true
+    }
+
+    func waitUntilAuthorizationStarted() async {
+        if authContinuation != nil { return }
+        await withCheckedContinuation { continuation in
+            authStartedWaiter = continuation
+        }
+    }
+
+    func resumeHeldAuthorization(with result: Result<DeletionAuthorization, Error>) {
+        guard let continuation = authContinuation else { return }
+        authContinuation = nil
+        continuation.resume(with: result)
+    }
+
+    func holdNextExecution() {
+        shouldHoldExecution = true
+    }
+
+    func waitUntilExecutionStarted() async {
+        if execContinuation != nil { return }
+        await withCheckedContinuation { continuation in
+            execStartedWaiter = continuation
+        }
+    }
+
+    func resumeHeldExecution(with result: Result<DeletionExecutionResult, Error>) {
+        guard let continuation = execContinuation else { return }
+        execContinuation = nil
+        continuation.resume(with: result)
+    }
+
+    func evaluateLatestCancellationCheck() -> Bool? {
+        latestCancellationCheck?()
+    }
+
+    func revokedAuthorizationIDs() -> [UUID] {
+        revokedIDs
+    }
+
+    func executionCallCount() -> Int {
+        execCount
+    }
+
+    func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
+        preflightCounts[manifest.id, default: 0] += 1
+        if heldPreflightManifestIDs.remove(manifest.id) != nil {
+            return try await withCheckedThrowingContinuation { continuation in
+                preflightContinuations[manifest.id] = continuation
+                preflightWaiters.removeValue(forKey: manifest.id)?.resume()
+            }
+        }
+        return StaticPreflightReport(
+            manifestID: manifest.id,
+            manifestFingerprint: manifest.fingerprint,
+            validatedItemCount: manifest.items.count,
+            highestRiskLevel: manifest.items.map(\.riskLevel).max()
+        )
+    }
+
+    func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
+        if shouldHoldAuthorization {
+            shouldHoldAuthorization = false
+            return try await withCheckedThrowingContinuation { continuation in
+                authContinuation = continuation
+                authStartedWaiter?.resume()
+                authStartedWaiter = nil
+            }
+        }
+        if let fixedAuthorization {
+            return fixedAuthorization
+        }
+        return DeletionAuthorization(
+            manifestID: manifest.id,
+            manifestFingerprint: manifest.fingerprint,
+            authorizedItemIDs: Set(manifest.items.map(\.id)),
+            confirmation: confirmation,
+            issuedAt: confirmation.confirmedAt,
+            expiresAt: confirmation.confirmedAt.addingTimeInterval(300)
+        )
+    }
+
+    func revokeAuthorization(authorizationID: UUID, reason: String) async {
+        revokedIDs.append(authorizationID)
+    }
+
+    func execute(
+        manifest: OperationManifest,
+        authorization: DeletionAuthorization,
+        cancellationCheck: (@Sendable () -> Bool)?
+    ) async throws -> DeletionExecutionResult {
+        execCount += 1
+        latestCancellationCheck = cancellationCheck
+        if shouldHoldExecution {
+            shouldHoldExecution = false
+            return try await withCheckedThrowingContinuation { continuation in
+                execContinuation = continuation
+                execStartedWaiter?.resume()
+                execStartedWaiter = nil
+            }
+        }
+        throw SpaceGuardError.cancelled
+    }
+
+    func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+        throw SpaceGuardError.cancelled
+    }
+}
+
 /// 候选清理、OTA 回滚、事务预览、部分失败口径与冲突安全不覆盖撤销的端到端验收测试。
 final class CleanFlowTests: XCTestCase {
     private static let testHome = "/Users/alice"
@@ -774,6 +927,186 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertGreaterThan(opsHost.fittingSize.height, 0)
 
         try await env.close()
+    }
+
+    // MARK: - 9. 异步预检与执行身份隔离、乱序返回与取消归属（纯内存可控顺序替身，零文件操作）
+
+    @MainActor
+    func testOutOfOrderStaticPreflightDoesNotOverwriteNewerPreview() async throws {
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifestA = try makeSampleManifest(fileName: "a.bin", fileID: 901)
+        let manifestB = try makeSampleManifest(fileName: "b.bin", fileID: 902)
+
+        await controller.holdNextPreflight(for: manifestA.id)
+        let taskA = Task { await opsVM.beginPreview(for: manifestA) }
+        await controller.waitUntilPreflightStarted(for: manifestA.id)
+
+        guard case let .preparingPreview(preparingID, _) = opsVM.phase else {
+            XCTFail("挂起期间应处于 .preparingPreview 状态")
+            return
+        }
+        XCTAssertEqual(preparingID, manifestA.id)
+
+        let okB = await opsVM.beginPreview(for: manifestB)
+        XCTAssertTrue(okB)
+        guard case let .previewing(activeManifest, _) = opsVM.phase else {
+            XCTFail("B 预检完成后应进入 B 的 .previewing")
+            return
+        }
+        XCTAssertEqual(activeManifest.id, manifestB.id)
+
+        // 放行过时的 A 预检（抛出失败），不得覆盖 B 的 .previewing 或污染 errorMessage
+        await controller.resumeHeldPreflight(
+            for: manifestA.id,
+            result: .failure(SpaceGuardError.storageError(reason: "过时预检失败"))
+        )
+        let okA = await taskA.value
+        XCTAssertFalse(okA)
+        guard case let .previewing(stillManifest, _) = opsVM.phase else {
+            XCTFail("过时 A 返回后不得覆盖 B 的 .previewing")
+            return
+        }
+        XCTAssertEqual(stillManifest.id, manifestB.id)
+        XCTAssertNil(opsVM.errorMessage)
+    }
+
+    @MainActor
+    func testCancellingWhilePreparingPreviewIgnoresLatePreflightCompletion() async throws {
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifestA = try makeSampleManifest(fileName: "cancel-prep.bin", fileID: 903)
+
+        await controller.holdNextPreflight(for: manifestA.id)
+        let taskA = Task { await opsVM.beginPreview(for: manifestA) }
+        await controller.waitUntilPreflightStarted(for: manifestA.id)
+
+        await opsVM.cancelPreview()
+        XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
+
+        let lateReport = StaticPreflightReport(
+            manifestID: manifestA.id,
+            manifestFingerprint: manifestA.fingerprint,
+            validatedItemCount: 1,
+            highestRiskLevel: .r1
+        )
+        await controller.resumeHeldPreflight(for: manifestA.id, result: .success(lateReport))
+        let okA = await taskA.value
+        XCTAssertFalse(okA)
+        XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
+    }
+
+    @MainActor
+    func testBeginPreviewRejectedDuringExecutionAndCancellationBoundToExecutionID() async throws {
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifestA = try makeSampleManifest(fileName: "exec-a.bin", fileID: 904)
+        let manifestB = try makeSampleManifest(fileName: "exec-b.bin", fileID: 905)
+
+        _ = await opsVM.beginPreview(for: manifestA)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let authA = DeletionAuthorization(
+            manifestID: manifestA.id,
+            manifestFingerprint: manifestA.fingerprint,
+            authorizedItemIDs: Set(manifestA.items.map(\.id)),
+            confirmation: RiskConfirmation(manifest: manifestA, isR1Confirmed: true),
+            issuedAt: Self.baseDate,
+            expiresAt: Self.baseDate.addingTimeInterval(300)
+        )
+        await controller.setFixedAuthorization(authA)
+        await controller.holdNextExecution()
+
+        let execTask = Task { await opsVM.confirmAndExecute() }
+        await controller.waitUntilExecutionStarted()
+
+        guard case let .executing(executingManifestID, executionID) = opsVM.phase else {
+            XCTFail("执行期间应处于 .executing 状态")
+            return
+        }
+        XCTAssertEqual(executingManifestID, manifestA.id)
+
+        // 执行中拒绝新预检且绝不触发 B 预检或重置 A 的取消状态
+        let previewBStarted = await opsVM.beginPreview(for: manifestB)
+        XCTAssertFalse(previewBStarted)
+        XCTAssertEqual(opsVM.phase, .executing(manifestID: manifestA.id, executionID: executionID))
+        let preflightCountB = await controller.preflightCount(for: manifestB.id)
+        XCTAssertEqual(preflightCountB, 0)
+        let checkBeforeCancel = await controller.evaluateLatestCancellationCheck()
+        XCTAssertEqual(checkBeforeCancel, false)
+
+        // 传入不匹配的 executionID 不得取消当前执行
+        await opsVM.cancelActiveExecution(executionID: UUID())
+        let checkAfterMismatch = await controller.evaluateLatestCancellationCheck()
+        XCTAssertEqual(checkAfterMismatch, false)
+        let revokedBeforeMatch = await controller.revokedAuthorizationIDs()
+        XCTAssertTrue(revokedBeforeMatch.isEmpty)
+
+        // 传入匹配的 executionID 才精确置位 A 的取消标志并撤销 authA
+        await opsVM.cancelActiveExecution(executionID: executionID)
+        let checkAfterMatch = await controller.evaluateLatestCancellationCheck()
+        XCTAssertEqual(checkAfterMatch, true)
+        let revokedAfterMatch = await controller.revokedAuthorizationIDs()
+        XCTAssertEqual(revokedAfterMatch, [authA.id])
+
+        await controller.resumeHeldExecution(with: .failure(SpaceGuardError.cancelled))
+        let summary = await execTask.value
+        XCTAssertNil(summary)
+        XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
+    }
+
+    @MainActor
+    func testCancellingDuringAuthorizationRevokesTokenAndSkipsExecution() async throws {
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifestA = try makeSampleManifest(fileName: "auth-cancel.bin", fileID: 906)
+
+        _ = await opsVM.beginPreview(for: manifestA)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let authA = DeletionAuthorization(
+            manifestID: manifestA.id,
+            manifestFingerprint: manifestA.fingerprint,
+            authorizedItemIDs: Set(manifestA.items.map(\.id)),
+            confirmation: RiskConfirmation(manifest: manifestA, isR1Confirmed: true),
+            issuedAt: Self.baseDate,
+            expiresAt: Self.baseDate.addingTimeInterval(300)
+        )
+        await controller.holdNextAuthorization()
+
+        let execTask = Task { await opsVM.confirmAndExecute() }
+        await controller.waitUntilAuthorizationStarted()
+
+        await opsVM.cancelActiveExecution()
+        await controller.resumeHeldAuthorization(with: .success(authA))
+
+        let summary = await execTask.value
+        XCTAssertNil(summary)
+        XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
+        let execCount = await controller.executionCallCount()
+        XCTAssertEqual(execCount, 0)
+        let revoked = await controller.revokedAuthorizationIDs()
+        XCTAssertEqual(revoked, [authA.id])
+    }
+
+    private func makeSampleManifest(fileName: String, fileID: UInt64) throws -> OperationManifest {
+        let path = "\(Self.testHome)/Library/Caches/com.example/\(fileName)"
+        return try ManifestBuilder.build(
+            from: [
+                DeletionCandidate(
+                    identity: FileIdentity(volumeID: 10, fileID: fileID),
+                    canonicalPath: path,
+                    resolvedPath: path,
+                    fileType: .regularFile,
+                    logicalBytes: 1024,
+                    estimatedReclaimableBytes: 1024,
+                    modifiedAt: Self.baseDate,
+                    riskLevel: .r1,
+                    ruleID: "rule.cache",
+                    isSelected: true
+                )
+            ],
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            createdAt: Self.baseDate
+        )
     }
 
     // MARK: - 测试辅助构造

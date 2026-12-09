@@ -34,17 +34,27 @@ public struct OpsCenterView: View {
     private var activePhaseSection: some View {
         switch viewModel.phase {
         case .idle:
-            Text("当前无待预览的清理事务。请先在清理候选中勾选条目并进入事务预览。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+            statusNoticeBox("当前无待预览的清理事务。请先在清理候选中勾选条目并进入事务预览。")
+
+        case let .preparingPreview(manifestID, _):
+            HStack(spacing: 12) {
+                ProgressView()
+                Text("正在执行只读静态预检（清单 \(manifestID.uuidString)）...")
+                    .font(.subheadline)
+                Spacer()
+                Button("取消预检") {
+                    Task {
+                        await viewModel.cancelPreview()
+                    }
+                }
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
 
         case let .previewing(manifest, report):
             previewCard(manifest: manifest, report: report)
 
-        case let .executing(manifestID):
+        case let .executing(manifestID, executionID):
             HStack(spacing: 12) {
                 ProgressView()
                 Text("正在执行事务 \(manifestID.uuidString)...")
@@ -52,7 +62,7 @@ public struct OpsCenterView: View {
                 Spacer()
                 Button("中止执行", role: .destructive) {
                     Task {
-                        await viewModel.cancelActiveExecution()
+                        await viewModel.cancelActiveExecution(executionID: executionID)
                     }
                 }
             }
@@ -60,12 +70,7 @@ public struct OpsCenterView: View {
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
 
         case let .cancelled(manifestID):
-            Text("事务 \(manifestID.uuidString) 已在预览阶段取消，未发生任何删除动作。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+            statusNoticeBox("事务 \(manifestID.uuidString) 已取消，未继续执行删除动作。")
 
         case let .finished(summary):
             VStack(alignment: .leading, spacing: 8) {
@@ -77,6 +82,15 @@ public struct OpsCenterView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+
+    private func statusNoticeBox(_ message: String) -> some View {
+        Text(message)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func previewCard(manifest: OperationManifest, report: StaticPreflightReport) -> some View {
