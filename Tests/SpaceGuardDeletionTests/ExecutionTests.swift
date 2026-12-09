@@ -1143,6 +1143,77 @@ final class ExecutionTests: XCTestCase {
         XCTAssertTrue(try journalAfterRestart.records(forOperationID: op2Manifest.id).isEmpty)
     }
 
+    func testIsolatedAdaptersRejectOutOfBoundsPathsWithoutInvokingMoveOrStat() throws {
+        // 使用纯虚拟路径与回调计数器，绝不访问或 lstat 任何真实用户路径
+        let virtualWorkRoot = URL(fileURLWithPath: "/virtual-isolated/work", isDirectory: true)
+        let virtualTrashRoot = URL(fileURLWithPath: "/virtual-isolated/trash", isDirectory: true)
+        let moveCalls = MoveCallRecorder()
+
+        let trashAdapter = IsolatedDirectoryTrashAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verifyRealParents: false,
+            moveHandler: { src, dst in
+                moveCalls.record(source: src, destination: dst)
+            }
+        )
+        let undoAdapter = IsolatedDirectoryUndoRestoreAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verifyRealDestinationAndParents: false,
+            moveHandler: { src, dst in
+                moveCalls.record(source: src, destination: dst)
+            }
+        )
+
+        // 1. 越界源路径（个人目录、工作根自身、含 .. 跳转、相对路径）全部被纯词法校验拦截，绝不调用移动回调
+        let invalidTrashInputs = [
+            "/Users/someone/Secret.txt",
+            virtualWorkRoot.path,
+            "/virtual-isolated/work/../outside.txt",
+            "/virtual-isolated/work/./nested.txt",
+            "relative/file.txt",
+            ""
+        ]
+        for invalidPath in invalidTrashInputs {
+            XCTAssertThrowsError(try trashAdapter.moveToTrash(at: invalidPath)) { error in
+                guard case SpaceGuardError.invalidPath = error else {
+                    XCTFail("期望 invalidPath，实际为: \(error)")
+                    return
+                }
+            }
+        }
+        XCTAssertEqual(moveCalls.count, 0)
+
+        // 合法虚拟工作路径应通过边界校验并触发移动回调，且落点严格位于 virtualTrashRoot 内
+        let validTrashDest = try trashAdapter.moveToTrash(at: "/virtual-isolated/work/cache.bin")
+        XCTAssertTrue(validTrashDest.hasPrefix(virtualTrashRoot.path + "/"))
+        XCTAssertEqual(moveCalls.count, 1)
+
+        // 2. 撤销适配器越界校验：源必须在 trashRoot 内、目标必须在 workingRoot 内（非根自身、无 ..）
+        let invalidUndoPairs: [(trash: String, original: String)] = [
+            ("/Users/someone/.Trash/Secret.txt", "/virtual-isolated/work/cache.bin"),
+            (virtualTrashRoot.path, "/virtual-isolated/work/cache.bin"),
+            ("/virtual-isolated/trash/../escape.bin", "/virtual-isolated/work/cache.bin"),
+            ("/virtual-isolated/trash/item.bin", "/Users/someone/Secret.txt"),
+            ("/virtual-isolated/trash/item.bin", virtualWorkRoot.path),
+            ("/virtual-isolated/trash/item.bin", "/virtual-isolated/work/../pwned.txt")
+        ]
+        for pair in invalidUndoPairs {
+            XCTAssertThrowsError(try undoAdapter.restoreItem(from: pair.trash, to: pair.original)) { error in
+                guard case SpaceGuardError.invalidPath = error else {
+                    XCTFail("期望 invalidPath，实际为: \(error)")
+                    return
+                }
+            }
+        }
+        XCTAssertEqual(moveCalls.count, 1)
+
+        // 合法虚拟还原路径应通过边界校验并触发还原回调
+        try undoAdapter.restoreItem(from: validTrashDest, to: "/virtual-isolated/work/cache.bin")
+        XCTAssertEqual(moveCalls.count, 2)
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -1266,8 +1337,8 @@ final class ExecutionTests: XCTestCase {
             databaseURL: root.appendingPathComponent("real-ledger.sqlite"),
             workDir: workDir,
             trashDir: trashDir,
-            trashAdapter: IsolatedDirectoryTrashAdapter(trashDirectory: trashDir),
-            undoAdapter: IsolatedDirectoryUndoRestoreAdapter(),
+            trashAdapter: IsolatedDirectoryTrashAdapter(workingRoot: workDir, trashRoot: trashDir),
+            undoAdapter: IsolatedDirectoryUndoRestoreAdapter(workingRoot: workDir, trashRoot: trashDir),
             denylist: denylist
         )
     }
@@ -1554,14 +1625,143 @@ private final class SteppingClock: @unchecked Sendable {
     }
 }
 
-/// 隔离临时目录模拟废纸篓适配器（严禁触碰系统 `~/.Trash` 或执行永久删除）。
+/// 隔离临时目录边界校验器：先执行纯词法路径归属校验（绝不触发越界磁盘/stat 访问），
+/// 在确认词法归属后再按需执行真实父目录 `realpath` 校验，防止内部符号链接逃逸。
+private struct IsolatedBoundaryValidator: Sendable {
+    private let workingRoots: [String]
+    private let trashRoots: [String]
+    private let resolvedWorkingRoot: String?
+    private let resolvedTrashRoot: String?
+
+    init(workingRoot: URL, trashRoot: URL) {
+        let lexicalWork = Self.normalizeLexicalPath(workingRoot.path) ?? workingRoot.path
+        let lexicalTrash = Self.normalizeLexicalPath(trashRoot.path) ?? trashRoot.path
+        let resolvedWork = Self.resolveExistingDirectory(lexicalWork)
+        let resolvedTrash = Self.resolveExistingDirectory(lexicalTrash)
+
+        self.resolvedWorkingRoot = resolvedWork
+        self.resolvedTrashRoot = resolvedTrash
+        self.workingRoots = Array(Set([lexicalWork, resolvedWork].compactMap { $0 }))
+        self.trashRoots = Array(Set([lexicalTrash, resolvedTrash].compactMap { $0 }))
+    }
+
+    func validateInWorkingRoot(_ rawPath: String, verifyRealParent: Bool) throws {
+        try validateDescendant(
+            rawPath,
+            allowedRoots: workingRoots,
+            resolvedRootForParentCheck: verifyRealParent ? resolvedWorkingRoot : nil,
+            label: "工作根"
+        )
+    }
+
+    func validateInTrashRoot(_ rawPath: String, verifyRealParent: Bool) throws {
+        try validateDescendant(
+            rawPath,
+            allowedRoots: trashRoots,
+            resolvedRootForParentCheck: verifyRealParent ? resolvedTrashRoot : nil,
+            label: "隔离回收根"
+        )
+    }
+
+    private func validateDescendant(
+        _ rawPath: String,
+        allowedRoots: [String],
+        resolvedRootForParentCheck: String?,
+        label: String
+    ) throws {
+        // 1. 纯词法校验（无任何磁盘 I/O / stat）：拒绝空路径、\0、相对路径、含 ./.. 组件及越界路径
+        guard let normalized = Self.normalizeLexicalPath(rawPath) else {
+            throw SpaceGuardError.invalidPath(
+                path: rawPath,
+                reason: "路径非法或包含相对跳转组件，拒绝访问\(label)外部"
+            )
+        }
+        let pathComponents = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        let isStrictDescendant = allowedRoots.contains { root in
+            let rootComponents = root.split(separator: "/", omittingEmptySubsequences: true)
+            return pathComponents.count > rootComponents.count
+                && Array(pathComponents.prefix(rootComponents.count)) == rootComponents
+        }
+        guard isStrictDescendant else {
+            throw SpaceGuardError.invalidPath(
+                path: rawPath,
+                reason: "路径不在独占\(label)边界内或为根目录自身，拒绝执行移动"
+            )
+        }
+
+        // 2. 仅在词法归属已确认后，才检查直接父目录的真实路径，防止内部符号链接目录逃逸
+        if let resolvedRoot = resolvedRootForParentCheck {
+            let parentPath = URL(fileURLWithPath: normalized).deletingLastPathComponent().path
+            guard let realParent = Self.resolveExistingDirectory(parentPath) else {
+                throw SpaceGuardError.invalidPath(
+                    path: rawPath,
+                    reason: "无法确认父目录真实归属，拒绝执行移动"
+                )
+            }
+            guard realParent == resolvedRoot || realParent.hasPrefix(resolvedRoot + "/") else {
+                throw SpaceGuardError.invalidPath(
+                    path: rawPath,
+                    reason: "父目录真实解析路径越出独占\(label)边界（\(realParent)），拒绝执行移动"
+                )
+            }
+        }
+    }
+
+    private static func normalizeLexicalPath(_ rawPath: String) -> String? {
+        guard !rawPath.isEmpty, !rawPath.utf8.contains(0), rawPath.hasPrefix("/") else {
+            return nil
+        }
+        let segments = rawPath.split(separator: "/", omittingEmptySubsequences: true)
+        guard !segments.isEmpty else { return nil }
+        for segment in segments where segment == "." || segment == ".." {
+            return nil
+        }
+        return "/" + segments.joined(separator: "/")
+    }
+
+    private static func resolveExistingDirectory(_ path: String) -> String? {
+        guard let cResolved = realpath(path, nil) else {
+            return nil
+        }
+        defer { free(cResolved) }
+        return String(cString: cResolved)
+    }
+}
+
+private final class MoveCallRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [(source: String, destination: String)] = []
+
+    var count: Int {
+        lock.withLock { records.count }
+    }
+
+    func record(source: String, destination: String) {
+        lock.withLock { records.append((source, destination)) }
+    }
+}
+
+/// 隔离临时目录模拟废纸篓适配器（严格绑定独占工作根与回收根，严禁触碰系统 `~/.Trash` 或执行永久删除）。
 private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sendable {
     private let lock = NSLock()
-    private let trashDirectory: URL
+    private let trashRoot: URL
+    private let validator: IsolatedBoundaryValidator
+    private let verifyRealParents: Bool
+    private let moveHandler: @Sendable (String, String) throws -> Void
     private var destinations: [String] = []
 
-    init(trashDirectory: URL) {
-        self.trashDirectory = trashDirectory
+    init(
+        workingRoot: URL,
+        trashRoot: URL,
+        verifyRealParents: Bool = true,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
+            try FileManager.default.moveItem(atPath: src, toPath: dst)
+        }
+    ) {
+        self.trashRoot = trashRoot
+        self.validator = IsolatedBoundaryValidator(workingRoot: workingRoot, trashRoot: trashRoot)
+        self.verifyRealParents = verifyRealParents
+        self.moveHandler = moveHandler
     }
 
     var movedDestinations: [String] {
@@ -1569,22 +1769,46 @@ private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sen
     }
 
     func moveToTrash(at verifiedPath: String) throws -> String {
+        try validator.validateInWorkingRoot(verifiedPath, verifyRealParent: verifyRealParents)
         let name = URL(fileURLWithPath: verifiedPath).lastPathComponent
-        let destURL = trashDirectory.appendingPathComponent("\(UUID().uuidString)-\(name)")
-        try FileManager.default.moveItem(atPath: verifiedPath, toPath: destURL.path)
+        let destURL = trashRoot.appendingPathComponent("\(UUID().uuidString)-\(name)")
+        try validator.validateInTrashRoot(destURL.path, verifyRealParent: verifyRealParents)
+        try moveHandler(verifiedPath, destURL.path)
         lock.withLock { destinations.append(destURL.path) }
         return destURL.path
     }
 }
 
-/// 隔离临时目录不覆盖还原适配器（移动前再次核验目标路径不存在）。
+/// 隔离临时目录不覆盖还原适配器（严格绑定回收根与独占工作根，并在真实移动前核验目标不存在）。
 private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
-    func restoreItem(from trashPath: String, to originalPath: String) throws {
-        var st = stat()
-        errno = 0
-        if lstat(originalPath, &st) == 0 || errno != ENOENT {
-            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+    private let validator: IsolatedBoundaryValidator
+    private let verifyRealDestinationAndParents: Bool
+    private let moveHandler: @Sendable (String, String) throws -> Void
+
+    init(
+        workingRoot: URL,
+        trashRoot: URL,
+        verifyRealDestinationAndParents: Bool = true,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
+            try FileManager.default.moveItem(atPath: src, toPath: dst)
         }
-        try FileManager.default.moveItem(atPath: trashPath, toPath: originalPath)
+    ) {
+        self.validator = IsolatedBoundaryValidator(workingRoot: workingRoot, trashRoot: trashRoot)
+        self.verifyRealDestinationAndParents = verifyRealDestinationAndParents
+        self.moveHandler = moveHandler
+    }
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        try validator.validateInTrashRoot(trashPath, verifyRealParent: verifyRealDestinationAndParents)
+        try validator.validateInWorkingRoot(originalPath, verifyRealParent: verifyRealDestinationAndParents)
+
+        if verifyRealDestinationAndParents {
+            var st = stat()
+            errno = 0
+            if lstat(originalPath, &st) == 0 || errno != ENOENT {
+                throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+            }
+        }
+        try moveHandler(trashPath, originalPath)
     }
 }
