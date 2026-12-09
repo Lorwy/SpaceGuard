@@ -291,14 +291,18 @@ public actor RadarLiveTracker {
 
         try validateSamples(samples)
         let samplePaths = Set(samples.map { Data($0.path.utf8) })
-        guard processHints.count <= samplePaths.count,
-              processHints.allSatisfy({ samplePaths.contains(Data($0.key.utf8)) && $0.value.isValid }) else {
+        guard processHints.count <= samplePaths.count else {
+            throw radarFailure("radar process evidence does not match measured paths")
+        }
+        // 验证与查找都使用原字节；只确认当前样本路径的线索，不借用规范等价路径的线索。
+        let hintsByPath = Dictionary(uniqueKeysWithValues: processHints.map { (Data($0.key.utf8), $0.value) })
+        guard hintsByPath.allSatisfy({ samplePaths.contains($0.key) && $0.value.isValid }) else {
             throw radarFailure("radar process evidence does not match measured paths")
         }
         var nextWindow = window
         var bursts: [RadarBurstWrite] = []
         for sample in samples where accepted.contains(where: { RadarPath.contains($0, under: sample.path) }) {
-            let attribution = processHints[sample.path].map(RadarAttribution.openHandleObserved) ?? .unknown
+            let attribution = hintsByPath[Data(sample.path.utf8)].map(RadarAttribution.openHandleObserved) ?? .unknown
             if let burst = nextWindow.add(sample, attribution: attribution) { bursts.append(burst) }
         }
         next.pending = pending.values.sorted { lhs, rhs in

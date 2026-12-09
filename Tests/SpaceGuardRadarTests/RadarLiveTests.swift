@@ -30,6 +30,12 @@ private struct RadarFixture {
         try RadarVolumeScope(volumeID: volume, rootPath: watched.path, deviceRelativePath: watched.path)
     }
 
+    func byteDistinctGrowthInputs() throws -> (RadarVolumeScope, RadarWindowConfiguration, String, String) {
+        let scope = try syntheticScope()
+        let settings = try RadarWindowConfiguration(thresholdBytes: 100, windowSeconds: 10)
+        return (scope, settings, scope.rootPath + "/caf\u{E9}", scope.rootPath + "/cafe\u{301}")
+    }
+
     func nativeScope() throws -> (RadarVolumeScope, Int32) {
         guard let resolved = realpath(watched.path, nil) else {
             throw SpaceGuardError.storageError(reason: "temporary radar root cannot be resolved")
@@ -246,6 +252,55 @@ struct RadarLiveTests {
         #expect(await reopened.progress().recentBursts == [firstBurst])
         #expect(try await reopened.acknowledgePersistedBursts(ids: [firstBurst.id]) == 1)
         #expect(try await reopened.acknowledgePersistedBursts(ids: [firstBurst.id]) == 0)
+    }
+
+    @Test func canonicallyEquivalentButByteDistinctPathsNeverShareGrowthBaseline() async throws {
+        let fixture = try RadarFixture()
+        defer { fixture.cleanup() }
+        let (scope, settings, composed, decomposed) = try fixture.byteDistinctGrowthInputs()
+        #expect(composed == decomposed && !composed.utf8.elementsEqual(decomposed.utf8))
+        let stored: RadarBurstWrite
+        do {
+            let tracker = try RadarLiveTracker(scope: scope, journalDirectory: fixture.journal, configuration: settings)
+            try await tracker.beginCapture()
+            try await tracker.seedGrowthBaseline([sample(composed, seconds: 0, bytes: 1_000)])
+            let unmatched = try await tracker.ingest(
+                .changes([RadarChange(eventID: 1, path: decomposed + "/fixture")]),
+                samples: [sample(decomposed, seconds: 1, bytes: 1_350)]
+            )
+            #expect(unmatched.newBursts.isEmpty)
+            let matched = try await tracker.ingest(
+                .changes([RadarChange(eventID: 2, path: composed + "/fixture")]),
+                samples: [sample(composed, seconds: 2, bytes: 1_300)]
+            )
+            stored = try #require(matched.newBursts.first)
+            #expect(stored.path.utf8.elementsEqual(composed.utf8))
+            #expect(stored.increaseBytes == 300 && stored.attribution == .unknown)
+            try await tracker.finishCapture()
+        }
+        let reopened = try RadarLiveTracker(scope: scope, journalDirectory: fixture.journal)
+        let afterReopen = await reopened.progress().recentBursts
+        #expect(afterReopen == [stored])
+        #expect(afterReopen.first?.path.utf8.elementsEqual(composed.utf8) == true)
+    }
+
+    @Test func injectedHandleHintForByteDistinctPathCannotReplaceUnknownAttribution() async throws {
+        let fixture = try RadarFixture()
+        defer { fixture.cleanup() }
+        let (scope, settings, composed, decomposed) = try fixture.byteDistinctGrowthInputs()
+        let tracker = try RadarLiveTracker(scope: scope, journalDirectory: fixture.journal, configuration: settings)
+        try await tracker.beginCapture()
+        try await tracker.seedGrowthBaseline([sample(decomposed, seconds: 0, bytes: 1_000)])
+        let outcome = try await tracker.ingest(
+            .changes([RadarChange(eventID: 1, path: decomposed + "/fixture")]),
+            samples: [sample(composed, seconds: 1, bytes: 1_100), sample(decomposed, seconds: 1, bytes: 1_300)],
+            processHints: [composed: try RadarProcessHint(pid: 42, name: "synthetic-fixture")]
+        )
+        let burst = try #require(outcome.newBursts.first)
+        #expect(burst.path.utf8.elementsEqual(decomposed.utf8) && burst.increaseBytes == 300)
+        #expect(burst.attribution == .unknown)
+        #expect(await tracker.progress().recentBursts == [burst])
+        try await tracker.finishCapture()
     }
 
     @Test func nativeMailboxPublishesOneTerminalLossInsteadOfPartialBacklog() async throws {
