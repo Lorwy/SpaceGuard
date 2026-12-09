@@ -8,6 +8,7 @@ public actor RadarLiveTracker {
     private var state: RadarJournalState
     private var window: RadarGrowthWindow
     private var replayAttempt: RadarReplayStagingAttempt?
+    private var verifiedReplay: RadarReplayStagingReceipt?
 
     public init(
         scope: RadarVolumeScope, journalDirectory: URL, configuration: RadarWindowConfiguration = .standard,
@@ -45,18 +46,20 @@ public actor RadarLiveTracker {
               replayLowerBound(source: reservation.source, context: expected) != nil else { return nil }
         let attempt = RadarReplayStagingAttempt(context: expected, reservation: reservation)
         replayAttempt = attempt
+        verifiedReplay = nil
         return attempt
     }
 
     /// 仅验证并保存历史记录，不调用正常采集、确认或恢复入口；回执是当时观察，不是后续授权。
     func stageReplay(
-        mailbox: RadarSignalMailbox, attempt: RadarReplayStagingAttempt, processed: [RadarChange]
+        mailbox: RadarSignalMailbox, attempt: RadarReplayStagingAttempt, processed: [RadarChange], observedAt: Date? = nil
     ) throws -> RadarReplayStagingReceipt? {
         try Task.checkCancellation()
         guard replayAttempt == attempt, let old = state.cursor,
               let seal = mailbox.sealedReplayForStaging, seal.reservation == attempt.reservation,
               let lower = replayLowerBound(source: seal.reservation.source, context: attempt.context),
-              processed.count == seal.digest.count else { return nil }
+              processed.count == seal.digest.count,
+              observedAt.map({ $0.timeIntervalSinceReferenceDate.isFinite }) != false else { return nil }
         let source = seal.reservation.source
         let expected = attempt.context
 
@@ -73,19 +76,60 @@ public actor RadarLiveTracker {
         guard old.sealedByScan || old.frontierPaths.allSatisfy({ observedFrontier.contains(Data($0.utf8)) }),
               manifest.digest == seal.digest, mailbox.sealedReplayForStaging == seal else { return nil }
         try Task.checkCancellation()
+        if let verifiedReplay {
+            // 同一尝试第一次确认后固定输入时间和文件；重试只回读，不重写来源记录。
+            guard verifiedReplay.observedAt == observedAt,
+                  try replayStageIsCurrent(verifiedReplay, mailbox: mailbox) else { return nil }
+            return verifiedReplay
+        }
 
         let stage = RadarStagedReplay(
             scope: scope, device: source.device, sourceID: source.id, reservationID: attempt.reservation.id,
             ownerGeneration: expected.generation, originalLoss: expected.loss, originalCursor: old.eventID, requestedAfter: lower,
-            changes: processed, fingerprint: seal.digest.fingerprint
+            observedAt: observedAt, changes: processed, fingerprint: seal.digest.fingerprint
         )
         let written = try journal.storeReplayStage(stage)
         // 期间状态由 Radar actor 独占。输入锁不跨磁盘 I/O；若末尾收到迟到数据或丢失，就不能报成功。
         let reopened = try journal.readReplayStage()
         try Task.checkCancellation()
         guard reopened == written, mailbox.sealedReplayForStaging == seal else { return nil }
-        return RadarReplayStagingReceipt(generation: expected.generation, source: source,
-                                         reservationID: attempt.reservation.id, records: seal.digest)
+        let receipt = RadarReplayStagingReceipt(
+            generation: expected.generation, source: source, reservationID: attempt.reservation.id,
+            records: seal.digest, observedAt: observedAt, sidecarBytes: written
+        )
+        verifiedReplay = receipt
+        return receipt
+    }
+
+    /// 只交接当前仍有效的历史观察；成功也不确认 pending、不清除 loss、不推进游标。
+    /// SQLite 与主 journal 不是同一事务。等待账本期间证据过期时不返回回执；
+    /// 已提交的行仍只是备查事实，可按原始输入幂等重试。
+    func recordStagedReplay(
+        _ receipt: RadarReplayStagingReceipt, mailbox: RadarSignalMailbox, ledger: any RadarReplayLedgerWriting
+    ) async throws -> RadarReplayLedgerReceipt? {
+        try Task.checkCancellation()
+        guard try replayStageIsCurrent(receipt, mailbox: mailbox),
+              let stage = try? JSONDecoder().decode(RadarStagedReplay.self, from: receipt.sidecarBytes),
+              let plan = RadarReplayLedgerPlan(stage: stage) else { return nil }
+        try Task.checkCancellation()
+        let ids = try await ledger.recordFileEventReplay(
+            receiptID: plan.receiptID, journalID: plan.journalID, volumeID: plan.volumeID, changes: plan.changes
+        )
+        try Task.checkCancellation()
+        guard try replayStageIsCurrent(receipt, mailbox: mailbox),
+              ids.count == plan.changes.count, Set(ids).count == ids.count, ids.allSatisfy({ $0 > 0 }) else { return nil }
+        return RadarReplayLedgerReceipt(id: plan.receiptID, rowIDs: ids)
+    }
+
+    private func replayStageIsCurrent(_ receipt: RadarReplayStagingReceipt, mailbox: RadarSignalMailbox) throws -> Bool {
+        guard verifiedReplay == receipt, let attempt = replayAttempt,
+              let seal = mailbox.sealedReplayForStaging, seal.reservation == attempt.reservation,
+              receipt.reservationID == seal.reservation.id, receipt.records == seal.digest,
+              receipt.generation == attempt.context.generation,
+              replayLowerBound(source: seal.reservation.source, context: attempt.context) != nil,
+              try journal.readReplayStage() == receipt.sidecarBytes else { return false }
+        // 在磁盘回读后再看一次：邮箱锁不跨 I/O，迟到的真实变化/丢失可否决封口。
+        return mailbox.sealedReplayForStaging == seal
     }
 
     private func replayLowerBound(source: RadarHistoryStream, context: RadarRecoveryContext) -> UInt64? {

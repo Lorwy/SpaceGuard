@@ -58,6 +58,8 @@ struct RadarStagedReplay: Codable {
     let originalLoss: RadarLossReason
     let originalCursor: UInt64
     let requestedAfter: UInt64
+    // 观察时间由调用者提供；不是原生事件时刻，也不是恢复证据。
+    let observedAt: Date?
     let changes: [RadarChange]
     let fingerprint: Data
 }
@@ -68,4 +70,6 @@ struct RadarReplayStagingReceipt: Equatable, Sendable {
     let source: RadarHistoryStream
     let reservationID: UUID
     let records: RadarReplayDigest
+    let observedAt: Date?
+    let sidecarBytes: Data
 }
