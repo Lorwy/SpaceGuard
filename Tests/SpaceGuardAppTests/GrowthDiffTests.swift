@@ -1091,6 +1091,565 @@ final class GrowthDiffTests: XCTestCase {
         return false
     }
 
+    // MARK: - 临时 SQLite 历史快照批次验收（Issue #52 / #6 子卡）
+
+    /// 验收 1：同卷、同根、完整批次且显式绑定 `Scan` 与目录存在性证据时，
+    /// 经 `StorageActor` 写入 → 关闭 → 重开读回后可安全构造可比较快照并驱动总览仪表盘。
+    ///
+    /// - 已知存储接口缺口与本次实现说明：
+    ///   1. `DirectorySnapshot`（`StorageModels.swift`）无 `scanID` / `rootPath` / `volumeUUID` / `coverageScope` 字段，
+    ///      `StorageActor.snapshots(for:limit:)` 仅支持按单目录 `FileIdentity` 查询，**无按 `scanID` 读回目录快照的接口**；
+    ///   2. 严禁凭时间相近（哪怕 `< 1ms`）关联 `Scan` 与 `DirectorySnapshot`；
+    ///   3. 因此本用例仅使用真正带有 `scanID` 外键的 `StorageActor.fileNodes(scanID:parentID:afterID:limit:)` 读回持久化的 `IndexedFileNode`，
+    ///      由带 `scanID` 归属的目录节点聚合构造 `SnapshotBatch`（覆盖口径 `verifiedCompleteCoverage` 仍由测试夹具显式声明，
+    ///      因 `Scan` 表未持久化 `coverageScope` / `coverageReasons` / `gapPaths`）。
+    func testSQLiteRoundTripComparableSnapshotsAndOverviewWithExplicitScanBinding() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        let baseTime = now.addingTimeInterval(-3600)
+        let rootPath = "/Users/test/Workspace"
+        let rootID = FileIdentity(volumeID: 1, fileID: 1000)
+        let derivedID = FileIdentity(volumeID: 1, fileID: 1001)
+        let logsID = FileIdentity(volumeID: 1, fileID: 1002)
+        let addedID = FileIdentity(volumeID: 1, fileID: 1003)
+
+        let dbURL = try makeTemporaryDatabaseURL()
+        defer { cleanupTemporaryDatabase(at: dbURL) }
+
+        let writer = try StorageActor(databaseURL: dbURL)
+        let baselineScanID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootID,
+            volumeUUID: volumeA,
+            startedAt: baseTime.addingTimeInterval(-10),
+            finishedAt: baseTime,
+            directories: [
+                (rootID, "Workspace", rootPath, 2_000, 20),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 1_200, 12),
+                (logsID, "Logs", "\(rootPath)/Logs", 800, 8)
+            ]
+        )
+        let currentScanID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootID,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-10),
+            finishedAt: now,
+            directories: [
+                (rootID, "Workspace", rootPath, 5_500, 35),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 3_000, 20),
+                (addedID, "ModelCache", "\(rootPath)/ModelCache", 2_500, 15)
+            ]
+        )
+        try await writer.close()
+
+        // 彻底关闭后重新打开同一 SQLite 文件，仅通过真正带 scanID 归属的 Scan + FileNode 读回
+        let reader = try StorageActor(databaseURL: dbURL)
+        let baseBatch = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: baselineScanID,
+            verifiedCompleteCoverage: true
+        )
+        let currentBatch = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: currentScanID,
+            verifiedCompleteCoverage: true
+        )
+        try await reader.close()
+
+        let resolvedBase = try XCTUnwrap(baseBatch)
+        let resolvedCurrent = try XCTUnwrap(currentBatch)
+        let report = SnapshotDiffEngine().compare(
+            batches: [resolvedBase],
+            current: resolvedCurrent,
+            window: .oneHour
+        )
+
+        XCTAssertTrue(report.comparability.isComparable)
+        XCTAssertEqual(report.totalNetDeltaBytes, 3_500)
+        XCTAssertEqual(report.entries.first { $0.identity == addedID }?.status, .added)
+        XCTAssertEqual(report.entries.first { $0.identity == derivedID }?.status, .expanded)
+        XCTAssertEqual(report.entries.first { $0.identity == derivedID }?.deltaBytes, 1_800)
+        XCTAssertEqual(report.entries.first { $0.identity == logsID }?.status, .removed)
+
+        // 送入只读总览仪表盘验证联动，并锁住零直接删除铁律
+        await MainActor.run {
+            let overview = OverviewDashboardViewModel(
+                capacityBreakdown: OverviewCapacityBreakdown(
+                    logicalBytes: 5_800,
+                    allocatedBytes: 5_500,
+                    estimatedReclaimableBytes: nil,
+                    actualFreedBytes: nil
+                ),
+                coverageSummary: OverviewCoverageSummary(
+                    coverageScope: resolvedCurrent.coverageScope,
+                    coverageReasons: resolvedCurrent.coverageReasons,
+                    scannedCount: 3,
+                    inaccessibleCount: resolvedCurrent.inaccessibleCount
+                ),
+                historicalBatches: [resolvedBase],
+                currentBatch: resolvedCurrent,
+                topGrowthWindow: .oneHour
+            )
+            XCTAssertFalse(OverviewDashboardViewModel.allowsDirectDeletion)
+            XCTAssertFalse(overview.allowsDirectDeletion)
+            XCTAssertTrue(overview.topGrowthReport.comparability.isComparable)
+            XCTAssertEqual(overview.topGrowthEntries.map(\.identity), [rootID, addedID, derivedID])
+        }
+    }
+
+    /// 验收 2：当存在覆盖缺口、卷/根不一致、或仅凭 `DirectorySnapshot` 读回而无法证明批次归属与覆盖口径时，
+    /// 绝不凭时间相近猜测批次归属，绝不伪造新增/删除或将未知降为零，必须保守判定不可比/未知。
+    func testSQLiteReopenedSnapshotsWithoutBatchProofOrWithGapsStayConservativeUnknown() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_200_000)
+        let rootA = "/Users/test/ProjectA"
+        let rootB = "/Users/test/ProjectB"
+        let dirID = FileIdentity(volumeID: 1, fileID: 2001)
+        let gapDirID = FileIdentity(volumeID: 1, fileID: 2002)
+
+        let dbURL = try makeTemporaryDatabaseURL()
+        defer { cleanupTemporaryDatabase(at: dbURL) }
+
+        let writer = try StorageActor(databaseURL: dbURL)
+        // 写入同刻（0ms 差）与极近（0.5ms 差）的不同根目录/不同扫描，且向 DirectorySnapshot 写入同目录身份快照
+        let sameInstant = now.addingTimeInterval(-3600)
+        let scanRootAID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootA,
+            rootIdentity: FileIdentity(volumeID: 1, fileID: 2000),
+            volumeUUID: volumeA,
+            startedAt: sameInstant.addingTimeInterval(-10),
+            finishedAt: sameInstant,
+            directories: [(dirID, "Build", "\(rootA)/Build", 4_000, 40)]
+        )
+        let scanRootBID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootB,
+            rootIdentity: FileIdentity(volumeID: 1, fileID: 2100),
+            volumeUUID: volumeA,
+            startedAt: sameInstant.addingTimeInterval(-9),
+            finishedAt: sameInstant,
+            directories: [(dirID, "Build", "\(rootB)/Build", 1_000, 10)]
+        )
+        _ = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootA,
+            rootIdentity: FileIdentity(volumeID: 1, fileID: 2000),
+            volumeUUID: volumeA,
+            startedAt: sameInstant.addingTimeInterval(-8),
+            finishedAt: sameInstant.addingTimeInterval(0.0005),
+            directories: [(dirID, "Build", "\(rootA)/Build", 6_500, 50)]
+        )
+        // 带权限缺口（inaccessibleCount = 3）与跨卷（volumeB）的当前扫描
+        let scanWithGapID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootA,
+            rootIdentity: FileIdentity(volumeID: 1, fileID: 2000),
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-10),
+            finishedAt: now,
+            inaccessibleCount: 3,
+            directories: [(gapDirID, "Restricted", "\(rootA)/Restricted", 2_000, 5)]
+        )
+        let scanOtherVolumeID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootA,
+            rootIdentity: FileIdentity(volumeID: 2, fileID: 2000),
+            volumeUUID: volumeB,
+            startedAt: now.addingTimeInterval(-5),
+            finishedAt: now,
+            directories: []
+        )
+        try await writer.close()
+
+        let reader = try StorageActor(databaseURL: dbURL)
+        // 1) 仅按 DirectorySnapshot 读回（不具备 scanID 外键）：即使同刻（0ms）或近时（0.5ms），也禁止凭时间相近关联批次
+        let rawSnapshots = try await reader.snapshots(for: dirID)
+        XCTAssertEqual(rawSnapshots.count, 3)
+
+        // 2) 未经外部完整覆盖证明（verifiedCompleteCoverage = false）时，即使 Scan.inaccessibleCount == 0 也保守降级
+        let unverifiedBase = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: scanRootAID,
+            verifiedCompleteCoverage: false
+        )
+        let rootBBatch = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: scanRootBID,
+            verifiedCompleteCoverage: true
+        )
+        let gappedCurrent = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: scanWithGapID,
+            verifiedCompleteCoverage: true
+        )
+        let otherVolumeCurrent = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: scanOtherVolumeID,
+            verifiedCompleteCoverage: true
+        )
+        try await reader.close()
+
+        let engine = SnapshotDiffEngine()
+
+        // 验证 A：缺失 coverageScope 证明时拒绝判定为可比
+        let unverifiedReport = engine.compare(baseline: unverifiedBase, current: gappedCurrent, window: .oneHour)
+        XCTAssertFalse(unverifiedReport.comparability.isComparable)
+        XCTAssertNil(unverifiedReport.totalNetDeltaBytes)
+        XCTAssertTrue(unverifiedReport.topGrowthEntries().isEmpty)
+        XCTAssertTrue(unverifiedReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
+
+        // 验证 B：根目录不一致被拦截
+        let rootMismatchReport = engine.compare(baseline: rootBBatch, current: gappedCurrent, window: .oneHour)
+        XCTAssertFalse(rootMismatchReport.comparability.isComparable)
+        XCTAssertTrue(rootMismatchReport.comparability.reasons.contains {
+            if case .rootPathMismatch = $0 { return true }
+            return false
+        })
+
+        // 验证 C：卷 UUID 不一致被拦截，且不会将缺失目录伪造为 .removed
+        let volumeMismatchReport = engine.compare(
+            baseline: try await loadUnwrappedBatch(dbURL: dbURL, scanID: scanRootAID),
+            current: otherVolumeCurrent,
+            window: .oneHour
+        )
+        XCTAssertFalse(volumeMismatchReport.comparability.isComparable)
+        XCTAssertNil(volumeMismatchReport.totalNetDeltaBytes)
+        XCTAssertFalse(volumeMismatchReport.entries.contains { $0.status == .removed || $0.status == .added })
+
+        // 验证 D：对不带 scanID 的纯 DirectorySnapshot（含 0ms 同刻与 0.5ms 近时记录），
+        // 无持久 scanID 绑定时保持未知、不配对比较、不报新增或删除
+        let orphanBase = makeBatch(
+            rootPath: rootA,
+            volumeUUID: nil,
+            volumeID: nil,
+            capturedAt: rawSnapshots[2].capturedAt,
+            coverageScope: .partialWithGaps,
+            snapshots: [rawSnapshots[2]]
+        )
+        let orphanSameOrNear = makeBatch(
+            rootPath: rootA,
+            volumeUUID: nil,
+            volumeID: nil,
+            capturedAt: rawSnapshots[0].capturedAt,
+            coverageScope: .partialWithGaps,
+            snapshots: [rawSnapshots[0]]
+        )
+        let orphanReport = engine.compare(baseline: orphanBase, current: orphanSameOrNear, window: .oneHour)
+        XCTAssertFalse(orphanReport.comparability.isComparable)
+        XCTAssertNil(orphanReport.totalNetDeltaBytes)
+        XCTAssertTrue(orphanReport.topGrowthEntries().isEmpty)
+        XCTAssertFalse(orphanReport.entries.contains { $0.status == .added || $0.status == .removed })
+        XCTAssertTrue(orphanReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
+    }
+
+    /// 验收 3：验证经 `StorageActor` 写入并重开读回 `FileNode` 时，`firstSeenAt`、`createdAt` 与 `dateAddedAt` 严格分别报告；
+    /// 存储层无跨扫描首次发现账本及无 `dateAddedAt` 字段，缺失时保持未知，绝不用本次读回时间填补。
+    func testSQLiteRoundTripTimestampsPreserveFirstSeenCreatedAndNilAddedWithoutBackfill() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_300_000)
+        let rootPath = "/Users/test/Downloads"
+        let rootID = FileIdentity(volumeID: 1, fileID: 3000)
+
+        let archiveCreatedAt = now.addingTimeInterval(-60 * 86_400)
+        let archiveModifiedAt = now.addingTimeInterval(-45 * 86_400)
+        let archiveFirstSeenAt = now.addingTimeInterval(-7_200)
+        let missingBirthFirstSeenAt = now.addingTimeInterval(-3 * 86_400)
+
+        let archiveFile = FileNode(
+            parentID: nil,
+            name: "old-archive.tar.zst",
+            path: "\(rootPath)/old-archive.tar.zst",
+            identity: FileIdentity(volumeID: 1, fileID: 3001),
+            fileType: .regularFile,
+            size: SizeMetrics(logicalBytes: 8_000, allocatedBytes: 8_192),
+            timestamps: TimestampSet(
+                createdAt: archiveCreatedAt,
+                modifiedAt: archiveModifiedAt,
+                accessedAt: nil,
+                firstSeenAt: archiveFirstSeenAt
+            ),
+            lastSeenAt: now
+        )
+        let noBirthFile = FileNode(
+            parentID: nil,
+            name: "no-birth.bin",
+            path: "\(rootPath)/no-birth.bin",
+            identity: FileIdentity(volumeID: 1, fileID: 3002),
+            fileType: .regularFile,
+            size: SizeMetrics(logicalBytes: 4_000, allocatedBytes: 4_096),
+            timestamps: TimestampSet(
+                createdAt: nil,
+                modifiedAt: now.addingTimeInterval(-3 * 86_400),
+                accessedAt: nil,
+                firstSeenAt: missingBirthFirstSeenAt
+            ),
+            lastSeenAt: now
+        )
+
+        let dbURL = try makeTemporaryDatabaseURL()
+        defer { cleanupTemporaryDatabase(at: dbURL) }
+
+        let writer = try StorageActor(databaseURL: dbURL)
+        let scanID = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootID,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-10),
+            finishedAt: now,
+            directories: [(rootID, "Downloads", rootPath, 12_288, 2)],
+            files: [archiveFile, noBirthFile]
+        )
+        try await writer.close()
+
+        let reader = try StorageActor(databaseURL: dbURL)
+        let rootNodes = try await reader.fileNodes(scanID: scanID, parentID: nil, afterID: 0, limit: 100)
+        let rootRow = try XCTUnwrap(rootNodes.first { $0.node.identity == rootID })
+        let childNodes = try await reader.fileNodes(scanID: scanID, parentID: rootRow.id, afterID: 0, limit: 100)
+        try await reader.close()
+
+        let readArchive = try XCTUnwrap(childNodes.first { $0.node.identity == archiveFile.identity })
+        let readNoBirth = try XCTUnwrap(childNodes.first { $0.node.identity == noBirthFile.identity })
+
+        // 验证三时间口径各自独立且未用重开时间覆盖
+        XCTAssertEqual(readArchive.node.timestamps.firstSeenAt.timeIntervalSince1970, archiveFirstSeenAt.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(readArchive.node.timestamps.createdAt).timeIntervalSince1970, archiveCreatedAt.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertNil(readNoBirth.node.timestamps.createdAt)
+        XCTAssertEqual(readNoBirth.node.timestamps.firstSeenAt.timeIntervalSince1970, missingBirthFirstSeenAt.timeIntervalSince1970, accuracy: 0.001)
+
+        // StorageActor 无跨扫描首次发现账本接口且不存储 kMDItemDateAdded：
+        // 因此 isFirstSeenBackedByPersistentLedger 必须保持 false，dateAddedAt 必须保持 nil（显示 "—"）
+        let archiveItem = RecentAdditionItem(
+            identity: readArchive.node.identity,
+            name: readArchive.node.name,
+            path: readArchive.node.path,
+            logicalBytes: readArchive.node.size.logicalBytes,
+            allocatedBytes: readArchive.node.size.allocatedBytes,
+            firstSeenAt: readArchive.node.timestamps.firstSeenAt,
+            createdAt: readArchive.node.timestamps.createdAt,
+            dateAddedAt: nil,
+            isFirstSeenBackedByPersistentLedger: false
+        )
+        let noBirthItem = RecentAdditionItem(
+            identity: readNoBirth.node.identity,
+            name: readNoBirth.node.name,
+            path: readNoBirth.node.path,
+            logicalBytes: readNoBirth.node.size.logicalBytes,
+            allocatedBytes: readNoBirth.node.size.allocatedBytes,
+            firstSeenAt: readNoBirth.node.timestamps.firstSeenAt,
+            createdAt: readNoBirth.node.timestamps.createdAt,
+            dateAddedAt: nil,
+            isFirstSeenBackedByPersistentLedger: false
+        )
+
+        XCTAssertFalse(archiveItem.isFirstSeenBackedByPersistentLedger)
+        XCTAssertEqual(archiveItem.formattedDateAddedAt(), "—")
+        XCTAssertEqual(noBirthItem.formattedCreatedAt(), "—")
+        XCTAssertEqual(noBirthItem.formattedDateAddedAt(), "—")
+
+        let classifier = RecentAdditionsClassifier()
+        XCTAssertEqual(classifier.classify(archiveItem, relativeTo: now), .olderOriginRecentlyDiscovered)
+        XCTAssertEqual(classifier.classify(noBirthItem, relativeTo: now), .lastSevenDays)
+    }
+
+    // MARK: - SQLite 验收辅助方法
+
+    private func makeTemporaryDatabaseURL() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuard-GrowthSQLite-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("spaceguard-verify.sqlite")
+    }
+
+    private func cleanupTemporaryDatabase(at dbURL: URL) {
+        try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent())
+    }
+
+    private func persistSyntheticScanBatch(
+        in storage: StorageActor,
+        rootPath: String,
+        rootIdentity: FileIdentity,
+        volumeUUID: UUID?,
+        startedAt: Date,
+        finishedAt: Date,
+        status: ScanStatus = .completed,
+        inaccessibleCount: Int64 = 0,
+        directories: [(identity: FileIdentity, name: String, path: String, allocatedBytes: Int64, fileCount: Int64)],
+        files: [FileNode] = []
+    ) async throws -> Int64 {
+        let scanID = try await storage.beginScan(rootPath: rootPath, volumeUUID: volumeUUID, startedAt: startedAt)
+
+        let rootSnapshot = directories.first { $0.identity == rootIdentity }
+        let rootNode = FileNode(
+            parentID: nil,
+            name: URL(fileURLWithPath: rootPath).lastPathComponent,
+            path: rootPath,
+            identity: rootIdentity,
+            fileType: .directory,
+            size: SizeMetrics(
+                logicalBytes: rootSnapshot?.allocatedBytes ?? 0,
+                allocatedBytes: rootSnapshot?.allocatedBytes ?? 0
+            ),
+            timestamps: TimestampSet(createdAt: startedAt, modifiedAt: finishedAt, accessedAt: nil, firstSeenAt: startedAt),
+            lastSeenAt: finishedAt
+        )
+        let rootRowIDs = try await storage.appendFileNodes([rootNode], scanID: scanID)
+        let rootRowID = rootRowIDs[0]
+
+        let childDirNodes = directories
+            .filter { $0.identity != rootIdentity }
+            .map { dir in
+                FileNode(
+                    parentID: rootRowID,
+                    name: dir.name,
+                    path: dir.path,
+                    identity: dir.identity,
+                    fileType: .directory,
+                    size: SizeMetrics(logicalBytes: dir.allocatedBytes, allocatedBytes: dir.allocatedBytes),
+                    timestamps: TimestampSet(createdAt: startedAt, modifiedAt: finishedAt, accessedAt: nil, firstSeenAt: startedAt),
+                    lastSeenAt: finishedAt
+                )
+            }
+        let childFileNodes = files.map { file in
+            FileNode(
+                parentID: rootRowID,
+                name: file.name,
+                path: file.path,
+                identity: file.identity,
+                fileType: file.fileType,
+                size: file.size,
+                timestamps: file.timestamps,
+                lastSeenAt: file.lastSeenAt,
+                flags: file.flags,
+                permissionState: file.permissionState
+            )
+        }
+        if !childDirNodes.isEmpty || !childFileNodes.isEmpty {
+            _ = try await storage.appendFileNodes(childDirNodes + childFileNodes, scanID: scanID)
+        }
+
+        let snapshots = directories.map { dir in
+            DirectorySnapshot(
+                identity: dir.identity,
+                path: dir.path,
+                capturedAt: finishedAt,
+                allocatedBytes: dir.allocatedBytes,
+                fileCount: dir.fileCount
+            )
+        }
+        if !snapshots.isEmpty {
+            try await storage.appendSnapshots(snapshots)
+        }
+
+        if status != .running {
+            try await storage.finishScan(
+                id: scanID,
+                status: status,
+                finishedAt: finishedAt,
+                inaccessibleCount: inaccessibleCount
+            )
+        }
+        return scanID
+    }
+
+    /// 仅从真正带 `scanID` 归属的 `Scan` 与 `FileNode`（`fileNodes(scanID:...)`）读回并构造 `SnapshotBatch`。
+    /// 彻底不查询无 `scanID` 外键的 `DirectorySnapshot` 表，严禁凭任何时间相近度猜测归属；
+    /// 若存储层缺失完整覆盖口径证明（`verifiedCompleteCoverage == false`）或存在权限缺口，保守降级为不可比。
+    private func loadExplicitlyBoundBatch(
+        from storage: StorageActor,
+        scanID: Int64,
+        verifiedCompleteCoverage: Bool
+    ) async throws -> SnapshotBatch? {
+        guard let scan = try await storage.scan(id: scanID),
+              let finishedAt = scan.finishedAt else {
+            return nil
+        }
+
+        let scanNodes = try await collectScanNodes(from: storage, scanID: scanID)
+        XCTAssertTrue(scanNodes.allSatisfy { $0.scanID == scanID })
+
+        let dirNodes = scanNodes.filter { $0.node.fileType == .directory }
+        var childCounts: [Int64: Int64] = [:]
+        for item in scanNodes {
+            if let parentID = item.node.parentID {
+                childCounts[parentID, default: 0] += 1
+            }
+        }
+        let batchSnapshots = dirNodes.map { item in
+            DirectorySnapshot(
+                identity: item.node.identity,
+                path: item.node.path,
+                capturedAt: finishedAt,
+                allocatedBytes: item.node.size.allocatedBytes,
+                fileCount: childCounts[item.id] ?? 0
+            )
+        }
+
+        let isComplete = scan.status == .completed && scan.inaccessibleCount == 0 && verifiedCompleteCoverage
+        let scope: ScanCoverageScope
+        if scan.status == .cancelled {
+            scope = .partialCancelled
+        } else if scan.status == .failed {
+            scope = .failed
+        } else if isComplete {
+            scope = .complete
+        } else {
+            scope = .partialWithGaps
+        }
+
+        let dirIDs = Set(dirNodes.map(\.node.identity))
+        let evidence: DirectoryExistenceEvidence = (isComplete && !dirIDs.isEmpty)
+            ? .completeDirectorySet(dirIDs)
+            : .snapshotsOnly
+
+        return SnapshotBatch(
+            scanID: scan.id,
+            rootPath: scan.rootPath,
+            volumeUUID: scan.volumeUUID,
+            volumeID: dirNodes.first?.node.identity.volumeID,
+            capturedAt: finishedAt,
+            coverageScope: scope,
+            coverageReasons: [],
+            inaccessibleCount: scan.inaccessibleCount,
+            gapPaths: [],
+            snapshots: batchSnapshots,
+            verifiedRootAllocatedBytes: nil,
+            existenceEvidence: evidence
+        )
+    }
+
+    private func loadUnwrappedBatch(dbURL: URL, scanID: Int64) async throws -> SnapshotBatch {
+        let reader = try StorageActor(databaseURL: dbURL)
+        let batch = try await loadExplicitlyBoundBatch(
+            from: reader,
+            scanID: scanID,
+            verifiedCompleteCoverage: true
+        )
+        try await reader.close()
+        return try XCTUnwrap(batch)
+    }
+
+    private func collectScanNodes(from storage: StorageActor, scanID: Int64) async throws -> [IndexedFileNode] {
+        var collected: [IndexedFileNode] = []
+        var queue: [Int64?] = [nil]
+        while let parentID = queue.first {
+            queue.removeFirst()
+            var afterID: Int64 = 0
+            while true {
+                let page = try await storage.fileNodes(scanID: scanID, parentID: parentID, afterID: afterID, limit: 200)
+                if page.isEmpty { break }
+                collected.append(contentsOf: page)
+                for item in page where item.node.fileType == .directory {
+                    queue.append(item.id)
+                }
+                if page.count < 200 { break }
+                afterID = page[page.count - 1].id
+            }
+        }
+        return collected
+    }
+
     private func makeBatch(
         rootPath: String,
         volumeUUID: UUID?,
