@@ -1,0 +1,179 @@
+import Foundation
+import Observation
+import SpaceGuardCore
+import SpaceGuardDeletion
+import SpaceGuardRules
+
+/// 候选清理视图的 ViewModel，负责类别筛选、安全勾选控制、OTA 版本回滚及不可变清单构建。
+///
+/// 严禁直接访问文件系统或执行删除；所有候选的勾选与清单生成均严格受限于
+/// `CleanCandidateItem.isSelectable` 与 `ManifestBuilder` 静态门禁。
+@MainActor
+@Observable
+public final class CleanViewModel {
+    /// 全部清理候选项
+    public private(set) var items: [CleanCandidateItem]
+
+    /// 当前选中的规则类别筛选条件；`nil` 表示显示全部类别
+    public var selectedCategory: CleanCandidateCategory?
+
+    /// `#22` 开发工程 / Git Worktree 候选区块状态（缺失时显示未启用，不阻塞通用清理）
+    public var devSectionState: DevCleanupSectionState
+
+    /// 当前 OTA 规则包状态快照
+    public private(set) var otaStatus: OTAStatusSnapshot
+
+    /// 最近一次 OTA 回滚或清单构建的错误信息
+    public private(set) var lastErrorMessage: String?
+
+    /// 是否正在执行 OTA 状态刷新或回滚
+    public private(set) var isPerformingOTAOperation: Bool = false
+
+    private let otaController: (any OTARulePackControlling)?
+
+    public init(
+        items: [CleanCandidateItem] = [],
+        selectedCategory: CleanCandidateCategory? = nil,
+        devSectionState: DevCleanupSectionState = .unavailable(reason: "开发工程与 Worktree 发现模块未启用"),
+        otaStatus: OTAStatusSnapshot = OTAStatusSnapshot(),
+        otaController: (any OTARulePackControlling)? = nil
+    ) {
+        self.items = items
+        self.selectedCategory = selectedCategory
+        self.devSectionState = devSectionState
+        self.otaStatus = otaStatus
+        self.otaController = otaController
+    }
+
+    /// 按当前类别筛选后的候选项列表。
+    public var filteredItems: [CleanCandidateItem] {
+        guard let selectedCategory else { return items }
+        return items.filter { $0.category == selectedCategory }
+    }
+
+    /// 当前已合法选中的候选项列表。
+    public var selectedItems: [CleanCandidateItem] {
+        items.filter { $0.isSelectable && $0.isSelected }
+    }
+
+    /// 已选条目数量。
+    public var selectedCount: Int {
+        selectedItems.count
+    }
+
+    /// 已选条目可信预计可释放空间（任一项未知时整体为 `nil`，绝不以逻辑大小替代）。
+    public var selectedEstimatedReclaimableBytes: Int64? {
+        let selected = selectedItems
+        guard !selected.isEmpty else { return 0 }
+        var total: Int64 = 0
+        for item in selected {
+            guard let est = item.estimatedReclaimableBytes else {
+                return nil
+            }
+            total += est
+        }
+        return total
+    }
+
+    /// 当前是否存在可提交到事务预览的合法选中项。
+    public var canPrepareTransaction: Bool {
+        !selectedItems.isEmpty
+    }
+
+    /// 设置指定候选项的勾选状态；对于禁选条目一律拒绝并保持 `false`。
+    @discardableResult
+    public func setSelection(_ selected: Bool, for itemID: UUID) -> Bool {
+        guard let idx = items.firstIndex(where: { $0.id == itemID }) else {
+            return false
+        }
+        guard items[idx].isSelectable else {
+            items[idx].isSelected = false
+            return false
+        }
+        items[idx].isSelected = selected
+        lastErrorMessage = nil
+        return true
+    }
+
+    /// 应用安全默认勾选：仅选中合法、非不确定且允许默认选中的 R1 条目。
+    public func applyDefaultSelections() {
+        for idx in items.indices {
+            let item = items[idx]
+            let shouldSelect = item.isSelectable
+                && !item.isUncertaintyFlagged
+                && item.effectiveRisk.allowsDefaultSelection
+                && item.classification.defaultSelected
+            items[idx].isSelected = shouldSelect
+        }
+    }
+
+    /// 清空全部勾选状态。
+    public func clearAllSelections() {
+        for idx in items.indices {
+            items[idx].isSelected = false
+        }
+    }
+
+    /// 通过 `ManifestBuilder` 构建不可变删除事务清单。
+    public func buildManifest(
+        operationType: OperationType = .cleanup,
+        denylist: HardcodedDenylist = HardcodedDenylist(),
+        manifestID: UUID = UUID(),
+        createdAt: Date = Date()
+    ) throws -> OperationManifest {
+        do {
+            let candidates = selectedItems.map { $0.makeDeletionCandidate() }
+            let manifest = try ManifestBuilder.build(
+                from: candidates,
+                operationType: operationType,
+                denylist: denylist,
+                manifestID: manifestID,
+                createdAt: createdAt
+            )
+            lastErrorMessage = nil
+            return manifest
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// 刷新 OTA 规则包当前版本与回滚历史。
+    public func refreshOTAStatus() async {
+        guard let otaController else { return }
+        isPerformingOTAOperation = true
+        defer { isPerformingOTAOperation = false }
+        otaStatus = await otaController.loadStatus()
+    }
+
+    /// 执行 OTA 一键回滚至上一有效版本（或基线）。
+    public func rollbackOTAToPrevious() async {
+        await performOTATransition { controller in
+            try await controller.rollbackToPrevious()
+        }
+    }
+
+    /// 执行 OTA 回滚至指定历史版本。
+    public func rollbackOTA(to version: String) async {
+        await performOTATransition { controller in
+            try await controller.rollback(to: version)
+        }
+    }
+
+    private func performOTATransition(
+        _ operation: (any OTARulePackControlling) async throws -> OTAStatusSnapshot
+    ) async {
+        guard let otaController else {
+            lastErrorMessage = "当前未配置 OTA 规则控制器"
+            return
+        }
+        isPerformingOTAOperation = true
+        defer { isPerformingOTAOperation = false }
+        do {
+            otaStatus = try await operation(otaController)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "OTA 回滚失败：\(error.localizedDescription)"
+        }
+    }
+}
