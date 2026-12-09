@@ -1677,4 +1677,325 @@ final class GrowthDiffTests: XCTestCase {
             existenceEvidence: existenceEvidence
         )
     }
+
+    // MARK: - #64 MBP 实窗验证总览与增长页消费隔离 SQLite 历史快照批次
+
+    @MainActor
+    private static func mountRealInsightWindow<Content: View>(rootView: Content) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: rootView)
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+        window.layoutIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private static func pumpInsightWindow(_ window: NSWindow) {
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        window.layoutIfNeeded()
+    }
+
+    private func persistMultiWindowSQLiteFixture(
+        dbURL: URL,
+        now: Date
+    ) async throws -> (historical: [SnapshotBatch], currentComplete: SnapshotBatch, currentWithGaps: SnapshotBatch) {
+        let rootPath = "/Users/verify-64"
+        let rootIdentity = FileIdentity(volumeID: 1, fileID: 1)
+        let derivedID = FileIdentity(volumeID: 1, fileID: 10)
+        let cacheID = FileIdentity(volumeID: 1, fileID: 11)
+        let oldArchiveID = FileIdentity(volumeID: 1, fileID: 12)
+        let newCacheID = FileIdentity(volumeID: 1, fileID: 13)
+
+        let writer = try StorageActor(databaseURL: dbURL)
+
+        let id30d = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-30 * 86_400 - 10),
+            finishedAt: now.addingTimeInterval(-30 * 86_400),
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 900_000, 3),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 400_000, 10),
+                (cacheID, "Caches", "\(rootPath)/Caches", 200_000, 5),
+                (oldArchiveID, "OldArchive", "\(rootPath)/OldArchive", 300_000, 4)
+            ]
+        )
+        let id7d = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-7 * 86_400 - 10),
+            finishedAt: now.addingTimeInterval(-7 * 86_400),
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 1_100_000, 3),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 600_000, 12),
+                (cacheID, "Caches", "\(rootPath)/Caches", 200_000, 5),
+                (oldArchiveID, "OldArchive", "\(rootPath)/OldArchive", 300_000, 4)
+            ]
+        )
+        let id24h = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-86_400 - 10),
+            finishedAt: now.addingTimeInterval(-86_400),
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 1_000_000, 2),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 800_000, 14),
+                (cacheID, "Caches", "\(rootPath)/Caches", 200_000, 5)
+            ]
+        )
+        let id1h = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-3_600 - 10),
+            finishedAt: now.addingTimeInterval(-3_600),
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 1_300_000, 3),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 1_000_000, 16),
+                (cacheID, "Caches", "\(rootPath)/Caches", 200_000, 5),
+                (newCacheID, "NewCache", "\(rootPath)/NewCache", 100_000, 2)
+            ]
+        )
+        let idCurrent = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-10),
+            finishedAt: now,
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 2_050_000, 3),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 1_600_000, 20),
+                (cacheID, "Caches", "\(rootPath)/Caches", 200_000, 5),
+                (newCacheID, "NewCache", "\(rootPath)/NewCache", 250_000, 4)
+            ]
+        )
+        let idGapped = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootPath,
+            rootIdentity: rootIdentity,
+            volumeUUID: volumeA,
+            startedAt: now.addingTimeInterval(-5),
+            finishedAt: now.addingTimeInterval(5),
+            status: .completed,
+            inaccessibleCount: 3,
+            directories: [
+                (rootIdentity, "verify-64", rootPath, 1_600_000, 1),
+                (derivedID, "DerivedData", "\(rootPath)/DerivedData", 1_600_000, 20)
+            ]
+        )
+        try await writer.close()
+
+        let batch30d = try await loadUnwrappedBatch(dbURL: dbURL, scanID: id30d)
+        let batch7d = try await loadUnwrappedBatch(dbURL: dbURL, scanID: id7d)
+        let batch24h = try await loadUnwrappedBatch(dbURL: dbURL, scanID: id24h)
+        let batch1h = try await loadUnwrappedBatch(dbURL: dbURL, scanID: id1h)
+        let currentComplete = try await loadUnwrappedBatch(dbURL: dbURL, scanID: idCurrent)
+        let currentWithGaps = try await loadUnwrappedBatch(dbURL: dbURL, scanID: idGapped)
+        return ([batch30d, batch7d, batch24h, batch1h], currentComplete, currentWithGaps)
+    }
+
+    func testGrowthDiffViewRealWindowConsumesSQLiteMultiWindowBatches() async throws {
+        let dbURL = try makeTemporaryDatabaseURL()
+        defer { cleanupTemporaryDatabase(at: dbURL) }
+
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        let fixture = try await persistMultiWindowSQLiteFixture(dbURL: dbURL, now: now)
+
+        let recentItems: [RecentAdditionItem] = [
+            RecentAdditionItem(
+                identity: FileIdentity(volumeID: 1, fileID: 501),
+                name: "build.xcactivitylog",
+                path: "/Users/verify-64/DerivedData/build.xcactivitylog",
+                logicalBytes: 320_000,
+                allocatedBytes: 320_000,
+                firstSeenAt: now.addingTimeInterval(-600),
+                createdAt: now.addingTimeInterval(-600),
+                dateAddedAt: now.addingTimeInterval(-590)
+            ),
+            RecentAdditionItem(
+                identity: FileIdentity(volumeID: 1, fileID: 502),
+                name: "legacy-backup.tar",
+                path: "/Users/verify-64/NewCache/legacy-backup.tar",
+                logicalBytes: 150_000,
+                allocatedBytes: 150_000,
+                firstSeenAt: now.addingTimeInterval(-1_800),
+                createdAt: now.addingTimeInterval(-90 * 86_400),
+                dateAddedAt: now.addingTimeInterval(-1_800)
+            )
+        ]
+
+        try await MainActor.run {
+            let viewModel = GrowthDiffViewModel(
+                historicalBatches: fixture.historical,
+                currentBatch: fixture.currentComplete,
+                recentItems: recentItems,
+                selectedWindow: .oneHour,
+                referenceDate: now
+            )
+            let window = Self.mountRealInsightWindow(rootView: GrowthDiffView(viewModel: viewModel))
+            defer {
+                window.orderOut(nil)
+                window.close()
+            }
+
+            let expectedDeltaByWindow: [(GrowthTimeWindow, Int64, Bool)] = [
+                (.oneHour, 600_000, false),
+                (.twentyFourHours, 800_000, false),
+                (.sevenDays, 1_000_000, true),
+                (.thirtyDays, 1_200_000, true)
+            ]
+
+            for (timeWindow, expectedDerivedDelta, expectsOldArchiveRemoved) in expectedDeltaByWindow {
+                viewModel.selectedWindow = timeWindow
+                Self.pumpInsightWindow(window)
+
+                let report = viewModel.diffReport
+                XCTAssertEqual(report.comparability, .comparable, "\(timeWindow.rawValue) 窗口应基于同卷同根完整快照可比")
+                let nonRootEntries = report.entries.filter { $0.path != "/Users/verify-64" }
+                XCTAssertEqual(nonRootEntries.first?.displayName, "DerivedData")
+                XCTAssertEqual(nonRootEntries.first?.deltaBytes, expectedDerivedDelta)
+
+                let newCacheEntry = report.entries.first { $0.displayName == "NewCache" }
+                if timeWindow == .twentyFourHours || timeWindow == .sevenDays || timeWindow == .thirtyDays {
+                    XCTAssertEqual(newCacheEntry?.status, .added)
+                } else {
+                    XCTAssertEqual(newCacheEntry?.status, .expanded)
+                    XCTAssertEqual(newCacheEntry?.deltaBytes, 150_000)
+                }
+
+                let removedEntry = report.entries.first { $0.displayName == "OldArchive" }
+                if expectsOldArchiveRemoved {
+                    XCTAssertEqual(removedEntry?.status, .removed)
+                } else {
+                    XCTAssertNil(removedEntry)
+                }
+            }
+
+            // 切换至近期新增分栏，验证 firstSeenAt / birthtime / dateAdded 三时间口径严格分离
+            viewModel.selectedTab = .recentAdditions
+            Self.pumpInsightWindow(window)
+            let sections = viewModel.recentSections
+            let todaySection = try XCTUnwrap(sections.first { $0.group == .today })
+            XCTAssertTrue(todaySection.items.contains { $0.name == "build.xcactivitylog" })
+            let olderOriginSection = try XCTUnwrap(sections.first { $0.group == .olderOriginRecentlyDiscovered })
+            XCTAssertTrue(olderOriginSection.items.contains { $0.name == "legacy-backup.tar" })
+
+            // 切换为隔离 SQLite 读回的权限缺口批次（inaccessibleCount == 3），验证保守标未知、绝不误报目录被删
+            viewModel.selectedTab = .directoryDiff
+            viewModel.selectedWindow = .sevenDays
+            viewModel.updateData(
+                historicalBatches: fixture.historical,
+                currentBatch: fixture.currentWithGaps,
+                recentItems: recentItems,
+                referenceDate: now
+            )
+            Self.pumpInsightWindow(window)
+            let gappedReport = viewModel.diffReport
+            XCTAssertNotEqual(gappedReport.comparability, .comparable)
+            XCTAssertTrue(gappedReport.entries.allSatisfy { $0.status != .removed })
+
+            print("[GrowthOverviewWindowVerify] view=GrowthDiff windows=4 gap_comparability=\(gappedReport.comparability)")
+        }
+    }
+
+    func testOverviewDashboardRealWindowConsumesSQLiteSnapshotsWithoutDeletionEntry() async throws {
+        let dbURL = try makeTemporaryDatabaseURL()
+        defer { cleanupTemporaryDatabase(at: dbURL) }
+
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        let fixture = try await persistMultiWindowSQLiteFixture(dbURL: dbURL, now: now)
+
+        await MainActor.run {
+            var recordedDestinations: [OverviewGuideDestination] = []
+            let capacity = OverviewCapacityBreakdown(
+                logicalBytes: 2_300_000,
+                allocatedBytes: 2_050_000,
+                estimatedReclaimableBytes: nil,
+                actualFreedBytes: nil
+            )
+            let completeCoverage = OverviewCoverageSummary(
+                coverageScope: .complete,
+                coverageReasons: [],
+                scannedCount: 29,
+                inaccessibleCount: 0
+            )
+
+            let viewModel = OverviewDashboardViewModel(
+                capacityBreakdown: capacity,
+                coverageSummary: completeCoverage,
+                historicalBatches: fixture.historical,
+                currentBatch: fixture.currentComplete,
+                topGrowthWindow: .twentyFourHours,
+                onRequestNavigate: { recordedDestinations.append($0) }
+            )
+
+            let window = Self.mountRealInsightWindow(
+                rootView: OverviewDashboardView(viewModel: viewModel) {
+                    EmptyView()
+                }
+            )
+            defer {
+                window.orderOut(nil)
+                window.close()
+            }
+
+            XCTAssertEqual(capacity.formattedEstimatedReclaimableBytes, "未知")
+            XCTAssertEqual(capacity.formattedActualFreedBytes, "暂无 / 0 B")
+            XCTAssertFalse(OverviewDashboardViewModel.allowsDirectDeletion)
+            XCTAssertFalse(viewModel.allowsDirectDeletion)
+            XCTAssertEqual(OverviewGuideDestination.allCases, [.radar, .growth, .clean])
+
+            for timeWindow in GrowthTimeWindow.allCases {
+                viewModel.topGrowthWindow = timeWindow
+                Self.pumpInsightWindow(window)
+                XCTAssertEqual(viewModel.topGrowthReport.comparability, .comparable)
+                XCTAssertLessThanOrEqual(viewModel.topGrowthEntries.count, 5)
+                XCTAssertTrue(viewModel.topGrowthEntries.contains { $0.displayName == "DerivedData" })
+            }
+
+            // 只读跳转引导仅记录导航目标，无直接删除入口
+            for dest in OverviewGuideDestination.allCases {
+                viewModel.navigate(to: dest)
+            }
+            XCTAssertEqual(recordedDestinations, [.radar, .growth, .clean])
+
+            // 切换为含 3 处权限缺口的不完整覆盖摘要与 SQLite 缺口批次
+            let gappedCoverage = OverviewCoverageSummary(
+                coverageScope: .partialWithGaps,
+                coverageReasons: [.hasInaccessiblePaths],
+                scannedCount: 21,
+                inaccessibleCount: 3
+            )
+            viewModel.updateOverview(
+                capacityBreakdown: capacity,
+                coverageSummary: gappedCoverage,
+                historicalBatches: fixture.historical,
+                currentBatch: fixture.currentWithGaps
+            )
+            Self.pumpInsightWindow(window)
+
+            XCTAssertEqual(viewModel.coverageSummary?.isCompleteCoverage, false)
+            XCTAssertTrue(viewModel.coverageSummary?.honestCoverageLabel.contains("未达 100%") == true)
+            XCTAssertNotEqual(viewModel.topGrowthReport.comparability, .comparable)
+
+            print("[GrowthOverviewWindowVerify] view=Overview top_entries=\(viewModel.topGrowthEntries.count) gap_label=\(viewModel.coverageSummary?.honestCoverageLabel ?? "")")
+        }
+    }
 }
