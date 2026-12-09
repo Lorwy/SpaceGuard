@@ -17,7 +17,8 @@ let package = Package(
         .library(name: "SpaceGuardDeletion", targets: ["SpaceGuardDeletion"]),
         .library(name: "SpaceGuardUninstaller", targets: ["SpaceGuardUninstaller"]),
         .library(name: "SpaceGuardDedupe", targets: ["SpaceGuardDedupe"]),
-        .library(name: "SpaceGuardAI", targets: ["SpaceGuardAI"])
+        .library(name: "SpaceGuardAI", targets: ["SpaceGuardAI"]),
+        .library(name: "SpaceGuardXPC", targets: ["SpaceGuardXPC"])
     ],
     targets: [
         .target(
@@ -54,6 +55,9 @@ let package = Package(
         .target(
             name: "SpaceGuardAI",
             dependencies: ["SpaceGuardCore", "SpaceGuardRules"]
+        ),
+        .target(
+            name: "SpaceGuardXPC"
         ),
         .executableTarget(
             name: "SpaceGuardApp",
@@ -114,6 +118,10 @@ let package = Package(
         .testTarget(
             name: "SpaceGuardAITests",
             dependencies: ["SpaceGuardAI", "SpaceGuardCore", "SpaceGuardRules"]
+        ),
+        .testTarget(
+            name: "SpaceGuardXPCTests",
+            dependencies: ["SpaceGuardXPC"]
         )
     ]
 )
