@@ -1096,11 +1096,13 @@ final class GrowthDiffTests: XCTestCase {
     /// 验收 1：同卷、同根、完整批次且显式绑定 `Scan` 与目录存在性证据时，
     /// 经 `StorageActor` 写入 → 关闭 → 重开读回后可安全构造可比较快照并驱动总览仪表盘。
     ///
-    /// - 已知存储接口缺口记录：
-    ///   1. `DirectorySnapshot`（`StorageModels.swift`）无 `scanID` / `rootPath` / `volumeUUID` / `coverageScope` 字段；
-    ///   2. `StorageActor.snapshots(for:limit:)` 仅支持按单目录 `FileIdentity` 查询，不支持按 `scanID` 批量读回快照；
-    ///   3. `Scan` 仅持久化 `status` 与 `inaccessibleCount`，缺失 `coverageScope`、`coverageReasons` 与 `gapPaths` 明细。
-    ///   因此本用例通过显式保留 `scanID` 及完整目录集合来验证“证据充分时可比”的上限能力。
+    /// - 已知存储接口缺口与本次实现说明：
+    ///   1. `DirectorySnapshot`（`StorageModels.swift`）无 `scanID` / `rootPath` / `volumeUUID` / `coverageScope` 字段，
+    ///      `StorageActor.snapshots(for:limit:)` 仅支持按单目录 `FileIdentity` 查询，**无按 `scanID` 读回目录快照的接口**；
+    ///   2. 严禁凭时间相近（哪怕 `< 1ms`）关联 `Scan` 与 `DirectorySnapshot`；
+    ///   3. 因此本用例仅使用真正带有 `scanID` 外键的 `StorageActor.fileNodes(scanID:parentID:afterID:limit:)` 读回持久化的 `IndexedFileNode`，
+    ///      由带 `scanID` 归属的目录节点聚合构造 `SnapshotBatch`（覆盖口径 `verifiedCompleteCoverage` 仍由测试夹具显式声明，
+    ///      因 `Scan` 表未持久化 `coverageScope` / `coverageReasons` / `gapPaths`）。
     func testSQLiteRoundTripComparableSnapshotsAndOverviewWithExplicitScanBinding() async throws {
         let now = Date(timeIntervalSince1970: 1_800_100_000)
         let baseTime = now.addingTimeInterval(-3600)
@@ -1142,18 +1144,16 @@ final class GrowthDiffTests: XCTestCase {
         )
         try await writer.close()
 
-        // 彻底关闭后重新打开同一 SQLite 文件读回验证
+        // 彻底关闭后重新打开同一 SQLite 文件，仅通过真正带 scanID 归属的 Scan + FileNode 读回
         let reader = try StorageActor(databaseURL: dbURL)
         let baseBatch = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: baselineScanID,
-            directoryIdentitiesToFetch: [rootID, derivedID, logsID],
             verifiedCompleteCoverage: true
         )
         let currentBatch = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: currentScanID,
-            directoryIdentitiesToFetch: [rootID, derivedID, addedID],
             verifiedCompleteCoverage: true
         )
         try await reader.close()
@@ -1212,14 +1212,15 @@ final class GrowthDiffTests: XCTestCase {
         defer { cleanupTemporaryDatabase(at: dbURL) }
 
         let writer = try StorageActor(databaseURL: dbURL)
-        // 两次仅相隔 5 秒但属于不同根目录的扫描，写入同卷目录快照
+        // 写入同刻（0ms 差）与极近（0.5ms 差）的不同根目录/不同扫描，且向 DirectorySnapshot 写入同目录身份快照
+        let sameInstant = now.addingTimeInterval(-3600)
         let scanRootAID = try await persistSyntheticScanBatch(
             in: writer,
             rootPath: rootA,
             rootIdentity: FileIdentity(volumeID: 1, fileID: 2000),
             volumeUUID: volumeA,
-            startedAt: now.addingTimeInterval(-3610),
-            finishedAt: now.addingTimeInterval(-3605),
+            startedAt: sameInstant.addingTimeInterval(-10),
+            finishedAt: sameInstant,
             directories: [(dirID, "Build", "\(rootA)/Build", 4_000, 40)]
         )
         let scanRootBID = try await persistSyntheticScanBatch(
@@ -1227,9 +1228,18 @@ final class GrowthDiffTests: XCTestCase {
             rootPath: rootB,
             rootIdentity: FileIdentity(volumeID: 1, fileID: 2100),
             volumeUUID: volumeA,
-            startedAt: now.addingTimeInterval(-3604),
-            finishedAt: now.addingTimeInterval(-3600),
+            startedAt: sameInstant.addingTimeInterval(-9),
+            finishedAt: sameInstant,
             directories: [(dirID, "Build", "\(rootB)/Build", 1_000, 10)]
+        )
+        _ = try await persistSyntheticScanBatch(
+            in: writer,
+            rootPath: rootA,
+            rootIdentity: FileIdentity(volumeID: 1, fileID: 2000),
+            volumeUUID: volumeA,
+            startedAt: sameInstant.addingTimeInterval(-8),
+            finishedAt: sameInstant.addingTimeInterval(0.0005),
+            directories: [(dirID, "Build", "\(rootA)/Build", 6_500, 50)]
         )
         // 带权限缺口（inaccessibleCount = 3）与跨卷（volumeB）的当前扫描
         let scanWithGapID = try await persistSyntheticScanBatch(
@@ -1254,33 +1264,29 @@ final class GrowthDiffTests: XCTestCase {
         try await writer.close()
 
         let reader = try StorageActor(databaseURL: dbURL)
-        // 1) 仅按 DirectorySnapshot 读回（不具备 scanID 外键）：无法区分 ProjectA 与 ProjectB，禁止凭时间相近猜测
+        // 1) 仅按 DirectorySnapshot 读回（不具备 scanID 外键）：即使同刻（0ms）或近时（0.5ms），也禁止凭时间相近关联批次
         let rawSnapshots = try await reader.snapshots(for: dirID)
-        XCTAssertEqual(rawSnapshots.count, 2)
+        XCTAssertEqual(rawSnapshots.count, 3)
 
         // 2) 未经外部完整覆盖证明（verifiedCompleteCoverage = false）时，即使 Scan.inaccessibleCount == 0 也保守降级
         let unverifiedBase = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: scanRootAID,
-            directoryIdentitiesToFetch: [dirID],
             verifiedCompleteCoverage: false
         )
         let rootBBatch = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: scanRootBID,
-            directoryIdentitiesToFetch: [dirID],
             verifiedCompleteCoverage: true
         )
         let gappedCurrent = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: scanWithGapID,
-            directoryIdentitiesToFetch: [gapDirID],
             verifiedCompleteCoverage: true
         )
         let otherVolumeCurrent = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: scanOtherVolumeID,
-            directoryIdentitiesToFetch: [],
             verifiedCompleteCoverage: true
         )
         try await reader.close()
@@ -1304,7 +1310,7 @@ final class GrowthDiffTests: XCTestCase {
 
         // 验证 C：卷 UUID 不一致被拦截，且不会将缺失目录伪造为 .removed
         let volumeMismatchReport = engine.compare(
-            baseline: try await loadUnwrappedBatch(dbURL: dbURL, scanID: scanRootAID, identities: [dirID]),
+            baseline: try await loadUnwrappedBatch(dbURL: dbURL, scanID: scanRootAID),
             current: otherVolumeCurrent,
             window: .oneHour
         )
@@ -1312,16 +1318,17 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertNil(volumeMismatchReport.totalNetDeltaBytes)
         XCTAssertFalse(volumeMismatchReport.entries.contains { $0.status == .removed || $0.status == .added })
 
-        // 验证 D：仅凭无卷/无覆盖口径的纯快照构造批次（模拟未知来源快照）绝不会伪造新增或零增长
+        // 验证 D：对不带 scanID 的纯 DirectorySnapshot（含 0ms 同刻与 0.5ms 近时记录），
+        // 无持久 scanID 绑定时保持未知、不配对比较、不报新增或删除
         let orphanBase = makeBatch(
             rootPath: rootA,
             volumeUUID: nil,
             volumeID: nil,
-            capturedAt: rawSnapshots[1].capturedAt,
+            capturedAt: rawSnapshots[2].capturedAt,
             coverageScope: .partialWithGaps,
-            snapshots: [rawSnapshots[1]]
+            snapshots: [rawSnapshots[2]]
         )
-        let orphanCurrent = makeBatch(
+        let orphanSameOrNear = makeBatch(
             rootPath: rootA,
             volumeUUID: nil,
             volumeID: nil,
@@ -1329,9 +1336,11 @@ final class GrowthDiffTests: XCTestCase {
             coverageScope: .partialWithGaps,
             snapshots: [rawSnapshots[0]]
         )
-        let orphanReport = engine.compare(baseline: orphanBase, current: orphanCurrent, window: .oneHour)
+        let orphanReport = engine.compare(baseline: orphanBase, current: orphanSameOrNear, window: .oneHour)
         XCTAssertFalse(orphanReport.comparability.isComparable)
         XCTAssertNil(orphanReport.totalNetDeltaBytes)
+        XCTAssertTrue(orphanReport.topGrowthEntries().isEmpty)
+        XCTAssertFalse(orphanReport.entries.contains { $0.status == .added || $0.status == .removed })
         XCTAssertTrue(orphanReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
     }
 
@@ -1544,12 +1553,12 @@ final class GrowthDiffTests: XCTestCase {
         return scanID
     }
 
-    /// 仅在显式已知 `scanID` 与目标目录集合的前提下，从 `StorageActor` 读回并构造 `SnapshotBatch`。
+    /// 仅从真正带 `scanID` 归属的 `Scan` 与 `FileNode`（`fileNodes(scanID:...)`）读回并构造 `SnapshotBatch`。
+    /// 彻底不查询无 `scanID` 外键的 `DirectorySnapshot` 表，严禁凭任何时间相近度猜测归属；
     /// 若存储层缺失完整覆盖口径证明（`verifiedCompleteCoverage == false`）或存在权限缺口，保守降级为不可比。
     private func loadExplicitlyBoundBatch(
         from storage: StorageActor,
         scanID: Int64,
-        directoryIdentitiesToFetch: [FileIdentity],
         verifiedCompleteCoverage: Bool
     ) async throws -> SnapshotBatch? {
         guard let scan = try await storage.scan(id: scanID),
@@ -1557,13 +1566,24 @@ final class GrowthDiffTests: XCTestCase {
             return nil
         }
 
-        var batchSnapshots: [DirectorySnapshot] = []
-        for identity in directoryIdentitiesToFetch {
-            let history = try await storage.snapshots(for: identity, limit: 100)
-            // 由于 DirectorySnapshot 无 scanID 外键，仅能在已知 scan.finishedAt 时精确匹配时间戳；禁止模糊时间窗口猜测
-            if let exact = history.first(where: { abs($0.capturedAt.timeIntervalSince(finishedAt)) < 0.001 }) {
-                batchSnapshots.append(exact)
+        let scanNodes = try await collectScanNodes(from: storage, scanID: scanID)
+        XCTAssertTrue(scanNodes.allSatisfy { $0.scanID == scanID })
+
+        let dirNodes = scanNodes.filter { $0.node.fileType == .directory }
+        var childCounts: [Int64: Int64] = [:]
+        for item in scanNodes {
+            if let parentID = item.node.parentID {
+                childCounts[parentID, default: 0] += 1
             }
+        }
+        let batchSnapshots = dirNodes.map { item in
+            DirectorySnapshot(
+                identity: item.node.identity,
+                path: item.node.path,
+                capturedAt: finishedAt,
+                allocatedBytes: item.node.size.allocatedBytes,
+                fileCount: childCounts[item.id] ?? 0
+            )
         }
 
         let isComplete = scan.status == .completed && scan.inaccessibleCount == 0 && verifiedCompleteCoverage
@@ -1578,7 +1598,7 @@ final class GrowthDiffTests: XCTestCase {
             scope = .partialWithGaps
         }
 
-        let dirIDs = isComplete ? try await collectDirectoryIdentities(from: storage, scanID: scanID) : []
+        let dirIDs = Set(dirNodes.map(\.node.identity))
         let evidence: DirectoryExistenceEvidence = (isComplete && !dirIDs.isEmpty)
             ? .completeDirectorySet(dirIDs)
             : .snapshotsOnly
@@ -1587,7 +1607,7 @@ final class GrowthDiffTests: XCTestCase {
             scanID: scan.id,
             rootPath: scan.rootPath,
             volumeUUID: scan.volumeUUID,
-            volumeID: batchSnapshots.first?.identity.volumeID,
+            volumeID: dirNodes.first?.node.identity.volumeID,
             capturedAt: finishedAt,
             coverageScope: scope,
             coverageReasons: [],
@@ -1599,20 +1619,19 @@ final class GrowthDiffTests: XCTestCase {
         )
     }
 
-    private func loadUnwrappedBatch(dbURL: URL, scanID: Int64, identities: [FileIdentity]) async throws -> SnapshotBatch {
+    private func loadUnwrappedBatch(dbURL: URL, scanID: Int64) async throws -> SnapshotBatch {
         let reader = try StorageActor(databaseURL: dbURL)
         let batch = try await loadExplicitlyBoundBatch(
             from: reader,
             scanID: scanID,
-            directoryIdentitiesToFetch: identities,
             verifiedCompleteCoverage: true
         )
         try await reader.close()
         return try XCTUnwrap(batch)
     }
 
-    private func collectDirectoryIdentities(from storage: StorageActor, scanID: Int64) async throws -> Set<FileIdentity> {
-        var collected: Set<FileIdentity> = []
+    private func collectScanNodes(from storage: StorageActor, scanID: Int64) async throws -> [IndexedFileNode] {
+        var collected: [IndexedFileNode] = []
         var queue: [Int64?] = [nil]
         while let parentID = queue.first {
             queue.removeFirst()
@@ -1620,8 +1639,8 @@ final class GrowthDiffTests: XCTestCase {
             while true {
                 let page = try await storage.fileNodes(scanID: scanID, parentID: parentID, afterID: afterID, limit: 200)
                 if page.isEmpty { break }
+                collected.append(contentsOf: page)
                 for item in page where item.node.fileType == .directory {
-                    collected.insert(item.node.identity)
                     queue.append(item.id)
                 }
                 if page.count < 200 { break }
