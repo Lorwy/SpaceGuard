@@ -1152,7 +1152,7 @@ final class ExecutionTests: XCTestCase {
         let trashAdapter = IsolatedDirectoryTrashAdapter(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verifyRealParents: false,
+            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in
                 moveCalls.record(source: src, destination: dst)
             }
@@ -1160,7 +1160,7 @@ final class ExecutionTests: XCTestCase {
         let undoAdapter = IsolatedDirectoryUndoRestoreAdapter(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verifyRealDestinationAndParents: false,
+            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in
                 moveCalls.record(source: src, destination: dst)
             }
@@ -1211,6 +1211,113 @@ final class ExecutionTests: XCTestCase {
 
         // 合法虚拟还原路径应通过边界校验并触发还原回调
         try undoAdapter.restoreItem(from: validTrashDest, to: "/virtual-isolated/work/cache.bin")
+        XCTAssertEqual(moveCalls.count, 2)
+    }
+
+    func testRealModeBoundaryValidatorFailsClosedWhenRootOrParentUnresolvedAndStubModeNeverResolvesDisk() throws {
+        let virtualWorkRoot = URL(fileURLWithPath: "/virtual-isolated/work", isDirectory: true)
+        let virtualTrashRoot = URL(fileURLWithPath: "/virtual-isolated/trash", isDirectory: true)
+        let moveCalls = MoveCallRecorder()
+
+        // 1. 替身模式（.lexicalStubOnly）：init 与校验全程绝不调用任何磁盘解析器
+        let stubTrash = IsolatedDirectoryTrashAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .lexicalStubOnly,
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        let stubUndo = IsolatedDirectoryUndoRestoreAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .lexicalStubOnly,
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        let stubDest = try stubTrash.moveToTrash(at: "/virtual-isolated/work/stub.bin")
+        try stubUndo.restoreItem(from: stubDest, to: "/virtual-isolated/work/stub.bin")
+        XCTAssertEqual(moveCalls.count, 2)
+
+        // 2. 真实模式（.realFilesystem）：若工作根无法解析，必须立即 Fail-Closed 拒绝且绝不退化成仅词法校验
+        let resolverCalls = MoveCallRecorder()
+        let missingWorkRootResolver: @Sendable (String) -> String? = { path in
+            resolverCalls.record(source: path, destination: "resolve")
+            if path == virtualWorkRoot.path { return nil }
+            return path
+        }
+        let realTrashMissingWork = IsolatedDirectoryTrashAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .realFilesystem(resolver: missingWorkRootResolver),
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        // init 不应触发任何解析调用
+        XCTAssertEqual(resolverCalls.count, 0)
+
+        XCTAssertThrowsError(try realTrashMissingWork.moveToTrash(at: "/virtual-isolated/work/a.bin")) { error in
+            guard case SpaceGuardError.invalidPath = error else {
+                XCTFail("工作根无法解析时必须拒绝，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(moveCalls.count, 2)
+        XCTAssertGreaterThan(resolverCalls.count, 0)
+
+        // 3. 真实模式下若回收根无法解析，同样必须立即 Fail-Closed 拒绝且不调用移动
+        let missingTrashRootResolver: @Sendable (String) -> String? = { path in
+            if path == virtualTrashRoot.path { return nil }
+            return path
+        }
+        let realTrashMissingTrash = IsolatedDirectoryTrashAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .realFilesystem(resolver: missingTrashRootResolver),
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        XCTAssertThrowsError(try realTrashMissingTrash.moveToTrash(at: "/virtual-isolated/work/a.bin")) { error in
+            guard case SpaceGuardError.invalidPath = error else {
+                XCTFail("回收根无法解析时必须拒绝，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(moveCalls.count, 2)
+
+        let realUndoMissingTrash = IsolatedDirectoryUndoRestoreAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .realFilesystem(resolver: missingTrashRootResolver),
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        XCTAssertThrowsError(
+            try realUndoMissingTrash.restoreItem(
+                from: "/virtual-isolated/trash/a.bin",
+                to: "/virtual-isolated/work/a.bin"
+            )
+        ) { error in
+            guard case SpaceGuardError.invalidPath = error else {
+                XCTFail("回收根无法解析时撤销必须拒绝，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(moveCalls.count, 2)
+
+        // 4. 真实模式下若根可解析但父目录无法解析或越界逃逸，也必须立即拒绝且不调用移动
+        let unresolvedParentResolver: @Sendable (String) -> String? = { path in
+            if path == virtualWorkRoot.path || path == virtualTrashRoot.path {
+                return path
+            }
+            return nil
+        }
+        let realTrashUnresolvedParent = IsolatedDirectoryTrashAdapter(
+            workingRoot: virtualWorkRoot,
+            trashRoot: virtualTrashRoot,
+            verificationMode: .realFilesystem(resolver: unresolvedParentResolver),
+            moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
+        )
+        XCTAssertThrowsError(try realTrashUnresolvedParent.moveToTrash(at: "/virtual-isolated/work/sub/a.bin")) { error in
+            guard case SpaceGuardError.invalidPath = error else {
+                XCTFail("父目录无法解析时必须拒绝，实际为: \(error)")
+                return
+            }
+        }
         XCTAssertEqual(moveCalls.count, 2)
     }
 
@@ -1625,57 +1732,76 @@ private final class SteppingClock: @unchecked Sendable {
     }
 }
 
-/// 隔离临时目录边界校验器：先执行纯词法路径归属校验（绝不触发越界磁盘/stat 访问），
-/// 在确认词法归属后再按需执行真实父目录 `realpath` 校验，防止内部符号链接逃逸。
+/// 隔离边界校验模式：显式区分纯词法替身与真实文件系统路径解析。
+private enum BoundaryVerificationMode: Sendable {
+    /// 纯词法替身模式：全程（含 init 与每次校验）不做任何磁盘 I/O 或路径解析
+    case lexicalStubOnly
+    /// 真实文件系统校验模式：使用注入解析器解析夹具根与父目录；任一解析失败立即 Fail-Closed 拒绝
+    case realFilesystem(resolver: @Sendable (String) -> String?)
+
+    static var systemRealFilesystem: BoundaryVerificationMode {
+        .realFilesystem { path in
+            guard let cResolved = realpath(path, nil) else {
+                return nil
+            }
+            defer { free(cResolved) }
+            return String(cString: cResolved)
+        }
+    }
+}
+
+/// 隔离临时目录边界校验器：
+/// - `.lexicalStubOnly` 模式下全程零磁盘 I/O（含 init）；
+/// - `.realFilesystem` 模式下在每次校验时解析夹具根与直接父目录，任一解析失败均立即 Fail-Closed 拒绝，绝不退化为仅词法校验。
 private struct IsolatedBoundaryValidator: Sendable {
-    private let workingRoots: [String]
-    private let trashRoots: [String]
-    private let resolvedWorkingRoot: String?
-    private let resolvedTrashRoot: String?
+    private let lexicalWorkingRoot: String
+    private let lexicalTrashRoot: String
+    private let mode: BoundaryVerificationMode
 
-    init(workingRoot: URL, trashRoot: URL) {
-        let lexicalWork = Self.normalizeLexicalPath(workingRoot.path) ?? workingRoot.path
-        let lexicalTrash = Self.normalizeLexicalPath(trashRoot.path) ?? trashRoot.path
-        let resolvedWork = Self.resolveExistingDirectory(lexicalWork)
-        let resolvedTrash = Self.resolveExistingDirectory(lexicalTrash)
-
-        self.resolvedWorkingRoot = resolvedWork
-        self.resolvedTrashRoot = resolvedTrash
-        self.workingRoots = Array(Set([lexicalWork, resolvedWork].compactMap { $0 }))
-        self.trashRoots = Array(Set([lexicalTrash, resolvedTrash].compactMap { $0 }))
+    init(workingRoot: URL, trashRoot: URL, mode: BoundaryVerificationMode) {
+        self.lexicalWorkingRoot = Self.normalizeLexicalPath(workingRoot.path) ?? workingRoot.path
+        self.lexicalTrashRoot = Self.normalizeLexicalPath(trashRoot.path) ?? trashRoot.path
+        self.mode = mode
     }
 
-    func validateInWorkingRoot(_ rawPath: String, verifyRealParent: Bool) throws {
-        try validateDescendant(
-            rawPath,
-            allowedRoots: workingRoots,
-            resolvedRootForParentCheck: verifyRealParent ? resolvedWorkingRoot : nil,
-            label: "工作根"
-        )
+    func validateInWorkingRoot(_ rawPath: String) throws {
+        try validateDescendant(rawPath, lexicalRoot: lexicalWorkingRoot, label: "工作根")
     }
 
-    func validateInTrashRoot(_ rawPath: String, verifyRealParent: Bool) throws {
-        try validateDescendant(
-            rawPath,
-            allowedRoots: trashRoots,
-            resolvedRootForParentCheck: verifyRealParent ? resolvedTrashRoot : nil,
-            label: "隔离回收根"
-        )
+    func validateInTrashRoot(_ rawPath: String) throws {
+        try validateDescendant(rawPath, lexicalRoot: lexicalTrashRoot, label: "隔离回收根")
     }
 
     private func validateDescendant(
         _ rawPath: String,
-        allowedRoots: [String],
-        resolvedRootForParentCheck: String?,
+        lexicalRoot: String,
         label: String
     ) throws {
-        // 1. 纯词法校验（无任何磁盘 I/O / stat）：拒绝空路径、\0、相对路径、含 ./.. 组件及越界路径
+        // 1. 纯词法格式检查（无任何磁盘 I/O）：拒绝空路径、\0、相对路径、含 ./.. 组件
         guard let normalized = Self.normalizeLexicalPath(rawPath) else {
             throw SpaceGuardError.invalidPath(
                 path: rawPath,
                 reason: "路径非法或包含相对跳转组件，拒绝访问\(label)外部"
             )
         }
+
+        let resolvedRoot: String?
+        let allowedRoots: [String]
+        switch mode {
+        case .lexicalStubOnly:
+            resolvedRoot = nil
+            allowedRoots = [lexicalRoot]
+        case let .realFilesystem(resolver):
+            guard let resolved = resolver(lexicalRoot) else {
+                throw SpaceGuardError.invalidPath(
+                    path: rawPath,
+                    reason: "无法解析独占\(label)真实路径（\(lexicalRoot)），拒绝退化为仅词法校验"
+                )
+            }
+            resolvedRoot = resolved
+            allowedRoots = (resolved == lexicalRoot) ? [lexicalRoot] : [lexicalRoot, resolved]
+        }
+
         let pathComponents = normalized.split(separator: "/", omittingEmptySubsequences: true)
         let isStrictDescendant = allowedRoots.contains { root in
             let rootComponents = root.split(separator: "/", omittingEmptySubsequences: true)
@@ -1689,10 +1815,10 @@ private struct IsolatedBoundaryValidator: Sendable {
             )
         }
 
-        // 2. 仅在词法归属已确认后，才检查直接父目录的真实路径，防止内部符号链接目录逃逸
-        if let resolvedRoot = resolvedRootForParentCheck {
+        // 2. 真实模式下确认词法归属后，必须通过解析器验证直接父目录真实归属
+        if case let .realFilesystem(resolver) = mode, let resolvedRoot {
             let parentPath = URL(fileURLWithPath: normalized).deletingLastPathComponent().path
-            guard let realParent = Self.resolveExistingDirectory(parentPath) else {
+            guard let realParent = resolver(parentPath) else {
                 throw SpaceGuardError.invalidPath(
                     path: rawPath,
                     reason: "无法确认父目录真实归属，拒绝执行移动"
@@ -1718,14 +1844,6 @@ private struct IsolatedBoundaryValidator: Sendable {
         }
         return "/" + segments.joined(separator: "/")
     }
-
-    private static func resolveExistingDirectory(_ path: String) -> String? {
-        guard let cResolved = realpath(path, nil) else {
-            return nil
-        }
-        defer { free(cResolved) }
-        return String(cString: cResolved)
-    }
 }
 
 private final class MoveCallRecorder: @unchecked Sendable {
@@ -1746,21 +1864,23 @@ private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sen
     private let lock = NSLock()
     private let trashRoot: URL
     private let validator: IsolatedBoundaryValidator
-    private let verifyRealParents: Bool
     private let moveHandler: @Sendable (String, String) throws -> Void
     private var destinations: [String] = []
 
     init(
         workingRoot: URL,
         trashRoot: URL,
-        verifyRealParents: Bool = true,
+        verificationMode: BoundaryVerificationMode = .systemRealFilesystem,
         moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
             try FileManager.default.moveItem(atPath: src, toPath: dst)
         }
     ) {
         self.trashRoot = trashRoot
-        self.validator = IsolatedBoundaryValidator(workingRoot: workingRoot, trashRoot: trashRoot)
-        self.verifyRealParents = verifyRealParents
+        self.validator = IsolatedBoundaryValidator(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            mode: verificationMode
+        )
         self.moveHandler = moveHandler
     }
 
@@ -1769,40 +1889,48 @@ private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sen
     }
 
     func moveToTrash(at verifiedPath: String) throws -> String {
-        try validator.validateInWorkingRoot(verifiedPath, verifyRealParent: verifyRealParents)
+        try validator.validateInWorkingRoot(verifiedPath)
         let name = URL(fileURLWithPath: verifiedPath).lastPathComponent
         let destURL = trashRoot.appendingPathComponent("\(UUID().uuidString)-\(name)")
-        try validator.validateInTrashRoot(destURL.path, verifyRealParent: verifyRealParents)
+        try validator.validateInTrashRoot(destURL.path)
         try moveHandler(verifiedPath, destURL.path)
         lock.withLock { destinations.append(destURL.path) }
         return destURL.path
     }
 }
 
-/// 隔离临时目录不覆盖还原适配器（严格绑定回收根与独占工作根，并在真实移动前核验目标不存在）。
+/// 隔离临时目录不覆盖还原适配器（严格绑定回收根与独占工作根，并在真实模式下核验目标不存在）。
 private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
     private let validator: IsolatedBoundaryValidator
-    private let verifyRealDestinationAndParents: Bool
+    private let isRealFilesystemMode: Bool
     private let moveHandler: @Sendable (String, String) throws -> Void
 
     init(
         workingRoot: URL,
         trashRoot: URL,
-        verifyRealDestinationAndParents: Bool = true,
+        verificationMode: BoundaryVerificationMode = .systemRealFilesystem,
         moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
             try FileManager.default.moveItem(atPath: src, toPath: dst)
         }
     ) {
-        self.validator = IsolatedBoundaryValidator(workingRoot: workingRoot, trashRoot: trashRoot)
-        self.verifyRealDestinationAndParents = verifyRealDestinationAndParents
+        self.validator = IsolatedBoundaryValidator(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            mode: verificationMode
+        )
+        if case .realFilesystem = verificationMode {
+            self.isRealFilesystemMode = true
+        } else {
+            self.isRealFilesystemMode = false
+        }
         self.moveHandler = moveHandler
     }
 
     func restoreItem(from trashPath: String, to originalPath: String) throws {
-        try validator.validateInTrashRoot(trashPath, verifyRealParent: verifyRealDestinationAndParents)
-        try validator.validateInWorkingRoot(originalPath, verifyRealParent: verifyRealDestinationAndParents)
+        try validator.validateInTrashRoot(trashPath)
+        try validator.validateInWorkingRoot(originalPath)
 
-        if verifyRealDestinationAndParents {
+        if isRealFilesystemMode {
             var st = stat()
             errno = 0
             if lstat(originalPath, &st) == 0 || errno != ENOENT {
