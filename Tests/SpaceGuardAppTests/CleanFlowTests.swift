@@ -1112,6 +1112,7 @@ final class CleanFlowTests: XCTestCase {
     // MARK: - 测试辅助构造
 
     private struct OpsTestEnvironment {
+        let databaseURL: URL
         let fs: InMemoryFileSystem
         let denylist: HardcodedDenylist
         let executor: DeletionExecutorActor
@@ -1160,6 +1161,7 @@ final class CleanFlowTests: XCTestCase {
             clock: clock
         )
         return OpsTestEnvironment(
+            databaseURL: dbURL,
             fs: fs,
             denylist: denylist,
             executor: executor,
@@ -1214,5 +1216,767 @@ final class CleanFlowTests: XCTestCase {
             rulesData: rulesData,
             signatureData: signatureData
         )
+    }
+
+    // MARK: - 10. #67 进程内实窗强制控件事件验证清理预览、分层确认与不覆盖撤销
+
+    private func requireAppKitPushButtonWindowSupport() throws {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        try XCTSkipIf(
+            os.majorVersion >= 26,
+            "macOS \(os.majorVersion).\(os.minorVersion) 起 SwiftUI Button 不再暴露为 AppKit NSButton，需在 MBP 上使用 macOS 26 可用无障碍/窗口交互入口补验；本用例保留用于 macOS 15 真实 AppKit 控件回归"
+        )
+    }
+
+    @MainActor
+    private func requireControls<T: NSControl>(
+        _ controls: [T],
+        expectedCount: Int,
+        label: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> [T]? {
+        guard controls.count == expectedCount else {
+            XCTFail("期望找到 \(expectedCount) 个\(label)，实际找到 \(controls.count) 个", file: file, line: line)
+            return nil
+        }
+        return controls
+    }
+
+    private func makeTieredThreeItemManifest(in env: OpsTestEnvironment) throws -> (
+        manifest: OperationManifest,
+        r1Path: String,
+        r2Path: String,
+        r3Path: String
+    ) {
+        let r1Path = "\(Self.testHome)/Library/Caches/com.example/ok-r1.bin"
+        let r2Path = "\(Self.testHome)/Documents/Exports/ok-r2.bin"
+        let r3Path = "\(Self.testHome)/Documents/Vault/drift-r3.dat"
+        env.fs.putFile(path: r1Path, fileID: 601, size: 2048, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: r2Path, fileID: 602, size: 1024, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: r3Path, fileID: 603, size: 4096, modifiedAt: Self.baseDate)
+
+        let manifest = try ManifestBuilder.build(
+            from: [
+                DeletionCandidate(
+                    identity: FileIdentity(volumeID: 10, fileID: 601),
+                    canonicalPath: r1Path, resolvedPath: r1Path, fileType: .regularFile,
+                    logicalBytes: 2048, estimatedReclaimableBytes: 2048, modifiedAt: Self.baseDate,
+                    riskLevel: .r1, ruleID: "rule.r1", isSelected: true
+                ),
+                DeletionCandidate(
+                    identity: FileIdentity(volumeID: 10, fileID: 602),
+                    canonicalPath: r2Path, resolvedPath: r2Path, fileType: .regularFile,
+                    logicalBytes: 1024, estimatedReclaimableBytes: 1024, modifiedAt: Self.baseDate,
+                    riskLevel: .r2, ruleID: "rule.r2", isSelected: true
+                ),
+                DeletionCandidate(
+                    identity: FileIdentity(volumeID: 10, fileID: 603),
+                    canonicalPath: r3Path, resolvedPath: r3Path, fileType: .regularFile,
+                    logicalBytes: 4096, estimatedReclaimableBytes: nil, modifiedAt: Self.baseDate,
+                    riskLevel: .r3, ruleID: "rule.r3", isSelected: true
+                )
+            ],
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+        return (manifest, r1Path, r2Path, r3Path)
+    }
+
+    private static func loadPersistedOperation(id: UUID, from databaseURL: URL) async throws -> StoredOperation? {
+        let reader = try FeatureLedger(databaseURL: databaseURL)
+        let stored = try await reader.operation(id: id)
+        try await reader.close()
+        return stored
+    }
+
+    @MainActor
+    private static var didFinishAppLaunching = false
+
+    @MainActor
+    private func ensureAppReadyForWindowEvents() {
+        let app = NSApplication.shared
+        if !Self.didFinishAppLaunching && !app.isRunning {
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+            Self.didFinishAppLaunching = true
+        }
+    }
+
+    @MainActor
+    private func mountRealCleanWindow<Content: View>(
+        rootView: Content,
+        width: CGFloat = 960,
+        minHeight: CGFloat = 1100
+    ) -> NSWindow {
+        ensureAppReadyForWindowEvents()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: minHeight),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: rootView)
+        window.contentView = host
+        window.layoutIfNeeded()
+        let targetHeight = max(minHeight, host.fittingSize.height + 80)
+        window.setContentSize(NSSize(width: width, height: targetHeight))
+        window.orderBack(nil)
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        window.displayIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private func pumpCleanWindow(_ window: NSWindow) {
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+        window.layoutIfNeeded()
+    }
+
+    @MainActor
+    private func pumpUntil(timeout: TimeInterval = 2.0, window: NSWindow, condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            await Task.yield()
+            pumpCleanWindow(window)
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return condition()
+    }
+
+    @MainActor
+    private func collectControls<T: NSControl>(of type: T.Type, in root: NSView, matching: (T) -> Bool) -> [(control: T, frame: NSRect)] {
+        var result: [(control: T, frame: NSRect)] = []
+        func walk(_ view: NSView) {
+            if let typed = view as? T, typed.bounds.width > 0, typed.bounds.height > 0, matching(typed) {
+                result.append((typed, typed.convert(typed.bounds, to: root)))
+            }
+            for child in view.subviews {
+                walk(child)
+            }
+        }
+        walk(root)
+        return result.sorted { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 4 {
+                return lhs.frame.minY < rhs.frame.minY
+            }
+            return lhs.frame.minX < rhs.frame.minX
+        }
+    }
+
+    @MainActor
+    private func collectCheckboxes(in window: NSWindow) -> [NSButton] {
+        guard let root = window.contentView else { return [] }
+        return collectControls(of: NSButton.self, in: root) { !$0.isBordered }.map(\.control)
+    }
+
+    @MainActor
+    private func collectPushButtons(in window: NSWindow) -> [NSButton] {
+        guard let root = window.contentView else { return [] }
+        return collectControls(of: NSButton.self, in: root) { $0.isBordered }.map(\.control)
+    }
+
+    @MainActor
+    private func findTextField(placeholder: String, in window: NSWindow) -> NSTextField? {
+        guard let root = window.contentView else { return nil }
+        return collectControls(of: NSTextField.self, in: root) {
+            $0.placeholderString == placeholder
+        }.first?.control
+    }
+
+    @MainActor
+    private func clickControl(_ control: NSControl, in window: NSWindow) throws {
+        if let button = control as? NSButton, button.isBordered {
+            button.performClick(nil)
+            pumpCleanWindow(window)
+            return
+        }
+        let center = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: center,
+            modifierFlags: [],
+            timestamp: now,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: center,
+            modifierFlags: [],
+            timestamp: now + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0.0
+        ))
+        let app = NSApplication.shared
+        app.postEvent(down, atStart: false)
+        app.postEvent(up, atStart: false)
+        while let event = app.nextEvent(
+            matching: .any,
+            until: Date(timeIntervalSinceNow: 0.05),
+            inMode: .default,
+            dequeue: true
+        ) {
+            app.sendEvent(event)
+        }
+        pumpCleanWindow(window)
+    }
+
+    @MainActor
+    private func typeText(_ text: String, into field: NSTextField, in window: NSWindow) throws {
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.fieldEditor(true, for: field) as? NSTextView)
+        editor.string = text
+        editor.didChangeText()
+        pumpCleanWindow(window)
+    }
+
+    @MainActor
+    private func makeWindowCandidateEngine() throws -> RuleEngine {
+        let rulesPayload: [String: Any] = [
+            "schemaVersion": 1,
+            "packVersion": "1.0.0",
+            "rules": [
+                [
+                    "id": "rule.r1.cache",
+                    "schemaVersion": 1,
+                    "packVersion": "1.0.0",
+                    "title_i18n": ["zh-Hans": "应用缓存", "en": "App Cache"],
+                    "notes_i18n": ["zh-Hans": "可安全重建", "en": "Safely regenerable"],
+                    "category": "cache",
+                    "risk": "R1",
+                    "regenerable": true,
+                    "defaultSelected": true,
+                    "match": [
+                        "path": "~/Library/Caches/com.example",
+                        "scope": "children",
+                        "entryType": "regularFile"
+                    ]
+                ],
+                [
+                    "id": "rule.r2.export",
+                    "schemaVersion": 1,
+                    "packVersion": "1.0.0",
+                    "title_i18n": ["zh-Hans": "导出备份", "en": "Export Backup"],
+                    "notes_i18n": ["zh-Hans": "用户数据谨慎清理", "en": "User data caution"],
+                    "category": "userData",
+                    "risk": "R2",
+                    "regenerable": false,
+                    "defaultSelected": false,
+                    "match": [
+                        "path": "~/Documents/Exports",
+                        "scope": "children",
+                        "entryType": "regularFile"
+                    ]
+                ],
+                [
+                    "id": "rule.r3.vault",
+                    "schemaVersion": 1,
+                    "packVersion": "1.0.0",
+                    "title_i18n": ["zh-Hans": "高影响数据", "en": "High Impact Data"],
+                    "notes_i18n": ["zh-Hans": "高影响数据需二次确认", "en": "High impact"],
+                    "category": "userData",
+                    "risk": "R3",
+                    "regenerable": false,
+                    "defaultSelected": false,
+                    "match": [
+                        "path": "~/Documents/Vault",
+                        "scope": "children",
+                        "entryType": "regularFile"
+                    ]
+                ],
+                [
+                    "id": "rule.r0.readonly",
+                    "schemaVersion": 1,
+                    "packVersion": "1.0.0",
+                    "title_i18n": ["zh-Hans": "只读日志", "en": "Read-only Log"],
+                    "notes_i18n": ["zh-Hans": "仅只读展示", "en": "Read-only"],
+                    "category": "maintenance",
+                    "risk": "R0",
+                    "regenerable": false,
+                    "defaultSelected": false,
+                    "match": [
+                        "path": "~/Library/Logs",
+                        "scope": "children",
+                        "entryType": "regularFile"
+                    ]
+                ]
+            ]
+        ]
+        let rulesJSON = try JSONSerialization.data(withJSONObject: rulesPayload, options: [.sortedKeys])
+        let pack = try RulePackParser.parse(rulesJSON, source: .builtIn)
+        return try RuleEngine(packs: [pack], homeDirectory: Self.testHome)
+    }
+
+    @MainActor
+    func testRealWindowCleanListBlocksProtectedItemsAndPreviewsManifestInOpsWindow() async throws {
+        try requireAppKitPushButtonWindowSupport()
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let engine = try makeWindowCandidateEngine()
+
+        func makeItem(
+            idNumber: UInt64,
+            path: String,
+            size: Int64,
+            estimated: Int64?,
+            risk: RiskLevel,
+            ruleID: String?,
+            ruleTitle: String?,
+            isSelected: Bool,
+            permission: PermissionState = .accessible,
+            regeneration: RuleRegeneration = .notRegenerable,
+            ownership: RuleOwnership = .confirmedExclusive
+        ) -> CleanCandidateItem {
+            let classification = engine.classify(RuleObservation(
+                path: path,
+                verifiedPath: path,
+                fileType: .regularFile,
+                permission: permission,
+                coverage: .complete,
+                residency: .local,
+                regeneration: regeneration,
+                ownership: ownership
+            ))
+            let candidate = DeletionCandidate(
+                identity: FileIdentity(volumeID: 10, fileID: idNumber),
+                canonicalPath: path,
+                resolvedPath: path,
+                fileType: .regularFile,
+                logicalBytes: size,
+                estimatedReclaimableBytes: estimated,
+                modifiedAt: Self.baseDate,
+                riskLevel: risk,
+                ruleID: ruleID,
+                isSelected: isSelected
+            )
+            return CleanCandidateItem(
+                candidate: candidate,
+                classification: classification,
+                denylist: denylist,
+                ruleTitle: ruleTitle
+            )
+        }
+
+        let r1Item = makeItem(
+            idNumber: 501, path: "\(Self.testHome)/Library/Caches/com.example/r1.bin",
+            size: 2048, estimated: 2048, risk: .r1, ruleID: "rule.r1.cache", ruleTitle: "应用缓存",
+            isSelected: true, regeneration: .confirmedRegenerable
+        )
+        let r2Item = makeItem(
+            idNumber: 502, path: "\(Self.testHome)/Documents/Exports/r2.zip",
+            size: 4096, estimated: 4096, risk: .r2, ruleID: "rule.r2.export", ruleTitle: "导出备份",
+            isSelected: false
+        )
+        let r3Item = makeItem(
+            idNumber: 503, path: "\(Self.testHome)/Documents/Vault/r3.dat",
+            size: 8192, estimated: nil, risk: .r3, ruleID: "rule.r3.vault", ruleTitle: "高影响数据",
+            isSelected: false
+        )
+        let r0Item = makeItem(
+            idNumber: 504, path: "\(Self.testHome)/Library/Logs/readonly.log",
+            size: 1024, estimated: nil, risk: .r0, ruleID: "rule.r0.readonly", ruleTitle: "只读日志",
+            isSelected: true
+        )
+        let r4Item = makeItem(
+            idNumber: 505, path: "/System/Library/CoreServices/protected.bin",
+            size: 512, estimated: nil, risk: .r4, ruleID: nil, ruleTitle: "系统保护项",
+            isSelected: true, permission: .sipProtected, ownership: .shared
+        )
+        let sshPath = "\(Self.testHome)/.ssh/id_ed25519"
+        let sshItem = makeItem(
+            idNumber: 506, path: sshPath,
+            size: 256, estimated: nil, risk: .r1, ruleID: nil, ruleTitle: "SSH 私钥",
+            isSelected: true
+        )
+
+        let cleanVM = CleanViewModel(items: [r1Item, r2Item, r3Item, r0Item, r4Item, sshItem])
+        var capturedManifest: OperationManifest?
+        let cleanWindow = mountRealCleanWindow(
+            rootView: CleanCandidateListView(viewModel: cleanVM) { manifest in
+                capturedManifest = manifest
+            }
+        )
+        defer {
+            cleanWindow.orderOut(nil)
+            cleanWindow.close()
+        }
+
+        XCTAssertGreaterThan(cleanWindow.contentView?.fittingSize.height ?? 0, 0)
+
+        // 强制断言 6 个候选 Checkbox 真实存在；对 R0/R4/Denylist 禁用开关发送真实鼠标点击绝不勾选
+        guard let checkboxes = requireControls(collectCheckboxes(in: cleanWindow), expectedCount: 6, label: "候选 Checkbox") else {
+            return
+        }
+        XCTAssertTrue(checkboxes[0].isEnabled)
+        XCTAssertEqual(checkboxes[0].state, .on)
+        XCTAssertTrue(checkboxes[1].isEnabled)
+        XCTAssertEqual(checkboxes[1].state, .off)
+        XCTAssertTrue(checkboxes[2].isEnabled)
+        XCTAssertEqual(checkboxes[2].state, .off)
+
+        for (index, blocked) in zip(3...5, [r0Item, r4Item, sshItem]) {
+            XCTAssertFalse(blocked.isSelectable)
+            XCTAssertNotNil(blocked.selectionDisabledReason)
+            XCTAssertFalse(checkboxes[index].isEnabled)
+            XCTAssertEqual(checkboxes[index].state, .off)
+            try clickControl(checkboxes[index], in: cleanWindow)
+            XCTAssertEqual(checkboxes[index].state, .off)
+            XCTAssertEqual(cleanVM.selectedCount, 1)
+        }
+
+        // 强制断言顶部/工具栏/底部 4 个 PushButton 真实存在：回滚上一版、默认安全勾选、全部取消、进入事务预览
+        guard let pushButtons = requireControls(collectPushButtons(in: cleanWindow), expectedCount: 4, label: "清理视图 PushButton") else {
+            return
+        }
+        let defaultSelectButton = pushButtons[1]
+        let clearAllButton = pushButtons[2]
+        guard let prepareButton = pushButtons.last else {
+            XCTFail("未能获取「进入事务预览」按钮")
+            return
+        }
+
+        // 真实点击「全部取消」→「进入事务预览」禁用且点击不触发回调
+        try clickControl(clearAllButton, in: cleanWindow)
+        XCTAssertEqual(cleanVM.selectedCount, 0)
+        XCTAssertFalse(prepareButton.isEnabled)
+        try clickControl(prepareButton, in: cleanWindow)
+        XCTAssertNil(capturedManifest)
+
+        // 真实点击「默认安全勾选」→ 重新勾选 R1 并启用预览按钮
+        try clickControl(defaultSelectButton, in: cleanWindow)
+        XCTAssertEqual(cleanVM.selectedCount, 1)
+        XCTAssertTrue(prepareButton.isEnabled)
+
+        // 真实点击 R2 与 R3 checkbox（总估算因 R3 未知而保持 nil），然后真实点击「进入事务预览」
+        try clickControl(checkboxes[1], in: cleanWindow)
+        try clickControl(checkboxes[2], in: cleanWindow)
+        XCTAssertEqual(checkboxes[1].state, .on)
+        XCTAssertEqual(checkboxes[2].state, .on)
+        XCTAssertEqual(cleanVM.selectedCount, 3)
+        XCTAssertNil(cleanVM.selectedEstimatedReclaimableBytes)
+
+        try clickControl(prepareButton, in: cleanWindow)
+        let manifest = try XCTUnwrap(capturedManifest, "真实点击「进入事务预览」按钮必须触发清单回调")
+        XCTAssertEqual(
+            Set(manifest.items.map(\.canonicalPath)),
+            Set([r1Item.canonicalPath, r2Item.canonicalPath, r3Item.canonicalPath])
+        )
+        XCTAssertFalse(manifest.items.contains {
+            $0.canonicalPath == r0Item.canonicalPath || $0.canonicalPath == r4Item.canonicalPath || $0.canonicalPath == sshPath
+        })
+
+        // 将捕获清单送入挂载于真实 NSWindow 的 OpsCenterView 执行预览，并验证渲染出分层确认控件
+        let env = try makeOpsEnvironment()
+        let opsVM = OpsCenterViewModel(service: env.service, clock: { Self.baseDate })
+        let opsWindow = mountRealCleanWindow(rootView: OpsCenterView(viewModel: opsVM))
+        defer {
+            opsWindow.orderOut(nil)
+            opsWindow.close()
+        }
+
+        let started = await opsVM.beginPreview(for: manifest)
+        XCTAssertTrue(started)
+        pumpCleanWindow(opsWindow)
+
+        guard case let .previewing(previewed, report) = opsVM.phase else {
+            XCTFail("实窗预览后应进入 .previewing 阶段")
+            try await env.close()
+            return
+        }
+        XCTAssertEqual(previewed.id, manifest.id)
+        XCTAssertEqual(report.validatedItemCount, 3)
+        XCTAssertEqual(collectCheckboxes(in: opsWindow).count, 3)
+        XCTAssertNotNil(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
+        try await env.close()
+    }
+
+    @MainActor
+    func testRealWindowTieredConfirmationPartialFailureSQLiteAndNonOverwritingUndo() async throws {
+        try requireAppKitPushButtonWindowSupport()
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
+        let fixture = try makeTieredThreeItemManifest(in: env)
+        let manifest = fixture.manifest
+        let r1Path = fixture.r1Path
+        let r2Path = fixture.r2Path
+        let r3Path = fixture.r3Path
+
+        let opsVM = OpsCenterViewModel(service: env.service, clock: { Self.baseDate })
+        let opsWindow = mountRealCleanWindow(rootView: OpsCenterView(viewModel: opsVM))
+        defer {
+            opsWindow.orderOut(nil)
+            opsWindow.close()
+        }
+
+        _ = await opsVM.beginPreview(for: manifest)
+        pumpCleanWindow(opsWindow)
+
+        guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 3, label: "分层确认 Checkbox"),
+              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "预览确认 PushButton") else {
+            try await env.close()
+            return
+        }
+        let reasonField = try XCTUnwrap(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
+        let confirmButton = previewButtons[1]
+
+        // 逐级通过真实控件事件验证分层确认门禁
+        XCTAssertFalse(confirmButton.isEnabled)
+        try clickControl(confirmButton, in: opsWindow)
+        if case .previewing = opsVM.phase {} else { XCTFail("未确认时点击确认按钮不得离开 .previewing") }
+
+        try clickControl(checkboxes[0], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR1Confirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
+
+        try clickControl(checkboxes[1], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR2ExplicitlyConfirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
+
+        try clickControl(checkboxes[2], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR3ExtraConfirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
+
+        try typeText("   ", into: reasonField, in: opsWindow)
+        XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "   ")
+        XCTAssertFalse(confirmButton.isEnabled)
+        try clickControl(confirmButton, in: opsWindow)
+        if case .previewing = opsVM.phase {} else { XCTFail("R3 原因仅空格时点击确认按钮不得离开 .previewing") }
+
+        try typeText("实窗验收 R3 二次确认", into: reasonField, in: opsWindow)
+        XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "实窗验收 R3 二次确认")
+        XCTAssertTrue(confirmButton.isEnabled)
+
+        // 执行前制造 R3 的 TOCTOU 大小漂移，并真实点击「确认并移入废纸篓」按钮触发执行
+        env.fs.mutateSize(path: r3Path, newSize: 8192)
+        try clickControl(confirmButton, in: opsWindow)
+        let finishedReached = await pumpUntil(window: opsWindow) {
+            if case .finished = opsVM.phase { return true }
+            return false
+        }
+        XCTAssertTrue(finishedReached, "phase=\(opsVM.phase) err=\(String(describing: opsVM.errorMessage))")
+
+        guard case let .finished(summary) = opsVM.phase else {
+            XCTFail("执行结束后应进入 .finished 阶段")
+            try await env.close()
+            return
+        }
+        XCTAssertEqual(summary.status, .partiallyCompleted)
+        XCTAssertNil(summary.estimatedReclaimableBytes)
+        XCTAssertEqual(summary.observedVolumeDeltaBytes, 2048)
+
+        let r1Item = manifest.items[0]
+        let r2Item = manifest.items[1]
+        let r3Item = manifest.items[2]
+        XCTAssertEqual(summary.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .completed)
+        XCTAssertEqual(summary.outcomes.first(where: { $0.itemID == r2Item.id })?.status, .completed)
+        XCTAssertEqual(summary.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
+        XCTAssertFalse(env.fs.exists(at: r1Path))
+        XCTAssertFalse(env.fs.exists(at: r2Path))
+        XCTAssertTrue(env.fs.exists(at: r3Path))
+
+        // 验证临时 SQLite 跨连接持久化读回部分失败账本记录
+        let persistedPartial = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
+        XCTAssertEqual(persistedPartial?.status, .partiallyCompleted)
+        XCTAssertEqual(persistedPartial?.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
+
+        // 实窗中仅 R1/R2 展示「安全撤销」按钮（2 个），R3 不展示
+        guard let undoButtonsBefore = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "初始安全撤销 PushButton") else {
+            try await env.close()
+            return
+        }
+
+        // 原路径放置占坑冲突文件，真实点击第一个「安全撤销」按钮：必须拒绝且保留占坑文件
+        env.fs.putFile(path: r1Path, fileID: 8888, size: 64, modifiedAt: Self.baseDate)
+        try clickControl(undoButtonsBefore[0], in: opsWindow)
+        let conflictErrorShown = await pumpUntil(window: opsWindow) {
+            opsVM.history.first?.undoErrorByItemID[r1Item.id] != nil
+        }
+        XCTAssertTrue(conflictErrorShown)
+        XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 8888)
+        XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .completed)
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 2)
+
+        // 移走占坑文件后再次真实点击第一个「安全撤销」按钮：还原原始 R1，撤销按钮数量降为 1，且 SQLite 状态更新为 .restored
+        _ = try env.fs.moveToTrash(verifiedPath: r1Path)
+        guard let undoButtonsRetry = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "重试安全撤销 PushButton") else {
+            try await env.close()
+            return
+        }
+        try clickControl(undoButtonsRetry[0], in: opsWindow)
+        let restoredShown = await pumpUntil(window: opsWindow) {
+            opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status == .restored
+        }
+        XCTAssertTrue(restoredShown)
+        XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 601)
+        XCTAssertNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 1)
+
+        let persistedRestored = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
+        XCTAssertEqual(persistedRestored?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .restored)
+
+        try await env.close()
+    }
+
+    @MainActor
+    func testRealWindowCancelDuringAuthorizationSkipsExecutorAndRevokesToken() async throws {
+        try requireAppKitPushButtonWindowSupport()
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let opsWindow = mountRealCleanWindow(rootView: OpsCenterView(viewModel: opsVM))
+        defer {
+            opsWindow.orderOut(nil)
+            opsWindow.close()
+        }
+
+        let manifest = try makeSampleManifest(fileName: "window-auth-cancel.bin", fileID: 701)
+        _ = await opsVM.beginPreview(for: manifest)
+        pumpCleanWindow(opsWindow)
+
+        guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 1, label: "R1 确认 Checkbox"),
+              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "预览确认 PushButton") else {
+            return
+        }
+        try clickControl(checkboxes[0], in: opsWindow)
+
+        let confirmButton = previewButtons[1]
+        XCTAssertTrue(confirmButton.isEnabled)
+
+        let auth = DeletionAuthorization(
+            manifestID: manifest.id,
+            manifestFingerprint: manifest.fingerprint,
+            authorizedItemIDs: Set(manifest.items.map(\.id)),
+            confirmation: RiskConfirmation(manifest: manifest, isR1Confirmed: true),
+            issuedAt: Self.baseDate,
+            expiresAt: Self.baseDate.addingTimeInterval(300)
+        )
+        await controller.holdNextAuthorization()
+
+        // 真实点击「确认并移入废纸篓」触发授权挂起
+        try clickControl(confirmButton, in: opsWindow)
+        await controller.waitUntilAuthorizationStarted()
+        pumpCleanWindow(opsWindow)
+
+        guard case .executing = opsVM.phase else {
+            XCTFail("等待授权期间应处于 .executing 阶段")
+            await controller.resumeHeldAuthorization(with: .success(auth))
+            return
+        }
+
+        // 强制定位实窗中的破坏性「中止执行」按钮并真实点击
+        guard let abortButtons = requireControls(
+            collectPushButtons(in: opsWindow).filter(\.hasDestructiveAction),
+            expectedCount: 1,
+            label: "破坏性中止执行 PushButton"
+        ) else {
+            await controller.resumeHeldAuthorization(with: .success(auth))
+            return
+        }
+        let abortButton = abortButtons[0]
+        XCTAssertTrue(abortButton.isEnabled)
+        try clickControl(abortButton, in: opsWindow)
+        try await Task.sleep(for: .milliseconds(50))
+        await Task.yield()
+
+        await controller.resumeHeldAuthorization(with: .success(auth))
+        let cancelledReached = await pumpUntil(window: opsWindow) {
+            opsVM.phase == .cancelled(manifest.id)
+        }
+        XCTAssertTrue(cancelledReached, "phase=\(opsVM.phase) err=\(String(describing: opsVM.errorMessage))")
+        let execCount = await controller.executionCallCount()
+        XCTAssertEqual(execCount, 0)
+        let revoked = await controller.revokedAuthorizationIDs()
+        XCTAssertEqual(revoked, [auth.id])
+        XCTAssertTrue(opsVM.history.isEmpty)
+    }
+
+    /// 跨版本 SQLite + ViewModel + 实窗渲染回归（macOS 15/26 均无跳过运行；不宣称按钮点击验证）。
+    @MainActor
+    func testSQLiteCrossConnectionPartialFailureAndNonOverwritingUndoWithWindowHosting() async throws {
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
+        let fixture = try makeTieredThreeItemManifest(in: env)
+        let manifest = fixture.manifest
+        let r1Path = fixture.r1Path
+        let r2Path = fixture.r2Path
+        let r3Path = fixture.r3Path
+
+        let opsVM = OpsCenterViewModel(service: env.service, clock: { Self.baseDate })
+        _ = NSApplication.shared
+        let opsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        opsWindow.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: OpsCenterView(viewModel: opsVM))
+        opsWindow.contentView = host
+        pumpCleanWindow(opsWindow)
+        defer {
+            opsWindow.orderOut(nil)
+            opsWindow.close()
+        }
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+
+        let previewOK = await opsVM.beginPreview(for: manifest)
+        XCTAssertTrue(previewOK)
+        pumpCleanWindow(opsWindow)
+
+        opsVM.confirmationDraft.isR1Confirmed = true
+        opsVM.confirmationDraft.isR2ExplicitlyConfirmed = true
+        opsVM.confirmationDraft.isR3ExtraConfirmed = true
+        opsVM.confirmationDraft.r3ConfirmationReason = "   "
+        XCTAssertFalse(opsVM.canConfirmAndExecute)
+
+        opsVM.confirmationDraft.r3ConfirmationReason = "跨版本 SQLite 闭环回归"
+        XCTAssertTrue(opsVM.canConfirmAndExecute)
+
+        env.fs.mutateSize(path: r3Path, newSize: 8192)
+        let rawSummary = await opsVM.confirmAndExecute()
+        let summary = try XCTUnwrap(rawSummary)
+        pumpCleanWindow(opsWindow)
+
+        XCTAssertEqual(summary.status, .partiallyCompleted)
+        XCTAssertNil(summary.estimatedReclaimableBytes)
+        XCTAssertEqual(summary.observedVolumeDeltaBytes, 2048)
+        XCTAssertFalse(env.fs.exists(at: r1Path))
+        XCTAssertFalse(env.fs.exists(at: r2Path))
+        XCTAssertTrue(env.fs.exists(at: r3Path))
+
+        let r1Item = manifest.items[0]
+        let r3Item = manifest.items[2]
+        let persistedPartial = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
+        XCTAssertEqual(persistedPartial?.status, .partiallyCompleted)
+        XCTAssertEqual(persistedPartial?.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
+
+        // 占坑冲突拒绝不覆盖撤销
+        env.fs.putFile(path: r1Path, fileID: 8888, size: 64, modifiedAt: Self.baseDate)
+        let conflictUndoOK = await opsVM.undoItem(operationID: summary.id, itemID: r1Item.id)
+        pumpCleanWindow(opsWindow)
+        XCTAssertFalse(conflictUndoOK)
+        XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 8888)
+        XCTAssertNotNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
+
+        // 清场后还原原始 R1 并验证跨连接 SQLite 状态更新为 .restored
+        _ = try env.fs.moveToTrash(verifiedPath: r1Path)
+        let cleanUndoOK = await opsVM.undoItem(operationID: summary.id, itemID: r1Item.id)
+        pumpCleanWindow(opsWindow)
+        XCTAssertTrue(cleanUndoOK)
+        XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 601)
+        XCTAssertNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
+
+        let persistedRestored = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
+        XCTAssertEqual(persistedRestored?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .restored)
+
+        try await env.close()
     }
 }
