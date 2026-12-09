@@ -156,7 +156,8 @@ private func makeTempOfflineWorkspace() throws -> (directory: URL, archiveURL: U
     return (tempDir, archiveURL, databaseURL)
 }
 
-/// 将已验签的 OTA 包写入真实 SQLite 版本账本，保留原始 64 字节 Ed25519 签名与规则定义原文。
+/// 测试辅助：独立将已验签的 OTA 包写入临时 SQLite 版本账本，保留原始 64 字节 Ed25519 签名与规则定义原文。
+/// 注意：此辅助函数仅用于对 FeatureLedger 做独立回归验证，不代表生产环境存在 OTA 到 SQLite 的自动同步入口。
 private func persistVerifiedOTAPackToLedger(
     _ ledger: FeatureLedger,
     version: String,
@@ -930,7 +931,10 @@ struct OTATests {
         #expect(await manager.activeOTAVersion() == "v2")
     }
 
-    @Test func offlineArchiveAndSQLiteLedgerRestoreActiveVersionAndFourLayerPriorityAcrossRestart() async throws {
+    /// 离线签名档案与 SQLite 版本账本两套独立离线回归（重启自动恢复与四层优先级）：
+    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口，
+    /// 本测试独立验证两者各自跨重启持久化与恢复能力，不覆盖两者间自动同步或双写失败一致性。
+    @Test func offlineSignedArchiveAndSQLiteLedgerIndependentlyRestoreActiveVersionAcrossRestart() async throws {
         let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -1094,7 +1098,10 @@ struct OTATests {
         try await reopenedLedger.close()
     }
 
-    @Test func tamperedAndDenylistPackagesAreRejectedWithoutOverwritingArchiveOrSQLiteLedger() async throws {
+    /// 离线签名档案与 SQLite 版本账本两套独立离线回归（篡改与 Denylist 越界包拒收不覆盖）：
+    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口，
+    /// 本测试独立验证两者各自在遭遇篡改/越界包时的拒收与既有激活版本保护，不覆盖两者间自动同步或双写失败一致性。
+    @Test func tamperedAndDenylistPackagesRejectedInArchiveAndSQLiteIndependently() async throws {
         let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -1216,7 +1223,10 @@ struct OTATests {
         try await finalLedger.close()
     }
 
-    @Test func crossRestartRollbackRestoresPreviousValidVersionInArchiveAndSQLiteAndKeepsAntiRollback() async throws {
+    /// 离线签名档案与 SQLite 版本账本两套独立离线回归（跨重启回滚上一有效版本）：
+    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口，
+    /// 本测试独立验证两者各自跨重启回滚至上一有效版本及抗回滚检查能力，不覆盖两者间自动同步或双写失败一致性。
+    @Test func crossRestartRollbackInSignedArchiveAndSQLiteLedgerIndependently() async throws {
         let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
