@@ -1098,11 +1098,11 @@ struct OTATests {
         try await reopenedLedger.close()
     }
 
-    /// 离线签名档案与 SQLite 版本账本两套独立离线回归（篡改与 Denylist 越界包拒收不覆盖）：
-    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口，
-    /// 本测试独立验证两者各自在遭遇篡改/越界包时的拒收与既有激活版本保护，不覆盖两者间自动同步或双写失败一致性。
-    @Test func tamperedAndDenylistPackagesRejectedInArchiveAndSQLiteIndependently() async throws {
-        let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
+    /// 离线签名档案独立回归（篡改与 Denylist 越界包拒收不覆盖）：
+    /// 坏包仅进入 OTAManagerActor 签名档案入口并被拒收，不会向 FeatureLedger SQLite 写入；
+    /// 本测试独立验证签名档案在跨重启后遭遇篡改/越界包时的整包拒收与既有激活版本保护。
+    @Test func tamperedAndDenylistPackagesRejectedBySignedArchiveWithoutAffectingActiveVersion() async throws {
+        let (tempDir, archiveURL) = try makeTempArchiveURL()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let keyPair = Curve25519.Signing.PrivateKey()
@@ -1121,7 +1121,6 @@ struct OTATests {
         let fetcher = MockOTAFetcher(payload: payloadV1)
 
         do {
-            let ledger = try FeatureLedger(databaseURL: databaseURL)
             let manager = try OTAManagerActor(
                 archiveURL: archiveURL,
                 homeDirectory: otaFixtureHome,
@@ -1131,14 +1130,6 @@ struct OTATests {
                 clock: { baseDate.addingTimeInterval(30) }
             )
             _ = try await manager.applyUpdate()
-            try await persistVerifiedOTAPackToLedger(
-                ledger,
-                version: "v1",
-                payload: payloadV1,
-                rawSignature: payloadV1.signatureData,
-                installedAt: baseDate.addingTimeInterval(30)
-            )
-            try await ledger.close()
         }
 
         // 构造三类非法包：篡改 Ed25519 签名、篡改规则体、命中 HardcodedDenylist
@@ -1179,9 +1170,8 @@ struct OTATests {
             expiresAt: baseDate.addingTimeInterval(7200)
         )
 
-        // 重启后尝试推送三类非法包：均须整包拒收，且不得污染内存与持久化档案
+        // 重启后向签名档案推送三类非法包：均须整包拒收，且不得污染内存与磁盘档案（未向账本写入）
         do {
-            let ledger = try FeatureLedger(databaseURL: databaseURL)
             let manager = try OTAManagerActor(
                 archiveURL: archiveURL,
                 homeDirectory: otaFixtureHome,
@@ -1197,13 +1187,10 @@ struct OTATests {
                     try await manager.applyUpdate()
                 }
                 #expect(await manager.activeOTAVersion() == "v1")
-                #expect(try await ledger.activeRulePack(source: .ota)?.version == "v1")
             }
-            try await ledger.close()
         }
 
-        // 再次重启打开 SQLite 与签名档案，确认原 v1 完整保留且未受污染
-        let finalLedger = try FeatureLedger(databaseURL: databaseURL)
+        // 再次重启打开签名档案，确认原 v1 完整保留且未受污染
         let finalManager = try OTAManagerActor(
             archiveURL: archiveURL,
             homeDirectory: otaFixtureHome,
@@ -1214,18 +1201,17 @@ struct OTATests {
         )
 
         #expect(await finalManager.activeOTAVersion() == "v1")
-        #expect(try await finalLedger.activeRulePack(source: .ota)?.version == "v1")
         let v1Classification = await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/SafeActiveV1/item"))
         #expect(v1Classification.disposition == .candidate)
         #expect(!v1Classification.defaultSelected)
         #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ShouldNeverInstall/item")).disposition == .unmatched)
         #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TamperedBody/item")).disposition == .unmatched)
-        try await finalLedger.close()
     }
 
     /// 离线签名档案与 SQLite 版本账本两套独立离线回归（跨重启回滚上一有效版本）：
-    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口，
-    /// 本测试独立验证两者各自跨重启回滚至上一有效版本及抗回滚检查能力，不覆盖两者间自动同步或双写失败一致性。
+    /// 当前 OTAManagerActor 与 FeatureLedger 尚未接入同一生产同步入口；
+    /// 本测试中，抗回滚水位线与篡改校验仅由签名档案（OTAManagerActor）验证，
+    /// FeatureLedger（SQLite）仅验证显式调用 recordRulePackRollback 写入后跨重启重开能读回 v1，不覆盖两者间自动同步或双写失败一致性。
     @Test func crossRestartRollbackInSignedArchiveAndSQLiteLedgerIndependently() async throws {
         let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1327,13 +1313,14 @@ struct OTATests {
         #expect(!v1Hit.defaultSelected)
         #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/RollbackSQLiteV2/item")).disposition == .unmatched)
 
-        // 重放 v2（已被记录在 seenVersions/highestPublishedAt 中）必须被抗回滚机制拒绝
+        // 重放 v2（已被记录在 seenVersions/highestPublishedAt 中）必须被签名档案的抗回滚机制拒绝；
+        // SQLite 账本本身不承担抗回滚水位线判定，此处仅确认显式回滚后重开仍保持 v1 留档
         await fetcher.setPayload(payloadV2)
         await #expect(throws: SpaceGuardError.self) {
             try await finalManager.applyUpdate()
         }
 
-        // 篡改签名的新包 v3 同样被拒绝，v1 状态保持不变
+        // 篡改签名的新包 v3 同样被签名档案拒绝，档案与账本 v1 状态均保持不变
         let validV3 = try makeSignedPayload(
             privateKey: keyPair,
             packVersion: "v3",
