@@ -84,10 +84,12 @@ struct RadarHistoryEvidenceTests {
         #expect(box.historyEvidence?.status == .awaitingMarker)
         #expect(box.offerNative(sentinel, source: input.source))
         #expect(box.historyEvidence?.status == .boundaryDelivered(historicalChanges: 0))
-        #expect(box.offerNative(sentinel, source: input.source))
+        #expect(!box.offerNative(sentinel, source: input.source))
         #expect(box.historyEvidence?.status == .unknown(.duplicateMarker))
         box.finish()
+        #expect(await box.next() == .historyLost(.invalidEvent))
         #expect(await box.next() == nil)
+        #expect(box.stoppedBecause == .invalidEvent)
     }
 
     @Test func lossInvalidatesEvenAPreviouslyDeliveredBoundary() async throws {
@@ -140,11 +142,35 @@ struct RadarHistoryEvidenceTests {
         #expect(box.historyEvidence?.status == .unknown(.unexpectedMarker))
         box.finish()
         #expect(await box.next() == nil)
+        #expect(box.stoppedBecause == nil)
 
         let historic = try HistoryFixture()
         let unmarked = historic.batches()
         unmarked.finish()
         #expect(unmarked.historyEvidence?.status == .unknown(.stoppedWithoutMarker))
+        #expect(unmarked.stoppedBecause == .unexpectedStop)
+    }
+
+    @Test func outOfOrderContinuationDiscardsOnlyUndeliveredBatchesAndClosesOnce() async throws {
+        let input = try HistoryFixture()
+        let box = input.batches()
+        var first = RadarNativeBatch()
+        first.changes = [input.change(11)]
+        #expect(box.offerNative(first, source: input.source))
+        #expect(await box.next() == .changes(first.changes))
+
+        var queued = RadarNativeBatch()
+        queued.changes = [input.change(19)]
+        #expect(box.offerNative(queued, source: input.source))
+        var reversed = RadarNativeBatch()
+        reversed.changes = [input.change(17)]
+        #expect(!box.offerNative(reversed, source: input.source))
+        #expect(!box.offerNativeLoss(.volumeInterrupted, source: input.source))
+        box.finish()
+        #expect(await box.next() == .historyLost(.invalidEvent))
+        #expect(await box.next() == nil)
+        #expect(box.historyEvidence?.status == .unknown(.eventOrder))
+        #expect(box.stoppedBecause == .invalidEvent)
     }
 
     @Test func stopWithPendingHistoryDoesNotCountAsTransportDelivery() async throws {
