@@ -741,6 +741,408 @@ final class ExecutionTests: XCTestCase {
         XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
     }
 
+    // MARK: - 9. 隔离临时目录与跨重启 SQLite 账本集成验收 (#65)
+
+    func testRealTempDirectoryTOCTOUDriftRejectsDeletionAndPreservesDiskFile() async throws {
+        let env = try makeRealDiskEnvironment()
+        let inodeDriftURL = env.workDir.appendingPathComponent("drift-inode.bin")
+        let sizeDriftURL = env.workDir.appendingPathComponent("drift-size.bin")
+        let symlinkDriftURL = env.workDir.appendingPathComponent("drift-symlink.bin")
+        let outsideTargetURL = env.workDir.appendingPathComponent("outside-target.bin")
+
+        try Data(repeating: 0x11, count: 1024).write(to: inodeDriftURL)
+        try Data(repeating: 0x22, count: 512).write(to: sizeDriftURL)
+        try Data(repeating: 0x33, count: 256).write(to: symlinkDriftURL)
+        try Data(repeating: 0x44, count: 256).write(to: outsideTargetURL)
+
+        let manifest = try buildManifestFromRealDisk(
+            paths: [inodeDriftURL.path, sizeDriftURL.path, symlinkDriftURL.path],
+            estimatedBytes: [1024, 512, 256],
+            denylist: env.denylist
+        )
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+
+        // 先用真实 PosixReadOnlyTargetProbe 执行只读预检，确认授权前状态一致
+        let preflight = PreflightVerifier(clock: { Self.baseDate })
+        let posixProbe = PosixReadOnlyTargetProbe()
+        for item in manifest.items {
+            let evidence = try await preflight.verifyBeforeExecution(
+                manifest: manifest,
+                authority: authority,
+                authorization: auth,
+                itemID: item.id,
+                probe: posixProbe,
+                denylist: env.denylist
+            )
+            XCTAssertEqual(evidence.itemID, item.id)
+        }
+
+        // 执行前在真实磁盘上篡改三个目标：更换 inode、修改大小与内容、替换为符号链接
+        try FileManager.default.removeItem(at: inodeDriftURL)
+        try Data(repeating: 0x11, count: 1024).write(to: inodeDriftURL)
+
+        try Data(repeating: 0x22, count: 768).write(to: sizeDriftURL)
+
+        try FileManager.default.removeItem(at: symlinkDriftURL)
+        try FileManager.default.createSymbolicLink(atPath: symlinkDriftURL.path, withDestinationPath: outsideTargetURL.path)
+
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: PosixReadOnlyTargetProbe(),
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: SystemVolumeCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(result.operation.status, .failed)
+        XCTAssertEqual(result.operation.outcomes.map(\.status), [.toctouMismatch, .toctouMismatch, .toctouMismatch])
+        XCTAssertTrue(result.operation.outcomes.allSatisfy { $0.trashPath == nil && $0.error != nil })
+        XCTAssertTrue(env.trashAdapter.movedDestinations.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: env.trashDir.path), [])
+
+        // 三个原路径目标均必须保留在原位置
+        var st = stat()
+        XCTAssertEqual(lstat(inodeDriftURL.path, &st), 0)
+        XCTAssertEqual(lstat(sizeDriftURL.path, &st), 0)
+        XCTAssertEqual(lstat(symlinkDriftURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFLNK)
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 重开 SQLite 账本验证失败结果已持久化
+        let reopenedLedger = try FeatureLedger(databaseURL: env.databaseURL)
+        let persisted = try await reopenedLedger.operation(id: manifest.id)
+        try await reopenedLedger.close()
+        XCTAssertEqual(persisted?.status, .failed)
+        XCTAssertEqual(persisted?.outcomes.map(\.status), [.toctouMismatch, .toctouMismatch, .toctouMismatch])
+    }
+
+    func testRealTempDirectoryPartialFailureDoesNotMaskSiblingsAndRecordsAccurately() async throws {
+        let env = try makeRealDiskEnvironment()
+        let ok1URL = env.workDir.appendingPathComponent("ok-1.bin")
+        let drift2URL = env.workDir.appendingPathComponent("drift-2.bin")
+        let missing3URL = env.workDir.appendingPathComponent("missing-3.bin")
+        let ok4URL = env.workDir.appendingPathComponent("ok-4.bin")
+
+        let ok1Data = Data("ok-1-payload".utf8)
+        let ok4Data = Data("ok-4-payload".utf8)
+        try ok1Data.write(to: ok1URL)
+        try Data("before-drift".utf8).write(to: drift2URL)
+        try Data("will-vanish".utf8).write(to: missing3URL)
+        try ok4Data.write(to: ok4URL)
+
+        let manifest = try buildManifestFromRealDisk(
+            paths: [ok1URL.path, drift2URL.path, missing3URL.path, ok4URL.path],
+            estimatedBytes: [Int64(ok1Data.count), 12, 11, Int64(ok4Data.count)],
+            denylist: env.denylist
+        )
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+
+        // 仅破坏第 2 项（内容大小漂移）和第 3 项（执行前已消失）
+        let driftedData = Data("after-drift-longer-payload".utf8)
+        try driftedData.write(to: drift2URL)
+        try FileManager.default.removeItem(at: missing3URL)
+
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: PosixReadOnlyTargetProbe(),
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: SystemVolumeCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(result.operation.status, .partiallyCompleted)
+        XCTAssertEqual(result.operation.outcomes.map(\.status), [.completed, .toctouMismatch, .toctouMismatch, .completed])
+        XCTAssertNil(result.operation.actualFreedBytes)
+        XCTAssertTrue(result.pendingReconciliationRecords.isEmpty)
+
+        // 合法条目真实移入隔离废纸篓且内容完整，失败条目不受掩盖并保留真实原因
+        let trash1 = try XCTUnwrap(result.operation.outcomes[0].trashPath)
+        let trash4 = try XCTUnwrap(result.operation.outcomes[3].trashPath)
+        XCTAssertTrue(trash1.hasPrefix(env.trashDir.path))
+        XCTAssertTrue(trash4.hasPrefix(env.trashDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ok1URL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ok4URL.path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: trash1)), ok1Data)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: trash4)), ok4Data)
+
+        XCTAssertEqual(try Data(contentsOf: drift2URL), driftedData)
+        XCTAssertNotNil(result.operation.outcomes[1].error)
+        XCTAssertNotNil(result.operation.outcomes[2].error)
+    }
+
+    func testRealIsolatedTrashNonOverwritingUndoConflictAndSuccess() async throws {
+        let env = try makeRealDiskEnvironment()
+        let okURL = env.workDir.appendingPathComponent("undo-ok.bin")
+        let conflictFileURL = env.workDir.appendingPathComponent("undo-conflict-file.bin")
+        let conflictDanglingURL = env.workDir.appendingPathComponent("undo-conflict-dangling.bin")
+
+        let okPayload = Data("restore-me-safely".utf8)
+        let conflictFilePayload = Data("original-in-trash-1".utf8)
+        let conflictDanglingPayload = Data("original-in-trash-2".utf8)
+        try okPayload.write(to: okURL)
+        try conflictFilePayload.write(to: conflictFileURL)
+        try conflictDanglingPayload.write(to: conflictDanglingURL)
+
+        let manifest = try buildManifestFromRealDisk(
+            paths: [okURL.path, conflictFileURL.path, conflictDanglingURL.path],
+            estimatedBytes: [
+                Int64(okPayload.count),
+                Int64(conflictFilePayload.count),
+                Int64(conflictDanglingPayload.count)
+            ],
+            denylist: env.denylist
+        )
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: PosixReadOnlyTargetProbe(),
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let executed = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+        XCTAssertEqual(executed.operation.status, .completed)
+
+        let undoActor = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: env.undoAdapter,
+            probe: PosixReadOnlyTargetProbe(),
+            destinationChecker: PosixUndoDestinationChecker(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        // 1. 无冲突条目真实还原成功
+        let restoredOK = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        XCTAssertEqual(restoredOK.status, .restored)
+        XCTAssertEqual(try Data(contentsOf: okURL), okPayload)
+        if let trashOK = executed.operation.outcomes[0].trashPath {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: trashOK))
+        }
+
+        // 2. 原路径被普通文件占用 -> 拒绝覆盖，保留占用文件与隔离废纸篓文件
+        let occupierData = Data("new-occupier".utf8)
+        try occupierData.write(to: conflictFileURL)
+        do {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[1].id)
+            XCTFail("原路径存在占用文件时必须拒绝覆盖撤销")
+        } catch let error as SpaceGuardError {
+            guard case .restoreConflict = error else {
+                XCTFail("期望 restoreConflict，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: conflictFileURL), occupierData)
+        let trashConflict1 = try XCTUnwrap(executed.operation.outcomes[1].trashPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: trashConflict1)), conflictFilePayload)
+
+        // 3. 原路径被悬空符号链接占用 -> PosixUndoDestinationChecker 通过 lstat 捕获并拒绝覆盖
+        let missingTarget = env.workDir.appendingPathComponent("nonexistent-target").path
+        try FileManager.default.createSymbolicLink(atPath: conflictDanglingURL.path, withDestinationPath: missingTarget)
+        do {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: manifest.items[2].id)
+            XCTFail("原路径存在悬空软链时必须拒绝覆盖撤销")
+        } catch let error as SpaceGuardError {
+            guard case .restoreConflict = error else {
+                XCTFail("期望 restoreConflict，实际为: \(error)")
+                return
+            }
+        }
+        var linkStat = stat()
+        XCTAssertEqual(lstat(conflictDanglingURL.path, &linkStat), 0)
+        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        let trashConflict2 = try XCTUnwrap(executed.operation.outcomes[2].trashPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: trashConflict2)), conflictDanglingPayload)
+        try await undoActor.close()
+
+        // 验证 SQLite 账本中冲突条目仍保持 .completed，未错误转为 .restored
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let persisted = try await ledger.operation(id: manifest.id)
+        try await ledger.close()
+        XCTAssertEqual(persisted?.outcomes.map(\.status), [.restored, .completed, .completed])
+    }
+
+    func testCrossRestartPendingTransactionReconciliationWithReopenedSQLiteAndActors() async throws {
+        let env = try makeRealDiskEnvironment()
+        let restart1URL = env.workDir.appendingPathComponent("restart-1.bin")
+        let restart2URL = env.workDir.appendingPathComponent("restart-2.bin")
+        let restart3URL = env.workDir.appendingPathComponent("restart-3.bin")
+
+        let data1 = Data("payload-restart-1".utf8)
+        let data2 = Data("payload-restart-2".utf8)
+        let data3 = Data("payload-restart-3".utf8)
+        try data1.write(to: restart1URL)
+        try data2.write(to: restart2URL)
+        try data3.write(to: restart3URL)
+
+        let op1Manifest = try buildManifestFromRealDisk(
+            paths: [restart1URL.path, restart2URL.path],
+            estimatedBytes: [Int64(data1.count), Int64(data2.count)],
+            denylist: env.denylist
+        )
+        let op2Manifest = try buildManifestFromRealDisk(
+            paths: [restart3URL.path],
+            estimatedBytes: [Int64(data3.count)],
+            denylist: env.denylist
+        )
+
+        // 第一阶段：第一组 Actor 实例执行部分步骤与模拟记账前崩溃，随后全部关闭释放
+        do {
+            let authority1 = AuthorizationAuthority()
+            let auth1 = try await issueR1Authorization(authority: authority1, manifest: op1Manifest, denylist: env.denylist)
+            let auth2 = try await issueR1Authorization(authority: authority1, manifest: op2Manifest, denylist: env.denylist)
+
+            let executor1 = try DeletionExecutorActor(
+                databaseURL: env.databaseURL,
+                authority: authority1,
+                probe: PosixReadOnlyTargetProbe(),
+                trashAdapter: env.trashAdapter,
+                capacityMeasurer: UnavailableCapacityMeasurer(),
+                denylist: env.denylist,
+                clock: { Self.baseDate }
+            )
+            let partial = try await executor1.execute(manifest: op1Manifest, authorization: auth1, stepLimit: 1)
+            XCTAssertEqual(partial.operation.status, .pending)
+            XCTAssertEqual(partial.operation.outcomes.map(\.status), [.completed, .pending])
+            try await executor1.close()
+
+            let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+            let crashExecutor = try DeletionExecutorActor(
+                databaseURL: env.databaseURL,
+                authority: authority1,
+                probe: PosixReadOnlyTargetProbe(),
+                trashAdapter: env.trashAdapter,
+                capacityMeasurer: UnavailableCapacityMeasurer(),
+                reconciliationJournal: journal,
+                denylist: env.denylist,
+                clock: { Self.baseDate },
+                beforeLedgerCommitHook: { outcome in
+                    if outcome.status == .completed {
+                        throw SpaceGuardError.storageError(reason: "模拟移入隔离废纸篓后进程异常终止")
+                    }
+                }
+            )
+            await assertThrowsStorageError {
+                _ = try await crashExecutor.execute(manifest: op2Manifest, authorization: auth2)
+            }
+            try await crashExecutor.close()
+        }
+
+        // 第二阶段：模拟重启，重新打开同一临时 SQLite 数据库并构造全新 Actor 实例完成对账与断点续跑
+        let journalAfterRestart = ReconciliationJournal(
+            journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
+        )
+        let pendingOp2Records = try journalAfterRestart.records(forOperationID: op2Manifest.id)
+        XCTAssertEqual(pendingOp2Records.count, 1)
+        let pendingRecord = try XCTUnwrap(pendingOp2Records.first)
+        XCTAssertEqual(pendingRecord.state, .movedPendingLedger)
+        let pendingTrashPath = try XCTUnwrap(pendingRecord.trashPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingTrashPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restart3URL.path))
+
+        let authority2 = AuthorizationAuthority()
+        let restartedAuth1 = try await issueR1Authorization(authority: authority2, manifest: op1Manifest, denylist: env.denylist)
+        let restartedAuth2 = try await issueR1Authorization(authority: authority2, manifest: op2Manifest, denylist: env.denylist)
+
+        let executor2 = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority2,
+            probe: PosixReadOnlyTargetProbe(),
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journalAfterRestart,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        // 存在未决对账记录时，新实例必须拒绝直接重做 op2
+        await assertThrowsStorageError {
+            _ = try await executor2.execute(manifest: op2Manifest, authorization: restartedAuth2)
+        }
+
+        // 对账确认隔离废纸篓文件存在后，向重建的 FeatureLedger 补记账并结清对账日志
+        let ledger2 = try FeatureLedger(databaseURL: env.databaseURL)
+        let op1BeforeResume = try await ledger2.operation(id: op1Manifest.id)
+        let op2BeforeReconcile = try await ledger2.operation(id: op2Manifest.id)
+        XCTAssertEqual(op1BeforeResume?.status, .pending)
+        XCTAssertEqual(op2BeforeReconcile?.status, .pending)
+        XCTAssertEqual(op2BeforeReconcile?.outcomes.first?.status, .pending)
+
+        try await ledger2.recordOperationProgress(
+            id: op2Manifest.id,
+            outcomes: [
+                OperationItemOutcome(
+                    itemID: op2Manifest.items[0].id,
+                    status: .completed,
+                    trashPath: pendingTrashPath,
+                    error: nil
+                )
+            ],
+            finalStatus: .completed,
+            measuredFreedBytes: nil
+        )
+        try journalAfterRestart.settle(operationID: op2Manifest.id, itemID: op2Manifest.items[0].id)
+        try await ledger2.close()
+
+        // 结清对账后，重启后的执行器对 op2 幂等返回 .completed，且对 op1 断点续跑完成第 2 项
+        let op2Replayed = try await executor2.execute(manifest: op2Manifest, authorization: restartedAuth2)
+        XCTAssertEqual(op2Replayed.operation.status, .completed)
+
+        let op1Resumed = try await executor2.execute(manifest: op1Manifest, authorization: restartedAuth1)
+        XCTAssertEqual(op1Resumed.operation.status, .completed)
+        XCTAssertEqual(op1Resumed.operation.outcomes.map(\.status), [.completed, .completed])
+        XCTAssertEqual(env.trashAdapter.movedDestinations.count, 3)
+        try await executor2.close()
+
+        // 构造全新 UndoExecutorActor 验证跨重启对账与断点续跑后的两条事务均可真实安全撤销
+        let undoActor2 = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: env.undoAdapter,
+            probe: PosixReadOnlyTargetProbe(),
+            destinationChecker: PosixUndoDestinationChecker(),
+            reconciliationJournal: journalAfterRestart,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let restored1 = try await undoActor2.restore(operationID: op1Manifest.id, itemID: op1Manifest.items[0].id)
+        let restored3 = try await undoActor2.restore(operationID: op2Manifest.id, itemID: op2Manifest.items[0].id)
+        try await undoActor2.close()
+
+        XCTAssertEqual(restored1.status, .restored)
+        XCTAssertEqual(restored3.status, .restored)
+        XCTAssertEqual(try Data(contentsOf: restart1URL), data1)
+        XCTAssertEqual(try Data(contentsOf: restart3URL), data3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restart2URL.path))
+
+        // 最终重开账本核对状态一致性
+        let finalLedger = try FeatureLedger(databaseURL: env.databaseURL)
+        let finalOp1 = try await finalLedger.operation(id: op1Manifest.id)
+        let finalOp2 = try await finalLedger.operation(id: op2Manifest.id)
+        try await finalLedger.close()
+
+        XCTAssertEqual(finalOp1?.outcomes.map(\.status), [.restored, .completed])
+        XCTAssertEqual(finalOp2?.outcomes.map(\.status), [.restored])
+        XCTAssertTrue(try journalAfterRestart.records(forOperationID: op1Manifest.id).isEmpty)
+        XCTAssertTrue(try journalAfterRestart.records(forOperationID: op2Manifest.id).isEmpty)
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -842,16 +1244,101 @@ final class ExecutionTests: XCTestCase {
         }
     }
 
+    private struct RealDiskEnvironment {
+        let databaseURL: URL
+        let workDir: URL
+        let trashDir: URL
+        let trashAdapter: IsolatedDirectoryTrashAdapter
+        let undoAdapter: IsolatedDirectoryUndoRestoreAdapter
+        let denylist: HardcodedDenylist
+    }
+
+    private func makeRealDiskEnvironment() throws -> RealDiskEnvironment {
+        guard let root = tempRootURL else {
+            throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
+        }
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let trashDir = root.appendingPathComponent("isolated-trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        return RealDiskEnvironment(
+            databaseURL: root.appendingPathComponent("real-ledger.sqlite"),
+            workDir: workDir,
+            trashDir: trashDir,
+            trashAdapter: IsolatedDirectoryTrashAdapter(trashDirectory: trashDir),
+            undoAdapter: IsolatedDirectoryUndoRestoreAdapter(),
+            denylist: denylist
+        )
+    }
+
+    private func buildManifestFromRealDisk(
+        paths: [String],
+        estimatedBytes: [Int64?],
+        denylist: HardcodedDenylist
+    ) throws -> OperationManifest {
+        let probe = PosixReadOnlyTargetProbe()
+        var candidates: [DeletionCandidate] = []
+        for (idx, path) in paths.enumerated() {
+            var statBuf = stat()
+            guard lstat(path, &statBuf) == 0 else {
+                throw SpaceGuardError.systemCallFailed(operation: "lstat", path: path, errnoCode: errno)
+            }
+            let fileType: FileEntryType = switch statBuf.st_mode & S_IFMT {
+            case S_IFREG: .regularFile
+            case S_IFDIR: .directory
+            case S_IFLNK: .symbolicLink
+            default: .unknown
+            }
+            let mtime = Date(
+                timeIntervalSince1970: TimeInterval(statBuf.st_mtimespec.tv_sec)
+                    + TimeInterval(statBuf.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            )
+            let seedItem = OperationManifestItem(
+                identity: FileIdentity(
+                    volumeID: UInt64(UInt32(bitPattern: statBuf.st_dev)),
+                    fileID: UInt64(statBuf.st_ino)
+                ),
+                canonicalPath: path,
+                fileType: fileType,
+                logicalBytes: Int64(statBuf.st_size),
+                modifiedAt: mtime,
+                riskLevel: .r1
+            )
+            let observation = try probe.probe(item: seedItem)
+            candidates.append(
+                DeletionCandidate(
+                    identity: seedItem.identity,
+                    canonicalPath: path,
+                    resolvedPath: observation?.targetSnapshot.resolvedPath,
+                    fileType: fileType,
+                    logicalBytes: seedItem.logicalBytes,
+                    estimatedReclaimableBytes: estimatedBytes[idx],
+                    modifiedAt: observation?.observedModifiedAt ?? mtime,
+                    riskLevel: .r1,
+                    isSelected: true
+                )
+            )
+        }
+        return try ManifestBuilder.build(
+            from: candidates,
+            operationType: .cleanup,
+            denylist: denylist,
+            createdAt: Self.baseDate
+        )
+    }
+
     private func issueR1Authorization(
         authority: AuthorizationAuthority,
-        manifest: OperationManifest
+        manifest: OperationManifest,
+        denylist: HardcodedDenylist = HardcodedDenylist(homeDirectory: ExecutionTests.testHome)
     ) async throws -> DeletionAuthorization {
         let confirmation = RiskConfirmation(manifest: manifest, isR1Confirmed: true, confirmedAt: Self.baseDate)
         return try await authority.issue(
             manifest: manifest,
             confirmation: confirmation,
             now: Self.baseDate,
-            denylist: HardcodedDenylist(homeDirectory: Self.testHome)
+            denylist: denylist
         )
     }
 }
@@ -1064,5 +1551,40 @@ private final class SteppingClock: @unchecked Sendable {
             lastDate = value
             return value
         }
+    }
+}
+
+/// 隔离临时目录模拟废纸篓适配器（严禁触碰系统 `~/.Trash` 或执行永久删除）。
+private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let trashDirectory: URL
+    private var destinations: [String] = []
+
+    init(trashDirectory: URL) {
+        self.trashDirectory = trashDirectory
+    }
+
+    var movedDestinations: [String] {
+        lock.withLock { destinations }
+    }
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        let name = URL(fileURLWithPath: verifiedPath).lastPathComponent
+        let destURL = trashDirectory.appendingPathComponent("\(UUID().uuidString)-\(name)")
+        try FileManager.default.moveItem(atPath: verifiedPath, toPath: destURL.path)
+        lock.withLock { destinations.append(destURL.path) }
+        return destURL.path
+    }
+}
+
+/// 隔离临时目录不覆盖还原适配器（移动前再次核验目标路径不存在）。
+private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        var st = stat()
+        errno = 0
+        if lstat(originalPath, &st) == 0 || errno != ENOENT {
+            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
+        }
+        try FileManager.default.moveItem(atPath: trashPath, toPath: originalPath)
     }
 }
