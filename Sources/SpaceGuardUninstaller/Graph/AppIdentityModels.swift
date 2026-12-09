@@ -112,6 +112,16 @@ public struct AppCodeSignatureSignal: Sendable, Equatable {
     /// 代码签名标识符（`kSecCodeInfoIdentifier`）
     public let signingIdentifier: String?
 
+    /// 仅当签名状态为 `.signed` 时才暴露可信 Team ID；未验证或无效签名的观察字段留空，绝不进入可信归属索引。
+    public var trustedTeamID: String? {
+        signatureState == .signed ? teamID : nil
+    }
+
+    /// 仅当签名状态为 `.signed` 时才暴露可信 App Groups；未验证或无效签名绝不参与 Group 归属或共享索引。
+    public var trustedApplicationGroups: [String] {
+        signatureState == .signed ? applicationGroups : []
+    }
+
     /// 创建代码签名信号。
     public init(
         teamID: String? = nil,
@@ -221,7 +231,7 @@ public struct InstalledAppRecord: Sendable, Equatable {
         self.identity = AppIdentity(
             installation: installation,
             bundleID: bundleInfo.bundleID,
-            teamID: codeSignature.teamID,
+            teamID: codeSignature.trustedTeamID,
             name: bundleInfo.resolvedName,
             version: bundleInfo.resolvedVersion,
             signatureState: codeSignature.signatureState

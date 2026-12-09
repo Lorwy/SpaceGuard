@@ -198,7 +198,12 @@ public struct OwnershipGraph: Sendable {
         fileNodeIDsByPath: [String: Int64]
     ) async throws -> [AppInstallationKey: Int64] {
         var appRowIDs: [AppInstallationKey: Int64] = [:]
-        for (key, record) in appsByKey {
+        let sortedRecords = appsByKey.sorted { lhs, rhs in
+            if lhs.key.bundleID != rhs.key.bundleID { return lhs.key.bundleID < rhs.key.bundleID }
+            if lhs.key.volumeID != rhs.key.volumeID { return lhs.key.volumeID < rhs.key.volumeID }
+            return lhs.key.fileID < rhs.key.fileID
+        }
+        for (key, record) in sortedRecords {
             let rowID = try await ledger.recordAppIdentity(record.identity)
             appRowIDs[key] = rowID
         }
@@ -335,8 +340,12 @@ public struct OwnershipGraph: Sendable {
             groupIDs.insert(explicitGroupID)
         }
         for app in appsByKey.values {
-            for container in app.containers where container.isGroupContainer && container.containerPath == normalizedPath {
-                groupIDs.insert(container.metadataIdentifier)
+            for container in app.containers where container.isGroupContainer {
+                let normalizedContainer = InstalledAppRecord.normalizeLexicalAbsolutePath(container.containerPath)
+                    ?? container.containerPath
+                if normalizedContainer == normalizedPath || normalizedPath.hasPrefix(normalizedContainer + "/") {
+                    groupIDs.insert(container.metadataIdentifier)
+                }
             }
         }
         for groupID in groupIDs.sorted() {

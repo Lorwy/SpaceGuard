@@ -114,7 +114,7 @@ public struct AppIdentitySignalCollector: Sendable {
             do {
                 let container = try containerReader.readContainerMetadata(atContainerURL: containerURL)
                 if container.metadataIdentifier == bundleInfo.bundleID
-                    || codeSignature.applicationGroups.contains(container.metadataIdentifier) {
+                    || codeSignature.trustedApplicationGroups.contains(container.metadataIdentifier) {
                     matchedContainers.append(container)
                 }
             } catch {
