@@ -1,6 +1,29 @@
 import Foundation
 import SpaceGuardCore
 
+/// Radar 原始观测编号和净增长事实；此入口不接受写入者或进程归因。
+public struct RadarBurstObservation: Sendable {
+    public let id: UUID
+    public let path: String
+    public let observedAt: Date
+    public let windowStartedAt: Date
+    public let deltaBytes: Int64
+
+    public init(id: UUID, path: String, observedAt: Date, windowStartedAt: Date, deltaBytes: Int64) {
+        self.id = id
+        self.path = path
+        self.observedAt = observedAt
+        self.windowStartedAt = windowStartedAt
+        self.deltaBytes = deltaBytes
+    }
+}
+
+/// 保留原始观测编号和一般账本查询所用的同一条 FileEvent 行。
+public struct StoredRadarBurstObservation: Equatable, Sendable {
+    public let observationID: UUID
+    public let entry: StoredFileEvent
+}
+
 extension FeatureLedger {
     /// 将文件系统变化和突发观察按批次入库；不主动读取目标路径或采集进程。
     @discardableResult
@@ -12,6 +35,86 @@ extension FeatureLedger {
                     delta_bytes, window_started_at, process_pid, process_name, parent_chain)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, records: events, values: Self.encodeFileEvent
+            )
+        }
+    }
+
+    /// 写入同卷日志的一批突增事实。卷号和日志 UUID 必须由调用方先核实并在重试时保留原值。
+    /// 每项可独立重试，返回原行号；同编号的范围或事实冲突时整批不写，不确认 Radar 待办或推进游标。
+    @discardableResult
+    public func recordRadarBursts(
+        _ observations: [RadarBurstObservation], journalID: UUID, volumeID: UInt64
+    ) throws -> [Int64] {
+        try Task.checkCancellation()
+        guard volumeID != 0, journalID.uuidString != "00000000-0000-0000-0000-000000000000" else {
+            throw invalid("radar burst requires a known volume log")
+        }
+        let records = try EncodedRadarBurst.encode(observations)
+        let journal = SQLValue.text(journalID.uuidString)
+        let volume = Int64(bitPattern: volumeID)
+        return try database.transaction {
+            let ids = try records.map { record in
+                try Task.checkCancellation()
+                return try recordRadarBurst(record, journal: journal, volume: volume)
+            }
+            try Task.checkCancellation()
+            return ids
+        }
+    }
+
+    private func recordRadarBurst(
+        _ record: EncodedRadarBurst, journal: SQLValue, volume: Int64
+    ) throws -> Int64 {
+        let key = SQLValue.text(record.id.uuidString)
+        let inserted = try database.query(
+            """
+            INSERT INTO FileEvent (kind, volume_id, path, observed_at, delta_bytes, window_started_at,
+                radar_burst_id, radar_burst_journal_id)
+            VALUES ('burstWrite', ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(radar_burst_id) WHERE radar_burst_id IS NOT NULL DO NOTHING
+            RETURNING id
+            """,
+            [.integer(volume), .text(record.path), .integer(record.observedAt), .integer(record.deltaBytes),
+             .integer(record.windowStartedAt), key, journal], decode: { try $0.integer(0) }
+        )
+        if let id = inserted.first { return id }
+        // 只解决具有相同稳定编号的冲突；按真实字节和原始观测值核对，不借旧值覆盖。
+        let existing = try database.query(
+            """
+            SELECT id, path, observed_at, delta_bytes, window_started_at
+            FROM FileEvent WHERE radar_burst_id = ? AND radar_burst_journal_id = ? AND volume_id = ?
+                AND kind = 'burstWrite' AND process_pid IS NULL
+            """,
+            [key, journal, .integer(volume)]
+        ) { row in
+            guard try record.matches(row) else { throw invalid("radar burst conflicts with original observation") }
+            return try row.integer(0)
+        }
+        guard let id = existing.first else { throw invalid("radar burst conflicts with original observation") }
+        return id
+    }
+
+    /// 按卷日志 UUID 读取有明确来源的突增。设备号重用不混入不同日志世代，旧未知来源不回填。
+    public func radarBurstEvents(
+        journalID: UUID, from: Date, before: Date, limit: Int = 1_000
+    ) throws -> [StoredRadarBurstObservation] {
+        guard from < before, (1...10_000).contains(limit) else {
+            throw invalid("invalid radar burst query window or limit")
+        }
+        return try database.query(
+            """
+            SELECT id, radar_burst_id, volume_id, path, observed_at, delta_bytes, window_started_at
+            FROM FileEvent WHERE radar_burst_journal_id = ? AND observed_at >= ? AND observed_at < ?
+            ORDER BY observed_at DESC, id DESC LIMIT ?
+            """,
+            [.text(journalID.uuidString), .ledgerTime(from), .ledgerTime(before), .integer(Int64(limit))]
+        ) { row in
+            let event = try FileEvent(
+                volumeID: UInt64(bitPattern: row.integer(2)), path: row.text(3), observedAt: row.ledgerTime(4),
+                detail: .burstWrite(deltaBytes: row.integer(5), windowStartedAt: row.ledgerTime(6), process: nil)
+            )
+            return try StoredRadarBurstObservation(
+                observationID: row.ledgerUUID(1), entry: StoredFileEvent(id: row.integer(0), event: event)
             )
         }
     }
@@ -204,5 +307,38 @@ private struct ReplayChange {
         // Swift String 相等会折叠规范等价字符；与 SQLite BINARY 一致按原 UTF-8 核对。
         try eventID == row.integer(2) && path.utf8.elementsEqual(row.text(3).utf8)
             && observedAt == row.integer(4) && initialResolution == row.text(5)
+    }
+}
+
+private struct EncodedRadarBurst {
+    let id: UUID
+    let path: String
+    let observedAt: Int64
+    let deltaBytes: Int64
+    let windowStartedAt: Int64
+
+    static func encode(_ observations: [RadarBurstObservation]) throws -> [Self] {
+        guard (1...128).contains(observations.count) else { throw invalid("invalid radar burst batch size") }
+        var seen: Set<UUID> = []
+        var remainingBytes = 128 * 1024
+        return try observations.map { observation in
+            guard seen.insert(observation.id).inserted else { throw invalid("duplicate radar burst ID in batch") }
+            let bytes = observation.path.utf8.count
+            guard bytes <= 4_096, bytes <= remainingBytes, observation.deltaBytes > 0,
+                  observation.windowStartedAt < observation.observedAt,
+                  case let .text(path) = try SQLValue.ledgerPath(observation.path),
+                  case let .integer(observedAt) = try SQLValue.ledgerTime(observation.observedAt),
+                  case let .integer(startedAt) = try SQLValue.ledgerTime(observation.windowStartedAt) else {
+                throw invalid("invalid radar burst observation or batch path budget")
+            }
+            remainingBytes -= bytes
+            return Self(id: observation.id, path: path, observedAt: observedAt, deltaBytes: observation.deltaBytes,
+                        windowStartedAt: startedAt)
+        }
+    }
+
+    func matches(_ row: SQLRow) throws -> Bool {
+        try path.utf8.elementsEqual(row.text(1).utf8) && observedAt == row.integer(2)
+            && deltaBytes == row.integer(3) && windowStartedAt == row.integer(4)
     }
 }

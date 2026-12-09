@@ -5,7 +5,8 @@ enum StorageSchema {
     private static let migrations: [(sql: String, tables: [String])] = [
         (createVersion1, ["Scan", "FileNode", "DirectorySnapshot"]),
         (createVersion2, version2Tables),
-        (createVersion3, version3Tables)
+        (createVersion3, version3Tables),
+        (createVersion4, [])
     ]
     static let currentVersion = Int64(migrations.count)
 

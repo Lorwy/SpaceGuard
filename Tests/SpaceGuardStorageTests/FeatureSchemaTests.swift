@@ -7,6 +7,8 @@ private struct FeatureFixture {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("SpaceGuard-FeatureSchema-\(UUID())", isDirectory: true)
     var url: URL { directory.appendingPathComponent("ledger.sqlite3") }
+    let v3Receipt = UUID()
+    let v3Journal = UUID()
 
     init() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -57,6 +59,36 @@ private struct FeatureFixture {
         try db.close()
     }
 
+    func versionThree(adding statement: String? = nil) throws {
+        try versionTwo()
+        let db = try openRaw()
+        try db.enableConnectionOptions()
+        try db.transaction {
+            try db.execute(StorageSchema.createVersion3)
+            try db.run(
+                """
+                INSERT INTO FileEvent (id, kind, volume_id, path, observed_at,
+                    delta_bytes, window_started_at, process_pid, process_name)
+                VALUES (43, 'burstWrite', 7, '/fixture/retained-burst', ?, 350000000, ?, 19, 'fixture-hint')
+                """, [try .ledgerTime(clock), try .ledgerTime(clock.addingTimeInterval(-1))]
+            )
+            try db.run(
+                "INSERT INTO FileEventReplayReceipt (id, journal_id, volume_id, event_count) VALUES (?, ?, -1, 1)",
+                [.text(v3Receipt.uuidString), .text(v3Journal.uuidString)]
+            )
+            try db.run(
+                """
+                INSERT INTO FileEvent (id, kind, event_id, volume_id, path, observed_at, resolution_state,
+                    replay_receipt_id, replay_journal_id, replay_position, replay_initial_resolution)
+                VALUES (44, 'change', 19, -1, '/fixture/replayed', ?, 'pending', ?, ?, 0, 'pending')
+                """, [try .ledgerTime(clock), .text(v3Receipt.uuidString), .text(v3Journal.uuidString)]
+            )
+            try db.execute("PRAGMA user_version = 3")
+            if let statement { try db.execute(statement) }
+        }
+        try db.close()
+    }
+
     func openRaw() throws -> SQLiteDatabase { try SQLiteDatabase(url: url) }
 }
 
@@ -92,6 +124,13 @@ private func replayChange(
     time: Date = clock, resolution: FileEventResolution = .pending
 ) -> FileEvent {
     FileEvent(volumeID: volumeID, path: path, observedAt: time, detail: .change(eventID: eventID, resolution: resolution))
+}
+
+private func burstObservation(
+    id: UUID = UUID(), path: String = "/fixture/burst", observed: Date = clock,
+    started: Date = clock.addingTimeInterval(-1), bytes: Int64 = 350_000_000
+) -> RadarBurstObservation {
+    RadarBurstObservation(id: id, path: path, observedAt: observed, windowStartedAt: started, deltaBytes: bytes)
 }
 
 @Suite
@@ -134,7 +173,7 @@ struct FeatureSchemaTests {
         #expect(try await reopened.ownershipEdges(fileNodeID: oldFile.id) == [evidence])
         try await reopened.close()
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 3)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
         #expect(try after.query("PRAGMA journal_mode", decode: { try $0.text(0) }) == ["wal"])
         #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
         #expect(try tableNames(after) == [
@@ -426,7 +465,7 @@ struct FeatureSchemaTests {
         try await storage.close()
 
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 3)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
         #expect(try sqliteNumber(after, "SELECT id FROM FileEvent WHERE replay_journal_id IS NULL") == 42)
         #expect(try after.query("PRAGMA foreign_key_check", decode: { try $0.text(0) }).isEmpty)
         #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
@@ -598,6 +637,189 @@ struct FeatureSchemaTests {
         #expect(try sqliteNumber(reader, "SELECT count(*) FROM FileEventReplayReceipt") == 0)
         #expect(try sqliteNumber(reader, "SELECT count(*) FROM FileEvent") == 0)
         try reader.close()
+        try await ledger.close()
+    }
+}
+
+extension FeatureSchemaTests {
+    @Test func radarBurstRetryUsesStableRowAcrossConcurrentConnectionsAndReopen() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let journal = UUID()
+        let observation = burstObservation()
+        let writer = try FeatureLedger(databaseURL: fixture.url)
+        let other = try FeatureLedger(databaseURL: fixture.url)
+        async let firstWrite = writer.recordRadarBursts([observation], journalID: journal, volumeID: 7)
+        async let concurrentRetry = other.recordRadarBursts([observation], journalID: journal, volumeID: 7)
+        let (first, retry) = try await (firstWrite, concurrentRetry)
+        #expect(first.count == 1 && first == retry)
+        try await writer.close()
+        try await other.close()
+
+        let reopened = try FeatureLedger(databaseURL: fixture.url)
+        #expect(try await reopened.recordRadarBursts([observation], journalID: journal, volumeID: 7) == first)
+        let visible = try await reopened.radarBurstEvents(journalID: journal, from: clock, before: clock.addingTimeInterval(1))
+        #expect(visible.map(\.observationID) == [observation.id])
+        #expect(visible.map(\.entry.id) == first)
+        let stored = try #require(visible.first?.entry.event)
+        #expect(stored.volumeID == 7 && stored.path == observation.path && stored.observedAt == clock)
+        #expect(stored.detail == .burstWrite(
+            deltaBytes: observation.deltaBytes, windowStartedAt: observation.windowStartedAt, process: nil
+        ))
+        #expect(try await reopened.fileEvents(volumeID: 7, from: clock, before: clock.addingTimeInterval(1),
+                                             kind: .burstWrite) == visible.map(\.entry))
+        try await reopened.close()
+    }
+
+    @Test func actualV3UpgradeKeepsLegacyBurstAndPriorReplayWithoutInventingScope() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionThree()
+        let before = try fixture.openRaw()
+        #expect(try sqliteNumber(before, "PRAGMA user_version") == 3)
+        #expect(try sqliteNumber(before, "SELECT count(*) FROM FileEvent") == 3)
+        try before.close()
+
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let replayed = replayChange("/fixture/replayed", eventID: 19)
+        #expect(try await ledger.recordFileEventReplay(
+            receiptID: fixture.v3Receipt, journalID: fixture.v3Journal, volumeID: .max, changes: [replayed]
+        ) == [44])
+        let journal = UUID()
+        let from = clock
+        let beforeClock = clock.addingTimeInterval(1)
+        #expect(try await ledger.radarBurstEvents(journalID: journal, from: from, before: beforeClock).isEmpty)
+        let new = burstObservation(path: "/fixture/retained-burst")
+        let inserted = try await ledger.recordRadarBursts([new], journalID: journal, volumeID: 7)
+        let legacyAndNew = try await ledger.fileEvents(volumeID: 7, from: from, before: beforeClock, kind: .burstWrite)
+        #expect(legacyAndNew.map(\.id) == inserted + [43])
+        #expect(try legacyAndNew.last?.event.detail == .burstWrite(
+            deltaBytes: new.deltaBytes, windowStartedAt: new.windowStartedAt, process: WritingProcess(pid: 19, name: "fixture-hint")
+        ))
+        #expect(try await ledger.radarBurstEvents(journalID: journal, from: from, before: beforeClock).map(\.observationID)
+            == [new.id])
+        try await ledger.close()
+        let after = try fixture.openRaw()
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
+        #expect(try after.query(
+            "SELECT id FROM FileEvent WHERE radar_burst_id IS NULL AND radar_burst_journal_id IS NULL ORDER BY id",
+            decode: { try $0.integer(0) }
+        ) == [42, 43, 44])
+        #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
+        try after.close()
+    }
+
+    @Test func lateV4MigrationFailureRollsBackBothColumnsAndKeepsOriginalFacts() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionThree(adding: "CREATE INDEX FileEvent_radar_burst_history ON FileEvent(volume_id)")
+        #expect(throws: SpaceGuardError.self) { try FeatureLedger(databaseURL: fixture.url) }
+        let raw = try fixture.openRaw()
+        #expect(try sqliteNumber(raw, "PRAGMA user_version") == 3)
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM pragma_table_info('FileEvent') WHERE name LIKE 'radar_burst_%'") == 0)
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM sqlite_master WHERE name = 'FileEvent_radar_burst_identity'") == 0)
+        #expect(try sqliteNumber(raw, "SELECT process_pid FROM FileEvent WHERE id = 43") == 19)
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM FileEventReplayReceipt") == 1)
+        try raw.execute("DROP INDEX FileEvent_radar_burst_history")
+        try raw.close()
+        let repaired = try FeatureLedger(databaseURL: fixture.url)
+        try await repaired.close()
+    }
+
+    @Test func sameBurstIDCannotChangeJournalVolumeOrExactFactAndConflictRollsBackEarlierInsert() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let journal = UUID()
+        let old = burstObservation(path: "/fixture/caf\u{E9}")
+        let first = try await ledger.recordRadarBursts([old], journalID: journal, volumeID: 7)
+        let sameSpelling = burstObservation(id: old.id, path: "/fixture/cafe\u{301}")
+        #expect(old.path == sameSpelling.path && !old.path.utf8.elementsEqual(sameSpelling.path.utf8))
+        let shifted = Date(timeIntervalSinceReferenceDate: clock.timeIntervalSinceReferenceDate.nextUp)
+        let conflicts: [(UUID, UInt64, RadarBurstObservation)] = [
+            (UUID(), 7, old), (journal, 8, old),
+            (journal, 7, sameSpelling),
+            (journal, 7, burstObservation(id: old.id, path: old.path, observed: shifted)),
+            (journal, 7, burstObservation(id: old.id, path: old.path, started: clock.addingTimeInterval(-2))),
+            (journal, 7, burstObservation(id: old.id, path: old.path, bytes: old.deltaBytes + 1))
+        ]
+        for (log, volume, observation) in conflicts {
+            await #expect(throws: SpaceGuardError.storageError(reason: "radar burst conflicts with original observation")) {
+                try await ledger.recordRadarBursts([observation], journalID: log, volumeID: volume)
+            }
+        }
+
+        let new = burstObservation()
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar burst conflicts with original observation")) {
+            try await ledger.recordRadarBursts([new, sameSpelling], journalID: journal, volumeID: 7)
+        }
+        let visible = try await ledger.radarBurstEvents(journalID: journal, from: clock, before: clock.addingTimeInterval(1))
+        #expect(visible.map(\.entry.id) == first)
+        #expect(visible.first?.entry.event.path.utf8.elementsEqual(old.path.utf8) == true)
+        let retried = try await ledger.recordRadarBursts([new, old], journalID: journal, volumeID: 7)
+        #expect(retried.count == 2 && retried.last == first.first && Set(retried).count == 2)
+        try await ledger.close()
+    }
+
+    @Test func scopedBurstReadsDistinguishLogsOnReusedDeviceAndPreserveEachNumericVolume() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let earlierLog = UUID()
+        let laterLog = UUID()
+        let first = burstObservation()
+        let secondTime = clock.addingTimeInterval(1)
+        let afterMove = burstObservation(observed: secondTime)
+        let sameFactOtherLog = burstObservation()
+        try await ledger.recordRadarBursts([first], journalID: earlierLog, volumeID: .max)
+        try await ledger.recordRadarBursts([afterMove], journalID: earlierLog, volumeID: 8)
+        try await ledger.recordRadarBursts([sameFactOtherLog], journalID: laterLog, volumeID: .max)
+
+        let limitTime = secondTime.addingTimeInterval(1)
+        let earlier = try await ledger.radarBurstEvents(journalID: earlierLog, from: clock, before: limitTime)
+        #expect(earlier.map(\.observationID) == [afterMove.id, first.id])
+        #expect(earlier.map(\.entry.event.volumeID) == [8, .max])
+        #expect(try await ledger.radarBurstEvents(journalID: earlierLog, from: clock, before: secondTime)
+            .map(\.observationID) == [first.id])
+        #expect(try await ledger.radarBurstEvents(journalID: laterLog, from: clock, before: limitTime)
+            .map(\.observationID) == [sameFactOtherLog.id])
+        #expect(try await ledger.radarBurstEvents(journalID: earlierLog, from: clock, before: limitTime, limit: 1)
+            .map(\.observationID) == [afterMove.id])
+        try await ledger.close()
+    }
+
+    @Test func cancelledOrInvalidBurstBatchDoesNotCreateLedgerRows() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let journal = UUID()
+        let observation = burstObservation()
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await ledger.recordRadarBursts([observation], journalID: journal, volumeID: 7)
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        let validLength = "/" + String(repeating: "界", count: 1_365)
+        let cases: [([RadarBurstObservation], String)] = [
+            ([], "invalid radar burst batch size"),
+            (Array(repeating: observation, count: 129), "invalid radar burst batch size"),
+            ([observation, observation], "duplicate radar burst ID in batch"),
+            ([burstObservation(path: "/" + String(repeating: "a", count: 4_096))], "invalid radar burst observation or batch path budget"),
+            ((0..<33).map { _ in burstObservation(path: validLength) }, "invalid radar burst observation or batch path budget"),
+            ([burstObservation(started: clock)], "invalid radar burst observation or batch path budget"),
+            ([burstObservation(bytes: 0)], "invalid radar burst observation or batch path budget")
+        ]
+        for (observations, why) in cases {
+            await #expect(throws: SpaceGuardError.storageError(reason: why)) {
+                try await ledger.recordRadarBursts(observations, journalID: journal, volumeID: 7)
+            }
+        }
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar burst requires a known volume log")) {
+            try await ledger.recordRadarBursts([observation], journalID: journal, volumeID: 0)
+        }
+        let raw = try fixture.openRaw()
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM FileEvent") == 0)
+        try raw.close()
         try await ledger.close()
     }
 }
