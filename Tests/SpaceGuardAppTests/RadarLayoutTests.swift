@@ -1085,7 +1085,10 @@ final class RadarLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func mountRealRadarWindow(viewModel: RadarViewModel) throws -> (window: NSWindow, outlineView: RadarSpaceOutlineView) {
+    private func mountRealRadarWindow(
+        viewModel: RadarViewModel,
+        mode: RadarMapPresentation = .example
+    ) throws -> (window: NSWindow, outlineView: RadarSpaceOutlineView) {
         _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
@@ -1095,7 +1098,7 @@ final class RadarLayoutTests: XCTestCase {
         )
         window.isReleasedWhenClosed = false
         let hostingView = NSHostingView(
-            rootView: SpaceRadarMapView(viewModel: viewModel, localization: nil, mode: .example)
+            rootView: SpaceRadarMapView(viewModel: viewModel, localization: nil, mode: mode)
         )
         window.contentView = hostingView
         window.layoutIfNeeded()
@@ -1328,6 +1331,190 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(outline.numberOfRows, 3)
 
         print("[RadarLargeTreeVerify] test=drilled_root_pagination paginate_ms=\(String(format: "%.2f", paginateMs)) treemap_items=\(treemapItems.count)")
+    }
+
+    // MARK: - #63 隔离临时目录真实扫盘接入与 Quick Look 门禁实窗验收
+
+    @MainActor
+    private final class RecordingQuickLookPanelController: QuickLookPanelControlling {
+        var presentCount = 0
+        var closeCount = 0
+        var reloadCount = 0
+        weak var lastDataSource: (any QLPreviewPanelDataSource)?
+
+        func present(dataSource: any QLPreviewPanelDataSource, delegate: any QLPreviewPanelDelegate) {
+            presentCount += 1
+            lastDataSource = dataSource
+        }
+
+        func reload() {
+            reloadCount += 1
+        }
+
+        func close() {
+            closeCount += 1
+        }
+    }
+
+    private func findNode(named name: String, in node: RadarTreeNode) -> RadarTreeNode? {
+        if node.name == name {
+            return node
+        }
+        for child in node.children {
+            if let matched = findNode(named: name, in: child) {
+                return matched
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    func testIsolatedTempScanRealWindowHardLinkDeduplicationAndQuickLookGate() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("spaceguard-radar-63-\(UUID().uuidString)", isDirectory: true)
+        let docsDir = tempRoot.appendingPathComponent("docs", isDirectory: true)
+        let restrictedDir = tempRoot.appendingPathComponent("restricted", isDirectory: true)
+        let lockedDir = restrictedDir.appendingPathComponent("locked-dir", isDirectory: true)
+
+        try fm.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        defer {
+            _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: restrictedDir.path)
+            _ = try? fm.removeItem(at: tempRoot)
+        }
+
+        let reportURL = docsDir.appendingPathComponent("report.txt")
+        let hardlinkURL = docsDir.appendingPathComponent("report-hardlink.txt")
+        let symlinkURL = docsDir.appendingPathComponent("alias-link")
+        let driftURL = docsDir.appendingPathComponent("drift-target.txt")
+        let secretInsideLockedURL = lockedDir.appendingPathComponent("secret.bin")
+
+        let payload16K = Data(repeating: 0x5A, count: 16_384)
+        let payload8K = Data(repeating: 0x3C, count: 8_192)
+        try payload16K.write(to: reportURL, options: .atomic)
+        try fm.linkItem(at: reportURL, to: hardlinkURL)
+        try fm.createSymbolicLink(at: symlinkURL, withDestinationURL: reportURL)
+        try payload8K.write(to: driftURL, options: .atomic)
+        try payload8K.write(to: secretInsideLockedURL, options: .atomic)
+
+        // 制造可控权限受限目录以触发真实扫描覆盖缺口，并在 defer 中恢复权限清理
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+
+        let viewModel = RadarViewModel()
+        await viewModel.scanDirectory(at: tempRoot, scanner: ScannerActor())
+
+        XCTAssertFalse(viewModel.isScanning)
+        XCTAssertNil(viewModel.scanErrorMessage)
+        let rootNode = try XCTUnwrap(viewModel.rootNode, "隔离临时目录扫盘后必须生成空间地图根节点")
+        let coverage = try XCTUnwrap(viewModel.coverageSummary, "真实扫盘必须生成覆盖范围摘要")
+        XCTAssertGreaterThan(coverage.deduplicatedAllocatedBytes, 0)
+        XCTAssertGreaterThanOrEqual(coverage.symlinkSkippedCount, 1)
+
+        // 若当前进程以普通非 root 权限运行，chmod 000 应产生覆盖缺口记录
+        if geteuid() != 0 {
+            XCTAssertFalse(coverage.isComplete)
+            XCTAssertGreaterThan(coverage.inaccessibleCount, 0)
+        }
+
+        // 硬链接去重物理口径必须严格小于未去重原始路径之和
+        let rawAllocated = try XCTUnwrap(rootNode.rawPathAllocatedBytes)
+        XCTAssertGreaterThan(rawAllocated, rootNode.size.allocatedBytes, "同一文件存在 APFS 硬链接时，原始路径物理块之和必须大于硬链接去重口径")
+
+        let mounted = try mountRealRadarWindow(viewModel: viewModel, mode: .scan)
+        let window = mounted.window
+        let outline = mounted.outlineView
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(outline.numberOfRows, rootNode.children.count)
+
+        let docsNode = try XCTUnwrap(findNode(named: "docs", in: rootNode))
+        let reportNode = try XCTUnwrap(findNode(named: "report.txt", in: rootNode))
+        let symlinkNode = try XCTUnwrap(findNode(named: "alias-link", in: rootNode))
+        let driftNode = try XCTUnwrap(findNode(named: "drift-target.txt", in: rootNode))
+
+        // 1. 默认保守协调器（isSystemPanelEnabled == false）应运行真实 POSIX lstat 校验但绝不交付系统面板
+        let conservativeCoordinator = try XCTUnwrap(viewModel.quickLookCoordinator)
+        XCTAssertFalse(conservativeCoordinator.isSystemPanelEnabled)
+        viewModel.selectNode(id: reportNode.id)
+        pumpMainRunLoop(window: window)
+        viewModel.triggerQuickLookForSelected(using: conservativeCoordinator)
+        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, true)
+        XCTAssertNil(conservativeCoordinator.currentPreviewURL)
+
+        // 2. 注入假面板协调器：验证实时 POSIX 复核放行、目录/符号链接拦截、与磁盘 inode 漂移自动撤销
+        let fakePanel = RecordingQuickLookPanelController()
+        let activeCoordinator = QuickLookCoordinator(
+            liveVerifier: ScannerQuickLookLiveVerifier(),
+            isSystemPanelEnabled: true,
+            panelController: fakePanel
+        )
+        viewModel.quickLookCoordinator = activeCoordinator
+
+        // 实窗中下钻至 docs 目录，验证大纲与 Treemap 一致性
+        viewModel.drillDown(to: docsNode.id)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.breadcrumbStack.map(\.id), [rootNode.id, docsNode.id])
+        XCTAssertEqual(outline.numberOfRows, docsNode.children.count)
+
+        // 选中 report.txt 并通过实窗大纲选中同步
+        let reportRow = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == reportNode.id })
+        outline.selectRowIndexes(IndexSet(integer: reportRow.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.selectedNodeID, reportNode.id)
+
+        let treemapItems = viewModel.treemapItems(in: CGRect(x: 0, y: 0, width: 700, height: 300))
+        XCTAssertTrue(treemapItems.contains { $0.nodeID == reportNode.id })
+
+        viewModel.triggerQuickLookForSelected(using: activeCoordinator)
+        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, true)
+        XCTAssertEqual(fakePanel.presentCount, 1)
+        XCTAssertEqual(activeCoordinator.numberOfPreviewItems(in: nil), 1)
+        let deliveredItem = activeCoordinator.previewPanel(nil, previewItemAt: 0) as? URL
+        XCTAssertEqual(deliveredItem?.standardizedFileURL, URL(fileURLWithPath: reportNode.path).standardizedFileURL)
+
+        // 选中符号链接（非普通文件），门禁必须拒绝且自动清理先前激活的预览
+        viewModel.selectNode(id: symlinkNode.id)
+        pumpMainRunLoop(window: window)
+        XCTAssertNil(activeCoordinator.currentPreviewURL)
+        viewModel.triggerQuickLookForSelected(using: activeCoordinator)
+        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, false)
+        XCTAssertNotNil(viewModel.lastQuickLookDecision?.denialMessage)
+        XCTAssertEqual(fakePanel.presentCount, 1)
+
+        // 选中 drift-target.txt 并先通过预览，再在磁盘原子替换为全新 inode 文件，验证实时复核撤销
+        viewModel.selectNode(id: driftNode.id)
+        pumpMainRunLoop(window: window)
+        viewModel.triggerQuickLookForSelected(using: activeCoordinator)
+        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, true)
+        XCTAssertEqual(fakePanel.presentCount, 2)
+
+        let replacementURL = docsDir.appendingPathComponent("drift-replacement.tmp")
+        try Data(repeating: 0x7E, count: 4_096).write(to: replacementURL, options: .atomic)
+        _ = try fm.replaceItemAt(driftURL, withItemAt: replacementURL)
+
+        let revalidated = try XCTUnwrap(activeCoordinator.revalidateActivePreview())
+        if case .denied(let reasons, _) = revalidated {
+            XCTAssertTrue(reasons.contains {
+                if case .identityDrifted = $0 { return true }
+                return false
+            })
+        } else {
+            XCTFail("磁盘文件被替换导致 fileID 漂移后，实时复核必须拒绝并撤销预览")
+        }
+        XCTAssertNil(activeCoordinator.currentPreviewURL)
+        XCTAssertGreaterThanOrEqual(fakePanel.closeCount, 2)
+
+        // 面包屑返回根目录应恢复顶层行数并清理预览
+        viewModel.navigateToBreadcrumb(nodeID: rootNode.id)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(outline.numberOfRows, rootNode.children.count)
+
+        print("[RadarTempScanVerify] inaccessible=\(coverage.inaccessibleCount) symlinks=\(coverage.symlinkSkippedCount) raw=\(rawAllocated) dedup=\(rootNode.size.allocatedBytes) ql_presents=\(fakePanel.presentCount) ql_closes=\(fakePanel.closeCount)")
     }
 
 }
