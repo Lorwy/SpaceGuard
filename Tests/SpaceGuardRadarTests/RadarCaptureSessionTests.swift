@@ -1,10 +1,11 @@
 import Foundation
 import SpaceGuardCore
 @testable import SpaceGuardRadar
+import SpaceGuardStorage
 import Testing
 
 private enum ScriptFailure: Error, Equatable {
-    case open, read, deadline
+    case open, read, deadline, lostBurstReceipt
 }
 
 /// 两条分支都支持取消，故意失约的替身也不会把测试卡在裸 continuation 上。
@@ -67,8 +68,8 @@ private actor ScriptedRadarInput {
         self.tailLoss = tailLoss
     }
 
-    nonisolated func asInput() -> RadarCaptureInput {
-        RadarCaptureInput(read: { try await self.receive() }, cancelAndWait: { await self.stop() })
+    nonisolated func asInput(origin: RadarCaptureInput.BurstOrigin? = nil) -> RadarCaptureInput {
+        RadarCaptureInput(read: { try await self.receive() }, cancelAndWait: { await self.stop() }, burstOrigin: origin)
     }
 
     func send(_ input: RadarCaptureInput.Read) { sender.yield(.success(input)) }
@@ -163,10 +164,13 @@ private struct CaptureFixture: Sendable {
         return try JSONDecoder().decode(RadarJournalState.self, from: Data(contentsOf: file))
     }
 
-    func openMeasuredSession(stopGate: CaptureGate? = nil) async throws
-        -> (RadarCaptureSession, ScriptedRadarInput, RadarProgress) {
+    func openMeasuredSession(
+        stopGate: CaptureGate? = nil, device: Int32? = nil, existingTracker: RadarLiveTracker? = nil
+    ) async throws -> (RadarCaptureSession, ScriptedRadarInput, RadarProgress) {
         let source = ScriptedRadarInput(stopGate: stopGate)
-        let session = RadarCaptureSession(tracker: try tracker()) { _, _ in source.asInput() }
+        let origin = device.map { RadarCaptureInput.BurstOrigin(scope: scope, device: $0) }
+        let tracker = try existingTracker ?? tracker()
+        let session = RadarCaptureSession(tracker: tracker) { _, _ in source.asInput(origin: origin) }
         return (session, source, try await session.start())
     }
 
@@ -177,9 +181,41 @@ private struct CaptureFixture: Sendable {
         #expect(try state().bursts.isEmpty)
     }
 
+    func burstLedger() throws -> FeatureLedger {
+        try FeatureLedger(databaseURL: directory.appendingPathComponent("temporary-ledger.sqlite3"))
+    }
+
+    func readExportedBursts(_ ledger: FeatureLedger) async throws -> [StoredRadarBurstObservation] {
+        try await ledger.radarBurstEvents(
+            journalID: scope.volumeID, from: Date(timeIntervalSinceReferenceDate: 40),
+            before: Date(timeIntervalSinceReferenceDate: 60)
+        )
+    }
+
+    func journalBytes() throws -> Data {
+        try Data(contentsOf: directory.appendingPathComponent("radar-state-v1.json"))
+    }
+
+    func produceInitialBurst(
+        device: Int32?, existingTracker: RadarLiveTracker? = nil
+    ) async throws -> (session: RadarCaptureSession, burst: RadarBurstWrite) {
+        let (session, source, started) = try await openMeasuredSession(device: device, existingTracker: existingTracker)
+        await source.send(observed(7, generation: started.generation, seconds: 50, bytes: 1_000, device: device))
+        await source.send(observed(8, generation: started.generation, seconds: 55, bytes: 350_001_000, device: device))
+        try #require(await source.didReadThird.wait())
+        let stopped = try #require(try await session.stop())
+        return (session, try #require(stopped.recentBursts.first))
+    }
+
+    func stoppedBoundExport(existingTracker: RadarLiveTracker? = nil) async throws
+        -> (RadarCaptureSession, RadarBurstWrite, FeatureLedger, Data) {
+        let (session, burst) = try await produceInitialBurst(device: 7, existingTracker: existingTracker)
+        return (session, burst, try burstLedger(), try journalBytes())
+    }
+
     func observed(
         _ id: UInt64, generation: UUID, seconds: Int, bytes: Int64, measuredScope: RadarVolumeScope? = nil,
-        trigger: RadarChange? = nil, samplePath: String? = nil, repeatTrigger: Bool = false
+        trigger: RadarChange? = nil, samplePath: String? = nil, repeatTrigger: Bool = false, device: Int32? = nil
     ) -> RadarCaptureInput.Read {
         let change = event(id)
         return .observedChanges(repeatTrigger ? [change, change] : [change], RadarCaptureInput.Measurement(
@@ -187,12 +223,25 @@ private struct CaptureFixture: Sendable {
             sample: RadarDirectorySample(
                 path: samplePath ?? scope.rootPath, time: Date(timeIntervalSinceReferenceDate: Double(seconds)),
                 allocatedBytes: bytes
-            )
+            ), originalDevice: device
         ))
     }
 
     func event(_ id: UInt64) -> RadarChange {
         RadarChange(eventID: id, path: scope.rootPath + "/event-" + String(id))
+    }
+}
+
+private struct ObserveAfterRealBurstCommit: RadarBurstLedgerWriting {
+    let ledger: FeatureLedger
+    let afterCommit: @Sendable () async throws -> Void
+
+    func recordRadarBursts(
+        _ observations: [RadarBurstObservation], journalID: UUID, volumeID: UInt64
+    ) async throws -> [Int64] {
+        let ids = try await ledger.recordRadarBursts(observations, journalID: journalID, volumeID: volumeID)
+        try await afterCommit()
+        return ids
     }
 }
 
@@ -370,6 +419,149 @@ struct RadarCaptureSessionTests {
         await releaseStop.release()
         try fixture.expectNoBurst(try await stopping, pending: [7, 8])
         #expect(await source.stopCalls == 1)
+    }
+
+    @Test func exportThroughStoppedSessionAfterLostReceiptAndReopenReturnsOriginalLedgerRow() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let device: Int32 = -7
+        let before: Data
+        let sourceID: UUID
+        let rowID: Int64
+        do {
+            let (session, burst) = try await fixture.produceInitialBurst(device: device)
+            sourceID = burst.id
+            before = try fixture.journalBytes()
+            #expect(try fixture.state().burstOriginalDevices == [sourceID.uuidString: device])
+            let ledger = try fixture.burstLedger()
+            let losesReply = ObserveAfterRealBurstCommit(ledger: ledger) { throw ScriptFailure.lostBurstReceipt }
+            await #expect(throws: ScriptFailure.lostBurstReceipt) {
+                try await session.exportStoppedBursts(to: losesReply)
+            }
+            let rows = try await fixture.readExportedBursts(ledger)
+            #expect(rows.map(\.observationID) == [sourceID])
+            let row = try #require(rows.first?.entry)
+            #expect(row.event.volumeID == UInt64(UInt32(bitPattern: device)))
+            #expect(row.event.path.utf8.elementsEqual(burst.path.utf8) && row.event.observedAt == burst.observedAt)
+            #expect(row.event.detail == .burstWrite(
+                deltaBytes: burst.increaseBytes, windowStartedAt: burst.windowStartedAt, process: nil
+            ))
+            rowID = row.id
+            try await ledger.close()
+        }
+
+        let ledger = try fixture.burstLedger()
+        let reopened = RadarCaptureSession(tracker: try fixture.tracker()) { _, _ in throw ScriptFailure.open }
+        let receipt = try await reopened.exportStoppedBursts(to: ledger)
+        #expect(receipt == [RadarExportedBurst(observationID: sourceID, rowID: rowID)])
+        let stored = try await fixture.readExportedBursts(ledger)
+        #expect(stored.map(\.entry.id) == [rowID])
+        #expect(try fixture.journalBytes() == before)
+        #expect(try fixture.state().bursts.map(\.id) == [sourceID])
+        try await ledger.close()
+    }
+
+    @Test func ordinaryBurstWithoutOriginalBindingSurvivesButCannotBeExported() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, burst) = try await fixture.produceInitialBurst(device: nil)
+        let ledger = try fixture.burstLedger()
+        let before = try fixture.journalBytes()
+        #expect((try fixture.state().burstOriginalDevices) == nil)
+        #expect(try await session.exportStoppedBursts(to: ledger).isEmpty)
+        #expect(try await fixture.readExportedBursts(ledger).isEmpty)
+        #expect(try fixture.state().bursts == [burst])
+        #expect(try fixture.journalBytes() == before)
+        try await ledger.close()
+    }
+
+    @Test func boundMeasurementRejectsOtherDeviceAndCannotBorrowUnboundBaseline() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let tracker = try fixture.tracker()
+        try await tracker.seedGrowthBaseline([RadarDirectorySample(
+            path: fixture.scope.rootPath, time: Date(timeIntervalSinceReferenceDate: 48), allocatedBytes: 1_000
+        )])
+        let device: Int32 = 7
+        let (session, source, started) = try await fixture.openMeasuredSession(device: device, existingTracker: tracker)
+        let ledger = try fixture.burstLedger()
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar burst export requires an idle session")) {
+            try await session.exportStoppedBursts(to: ledger)
+        }
+
+        await source.send(fixture.observed(7, generation: started.generation, seconds: 50, bytes: 1_000, device: 8))
+        await source.send(fixture.observed(8, generation: started.generation, seconds: 55, bytes: 350_001_000, device: device))
+        try #require(await source.didReadThird.wait())
+        try fixture.expectNoBurst(try await session.stop(), pending: [7, 8])
+        #expect(try await session.exportStoppedBursts(to: ledger).isEmpty)
+        #expect(try await fixture.readExportedBursts(ledger).isEmpty)
+        try await ledger.close()
+    }
+
+    @Test func cancelledAfterRealCommitReturnsNoReceiptAndKeepsStoppedFacts() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, burst, ledger, before) = try await fixture.stoppedBoundExport()
+        let cancelledWriter = ObserveAfterRealBurstCommit(ledger: ledger) {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let task = Task { try await session.exportStoppedBursts(to: cancelledWriter) }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        let row = try #require(try await fixture.readExportedBursts(ledger).first)
+        #expect(row.observationID == burst.id)
+        #expect(try await session.exportStoppedBursts(to: ledger) == [
+            RadarExportedBurst(observationID: burst.id, rowID: row.entry.id)
+        ])
+        #expect(try fixture.journalBytes() == before)
+        try await ledger.close()
+    }
+
+    @Test func reopenedTrackerDuringLedgerWaitDoesNotReturnStaleReceiptOrDeleteFacts() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let tracker = try fixture.tracker()
+        let (session, burst, ledger, before) = try await fixture.stoppedBoundExport(existingTracker: tracker)
+        let didCommit = CaptureGate()
+        let resume = CaptureGate()
+        let waiting = ObserveAfterRealBurstCommit(ledger: ledger) {
+            await didCommit.release()
+            guard await resume.wait() else { throw ScriptFailure.deadline }
+        }
+        let running = Task { try await session.exportStoppedBursts(to: waiting) }
+        defer { running.cancel() }
+        try #require(await didCommit.wait())
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar capture cannot start during burst export")) {
+            try await session.start()
+        }
+        try await tracker.beginCapture()
+        await resume.release()
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar burst export no longer matches stopped observations")) {
+            try await running.value
+        }
+        try await tracker.finishCapture()
+        let stored = try #require(try await fixture.readExportedBursts(ledger).first)
+        #expect(try await session.exportStoppedBursts(to: ledger) == [
+            RadarExportedBurst(observationID: burst.id, rowID: stored.entry.id)
+        ])
+        #expect(try fixture.journalBytes() == before)
+        try await ledger.close()
+    }
+
+    @Test func existingConflictingLedgerRowDoesNotClearRadarObservation() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, burst, ledger, before) = try await fixture.stoppedBoundExport()
+        let prior = RadarBurstObservation(id: burst.id, path: burst.path, observedAt: burst.observedAt,
+                                          windowStartedAt: burst.windowStartedAt, deltaBytes: burst.increaseBytes + 1)
+        let priorIDs = try await ledger.recordRadarBursts([prior], journalID: fixture.scope.volumeID, volumeID: 7)
+        await #expect(throws: SpaceGuardError.storageError(reason: "radar burst conflicts with original observation")) {
+            try await session.exportStoppedBursts(to: ledger)
+        }
+        let rows = try await fixture.readExportedBursts(ledger)
+        #expect(rows.map(\.entry.id) == priorIDs)
+        #expect(try fixture.state().bursts == [burst])
+        #expect(try fixture.journalBytes() == before)
+        try await ledger.close()
     }
 
     @Test func failedOpenIsDurablyUncleanAndNeverLeavesAnActiveCapture() async throws {

@@ -1,14 +1,22 @@
 import Foundation
+import SpaceGuardStorage
 
 /// 会话独占的单消费者输入。取消必须使 read 最终返回，并等待输入方释放资源、报告尚未交付的缺口。
 /// 注入的打开、读取与取消必须配合收束；没有用固定超时替代实际释放或强制写入干净停止标记。
 struct RadarCaptureInput: Sendable {
+    /// 已开输入核实的原范围和设备号；不是携带旧突增回放时查询的当前设备号。
+    struct BurstOrigin: Sendable {
+        let scope: RadarVolumeScope
+        let device: Int32
+    }
+
     /// 输入方随同批变化提供已取得的根目录测量。消费端不启动测量，不接收进程归因。
     struct Measurement: Sendable {
         let generation: UUID
         let scope: RadarVolumeScope
         let trigger: RadarChange
         let sample: RadarDirectorySample
+        var originalDevice: Int32? = nil
     }
 
     enum Read: Sendable {
@@ -23,6 +31,18 @@ struct RadarCaptureInput: Sendable {
 
     let read: @Sendable () async throws -> Read
     let cancelAndWait: @Sendable () async -> RadarLossReason?
+    var burstOrigin: BurstOrigin? = nil
+}
+
+protocol RadarBurstLedgerWriting: Sendable {
+    func recordRadarBursts(_ observations: [RadarBurstObservation], journalID: UUID, volumeID: UInt64) async throws -> [Int64]
+}
+
+extension FeatureLedger: RadarBurstLedgerWriting {}
+
+struct RadarExportedBurst: Equatable, Sendable {
+    let observationID: UUID
+    let rowID: Int64
 }
 
 /// 每个 Tracker 由一个宿主会话独占启停和 ingest；恢复基线由调用方在会话停稳后另行核实。
@@ -46,6 +66,7 @@ actor RadarCaptureSession {
     private let openInput: OpenInput
     private var run: Run?
     private var last: Completion?
+    private var exportingBursts = false
 
     init(tracker: RadarLiveTracker, openInput: @escaping OpenInput) {
         self.tracker = tracker
@@ -62,6 +83,7 @@ actor RadarCaptureSession {
     @discardableResult
     func start() async throws -> RadarProgress {
         try Task.checkCancellation()
+        guard !exportingBursts else { throw radarFailure("radar capture cannot start during burst export") }
         guard run == nil else { throw radarFailure("radar capture session already active") }
         let id = UUID()
         let shutdown = RadarCaptureShutdown()
@@ -84,6 +106,15 @@ actor RadarCaptureSession {
         guard let run else { return try last?.get() }
         await run.shutdown.request(.explicit)
         return try await run.task.value.get()
+    }
+
+    /// 显式在会话停稳后导出，不在采集或停机路径等待账本；成功也不移除主 journal 待办。
+    func exportStoppedBursts(to ledger: any RadarBurstLedgerWriting) async throws -> [RadarExportedBurst] {
+        try Task.checkCancellation()
+        guard run == nil, !exportingBursts else { throw radarFailure("radar burst export requires an idle session") }
+        exportingBursts = true
+        defer { exportingBursts = false }
+        return try await tracker.exportStoppedBursts(to: ledger)
     }
 
     /// 观察自主结束和异步错误，不会触发停机。调用绑定于观察时的当前世代。
@@ -145,15 +176,16 @@ actor RadarCaptureSession {
     ) async throws -> RadarLossReason? {
         while true {
             let signal: RadarSignal
-            let samples: [RadarDirectorySample]
+            let measured: (samples: [RadarDirectorySample], device: Int32?)
             switch try await input.read() {
             case let .signal(received):
                 signal = received
-                samples = []
+                measured = ([], nil)
             case let .observedChanges(batch, observation):
                 signal = .changes(batch)
-                samples = await eligibleMeasurement(
-                    observation, from: batch, using: tracker, checkpoint: checkpoint, shutdown: shutdown
+                measured = await eligibleMeasurement(
+                    observation, from: batch, origin: input.burstOrigin, using: tracker,
+                    checkpoint: checkpoint, shutdown: shutdown
                 )
             case .stopped:
                 // 输入未经会话请求停止，或宿主丢弃了会话，不能留下正常停机证据。
@@ -161,32 +193,44 @@ actor RadarCaptureSession {
             case .ended:
                 return .unexpectedStop
             }
-            let result = try await tracker.ingest(signal, samples: samples)
+            let result = try await tracker.ingestCaptured(signal, samples: measured.samples, originalDevice: measured.device)
             if let loss = result.progress.requiresRescan { return loss }
         }
     }
 
     private static func eligibleMeasurement(
-        _ observation: RadarCaptureInput.Measurement, from batch: [RadarChange], using tracker: RadarLiveTracker,
-        checkpoint: RadarProgress, shutdown: RadarCaptureShutdown
-    ) async -> [RadarDirectorySample] {
+        _ observation: RadarCaptureInput.Measurement, from batch: [RadarChange], origin: RadarCaptureInput.BurstOrigin?,
+        using tracker: RadarLiveTracker, checkpoint: RadarProgress, shutdown: RadarCaptureShutdown
+    ) async -> (samples: [RadarDirectorySample], device: Int32?) {
         // 续读批可能混有历史事件；没有可供消费端证明的实时分界时，整次续读不做增量测量。
         let scope = tracker.scope
         guard checkpoint.resumeMode == .fromNow, checkpoint.generation == observation.generation,
-              scope.volumeID == observation.scope.volumeID,
-              scope.rootPath.utf8.elementsEqual(observation.scope.rootPath.utf8),
-              scope.deviceRelativePath.utf8.elementsEqual(observation.scope.deviceRelativePath.utf8),
+              identicalScope(scope, observation.scope),
               observation.sample.path.utf8.elementsEqual(scope.rootPath.utf8),
               observation.sample.allocatedBytes >= 0, observation.sample.time.timeIntervalSinceReferenceDate.isFinite,
-              (1...1024).contains(batch.count), batch.last?.eventID == observation.trigger.eventID else { return [] }
+              (1...1024).contains(batch.count), batch.last?.eventID == observation.trigger.eventID else { return ([], nil) }
+        let originalDevice: Int32?
+        if let origin {
+            guard origin.device != 0, origin.device == observation.originalDevice,
+                  identicalScope(scope, origin.scope) else { return ([], nil) }
+            originalDevice = origin.device
+        } else {
+            guard observation.originalDevice == nil else { return ([], nil) }
+            originalDevice = nil
+        }
         let current = await tracker.progress()
         let prior = current.lastEventID ?? 0
         guard current.generation == checkpoint.generation, current.requiresRescan == nil,
               batch.allSatisfy({ $0.eventID > prior }), batch.lazy.filter({
                   $0.eventID == observation.trigger.eventID && $0.path.utf8.elementsEqual(observation.trigger.path.utf8)
-              }).prefix(2).count == 1, await shutdown.intent == nil else { return [] }
-        // 仍由 Tracker 在同一事务校验变化与测量；无关联的可选测量不能抹去已交付的文件事实。
-        return [observation.sample]
+              }).prefix(2).count == 1, await shutdown.intent == nil else { return ([], nil) }
+        // 仍由 Tracker 一起校验变化与测量；无关联的可选测量不能抹去已交付的文件事实。
+        return ([observation.sample], originalDevice)
+    }
+
+    private static func identicalScope(_ lhs: RadarVolumeScope, _ rhs: RadarVolumeScope) -> Bool {
+        lhs.volumeID == rhs.volumeID && lhs.rootPath.utf8.elementsEqual(rhs.rootPath.utf8)
+            && lhs.deviceRelativePath.utf8.elementsEqual(rhs.deviceRelativePath.utf8)
     }
 
     private static func finish(
