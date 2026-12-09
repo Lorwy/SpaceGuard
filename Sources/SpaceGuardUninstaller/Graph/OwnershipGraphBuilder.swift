@@ -103,7 +103,7 @@ public struct OwnershipGraphBuilder: Sendable {
             // 1. 建立三大反向共享索引
             bundleIndex[record.identity.bundleID, default: []].append(record)
 
-            var appGroupsForRecord: Set<String> = Set(record.codeSignature.applicationGroups)
+            var appGroupsForRecord: Set<String> = Set(record.codeSignature.trustedApplicationGroups)
             for container in record.containers where container.isGroupContainer {
                 appGroupsForRecord.insert(container.metadataIdentifier)
             }
@@ -111,7 +111,7 @@ public struct OwnershipGraphBuilder: Sendable {
                 appGroupIndex[groupID, default: []].append(record)
             }
 
-            if let teamID = record.identity.teamID, !teamID.isEmpty {
+            if let teamID = record.codeSignature.trustedTeamID, !teamID.isEmpty {
                 teamIndex[teamID, default: []].append(record)
             }
 

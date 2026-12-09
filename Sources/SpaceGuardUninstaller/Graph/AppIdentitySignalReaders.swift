@@ -2,7 +2,7 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardStorage
 
-// MARK: - 信号读取器注入协议（真实磁盘与签名读取须通过 VerifiedSignalRoot 锚定边界访问）
+// MARK: - 信号读取器注入协议（阶段稿仅保留注入契约，真实磁盘与签名读取待统一可信扫描根后接入）
 
 /// 信号 1 读取器协议：解析 `.app/Contents/Info.plist`。
 public protocol BundleInfoReading: Sendable {
@@ -68,7 +68,7 @@ public struct AppRecordCollectionResult: Sendable, Equatable {
 
 // MARK: - 纯注入信号采集器
 
-/// 基于注入读取协议的多信号应用身份采集器（所有本地磁盘读取均通过 `VerifiedSignalRoot` 锚定或测试注入完成）。
+/// 基于注入读取协议的多信号应用身份采集器（不直接触碰本地文件系统或代码签名 API）。
 public struct AppIdentitySignalCollector: Sendable {
     private let bundleInfoReader: any BundleInfoReading
     private let codeSignatureReader: any CodeSignatureReading
@@ -114,7 +114,7 @@ public struct AppIdentitySignalCollector: Sendable {
             do {
                 let container = try containerReader.readContainerMetadata(atContainerURL: containerURL)
                 if container.metadataIdentifier == bundleInfo.bundleID
-                    || codeSignature.applicationGroups.contains(container.metadataIdentifier) {
+                    || codeSignature.trustedApplicationGroups.contains(container.metadataIdentifier) {
                     matchedContainers.append(container)
                 }
             } catch {
@@ -153,24 +153,5 @@ public struct AppIdentitySignalCollector: Sendable {
     /// 通过注入的收据读取器加载收据列表及部分读取失败记录。
     public func loadReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
         try receiptReader.readReceipts(fromDirectoryURL: directoryURL)
-    }
-
-    /// 在受 `VerifiedSignalRoot` 锚定的扫描根内，自动采集 `.app` 的真实 `(volumeID, fileID)` 身份并融合多信号记录。
-    public func collectScopedAppRecord(
-        in root: VerifiedSignalRoot,
-        atAppURL appURL: URL,
-        candidateContainerURLs: [URL] = [],
-        receipts: [PackageReceiptSignal] = [],
-        observedAt: Date = Date()
-    ) throws -> AppRecordCollectionResult {
-        let installation = try root.inspectDirectoryIdentity(at: appURL)
-        let canonicalAppPath = try root.resolveRelativeComponents(for: appURL).canonicalTargetPath
-        return try collectAppRecord(
-            installation: installation,
-            atAppURL: URL(fileURLWithPath: canonicalAppPath, isDirectory: true),
-            candidateContainerURLs: candidateContainerURLs,
-            receipts: receipts,
-            observedAt: observedAt
-        )
     }
 }
