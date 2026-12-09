@@ -77,6 +77,7 @@ struct RadarJournalState: Codable {
 /// 目录须由应用预先创建且私有。一个范围目录只有一个持锁写者。
 final class RadarPrivateJournal {
     private static let name = "radar-state-v1.json"
+    static let replayStageName = "radar-replay-stage-v1.json"
     private static let maximumBytes = 2_097_152
     private let directory: Int32
     private let writerLock: Int32
@@ -137,14 +138,42 @@ final class RadarPrivateJournal {
 
     func commit(_ state: RadarJournalState) throws {
         try state.validate(against: state.scope)
-        let data: Data
+        try write(Self.encoded(state), name: Self.name, synchronizeDirectory: false)
+    }
+
+    func storeReplayStage(_ stage: RadarStagedReplay) throws -> Data {
+        let data = try Self.encoded(stage)
+        try write(data, name: Self.replayStageName, synchronizeDirectory: true)
+        return data
+    }
+
+    /// 只用于写入后的精确回读，不负责在进程启动时重建源流证据。
+    func readReplayStage() throws -> Data? {
+        let fd = openat(directory, Self.replayStageName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw radarFailure("radar replay stage cannot be read") }
+        defer { close(fd) }
+        guard Self.privateOwned(fd, type: mode_t(S_IFREG), uid: geteuid()) else {
+            throw radarFailure("radar replay stage file is not private and owned")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try handle.read(upToCount: Self.maximumBytes + 1), data.count <= Self.maximumBytes else {
+            throw radarFailure("radar replay stage exceeds byte limit")
+        }
+        return data
+    }
+
+    private static func encoded(_ value: some Encodable) throws -> Data {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            data = try encoder.encode(state)
+            return try encoder.encode(value)
         } catch {
             throw radarFailure("radar journal encoding failed")
         }
+    }
+
+    private func write(_ data: Data, name: String, synchronizeDirectory: Bool) throws {
         guard data.count <= Self.maximumBytes else { throw radarFailure("radar journal exceeds byte limit") }
         let temporary = "radar-pending-" + UUID().uuidString
         let file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
@@ -161,11 +190,14 @@ final class RadarPrivateJournal {
         } catch {
             throw radarFailure("radar journal data was not saved")
         }
-        guard renameat(directory, temporary, directory, Self.name) == 0 else {
+        guard renameat(directory, temporary, directory, name) == 0 else {
             throw radarFailure("radar checkpoint could not be atomically published")
         }
-        // 在进程重启时只可见新旧完整状态；不承诺突然掉电时目录项已持久到介质。
         committed = true
+        // 重放候选必须额外同步目录项。失败时文件也许已可见，但绝不给收据；不能把可见等同持久化。
+        if synchronizeDirectory, fsync(directory) != 0 {
+            throw radarFailure("radar replay stage directory synchronization failed")
+        }
     }
 
     private static func privateOwned(_ descriptor: Int32, type: mode_t, uid: uid_t) -> Bool {

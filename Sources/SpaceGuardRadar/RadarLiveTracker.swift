@@ -7,6 +7,7 @@ public actor RadarLiveTracker {
     private let settings: RadarWindowConfiguration
     private var state: RadarJournalState
     private var window: RadarGrowthWindow
+    private var replayAttempt: RadarReplayStagingAttempt?
 
     public init(
         scope: RadarVolumeScope, journalDirectory: URL, configuration: RadarWindowConfiguration = .standard,
@@ -34,6 +35,70 @@ public actor RadarLiveTracker {
     func stoppedRecoveryContext() -> RadarRecoveryContext? {
         guard !state.captureOpen, let loss = state.loss else { return nil }
         return RadarRecoveryContext(generation: state.generation, loss: loss, lastEventID: state.cursor?.eventID)
+    }
+
+    /// 先登记本次未开始读取的独占来源；同个 journal 世代换一次尝试，也不能接受已退役邮箱。
+    func beginReplayStaging(mailbox: RadarSignalMailbox, expected: RadarRecoveryContext) throws -> RadarReplayStagingAttempt? {
+        try Task.checkCancellation()
+        guard stoppedRecoveryContext() == expected,
+              let reservation = mailbox.reserveReplayForStaging(),
+              replayLowerBound(source: reservation.source, context: expected) != nil else { return nil }
+        let attempt = RadarReplayStagingAttempt(context: expected, reservation: reservation)
+        replayAttempt = attempt
+        return attempt
+    }
+
+    /// 仅验证并保存历史记录，不调用正常采集、确认或恢复入口；回执是当时观察，不是后续授权。
+    func stageReplay(
+        mailbox: RadarSignalMailbox, attempt: RadarReplayStagingAttempt, processed: [RadarChange]
+    ) throws -> RadarReplayStagingReceipt? {
+        try Task.checkCancellation()
+        guard replayAttempt == attempt, let old = state.cursor,
+              let seal = mailbox.sealedReplayForStaging, seal.reservation == attempt.reservation,
+              let lower = replayLowerBound(source: seal.reservation.source, context: attempt.context),
+              processed.count == seal.digest.count else { return nil }
+        let source = seal.reservation.source
+        let expected = attempt.context
+
+        var manifest = RadarReplayHasher()
+        var previous = lower
+        var observedFrontier: Set<Data> = []
+        for change in processed {
+            guard change.eventID > lower, change.eventID >= previous, change.eventID < UInt64.max,
+                  scope.contains(change.path), manifest.append(change) else { return nil }
+            previous = change.eventID
+            if change.eventID == old.eventID { observedFrontier.insert(Data(change.path.utf8)) }
+        }
+        // 对排除式 rewind 的同 ID 前沿，保守要求本次至少看回已记录身份；不证明日志其余部分完整。
+        guard old.sealedByScan || old.frontierPaths.allSatisfy({ observedFrontier.contains(Data($0.utf8)) }),
+              manifest.digest == seal.digest, mailbox.sealedReplayForStaging == seal else { return nil }
+        try Task.checkCancellation()
+
+        let stage = RadarStagedReplay(
+            scope: scope, device: source.device, sourceID: source.id, reservationID: attempt.reservation.id,
+            ownerGeneration: expected.generation, originalLoss: expected.loss, originalCursor: old.eventID, requestedAfter: lower,
+            changes: processed, fingerprint: seal.digest.fingerprint
+        )
+        let written = try journal.storeReplayStage(stage)
+        // 期间状态由 Radar actor 独占。输入锁不跨磁盘 I/O；若末尾收到迟到数据或丢失，就不能报成功。
+        let reopened = try journal.readReplayStage()
+        try Task.checkCancellation()
+        guard reopened == written, mailbox.sealedReplayForStaging == seal else { return nil }
+        return RadarReplayStagingReceipt(generation: expected.generation, source: source,
+                                         reservationID: attempt.reservation.id, records: seal.digest)
+    }
+
+    private func replayLowerBound(source: RadarHistoryStream, context: RadarRecoveryContext) -> UInt64? {
+        guard stoppedRecoveryContext() == context,
+              context.loss != .checkpointUnwritable, context.loss != .eventIDsWrapped,
+              context.loss != .volumeInterrupted, context.loss != .rootChanged,
+              let old = state.cursor, old.eventID > 0, source.device != 0,
+              source.scope.volumeID == scope.volumeID,
+              source.scope.rootPath.utf8.elementsEqual(scope.rootPath.utf8),
+              source.scope.deviceRelativePath.utf8.elementsEqual(scope.deviceRelativePath.utf8),
+              case let .after(lower) = source.resume,
+              lower > 0, lower == (old.sealedByScan ? old.eventID : old.eventID - 1) else { return nil }
+        return lower
     }
 
     /// 打开原生监听前必须持久记录采集开始。若上次未留正常停止证据，初始化会要求重扫。
