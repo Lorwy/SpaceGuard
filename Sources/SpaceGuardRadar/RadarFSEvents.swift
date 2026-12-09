@@ -103,10 +103,13 @@ final class RadarSignalMailbox: @unchecked Sendable {
     private var ended = false
     private var loss: RadarLossReason?
     private var history: RadarHistoryDelivery?
+    private var inputAfterStop = false
+    private var stageReservation: RadarReplayReservation?
 
-    init(capacity: Int, history: RadarHistoryStream? = nil) {
+    /// 摘要默认关闭。正式系统订阅不能通过当前启动入口开启暂存。
+    init(capacity: Int, history: RadarHistoryStream? = nil, retainStagingDigest: Bool = false) {
         self.capacity = capacity
-        self.history = history.map(RadarHistoryDelivery.init)
+        self.history = history.map { RadarHistoryDelivery(stream: $0, retainStagingDigest: retainStagingDigest) }
     }
 
     /// 返回 false 时上游应关闭，不再提交数据。
@@ -135,6 +138,7 @@ final class RadarSignalMailbox: @unchecked Sendable {
             return true
         }
         guard !ended else {
+            if signal != nil || batch?.hasBoundary == true { inputAfterStop = true }
             if loss == nil, let signal {
                 if case let .historyLost(reason) = signal { loss = reason } else { loss = .stoppedWithPending }
                 if let loss { history?.invalidate(.loss(loss)) }
@@ -191,6 +195,25 @@ final class RadarSignalMailbox: @unchecked Sendable {
     var stoppedBecause: RadarLossReason? { lock.withLock { loss } }
 
     var historyEvidence: RadarHistoryEvidence? { lock.withLock { history?.evidence } }
+
+    /// 读取前仅能登记一次，避免把已关闭的旧邮箱重新包装成新尝试。
+    func reserveReplayForStaging() -> RadarReplayReservation? {
+        lock.withLock {
+            guard !ended, waiting == nil, stageReservation == nil,
+                  let history, history.pristineForStaging else { return nil }
+            let reservation = RadarReplayReservation(source: history.stream)
+            stageReservation = reservation
+            return reservation
+        }
+    }
+
+    var sealedReplayForStaging: RadarReplaySeal? {
+        lock.withLock {
+            guard ended, loss == nil, pending.isEmpty, !inputAfterStop,
+                  let stageReservation, let digest = history?.stagedDigest else { return nil }
+            return RadarReplaySeal(reservation: stageReservation, digest: digest)
+        }
+    }
 
     func finish() {
         lock.lock()

@@ -56,8 +56,25 @@ struct RadarHistoryDelivery {
     private var historicalChanges = 0
     private var markerAfterBatch: Int?
     private var lastEvent: UInt64?
+    private var stagingHasher: RadarReplayHasher?
+    private var observedLiveTail = false
 
-    init(stream: RadarHistoryStream) { self.stream = stream }
+    init(stream: RadarHistoryStream, retainStagingDigest: Bool = false) {
+        self.stream = stream
+        self.stagingHasher = retainStagingDigest ? RadarReplayHasher() : nil
+    }
+
+    /// 有后续实时数据、上游不完整或超出暂存容量时不封口，但不改变原有邮箱传输。
+    var pristineForStaging: Bool {
+        stagingHasher != nil && offeredBatches == 0 && markerAfterBatch == nil && reason == nil
+    }
+
+    var stagedDigest: RadarReplayDigest? {
+        guard !observedLiveTail,
+              case let .boundaryDelivered(total) = evidence.status,
+              let digest = stagingHasher?.digest, digest.count == total, total > 0 else { return nil }
+        return digest
+    }
 
     var evidence: RadarHistoryEvidence {
         let status: RadarHistoryEvidence.Status
@@ -92,13 +109,15 @@ struct RadarHistoryDelivery {
 
         switch batch.boundary {
         case .absent:
-            if markerAfterBatch == nil { countHistorical(batch.changes.count) }
+            if markerAfterBatch == nil { countHistorical(batch.changes[...]) }
+            else if !batch.changes.isEmpty { observedLiveTail = true }
         case let .afterChanges(count):
             guard markerAfterBatch == nil, (0...batch.changes.count).contains(count) else {
                 invalidate(.duplicateMarker)
                 return nil
             }
-            countHistorical(count)
+            countHistorical(batch.changes.prefix(count))
+            if count < batch.changes.count { observedLiveTail = true }
             // 同一回调的真实事件保持原有单批投递，因此保守等整批交出再报告。
             markerAfterBatch = offeredBatches
         case .duplicate:
@@ -125,9 +144,17 @@ struct RadarHistoryDelivery {
         if stream.resume != .fromNow, markerAfterBatch == nil { invalidate(.stoppedWithoutMarker) }
     }
 
-    private mutating func countHistorical(_ count: Int) {
-        let (total, overflow) = historicalChanges.addingReportingOverflow(count)
-        if overflow { invalidate(.deliveryOrder) }
-        else { historicalChanges = total }
+    private mutating func countHistorical(_ changes: ArraySlice<RadarChange>) {
+        let (total, overflow) = historicalChanges.addingReportingOverflow(changes.count)
+        if overflow { invalidate(.deliveryOrder); return }
+        historicalChanges = total
+        guard var stagingHasher else { return }
+        for event in changes {
+            if !stagingHasher.append(event) {
+                self.stagingHasher = nil
+                return
+            }
+        }
+        self.stagingHasher = stagingHasher
     }
 }
