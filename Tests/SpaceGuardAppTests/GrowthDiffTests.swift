@@ -1,7 +1,9 @@
+import AppKit
 import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
 import SpaceGuardStorage
+import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 
@@ -561,6 +563,213 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertTrue(staleReport.isStaleBaselineForWindow)
         XCTAssertTrue(staleReport.actualSpanDescription.contains("7 天前"))
         XCTAssertTrue(staleReport.actualSpanDescription.contains("陈旧基线"))
+    }
+
+    @MainActor
+    func testExampleDatasetStandardScenarioCoversFourWindowsTopFiveAndMissingAsUnknown() {
+        let payload = InsightExampleDataset.payload(for: .standard)
+        XCTAssertFalse(OverviewDashboardViewModel.allowsDirectDeletion)
+        XCTAssertEqual(payload.currentBatch?.rootPath, InsightExampleDataset.rootPath)
+        XCTAssertTrue(payload.currentBatch?.rootPath.hasPrefix("spaceguard-example:/") ?? false)
+        XCTAssertEqual(payload.capacityBreakdown?.logicalBytes, 42_800_000_000)
+        XCTAssertEqual(payload.capacityBreakdown?.allocatedBytes, 36_200_000_000)
+        XCTAssertEqual(payload.capacityBreakdown?.estimatedReclaimableBytes, 4_800_000_000)
+        XCTAssertNil(payload.capacityBreakdown?.actualFreedBytes)
+        XCTAssertEqual(payload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
+        XCTAssertTrue(payload.coverageSummary?.isCompleteCoverage ?? false)
+
+        let overviewVM = OverviewDashboardViewModel(
+            capacityBreakdown: payload.capacityBreakdown,
+            coverageSummary: payload.coverageSummary,
+            historicalBatches: payload.historicalBatches,
+            currentBatch: payload.currentBatch,
+            topGrowthWindow: .oneHour
+        )
+        let growthVM = GrowthDiffViewModel(
+            historicalBatches: payload.historicalBatches,
+            currentBatch: payload.currentBatch,
+            recentItems: payload.recentItems,
+            selectedWindow: .oneHour,
+            referenceDate: payload.referenceDate
+        )
+
+        var netDeltas: [GrowthTimeWindow: Int64] = [:]
+        for window in GrowthTimeWindow.allCases {
+            overviewVM.topGrowthWindow = window
+            growthVM.selectedWindow = window
+
+            let report = growthVM.diffReport
+            XCTAssertTrue(report.comparability.isComparable, "窗口 \(window.shortLabel) 应保持同卷同根可比")
+            XCTAssertFalse(report.isStaleBaselineForWindow, "窗口 \(window.shortLabel) 应匹配对应基线而非陈旧基线")
+            XCTAssertNotNil(report.totalNetDeltaBytes)
+            netDeltas[window] = report.totalNetDeltaBytes
+
+            // 6 个净增长目录在总览严格截断为 Top 5，且不包含缺失或缩减目录
+            let topFive = overviewVM.topGrowthEntries
+            XCTAssertEqual(topFive.count, 5)
+            XCTAssertTrue(topFive.allSatisfy { ($0.deltaBytes ?? 0) > 0 && ($0.status == .expanded || $0.status == .added) })
+
+            // 缩减目录保持 .shrunk
+            let shrunk = report.entries.first { $0.displayName == "TempExports" }
+            XCTAssertEqual(shrunk?.status, .shrunk)
+            XCTAssertLessThan(shrunk?.deltaBytes ?? 0, 0)
+
+            // 当前批次缺席但无独立存在性证据的目录必须保守标为 .unknown，绝不误判为 .removed
+            let missing = report.entries.first { $0.displayName == "ThresholdArchive" }
+            XCTAssertEqual(missing?.status, .unknown)
+            XCTAssertNil(missing?.deltaBytes)
+            XCTAssertFalse(topFive.contains { $0.displayName == "ThresholdArchive" })
+        }
+
+        // 四个窗口的全局净增长应严格递增：1h < 24h < 7d < 30d
+        XCTAssertLessThan(netDeltas[.oneHour] ?? 0, netDeltas[.twentyFourHours] ?? 0)
+        XCTAssertLessThan(netDeltas[.twentyFourHours] ?? 0, netDeltas[.sevenDays] ?? 0)
+        XCTAssertLessThan(netDeltas[.sevenDays] ?? 0, netDeltas[.thirtyDays] ?? 0)
+
+        // 近期新增三时间口径与 30 天边界校验（不把首次观测当创建）
+        let sections = growthVM.recentSections
+        XCTAssertEqual(
+            sections.map(\.group),
+            [.today, .lastSevenDays, .lastThirtyDays, .olderOriginRecentlyDiscovered]
+        )
+        XCTAssertFalse(sections.flatMap(\.items).contains { $0.name == "old-baseline-snapshot.bin" })
+        let todayItem = sections[0].items.first
+        XCTAssertEqual(todayItem?.formattedDateAddedAt(), "—")
+        XCTAssertEqual(todayItem?.isFirstSeenBackedByPersistentLedger, false)
+        let olderItem = sections[3].items.first
+        XCTAssertEqual(olderItem?.name, "legacy-sdk-archive.tar")
+        XCTAssertNotEqual(olderItem?.formattedFirstSeen(), olderItem?.formattedCreatedAt())
+    }
+
+    @MainActor
+    func testExampleDatasetUnknownCoverageAndEmptyScenarios() {
+        let unknownPayload = InsightExampleDataset.payload(for: .unknownCoverage)
+        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedEstimatedReclaimableBytes, "未知")
+        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
+        XCTAssertEqual(unknownPayload.coverageSummary?.isCompleteCoverage, false)
+        XCTAssertTrue(unknownPayload.coverageSummary?.honestCoverageLabel.contains("未达 100%") ?? false)
+
+        let unknownGrowthVM = GrowthDiffViewModel(
+            historicalBatches: unknownPayload.historicalBatches,
+            currentBatch: unknownPayload.currentBatch,
+            recentItems: unknownPayload.recentItems,
+            selectedWindow: .twentyFourHours,
+            referenceDate: unknownPayload.referenceDate
+        )
+        let unknownReport = unknownGrowthVM.diffReport
+        XCTAssertFalse(unknownReport.comparability.isComparable)
+        XCTAssertNil(unknownReport.totalNetDeltaBytes)
+        XCTAssertEqual(GrowthDiffViewModel.formatDeltaBytes(unknownReport.totalNetDeltaBytes), "未知")
+        XCTAssertTrue(unknownReport.topGrowthEntries(limit: 5).isEmpty)
+        XCTAssertTrue(unknownReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
+
+        let emptyPayload = InsightExampleDataset.payload(for: .empty)
+        XCTAssertNil(emptyPayload.capacityBreakdown)
+        XCTAssertNil(emptyPayload.coverageSummary)
+        let emptyGrowthVM = GrowthDiffViewModel(
+            historicalBatches: emptyPayload.historicalBatches,
+            currentBatch: emptyPayload.currentBatch,
+            recentItems: emptyPayload.recentItems,
+            selectedWindow: .twentyFourHours,
+            referenceDate: emptyPayload.referenceDate
+        )
+        XCTAssertFalse(emptyGrowthVM.diffReport.comparability.isComparable)
+        XCTAssertTrue(emptyGrowthVM.diffReport.entries.isEmpty)
+        XCTAssertNil(emptyGrowthVM.diffReport.totalNetDeltaBytes)
+        XCTAssertTrue(emptyGrowthVM.recentSections.isEmpty)
+    }
+
+    @MainActor
+    func testExampleScenarioSwitchingAndReadOnlyGuideNavigation() {
+        var navigated: [AppDestination] = []
+        let standard = InsightExampleDataset.payload(for: .standard)
+        let overviewVM = OverviewDashboardViewModel(
+            capacityBreakdown: standard.capacityBreakdown,
+            coverageSummary: standard.coverageSummary,
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch,
+            onRequestNavigate: { destination in
+                navigated.append(destination.appDestination)
+            }
+        )
+        let growthVM = GrowthDiffViewModel(
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch,
+            recentItems: standard.recentItems,
+            referenceDate: standard.referenceDate
+        )
+
+        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
+        XCTAssertFalse(growthVM.recentSections.isEmpty)
+
+        let unknown = InsightExampleDataset.payload(for: .unknownCoverage)
+        overviewVM.updateOverview(
+            capacityBreakdown: unknown.capacityBreakdown,
+            coverageSummary: unknown.coverageSummary,
+            historicalBatches: unknown.historicalBatches,
+            currentBatch: unknown.currentBatch
+        )
+        growthVM.updateData(
+            historicalBatches: unknown.historicalBatches,
+            currentBatch: unknown.currentBatch,
+            recentItems: unknown.recentItems,
+            referenceDate: unknown.referenceDate
+        )
+        XCTAssertTrue(overviewVM.topGrowthEntries.isEmpty)
+        XCTAssertNil(overviewVM.capacityBreakdown?.estimatedReclaimableBytes)
+        XCTAssertTrue(growthVM.recentSections.isEmpty)
+
+        let empty = InsightExampleDataset.payload(for: .empty)
+        overviewVM.updateOverview(
+            capacityBreakdown: empty.capacityBreakdown,
+            coverageSummary: empty.coverageSummary,
+            historicalBatches: empty.historicalBatches,
+            currentBatch: empty.currentBatch
+        )
+        growthVM.updateData(
+            historicalBatches: empty.historicalBatches,
+            currentBatch: empty.currentBatch,
+            recentItems: empty.recentItems,
+            referenceDate: empty.referenceDate
+        )
+        XCTAssertNil(overviewVM.capacityBreakdown)
+        XCTAssertNil(overviewVM.coverageSummary)
+        XCTAssertTrue(growthVM.diffReport.entries.isEmpty)
+
+        overviewVM.updateOverview(
+            capacityBreakdown: standard.capacityBreakdown,
+            coverageSummary: standard.coverageSummary,
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch
+        )
+        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
+
+        overviewVM.navigate(to: .radar)
+        overviewVM.navigate(to: .growth)
+        overviewVM.navigate(to: .clean)
+        XCTAssertEqual(navigated, [.radar, .growth, .clean])
+    }
+
+    @MainActor
+    func testMainWindowMountsOverviewAndGrowthExamplePagesAcrossRouteSwitches() {
+        let shellState = AppShellState(selectedDestination: .overview)
+        let hostingView = NSHostingView(rootView: MainWindowView(shellState: shellState))
+        hostingView.frame = NSRect(x: 0, y: 0, width: 1100, height: 720)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
+        XCTAssertGreaterThan(hostingView.fittingSize.height, 0)
+
+        let routes: [AppDestination] = [.overview, .growth, .radar, .clean, .overview, .growth]
+        for destination in routes {
+            shellState.navigate(to: destination)
+            XCTAssertEqual(shellState.selectedDestination, destination)
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        // 在主窗口最小允许尺寸下验证布局无崩溃
+        hostingView.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(shellState.selectedDestination, .growth)
     }
 
     private func makeBatch(

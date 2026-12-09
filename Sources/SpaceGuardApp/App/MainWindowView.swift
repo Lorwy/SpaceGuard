@@ -15,9 +15,16 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 290)
         } detail: {
             Group {
-                if shellState.selectedDestination == .radar {
+                switch shellState.selectedDestination {
+                case .overview:
+                    OverviewExamplePage(localization: localization) { destination in
+                        shellState.navigate(to: destination.appDestination)
+                    }
+                case .radar:
                     RadarExamplePage(localization: localization)
-                } else {
+                case .growth:
+                    GrowthExamplePage(localization: localization)
+                default:
                     detailContent(for: shellState.selectedDestination)
                 }
             }
