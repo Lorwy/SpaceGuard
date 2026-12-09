@@ -259,7 +259,8 @@ public struct SpaceRadarMapView: View {
     @State private var ownedViewModel: RadarViewModel
     private let externalViewModel: RadarViewModel?
     private let localization: LocalizationController?
-    @State private var quickLookCoordinator = QuickLookCoordinator()
+    private let mode: RadarMapPresentation
+    @State private var quickLookCoordinator: QuickLookCoordinator?
 
     private var viewModel: RadarViewModel {
         externalViewModel ?? ownedViewModel
@@ -271,20 +272,24 @@ public struct SpaceRadarMapView: View {
 
     /// 创建全盘空间地图主视图（支持注入外部 ViewModel）。
     public init(viewModel: RadarViewModel) {
-        self.externalViewModel = viewModel
-        self._ownedViewModel = State(initialValue: viewModel)
-        self.localization = nil
+        self.init(viewModel: viewModel, localization: nil, mode: .scan)
     }
 
-    init(viewModel: RadarViewModel? = nil, localization: LocalizationController? = nil) {
+    init(
+        viewModel: RadarViewModel? = nil,
+        localization: LocalizationController? = nil,
+        mode: RadarMapPresentation = .scan
+    ) {
         self.externalViewModel = viewModel
         self._ownedViewModel = State(initialValue: viewModel ?? RadarViewModel())
         self.localization = localization
+        self.mode = mode
+        self._quickLookCoordinator = State(initialValue: mode.allowsFileActions ? QuickLookCoordinator() : nil)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            scanHeaderBar
+            if mode.allowsFileActions { scanHeaderBar }
             Divider()
 
             TreemapBreadcrumbBar(
@@ -297,59 +302,107 @@ public struct SpaceRadarMapView: View {
             Divider()
 
             if let currentRoot = viewModel.currentRootNode {
-                HSplitView {
-                    VSplitView {
-                        TreemapCanvasView(
-                            nodes: currentRoot.children,
-                            selectedNodeID: viewModel.selectedNodeID,
-                            depth: viewModel.currentDepth,
-                            onSelectNode: { viewModel.selectNode(id: $0) },
-                            onDrillDown: { viewModel.drillDown(to: $0) }
-                        )
-                        .frame(minHeight: 220)
-
-                        RadarOutlineViewRepresentable(
-                            rootNode: currentRoot,
-                            selectedNodeID: viewModel.selectedNodeID,
-                            isEnglish: isEnglish,
-                            onSelectNode: { viewModel.selectNode(id: $0) },
-                            onDrillDown: { viewModel.drillDown(to: $0) },
-                            onRequestQuickLook: {
-                                viewModel.triggerQuickLookForSelected(using: quickLookCoordinator)
+                if mode == .example {
+                    GeometryReader { geometry in
+                        if mode.showsSideInspector(at: geometry.size.width) {
+                            splitMap(currentRoot)
+                        } else {
+                            VStack(spacing: 0) {
+                                mapAndOutline(currentRoot)
+                                Divider()
+                                compactSelection
                             }
-                        )
-                        .frame(minHeight: 200)
+                        }
                     }
-                    .frame(minWidth: 480)
-
-                    RadarEvidenceInspectorView(
-                        selectedNode: viewModel.selectedNode,
-                        quickLookDecision: viewModel.lastQuickLookDecision,
-                        isEnglish: isEnglish,
-                        onTriggerQuickLook: {
-                            viewModel.triggerQuickLookForSelected(using: quickLookCoordinator)
-                        },
-                        onDrillDown: { viewModel.drillDown(to: $0) }
-                    )
-                    .frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
+                } else {
+                    splitMap(currentRoot)
                 }
             } else {
-                ContentUnavailableView(
-                    isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果",
-                    systemImage: "square.grid.3x3.topleft.filled",
-                    description: Text(isEnglish
-                        ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
-                        : "请点击上方“选择目录只读扫描”发起扫描，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyContent
             }
         }
         .onAppear {
-            viewModel.quickLookCoordinator = quickLookCoordinator
+            if let quickLookCoordinator {
+                viewModel.quickLookCoordinator = quickLookCoordinator
+            }
         }
         .onDisappear {
-            quickLookCoordinator.clearPreview()
+            quickLookCoordinator?.clearPreview()
         }
+    }
+
+    private func splitMap(_ root: RadarTreeNode) -> some View {
+        HSplitView {
+            mapAndOutline(root)
+                .frame(minWidth: mode == .example ? 440 : 480)
+            RadarEvidenceInspectorView(
+                selectedNode: viewModel.selectedNode,
+                quickLookDecision: viewModel.lastQuickLookDecision,
+                isEnglish: isEnglish,
+                onTriggerQuickLook: requestQuickLook,
+                onDrillDown: { viewModel.drillDown(to: $0) },
+                showsFileEvidence: mode.allowsFileActions
+            )
+            .frame(minWidth: mode == .example ? 260 : 270, idealWidth: 300, maxWidth: 360)
+        }
+    }
+
+    private func mapAndOutline(_ root: RadarTreeNode) -> some View {
+        VSplitView {
+            TreemapCanvasView(
+                nodes: root.children,
+                selectedNodeID: viewModel.selectedNodeID,
+                depth: viewModel.currentDepth,
+                onSelectNode: { viewModel.selectNode(id: $0) },
+                onDrillDown: { viewModel.drillDown(to: $0) }
+            )
+            .frame(minHeight: mode == .example ? 190 : 220)
+
+            RadarOutlineViewRepresentable(
+                rootNode: root,
+                selectedNodeID: viewModel.selectedNodeID,
+                isEnglish: isEnglish,
+                onSelectNode: { viewModel.selectNode(id: $0) },
+                onDrillDown: { viewModel.drillDown(to: $0) },
+                onRequestQuickLook: requestQuickLook,
+                allowsQuickLook: mode.allowsFileActions
+            )
+            .frame(minHeight: mode == .example ? 150 : 200)
+        }
+    }
+
+    private var compactSelection: some View {
+        let selected = viewModel.selectedNode?.name ?? (isEnglish ? "None" : "无")
+        let caption = isEnglish ? "Selected: " : "已选择："
+        return Text(caption + selected)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+    }
+
+    private var emptyContent: some View {
+        let title = if mode == .example {
+            isEnglish ? "No Example Items" : "没有示例条目"
+        } else {
+            isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果"
+        }
+        let description = if mode == .example {
+            isEnglish ? "No disk was scanned." : "没有执行磁盘扫描。"
+        } else {
+            isEnglish
+                ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
+                : "请点击上方“选择目录只读扫描”发起扫描，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。"
+        }
+        return ContentUnavailableView(title, systemImage: "square.grid.3x3.topleft.filled", description: Text(description))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func requestQuickLook() {
+        guard mode.allowsFileActions, let quickLookCoordinator else { return }
+        viewModel.triggerQuickLookForSelected(using: quickLookCoordinator)
     }
 
     private var scanHeaderBar: some View {
@@ -408,6 +461,7 @@ public struct SpaceRadarMapView: View {
     }
 
     private func pickDirectoryAndScan() {
+        guard mode.allowsFileActions else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true

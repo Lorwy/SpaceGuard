@@ -99,15 +99,13 @@ public final class RadarOutlineRowItem: NSObject {
         return 1 + cachedChildren.reduce(0) { $0 + $1.countMaterializedItems() }
     }
 
-    /// 仅在已惰性展开的行对象中查找目标节点（绝不为了选中同步而强制展开未访问子树）。
-    func findMaterializedRow(nodeID: String) -> RadarOutlineRowItem? {
+    /// 可先物化当前根的可见页；后代只在已展开的缓存中查找，不为选择强制展开或分页。
+    func findMaterializedRow(nodeID: String, prepareRootPage: Bool = false) -> RadarOutlineRowItem? {
         if !isTruncationNotice, node.id == nodeID {
             return self
         }
-        guard let cachedChildren else {
-            return nil
-        }
-        for child in cachedChildren {
+        let availableChildren = prepareRootPage ? materializeDirectChildrenIfNeeded() : cachedChildren ?? []
+        for child in availableChildren {
             if let matched = child.findMaterializedRow(nodeID: nodeID) {
                 return matched
             }
@@ -143,8 +141,8 @@ final class RadarSpaceOutlineView: NSOutlineView {
     var onSpaceKeyPressed: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49 {
-            onSpaceKeyPressed?()
+        if event.keyCode == 49, let onSpaceKeyPressed {
+            onSpaceKeyPressed()
             return
         }
         super.keyDown(with: event)
@@ -159,6 +157,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
     public let onSelectNode: (String?) -> Void
     public let onDrillDown: (String) -> Void
     public let onRequestQuickLook: () -> Void
+    private let allowsQuickLook: Bool
 
     private enum ColumnID: String, CaseIterable {
         case name = "radar.col.name"
@@ -198,12 +197,27 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         onDrillDown: @escaping (String) -> Void,
         onRequestQuickLook: @escaping () -> Void
     ) {
+        self.init(rootNode: rootNode, selectedNodeID: selectedNodeID, isEnglish: isEnglish,
+                  onSelectNode: onSelectNode, onDrillDown: onDrillDown, onRequestQuickLook: onRequestQuickLook,
+                  allowsQuickLook: true)
+    }
+
+    init(
+        rootNode: RadarTreeNode?,
+        selectedNodeID: String?,
+        isEnglish: Bool,
+        onSelectNode: @escaping (String?) -> Void,
+        onDrillDown: @escaping (String) -> Void,
+        onRequestQuickLook: @escaping () -> Void,
+        allowsQuickLook: Bool
+    ) {
         self.rootNode = rootNode
         self.selectedNodeID = selectedNodeID
         self.isEnglish = isEnglish
         self.onSelectNode = onSelectNode
         self.onDrillDown = onDrillDown
         self.onRequestQuickLook = onRequestQuickLook
+        self.allowsQuickLook = allowsQuickLook
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -241,9 +255,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         outlineView.delegate = context.coordinator
         outlineView.target = context.coordinator
         outlineView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
-        outlineView.onSpaceKeyPressed = { [weak coordinator = context.coordinator] in
-            coordinator?.parent.onRequestQuickLook()
-        }
+        outlineView.onSpaceKeyPressed = quickLookKeyboardAction(context.coordinator)
 
         scrollView.documentView = outlineView
         context.coordinator.outlineView = outlineView
@@ -253,7 +265,13 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
 
     public func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.outlineView?.onSpaceKeyPressed = quickLookKeyboardAction(context.coordinator)
         context.coordinator.updateRoot(rootNode, selectedNodeID: selectedNodeID, isEnglish: isEnglish)
+    }
+
+    private func quickLookKeyboardAction(_ coordinator: Coordinator) -> (() -> Void)? {
+        guard allowsQuickLook else { return nil }
+        return { [weak coordinator] in coordinator?.parent.onRequestQuickLook() }
     }
 
     @MainActor
@@ -271,6 +289,10 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         }
 
         func updateRoot(_ rootNode: RadarTreeNode?, selectedNodeID: String?, isEnglish: Bool) {
+            // 程序触发的换根和选择是一体的，不能将 reloadData 的临时空选择回写到地图。
+            isSyncingSelection = true
+            defer { isSyncingSelection = false }
+
             if lastIsEnglish != isEnglish {
                 lastIsEnglish = isEnglish
                 updateColumnTitles(isEnglish: isEnglish)
@@ -295,17 +317,20 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
 
         private func syncSelection(selectedNodeID: String?) {
             guard let outlineView else { return }
-            isSyncingSelection = true
-            defer { isSyncingSelection = false }
-
+            // AppKit 在首次装载或换根时可延迟向数据源请求行；先准备当前根的可见页，
+            // 仍由 row(forItem:) 确认行已存在，绝不为同步选择展开目录或加载下一批。
             guard let targetID = selectedNodeID,
-                  let targetItem = currentRootItem?.findMaterializedRow(nodeID: targetID) else {
+                  let targetItem = currentRootItem?.findMaterializedRow(nodeID: targetID, prepareRootPage: true) else {
                 outlineView.deselectAll(nil)
                 return
             }
 
             let rowIndex = outlineView.row(forItem: targetItem)
-            if rowIndex >= 0, outlineView.selectedRow != rowIndex {
+            guard rowIndex >= 0 else {
+                outlineView.deselectAll(nil)
+                return
+            }
+            if outlineView.selectedRow != rowIndex {
                 outlineView.selectRowIndexes(IndexSet(integer: rowIndex), byExtendingSelection: false)
                 outlineView.scrollRowToVisible(rowIndex)
             }

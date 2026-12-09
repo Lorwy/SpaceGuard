@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Quartz
@@ -802,4 +803,97 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(wrapper.childCount, 5, "加载下一批后全部 5 项可见且无截断提示")
         XCTAssertFalse(wrapper.child(at: 4).isTruncationNotice)
     }
+
+    // MARK: - #45 真实主窗口入口使用的合成数据与展示模型
+
+    @MainActor
+    func testExample45NeverProvidesFileActionsOrRealScanEvidence() {
+        let root = RadarExampleTree.root
+        var unchecked = [root]
+        var ids: Set<String> = []
+        while let item = unchecked.popLast() {
+            XCTAssertTrue(ids.insert(item.id).inserted)
+            XCTAssertTrue(item.path.hasPrefix("spaceguard-example:/"))
+            XCTAssertFalse(item.isResolvedFileURLConfirmed)
+            XCTAssertEqual(item.permissionState, .unknown)
+            XCTAssertEqual(item.datalessState, .unknown)
+            XCTAssertEqual(item.cloneStatus, .unknown)
+            XCTAssertNil(item.rawPathAllocatedBytes)
+            if item.isDirectory {
+                XCTAssertEqual(item.size.allocatedBytes, item.children.reduce(0) { $0 + $1.size.allocatedBytes })
+            }
+            unchecked.append(contentsOf: item.children)
+        }
+        XCTAssertEqual(ids.count, 11)
+        XCTAssertFalse(RadarMapPresentation.example.allowsFileActions)
+        XCTAssertTrue(RadarMapPresentation.scan.allowsFileActions)
+
+        let model = RadarViewModel(rootNode: root)
+        XCTAssertNil(model.coverageSummary)
+        XCTAssertNil(model.scanProgress)
+        XCTAssertNil(model.quickLookCoordinator)
+        XCTAssertFalse(model.isScanning)
+    }
+
+    @MainActor
+    func testExample45SelectionDrillAndReturnRemainConsistentAcrossResize() throws {
+        let root = RadarExampleTree.root
+        let model = RadarViewModel(rootNode: root)
+        let narrow = CGRect(x: 0, y: 0, width: 620, height: 205)
+        let wide = CGRect(x: 0, y: 0, width: 930, height: 275)
+        XCTAssertFalse(RadarMapPresentation.example.showsSideInspector(at: narrow.width))
+        XCTAssertTrue(RadarMapPresentation.example.showsSideInspector(at: wide.width))
+        XCTAssertFalse(RadarMapPresentation.example.showsSideInspector(at: .infinity))
+
+        let assets = try XCTUnwrap(root.children.first { $0.name == "Assets" })
+        let assetsTile = try XCTUnwrap(model.treemapItems(in: narrow).first { $0.nodeID == assets.id })
+        let point = CGPoint(x: assetsTile.rect.midX, y: assetsTile.rect.midY)
+        model.selectNode(id: TreemapLayoutEngine.hitTest(point: point, in: model.treemapItems(in: narrow))?.nodeID)
+        XCTAssertEqual(model.selectedNode, assets)
+        XCTAssertTrue(model.treemapItems(in: wide).contains { $0.nodeID == model.selectedNodeID })
+
+        model.drillDown(to: assets.id)
+        XCTAssertEqual(model.breadcrumbStack.map(\.id), [root.id, assets.id])
+        XCTAssertEqual(model.treemapItems(in: wide).count, 2)
+        XCTAssertEqual(model.selectedNodeID, assets.children.first?.id)
+        model.navigateToBreadcrumb(nodeID: root.id)
+        XCTAssertEqual(model.currentRootNode, root)
+        XCTAssertFalse(model.canNavigateUp)
+
+        let empty = try XCTUnwrap(root.children.first { $0.name == "Empty" })
+        model.drillDown(to: empty.id)
+        XCTAssertEqual(model.currentRootNode, empty)
+        XCTAssertTrue(model.treemapItems(in: narrow).isEmpty)
+        model.navigateUp()
+        XCTAssertEqual(model.currentRootNode, root)
+    }
+
+
+    @MainActor
+    func testExample45OutlineProjectsSelectionOnFirstMountAndRootReplacement() throws {
+        let root = RadarExampleTree.root
+        let studio = try XCTUnwrap(root.children.first)
+        let representable = RadarOutlineViewRepresentable(
+            rootNode: root, selectedNodeID: studio.id,
+            onSelectNode: { _ in XCTFail("应用模型选中时不应反写暂时未就绪的 UI") },
+            onDrillDown: { _ in XCTFail("投影不会导航") },
+            onRequestQuickLook: { XCTFail("示例不能调用 Quick Look") }
+        )
+        let outline = RadarSpaceOutlineView()
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("radar.col.name"))
+        outline.addTableColumn(column)
+        outline.outlineTableColumn = column
+        let coordinator = representable.makeCoordinator()
+        outline.dataSource = coordinator
+        outline.delegate = coordinator
+        coordinator.outlineView = outline
+
+        coordinator.updateRoot(root, selectedNodeID: studio.id, isEnglish: false)
+        XCTAssertEqual(outline.selectedRow, 0)
+        let renders = try XCTUnwrap(studio.children.first)
+        coordinator.updateRoot(studio, selectedNodeID: renders.id, isEnglish: false)
+        XCTAssertEqual(outline.selectedRow, 0)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? RadarOutlineRowItem)?.node.id, renders.id)
+    }
+
 }
