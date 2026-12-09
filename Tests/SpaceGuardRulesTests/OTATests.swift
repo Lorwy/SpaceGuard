@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import SpaceGuardCore
 import SpaceGuardRules
+import SpaceGuardStorage
 import Testing
 
 private let otaFixtureHome = "/Users/OTAFixture"
@@ -147,6 +148,39 @@ private func makeTempArchiveURL() throws -> (directory: URL, archiveURL: URL) {
         .appendingPathComponent("SpaceGuardOTATests-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     return (tempDir, tempDir.appendingPathComponent("ota-archive.json"))
+}
+
+private func makeTempOfflineWorkspace() throws -> (directory: URL, archiveURL: URL, databaseURL: URL) {
+    let (tempDir, archiveURL) = try makeTempArchiveURL()
+    let databaseURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+    return (tempDir, archiveURL, databaseURL)
+}
+
+/// 将已验签的 OTA 包写入真实 SQLite 版本账本，保留原始 64 字节 Ed25519 签名与规则定义原文。
+private func persistVerifiedOTAPackToLedger(
+    _ ledger: FeatureLedger,
+    version: String,
+    payload: OTAFetchPayload,
+    rawSignature: Data,
+    installedAt: Date
+) async throws {
+    let pack = RulePackVersion(
+        version: version,
+        source: .ota,
+        signatureEd25519: rawSignature,
+        installedAt: installedAt,
+        isActive: true,
+        rollbackEligible: true
+    )
+    let rulesObject = try JSONSerialization.jsonObject(with: payload.rulesData) as? [String: Any]
+    let rawEntries = rulesObject?["rules"] as? [[String: Any]] ?? []
+    let cleanupRules = try rawEntries.map { entry in
+        let ruleID = entry["id"] as? String ?? ""
+        let entryData = try JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys])
+        let entryJSON = String(decoding: entryData, as: UTF8.self)
+        return CleanupRule(id: ruleID, definitionJSON: entryJSON, enabled: true)
+    }
+    try await ledger.storeRulePack(pack, rules: cleanupRules)
 }
 
 private func makeBuiltinPack(path: String = "~/Library/Caches/BuiltinApp") throws -> DeclarativeRulePack {
@@ -894,5 +928,422 @@ struct OTATests {
         let applied = try await updateTask.value
         #expect(applied.packVersion == "v2")
         #expect(await manager.activeOTAVersion() == "v2")
+    }
+
+    @Test func offlineArchiveAndSQLiteLedgerRestoreActiveVersionAndFourLayerPriorityAcrossRestart() async throws {
+        let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_100_000)
+
+        let builtinData = try makeRulesData(
+            version: "builtin.1",
+            entries: [
+                makeRuleEntry(
+                    id: "builtin.layered",
+                    packVersion: "builtin.1",
+                    path: "~/Library/Caches/LayeredSQLite",
+                    risk: "R1",
+                    regenerable: true,
+                    defaultSelected: false
+                ),
+                makeRuleEntry(
+                    id: "builtin.ota-override",
+                    packVersion: "builtin.1",
+                    path: "~/Library/Caches/OTAOverridesSQLite",
+                    risk: "R1",
+                    regenerable: true,
+                    defaultSelected: false
+                )
+            ]
+        )
+        let localData = try makeRulesData(
+            version: "local.1",
+            entries: [
+                makeRuleEntry(
+                    id: "local.layered",
+                    packVersion: "local.1",
+                    path: "~/Library/Caches/LayeredSQLite",
+                    category: "userData",
+                    risk: "R0",
+                    regenerable: false,
+                    defaultSelected: false
+                )
+            ]
+        )
+        let builtinPack = try RulePackParser.parse(builtinData, source: .builtIn)
+        let localPack = try RulePackParser.parse(localData, source: .local)
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1.only", packVersion: "v1", path: "~/Library/Caches/SQLiteV1Only", defaultSelected: true)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(
+                    id: "ota.v2.layered",
+                    packVersion: "v2",
+                    path: "~/Library/Caches/LayeredSQLite",
+                    risk: "R2",
+                    regenerable: false,
+                    defaultSelected: false
+                ),
+                makeRuleEntry(
+                    id: "ota.v2.override",
+                    packVersion: "v2",
+                    path: "~/Library/Caches/OTAOverridesSQLite",
+                    risk: "R2",
+                    regenerable: false,
+                    defaultSelected: false
+                ),
+                makeRuleEntry(
+                    id: "ota.v2.only",
+                    packVersion: "v2",
+                    path: "~/Library/Caches/SQLiteV2Only",
+                    risk: "R1",
+                    regenerable: true,
+                    defaultSelected: true
+                )
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+
+        // 第一阶段：首次启动热更激活 v1 -> v2，并写入临时 SQLite 版本账本后关闭释放实例
+        do {
+            let ledger = try FeatureLedger(databaseURL: databaseURL)
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                localPack: localPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(120) }
+            )
+
+            let appliedV1 = try await manager.applyUpdate()
+            #expect(appliedV1.packVersion == "v1")
+            try await persistVerifiedOTAPackToLedger(
+                ledger,
+                version: "v1",
+                payload: payloadV1,
+                rawSignature: payloadV1.signatureData,
+                installedAt: baseDate.addingTimeInterval(120)
+            )
+
+            await fetcher.setPayload(payloadV2)
+            let appliedV2 = try await manager.applyUpdate()
+            #expect(appliedV2.packVersion == "v2")
+            try await persistVerifiedOTAPackToLedger(
+                ledger,
+                version: "v2",
+                payload: payloadV2,
+                rawSignature: payloadV2.signatureData,
+                installedAt: baseDate.addingTimeInterval(180)
+            )
+            try await ledger.close()
+        }
+
+        // 第二阶段：重开同一临时 SQLite 数据库与签名档案目录，重建 OTAManagerActor 验证自动恢复与四层优先级
+        let reopenedLedger = try FeatureLedger(databaseURL: databaseURL)
+        let restoredManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            localPack: localPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(240) }
+        )
+
+        #expect(await restoredManager.activeOTAVersion() == "v2")
+        let activeRecord = try await reopenedLedger.activeRulePack(source: .ota)
+        #expect(activeRecord?.version == "v2")
+        #expect(activeRecord?.signatureEd25519 == payloadV2.signatureData)
+        let storedRules = try await reopenedLedger.cleanupRules(source: .ota, version: "v2")
+        #expect(storedRules.map(\.id) == ["ota.v2.layered", "ota.v2.only", "ota.v2.override"])
+
+        // 验证四层优先级：Denylist > local > ota > built-in
+        let denylistHit = await restoredManager.classify(makeObservation(otaFixtureHome + "/.ssh/id_ed25519", fileType: .regularFile))
+        #expect(denylistHit.disposition == .protected && denylistHit.effectiveRisk == .r4)
+
+        let localWin = await restoredManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/LayeredSQLite/item"))
+        #expect(localWin.matches.map(\.source) == [.local, .ota, .builtIn])
+        #expect(localWin.disposition == .readOnly && localWin.effectiveRisk == .r0)
+
+        let otaWin = await restoredManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/OTAOverridesSQLite/item"))
+        #expect(otaWin.matches.map(\.source) == [.ota, .builtIn])
+        #expect(otaWin.matches.first?.rule.id == "ota.v2.override")
+        #expect(!otaWin.defaultSelected)
+
+        let otaOnly = await restoredManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/SQLiteV2Only/item"))
+        #expect(otaOnly.disposition == .candidate)
+        #expect(!otaOnly.defaultSelected)
+
+        try await reopenedLedger.close()
+    }
+
+    @Test func tamperedAndDenylistPackagesAreRejectedWithoutOverwritingArchiveOrSQLiteLedger() async throws {
+        let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_200_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1.safe", packVersion: "v1", path: "~/Library/Caches/SafeActiveV1", defaultSelected: true)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+
+        do {
+            let ledger = try FeatureLedger(databaseURL: databaseURL)
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(30) }
+            )
+            _ = try await manager.applyUpdate()
+            try await persistVerifiedOTAPackToLedger(
+                ledger,
+                version: "v1",
+                payload: payloadV1,
+                rawSignature: payloadV1.signatureData,
+                installedAt: baseDate.addingTimeInterval(30)
+            )
+            try await ledger.close()
+        }
+
+        // 构造三类非法包：篡改 Ed25519 签名、篡改规则体、命中 HardcodedDenylist
+        let validV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2.clean", packVersion: "v2", path: "~/Library/Caches/ShouldNeverInstall", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        var tamperedSig = validV2.signatureData
+        tamperedSig[0] ^= 0xFF
+        let tamperedSigPayload = OTAFetchPayload(
+            manifestData: validV2.manifestData,
+            rulesData: validV2.rulesData,
+            signatureData: tamperedSig
+        )
+        let tamperedRulesData = try makeRulesData(
+            version: "v2",
+            entries: [
+                makeRuleEntry(id: "ota.v2.evil", packVersion: "v2", path: "~/Library/Caches/TamperedBody", defaultSelected: false)
+            ]
+        )
+        let tamperedBodyPayload = OTAFetchPayload(
+            manifestData: validV2.manifestData,
+            rulesData: tamperedRulesData,
+            signatureData: validV2.signatureData
+        )
+        let denylistPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v3",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v3.denylist", packVersion: "v3", path: "~/.ssh", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(90),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        // 重启后尝试推送三类非法包：均须整包拒收，且不得污染内存与持久化档案
+        do {
+            let ledger = try FeatureLedger(databaseURL: databaseURL)
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(120) }
+            )
+
+            for badPayload in [tamperedSigPayload, tamperedBodyPayload, denylistPayload] {
+                await fetcher.setPayload(badPayload)
+                await #expect(throws: SpaceGuardError.self) {
+                    try await manager.applyUpdate()
+                }
+                #expect(await manager.activeOTAVersion() == "v1")
+                #expect(try await ledger.activeRulePack(source: .ota)?.version == "v1")
+            }
+            try await ledger.close()
+        }
+
+        // 再次重启打开 SQLite 与签名档案，确认原 v1 完整保留且未受污染
+        let finalLedger = try FeatureLedger(databaseURL: databaseURL)
+        let finalManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(180) }
+        )
+
+        #expect(await finalManager.activeOTAVersion() == "v1")
+        #expect(try await finalLedger.activeRulePack(source: .ota)?.version == "v1")
+        let v1Classification = await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/SafeActiveV1/item"))
+        #expect(v1Classification.disposition == .candidate)
+        #expect(!v1Classification.defaultSelected)
+        #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/ShouldNeverInstall/item")).disposition == .unmatched)
+        #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/TamperedBody/item")).disposition == .unmatched)
+        try await finalLedger.close()
+    }
+
+    @Test func crossRestartRollbackRestoresPreviousValidVersionInArchiveAndSQLiteAndKeepsAntiRollback() async throws {
+        let (tempDir, archiveURL, databaseURL) = try makeTempOfflineWorkspace()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_760_300_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v1",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v1.rule", packVersion: "v1", path: "~/Library/Caches/RollbackSQLiteV1", defaultSelected: true)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let payloadV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v2",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v2.rule", packVersion: "v2", path: "~/Library/Caches/RollbackSQLiteV2", defaultSelected: true)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+
+        // 第一阶段：先后激活 v1 -> v2 并关闭释放实例
+        do {
+            let ledger = try FeatureLedger(databaseURL: databaseURL)
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(100) }
+            )
+            _ = try await manager.applyUpdate()
+            try await persistVerifiedOTAPackToLedger(
+                ledger,
+                version: "v1",
+                payload: payloadV1,
+                rawSignature: payloadV1.signatureData,
+                installedAt: baseDate.addingTimeInterval(100)
+            )
+
+            await fetcher.setPayload(payloadV2)
+            _ = try await manager.applyUpdate()
+            try await persistVerifiedOTAPackToLedger(
+                ledger,
+                version: "v2",
+                payload: payloadV2,
+                rawSignature: payloadV2.signatureData,
+                installedAt: baseDate.addingTimeInterval(110)
+            )
+            try await ledger.close()
+        }
+
+        // 第二阶段：重启重建 OTAManagerActor + 重开 SQLite 版本账本，执行回滚至 v1
+        do {
+            let ledger = try FeatureLedger(databaseURL: databaseURL)
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(200) }
+            )
+            #expect(await manager.activeOTAVersion() == "v2")
+            #expect(try await ledger.activeRulePack(source: .ota)?.version == "v2")
+
+            let rolledBack = try await manager.rollbackToPrevious()
+            #expect(rolledBack == "v1")
+            try await ledger.recordRulePackRollback(source: .ota, to: "v1")
+
+            #expect(await manager.activeOTAVersion() == "v1")
+            #expect(try await ledger.activeRulePack(source: .ota)?.version == "v1")
+            try await ledger.close()
+        }
+
+        // 第三阶段：再次重启确认回滚后的 v1 激活状态持久化，且抗回滚与篡改检查依然生效
+        let finalLedger = try FeatureLedger(databaseURL: databaseURL)
+        let finalManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+
+        #expect(await finalManager.activeOTAVersion() == "v1")
+        #expect(try await finalLedger.activeRulePack(source: .ota)?.version == "v1")
+        let v1Hit = await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/RollbackSQLiteV1/item"))
+        #expect(v1Hit.disposition == .candidate)
+        #expect(!v1Hit.defaultSelected)
+        #expect(await finalManager.classify(makeObservation(otaFixtureHome + "/Library/Caches/RollbackSQLiteV2/item")).disposition == .unmatched)
+
+        // 重放 v2（已被记录在 seenVersions/highestPublishedAt 中）必须被抗回滚机制拒绝
+        await fetcher.setPayload(payloadV2)
+        await #expect(throws: SpaceGuardError.self) {
+            try await finalManager.applyUpdate()
+        }
+
+        // 篡改签名的新包 v3 同样被拒绝，v1 状态保持不变
+        let validV3 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "v3",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.v3.rule", packVersion: "v3", path: "~/Library/Caches/RollbackSQLiteV3", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        var badSig = validV3.signatureData
+        badSig[0] ^= 0xAA
+        await fetcher.setPayload(
+            OTAFetchPayload(manifestData: validV3.manifestData, rulesData: validV3.rulesData, signatureData: badSig)
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await finalManager.applyUpdate()
+        }
+
+        #expect(await finalManager.activeOTAVersion() == "v1")
+        #expect(try await finalLedger.activeRulePack(source: .ota)?.version == "v1")
+        try await finalLedger.close()
     }
 }
