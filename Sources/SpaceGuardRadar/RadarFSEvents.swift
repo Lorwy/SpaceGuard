@@ -30,9 +30,10 @@ public enum RadarFSEvents {
             guard id < UInt64.max else { throw radarFailure("reserved FSEvents resume ID") }
             since = id
         }
-        let box = RadarSignalMailbox(capacity: capacity)
+        let history = RadarHistoryStream(scope: scope, device: device, resume: resume)
+        let box = RadarSignalMailbox(capacity: capacity, history: history)
         let owner = RadarNativeOwner()
-        let input = RadarNativeInput(scope: scope, box: box, owner: owner)
+        let input = RadarNativeInput(scope: scope, history: history, box: box, owner: owner)
         try owner.start(device: device, path: String(scope.deviceRelativePath.dropFirst()),
                         since: since, input: input)
         return RadarFSEventSubscription(box: box, owner: owner)
@@ -76,6 +77,9 @@ public final class RadarFSEventSubscription: Sendable {
         return box.stoppedBecause
     }
 
+    /// 只检查本订阅内部传输状态，不启动额外读取，也不证明任何事件已写入账本。
+    var historyEvidence: RadarHistoryEvidence? { box.historyEvidence }
+
     fileprivate func readForCapture() async -> RadarCaptureInput.Read {
         if let signal = await box.next() { return .signal(signal) }
         // 会话独占且不取消消费任务。正常的 nil 来自 cancelAndWait；原生丢失先交付信号。
@@ -87,42 +91,82 @@ public final class RadarFSEventSubscription: Sendable {
 
 /// 未处理批次及唯一等待者均在锁下交接。溢出时原子替换为一个终止标记，之后拒收所有事件。
 final class RadarSignalMailbox: @unchecked Sendable {
+    private struct Pending {
+        let signal: RadarSignal
+        let historyBatch: Int?
+    }
+
     private let lock = NSLock()
     private let capacity: Int
-    private var pending: [RadarSignal] = []
+    private var pending: [Pending] = []
     private var waiting: CheckedContinuation<RadarSignal?, Never>?
     private var ended = false
     private var loss: RadarLossReason?
+    private var history: RadarHistoryDelivery?
 
-    init(capacity: Int) { self.capacity = capacity }
+    init(capacity: Int, history: RadarHistoryStream? = nil) {
+        self.capacity = capacity
+        self.history = history.map(RadarHistoryDelivery.init)
+    }
 
     /// 返回 false 时上游应关闭，不再提交数据。
     @discardableResult
     func offer(_ signal: RadarSignal) -> Bool {
+        enqueue(signal, batch: nil, source: nil)
+    }
+
+    /// 同一次回调的真实事件仍按旧行为交成一批，只有控制哨兵不占用普通队列容量。
+    @discardableResult
+    func offerNative(_ batch: RadarNativeBatch, source: RadarHistoryStream) -> Bool {
+        let signal = batch.changes.isEmpty ? nil : RadarSignal.changes(batch.changes)
+        return enqueue(signal, batch: batch, source: source)
+    }
+
+    @discardableResult
+    func offerNativeLoss(_ reason: RadarLossReason, source: RadarHistoryStream) -> Bool {
+        enqueue(.historyLost(reason), batch: nil, source: source)
+    }
+
+    private func enqueue(_ signal: RadarSignal?, batch: RadarNativeBatch?, source: RadarHistoryStream?) -> Bool {
         lock.lock()
+        guard history?.stream == source else {
+            // 该包不属于当前订阅：不传给 live，不污染当前证据，也不误关当前流。
+            lock.unlock()
+            return true
+        }
         guard !ended else {
-            if loss == nil {
+            if loss == nil, let signal {
                 if case let .historyLost(reason) = signal { loss = reason } else { loss = .stoppedWithPending }
+                if let loss { history?.invalidate(.loss(loss)) }
             }
             lock.unlock()
             return false
         }
-        var item = signal
+        let historyBatch = batch.flatMap { history?.offer($0) }
+        guard let signal else {
+            lock.unlock()
+            return true
+        }
+        var item = Pending(signal: signal, historyBatch: historyBatch)
         if case let .historyLost(reason) = signal {
             ended = true
             loss = reason
         } else if pending.count >= capacity {
-            item = .historyLost(.consumerBackpressure)
+            item = Pending(signal: .historyLost(.consumerBackpressure), historyBatch: nil)
             ended = true
             loss = .consumerBackpressure
         }
-        if ended { pending.removeAll() }
+        if let loss {
+            pending.removeAll()
+            history?.invalidate(.loss(loss))
+        }
         let receiver = waiting
         waiting = nil
         if receiver == nil { pending.append(item) }
+        else { history?.deliver(item.historyBatch) }
         let keepOpen = !ended
         lock.unlock()
-        receiver?.resume(returning: item)
+        receiver?.resume(returning: item.signal)
         return keepOpen
     }
 
@@ -131,8 +175,9 @@ final class RadarSignalMailbox: @unchecked Sendable {
             lock.lock()
             if !pending.isEmpty {
                 let item = pending.removeFirst()
+                history?.deliver(item.historyBatch)
                 lock.unlock()
-                receiver.resume(returning: item)
+                receiver.resume(returning: item.signal)
             } else if ended || waiting != nil {
                 lock.unlock()
                 receiver.resume(returning: nil)
@@ -145,11 +190,17 @@ final class RadarSignalMailbox: @unchecked Sendable {
 
     var stoppedBecause: RadarLossReason? { lock.withLock { loss } }
 
+    var historyEvidence: RadarHistoryEvidence? { lock.withLock { history?.evidence } }
+
     func finish() {
         lock.lock()
         guard !ended else { lock.unlock(); return }
         ended = true
-        if !pending.isEmpty { loss = .stoppedWithPending }
+        if !pending.isEmpty {
+            loss = .stoppedWithPending
+            history?.invalidate(.loss(.stoppedWithPending))
+        }
+        history?.finish()
         pending.removeAll()
         let receiver = waiting
         waiting = nil
@@ -221,29 +272,40 @@ private final class RadarNativeOwner: @unchecked Sendable {
 /// 原生回调保留的数据与系统资源所有者分离，避免句柄与回调 context 形成循环引用。
 private final class RadarNativeInput: Sendable {
     let scope: RadarVolumeScope
-    let box: RadarSignalMailbox
+    private let history: RadarHistoryStream
+    private let box: RadarSignalMailbox
     private let stop: @Sendable () -> Void
 
-    init(scope: RadarVolumeScope, box: RadarSignalMailbox, owner: RadarNativeOwner) {
+    init(scope: RadarVolumeScope, history: RadarHistoryStream, box: RadarSignalMailbox, owner: RadarNativeOwner) {
         self.scope = scope
+        self.history = history
         self.box = box
         self.stop = { [weak owner] in owner?.stop() }
     }
 
-    func submit(_ signal: RadarSignal) {
-        if !box.offer(signal) { stop() }
+    func submit(_ batch: RadarNativeBatch) {
+        if !box.offerNative(batch, source: history) { stop() }
+    }
+
+    func submitLoss(_ reason: RadarLossReason) {
+        if !box.offerNativeLoss(reason, source: history) { stop() }
     }
 }
 
-private func nativeLoss(_ flags: FSEventStreamEventFlags) -> RadarLossReason? {
-    func has(_ mask: Int) -> Bool { flags & UInt32(mask) != 0 }
-    if has(kFSEventStreamEventFlagEventIdsWrapped) { return .eventIDsWrapped }
-    if has(kFSEventStreamEventFlagRootChanged) { return .rootChanged }
-    if has(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) { return .volumeInterrupted }
-    if has(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped) {
-        return .nativeOverflow
+enum RadarNativeEventKind: Equatable {
+    case changes, historyDone, loss(RadarLossReason)
+
+    /// 丢失标志优先：即使同条还有 HistoryDone，也不能把有缺口的通知作为历史结束证据。
+    init(flags: FSEventStreamEventFlags) {
+        func has(_ mask: Int) -> Bool { flags & UInt32(mask) != 0 }
+        if has(kFSEventStreamEventFlagEventIdsWrapped) { self = .loss(.eventIDsWrapped) }
+        else if has(kFSEventStreamEventFlagRootChanged) { self = .loss(.rootChanged) }
+        else if has(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) { self = .loss(.volumeInterrupted) }
+        else if has(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped) {
+            self = .loss(.nativeOverflow)
+        } else if has(kFSEventStreamEventFlagHistoryDone) { self = .historyDone }
+        else { self = .changes }
     }
-    return nil
 }
 
 /// 将设备坐标显式转换为宿主授权路径，不接受同文字前缀的兄弟目录，也不转发越界原文。
@@ -258,27 +320,35 @@ private func absolutePath(_ raw: String, scope: RadarVolumeScope) -> String? {
 private let radarNativeCallback: FSEventStreamCallback = { _, info, count, rawPaths, flags, ids in
     guard let info else { return }
     let input = Unmanaged<RadarNativeInput>.fromOpaque(info).takeUnretainedValue()
-    guard (0...1_024).contains(count) else { input.submit(.historyLost(.nativeOverflow)); return }
+    guard (0...1_024).contains(count) else { input.submitLoss(.nativeOverflow); return }
     // C 数组仅在本次回调有效，转换时限制整个批次的内存。先看控制标志，不能把历史哨兵当路径。
     let paths = rawPaths.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
-    var changes: [RadarChange] = []
+    var batch = RadarNativeBatch()
     var remaining = 128 * 1_024
     for i in 0..<count {
-        if let reason = nativeLoss(flags[i]) { input.submit(.historyLost(reason)); return }
-        if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
-        guard let pointer = paths[i] else { input.submit(.historyLost(.invalidEvent)); return }
+        switch RadarNativeEventKind(flags: flags[i]) {
+        case let .loss(reason):
+            input.submitLoss(reason)
+            return
+        case .historyDone:
+            batch.appendHistoryDone()
+            continue
+        case .changes:
+            break
+        }
+        guard let pointer = paths[i] else { input.submitLoss(.invalidEvent); return }
         let length = strnlen(pointer, 4_097)
-        guard length <= 4_096, length <= remaining else { input.submit(.historyLost(.nativeOverflow)); return }
+        guard length <= 4_096, length <= remaining else { input.submitLoss(.nativeOverflow); return }
         guard ids[i] > 0, ids[i] < UInt64.max,
               let raw = String(validatingCString: pointer),
               let path = absolutePath(raw, scope: input.scope) else {
-            input.submit(.historyLost(.invalidEvent))
+            input.submitLoss(.invalidEvent)
             return
         }
         let cost = max(length, path.utf8.count)
-        guard cost <= remaining else { input.submit(.historyLost(.nativeOverflow)); return }
+        guard cost <= remaining else { input.submitLoss(.nativeOverflow); return }
         remaining -= cost
-        changes.append(RadarChange(eventID: ids[i], path: path))
+        batch.changes.append(RadarChange(eventID: ids[i], path: path))
     }
-    if !changes.isEmpty { input.submit(.changes(changes)) }
+    if !batch.changes.isEmpty || batch.hasBoundary { input.submit(batch) }
 }
