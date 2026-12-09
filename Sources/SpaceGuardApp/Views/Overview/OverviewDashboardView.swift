@@ -2,22 +2,26 @@ import Observation
 import SwiftUI
 
 /// 只读总览仪表盘视图（四口径容量拆解、覆盖率缺口、近期暴涨 Top 5 与只读跳转引导）。
-public struct OverviewDashboardView: View {
+public struct OverviewDashboardView<SupplementaryHeader: View>: View {
     @Bindable private var viewModel: OverviewDashboardViewModel
     private let presentation: InsightPresentation
+    private let supplementaryHeader: SupplementaryHeader
 
-    /// 创建只读总览仪表盘视图。
+    /// 创建带附加顶部区域的只读总览仪表盘视图。
     public init(
         viewModel: OverviewDashboardViewModel,
-        presentation: InsightPresentation = .scan
+        presentation: InsightPresentation = .scan,
+        @ViewBuilder supplementaryHeader: () -> SupplementaryHeader
     ) {
         self.viewModel = viewModel
         self.presentation = presentation
+        self.supplementaryHeader = supplementaryHeader()
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                supplementaryHeader
                 headerSection
                 capacitySection
                 coverageSection
@@ -239,5 +243,17 @@ public struct OverviewDashboardView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+public extension OverviewDashboardView where SupplementaryHeader == EmptyView {
+    /// 创建标准只读总览仪表盘视图（无附加顶部区域）。
+    init(
+        viewModel: OverviewDashboardViewModel,
+        presentation: InsightPresentation = .scan
+    ) {
+        self.init(viewModel: viewModel, presentation: presentation) {
+            EmptyView()
+        }
     }
 }

@@ -461,3 +461,21 @@ struct InsightExampleBanner: View {
         .background(.quaternary.opacity(0.22))
     }
 }
+
+/// 本机权限引导隔离容器：严格区分本机 FDA 权限状态与下方内存合成示例数据，不触发自动探测或权限变更。
+struct LocalFDAGuideSection: View {
+    let fdaChecker: FDAChecker
+    let localization: LocalizationController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("本机权限状态（与下方内存示例数据独立，未自动探测或改动系统权限）", systemImage: "shield.lefthalf.filled")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            FDAGuideCard(
+                fdaChecker: fdaChecker,
+                localization: localization
+            )
+        }
+    }
+}

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 主窗口总览页只读示例容器（仅展示确定性内存合成快照，不扫描磁盘，不提供直接删除）。
+/// 主窗口总览页只读示例容器（保留本机 FDA 权限引导并与确定性内存合成快照严格区隔）。
 struct OverviewExamplePage: View {
+    let fdaChecker: FDAChecker
     let localization: LocalizationController
     let onGuideNavigate: (OverviewGuideDestination) -> Void
 
@@ -9,9 +10,11 @@ struct OverviewExamplePage: View {
     @State private var viewModel: OverviewDashboardViewModel
 
     init(
+        fdaChecker: FDAChecker,
         localization: LocalizationController,
         onGuideNavigate: @escaping (OverviewGuideDestination) -> Void
     ) {
+        self.fdaChecker = fdaChecker
         self.localization = localization
         self.onGuideNavigate = onGuideNavigate
         let initial = InsightExampleDataset.payload(for: .standard)
@@ -34,7 +37,15 @@ struct OverviewExamplePage: View {
                 scenario: $scenario
             )
 
-            OverviewDashboardView(viewModel: viewModel, presentation: .example)
+            OverviewDashboardView(viewModel: viewModel, presentation: .example) {
+                VStack(alignment: .leading, spacing: 14) {
+                    LocalFDAGuideSection(
+                        fdaChecker: fdaChecker,
+                        localization: localization
+                    )
+                    Divider()
+                }
+            }
         }
         .onChange(of: scenario) { _, nextScenario in
             let payload = InsightExampleDataset.payload(for: nextScenario)
