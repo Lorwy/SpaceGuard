@@ -20,6 +20,8 @@ struct RadarJournalState: Codable {
     var loss: RadarLossReason?
     var pending: [RadarChange] = []
     var bursts: [RadarBurstWrite] = []
+    // 只记录生成当刻已核实的原设备号。旧突增没有此键，不能用重开后的设备号补认。
+    var burstOriginalDevices: [String: Int32]?
 
     var progress: RadarProgress {
         let resume: RadarResumeMode?
@@ -58,6 +60,13 @@ struct RadarJournalState: Codable {
             }
         } else if !pending.isEmpty {
             throw radarFailure("radar journal pending changes have no cursor")
+        }
+        if let burstOriginalDevices {
+            let known = Set(bursts.map { $0.id.uuidString })
+            guard burstOriginalDevices.count <= known.count,
+                  burstOriginalDevices.allSatisfy({ known.contains($0.key) && $0.value != 0 }) else {
+                throw radarFailure("radar burst origin does not match queued observations")
+            }
         }
         for burst in bursts {
             if case let .openHandleObserved(hint) = burst.attribution, !hint.isValid {

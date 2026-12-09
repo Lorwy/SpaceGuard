@@ -44,7 +44,8 @@ public enum RadarFSEvents {
                              resume: RadarResumeMode, capacity: Int = 64) throws -> RadarCaptureInput {
         let subscription = try start(scope: scope, device: device, resume: resume, capacity: capacity)
         return RadarCaptureInput(read: { await subscription.readForCapture() },
-                                 cancelAndWait: { await subscription.cancelAndWait() })
+                                 cancelAndWait: { await subscription.cancelAndWait() },
+                                 burstOrigin: .init(scope: scope, device: device))
     }
 }
 

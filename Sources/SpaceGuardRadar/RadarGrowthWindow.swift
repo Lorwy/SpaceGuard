@@ -7,21 +7,33 @@ struct RadarGrowthWindow {
         var lastBurst: Date?
     }
 
+    private struct Key: Hashable {
+        let path: Data
+        let originalDevice: Int32?
+
+        func precedes(_ other: Key) -> Bool {
+            if path != other.path { return path.lexicographicallyPrecedes(other.path) }
+            return (originalDevice ?? 0) < (other.originalDevice ?? 0)
+        }
+    }
+
     let settings: RadarWindowConfiguration
-    // 与待复查路径的身份口径一致：Swift String 相等会合并 Unicode 规范等价字节。
-    private var entries: [Data: Entry] = [:]
+    // 除了精确路径，还隔离原设备与未知来源，不能借未绑定基线导出有绑定的增长。
+    private var entries: [Key: Entry] = [:]
 
     init(_ settings: RadarWindowConfiguration) {
         self.settings = settings
     }
 
-    mutating func add(_ sample: RadarDirectorySample, attribution: RadarAttribution) -> RadarBurstWrite? {
-        let key = Data(sample.path.utf8)
+    mutating func add(
+        _ sample: RadarDirectorySample, attribution: RadarAttribution, originalDevice: Int32? = nil
+    ) -> RadarBurstWrite? {
+        let key = Key(path: Data(sample.path.utf8), originalDevice: originalDevice)
         if entries[key] == nil, entries.count == settings.maximumPaths,
            let oldest = entries.min(by: { lhs, rhs in
                let left = lhs.value.samples.last?.time ?? .distantPast
                let right = rhs.value.samples.last?.time ?? .distantPast
-               return left == right ? lhs.key.lexicographicallyPrecedes(rhs.key) : left < right
+               return left == right ? lhs.key.precedes(rhs.key) : left < right
            })?.key {
             entries.removeValue(forKey: oldest)
         }

@@ -1,4 +1,5 @@
 import Foundation
+import SpaceGuardStorage
 
 /// 显式调用才工作。FSEvents 提供待复查路径，调用方提供已确认的目录样本；没有监听、采集或通知的默认副作用。
 public actor RadarLiveTracker {
@@ -176,6 +177,19 @@ public actor RadarLiveTracker {
     public func ingest(
         _ signal: RadarSignal, samples: [RadarDirectorySample] = [], processHints: [String: RadarProcessHint] = [:]
     ) throws -> RadarIngestResult {
+        try ingest(signal, samples: samples, processHints: processHints, originalDevice: nil)
+    }
+
+    func ingestCaptured(
+        _ signal: RadarSignal, samples: [RadarDirectorySample], originalDevice: Int32?
+    ) throws -> RadarIngestResult {
+        try ingest(signal, samples: samples, processHints: [:], originalDevice: originalDevice)
+    }
+
+    private func ingest(
+        _ signal: RadarSignal, samples: [RadarDirectorySample], processHints: [String: RadarProcessHint],
+        originalDevice: Int32?
+    ) throws -> RadarIngestResult {
         guard state.loss == nil else { return result() }
         guard state.captureOpen else { throw radarFailure("radar capture has not started") }
         do {
@@ -183,7 +197,7 @@ public actor RadarLiveTracker {
             case let .historyLost(reason):
                 return try markLoss(reason)
             case let .changes(batch):
-                return try ingest(batch, samples: samples, processHints: processHints)
+                return try ingest(batch, samples: samples, processHints: processHints, originalDevice: originalDevice)
             }
         } catch {
             // 未保存的信号不能被后来批次跨过。写盘失败会由 persist 直接关闸。
@@ -237,9 +251,58 @@ public actor RadarLiveTracker {
         next.bursts.removeAll { saved.contains($0.id) }
         let removed = state.bursts.count - next.bursts.count
         if removed > 0 {
+            for id in saved { next.burstOriginalDevices?.removeValue(forKey: id.uuidString) }
+            if next.burstOriginalDevices?.isEmpty == true { next.burstOriginalDevices = nil }
             try persist(next)
         }
         return removed
+    }
+
+    /// 仅导出停稳时已有明确来源的记录。不确认、不移除或改写主 journal。
+    func exportStoppedBursts(to ledger: any RadarBurstLedgerWriting) async throws -> [RadarExportedBurst] {
+        try Task.checkCancellation()
+        guard !state.captureOpen else { throw radarFailure("radar burst export requires stopped capture") }
+        let generation = state.generation
+        let journal = state.scope.volumeID
+        let candidates = state.bursts.compactMap { burst -> PendingBurst? in
+            guard burst.attribution == .unknown, let device = state.burstOriginalDevices?[burst.id.uuidString] else { return nil }
+            return PendingBurst(burst: burst, device: device)
+        }
+        var result: [RadarExportedBurst] = []
+        let byDevice = Dictionary(grouping: candidates, by: { $0.device })
+        for (device, entries) in byDevice.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            let ids = try await ledger.recordRadarBursts(
+                entries.map { $0.observation }, journalID: journal, volumeID: UInt64(UInt32(bitPattern: device))
+            )
+            try Task.checkCancellation()
+            guard ids.count == entries.count, Set(ids).count == ids.count, ids.allSatisfy({ $0 > 0 }) else {
+                throw radarFailure("radar burst export did not receive complete row IDs")
+            }
+            // await 后，旧代/并发的其他确认使回执失效。已提交事实仍可按原身份重试。
+            guard !state.captureOpen, state.generation == generation,
+                  candidates.allSatisfy(pendingBurstStillMatches) else {
+                throw radarFailure("radar burst export no longer matches stopped observations")
+            }
+            result += zip(entries, ids).map { RadarExportedBurst(observationID: $0.burst.id, rowID: $1) }
+        }
+        return result
+    }
+
+    private struct PendingBurst {
+        let burst: RadarBurstWrite
+        let device: Int32
+
+        var observation: RadarBurstObservation {
+            RadarBurstObservation(id: burst.id, path: burst.path, observedAt: burst.observedAt,
+                                  windowStartedAt: burst.windowStartedAt, deltaBytes: burst.increaseBytes)
+        }
+    }
+
+    private func pendingBurstStillMatches(_ entry: PendingBurst) -> Bool {
+        guard state.burstOriginalDevices?[entry.burst.id.uuidString] == entry.device,
+              let stored = state.bursts.first(where: { $0.id == entry.burst.id }) else { return false }
+        return stored == entry.burst && stored.path.utf8.elementsEqual(entry.burst.path.utf8)
     }
 
     private struct EventKey: Hashable {
@@ -253,7 +316,8 @@ public actor RadarLiveTracker {
     }
 
     private func ingest(
-        _ batch: [RadarChange], samples: [RadarDirectorySample], processHints: [String: RadarProcessHint]
+        _ batch: [RadarChange], samples: [RadarDirectorySample], processHints: [String: RadarProcessHint],
+        originalDevice: Int32?
     ) throws -> RadarIngestResult {
         guard !batch.isEmpty else { return result() }
         guard batch.count <= 1_024 else { return try markLoss(.consumerBackpressure) }
@@ -303,7 +367,9 @@ public actor RadarLiveTracker {
         var bursts: [RadarBurstWrite] = []
         for sample in samples where accepted.contains(where: { RadarPath.contains($0, under: sample.path) }) {
             let attribution = hintsByPath[Data(sample.path.utf8)].map(RadarAttribution.openHandleObserved) ?? .unknown
-            if let burst = nextWindow.add(sample, attribution: attribution) { bursts.append(burst) }
+            if let burst = nextWindow.add(sample, attribution: attribution, originalDevice: originalDevice) {
+                bursts.append(burst)
+            }
         }
         next.pending = pending.values.sorted { lhs, rhs in
             lhs.eventID == rhs.eventID ? lhs.path.utf8.lexicographicallyPrecedes(rhs.path.utf8) : lhs.eventID < rhs.eventID
@@ -312,6 +378,11 @@ public actor RadarLiveTracker {
             return try markLoss(.consumerBackpressure)
         }
         next.bursts += bursts
+        if let originalDevice, !bursts.isEmpty {
+            var devices = next.burstOriginalDevices ?? [:]
+            for burst in bursts { devices[burst.id.uuidString] = originalDevice }
+            next.burstOriginalDevices = devices
+        }
         try persist(next)
         window = nextWindow
         return RadarIngestResult(progress: next.progress, newBursts: bursts)
