@@ -1149,18 +1149,16 @@ final class ExecutionTests: XCTestCase {
         let virtualTrashRoot = URL(fileURLWithPath: "/virtual-isolated/trash", isDirectory: true)
         let moveCalls = MoveCallRecorder()
 
-        let trashAdapter = IsolatedDirectoryTrashAdapter(
+        let trashAdapter = IsolatedDirectoryTrashAdapter.stub(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in
                 moveCalls.record(source: src, destination: dst)
             }
         )
-        let undoAdapter = IsolatedDirectoryUndoRestoreAdapter(
+        let undoAdapter = IsolatedDirectoryUndoRestoreAdapter.stub(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in
                 moveCalls.record(source: src, destination: dst)
             }
@@ -1219,34 +1217,32 @@ final class ExecutionTests: XCTestCase {
         let virtualTrashRoot = URL(fileURLWithPath: "/virtual-isolated/trash", isDirectory: true)
         let moveCalls = MoveCallRecorder()
 
-        // 1. 替身模式（.lexicalStubOnly）：init 与校验全程绝不调用任何磁盘解析器
-        let stubTrash = IsolatedDirectoryTrashAdapter(
+        // 1. 替身模式（.stub）：init 与校验全程绝不调用任何磁盘解析器或 FileManager 移动
+        let stubTrash = IsolatedDirectoryTrashAdapter.stub(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
-        let stubUndo = IsolatedDirectoryUndoRestoreAdapter(
+        let stubUndo = IsolatedDirectoryUndoRestoreAdapter.stub(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .lexicalStubOnly,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
         let stubDest = try stubTrash.moveToTrash(at: "/virtual-isolated/work/stub.bin")
         try stubUndo.restoreItem(from: stubDest, to: "/virtual-isolated/work/stub.bin")
         XCTAssertEqual(moveCalls.count, 2)
 
-        // 2. 真实模式（.realFilesystem）：若工作根无法解析，必须立即 Fail-Closed 拒绝且绝不退化成仅词法校验
+        // 2. 真实模式（.real）：若工作根无法解析，必须立即 Fail-Closed 拒绝且绝不退化成仅词法校验
         let resolverCalls = MoveCallRecorder()
         let missingWorkRootResolver: @Sendable (String) -> String? = { path in
             resolverCalls.record(source: path, destination: "resolve")
             if path == virtualWorkRoot.path { return nil }
             return path
         }
-        let realTrashMissingWork = IsolatedDirectoryTrashAdapter(
+        let realTrashMissingWork = IsolatedDirectoryTrashAdapter.real(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .realFilesystem(resolver: missingWorkRootResolver),
+            resolver: missingWorkRootResolver,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
         // init 不应触发任何解析调用
@@ -1266,10 +1262,10 @@ final class ExecutionTests: XCTestCase {
             if path == virtualTrashRoot.path { return nil }
             return path
         }
-        let realTrashMissingTrash = IsolatedDirectoryTrashAdapter(
+        let realTrashMissingTrash = IsolatedDirectoryTrashAdapter.real(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .realFilesystem(resolver: missingTrashRootResolver),
+            resolver: missingTrashRootResolver,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
         XCTAssertThrowsError(try realTrashMissingTrash.moveToTrash(at: "/virtual-isolated/work/a.bin")) { error in
@@ -1280,10 +1276,10 @@ final class ExecutionTests: XCTestCase {
         }
         XCTAssertEqual(moveCalls.count, 2)
 
-        let realUndoMissingTrash = IsolatedDirectoryUndoRestoreAdapter(
+        let realUndoMissingTrash = IsolatedDirectoryUndoRestoreAdapter.real(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .realFilesystem(resolver: missingTrashRootResolver),
+            resolver: missingTrashRootResolver,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
         XCTAssertThrowsError(
@@ -1306,10 +1302,10 @@ final class ExecutionTests: XCTestCase {
             }
             return nil
         }
-        let realTrashUnresolvedParent = IsolatedDirectoryTrashAdapter(
+        let realTrashUnresolvedParent = IsolatedDirectoryTrashAdapter.real(
             workingRoot: virtualWorkRoot,
             trashRoot: virtualTrashRoot,
-            verificationMode: .realFilesystem(resolver: unresolvedParentResolver),
+            resolver: unresolvedParentResolver,
             moveHandler: { src, dst in moveCalls.record(source: src, destination: dst) }
         )
         XCTAssertThrowsError(try realTrashUnresolvedParent.moveToTrash(at: "/virtual-isolated/work/sub/a.bin")) { error in
@@ -1444,8 +1440,8 @@ final class ExecutionTests: XCTestCase {
             databaseURL: root.appendingPathComponent("real-ledger.sqlite"),
             workDir: workDir,
             trashDir: trashDir,
-            trashAdapter: IsolatedDirectoryTrashAdapter(workingRoot: workDir, trashRoot: trashDir),
-            undoAdapter: IsolatedDirectoryUndoRestoreAdapter(workingRoot: workDir, trashRoot: trashDir),
+            trashAdapter: IsolatedDirectoryTrashAdapter.real(workingRoot: workDir, trashRoot: trashDir),
+            undoAdapter: IsolatedDirectoryUndoRestoreAdapter.real(workingRoot: workDir, trashRoot: trashDir),
             denylist: denylist
         )
     }
@@ -1867,13 +1863,11 @@ private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sen
     private let moveHandler: @Sendable (String, String) throws -> Void
     private var destinations: [String] = []
 
-    init(
+    private init(
         workingRoot: URL,
         trashRoot: URL,
-        verificationMode: BoundaryVerificationMode = .systemRealFilesystem,
-        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
-            try FileManager.default.moveItem(atPath: src, toPath: dst)
-        }
+        verificationMode: BoundaryVerificationMode,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void
     ) {
         self.trashRoot = trashRoot
         self.validator = IsolatedBoundaryValidator(
@@ -1882,6 +1876,39 @@ private final class IsolatedDirectoryTrashAdapter: TrashAdapting, @unchecked Sen
             mode: verificationMode
         )
         self.moveHandler = moveHandler
+    }
+
+    /// 替身构造：强制固定 `.lexicalStubOnly`，`moveHandler` 必填，彻底杜绝落到 `FileManager` 磁盘 I/O。
+    static func stub(
+        workingRoot: URL,
+        trashRoot: URL,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void
+    ) -> IsolatedDirectoryTrashAdapter {
+        IsolatedDirectoryTrashAdapter(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            verificationMode: .lexicalStubOnly,
+            moveHandler: moveHandler
+        )
+    }
+
+    /// 真实夹具构造：强制固定 `.realFilesystem`，默认使用系统 `realpath` 与 `FileManager.default.moveItem`。
+    static func real(
+        workingRoot: URL,
+        trashRoot: URL,
+        resolver: (@Sendable (String) -> String?)? = nil,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
+            try FileManager.default.moveItem(atPath: src, toPath: dst)
+        }
+    ) -> IsolatedDirectoryTrashAdapter {
+        let mode: BoundaryVerificationMode = resolver.map { .realFilesystem(resolver: $0) }
+            ?? .systemRealFilesystem
+        return IsolatedDirectoryTrashAdapter(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            verificationMode: mode,
+            moveHandler: moveHandler
+        )
     }
 
     var movedDestinations: [String] {
@@ -1905,13 +1932,11 @@ private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
     private let isRealFilesystemMode: Bool
     private let moveHandler: @Sendable (String, String) throws -> Void
 
-    init(
+    private init(
         workingRoot: URL,
         trashRoot: URL,
-        verificationMode: BoundaryVerificationMode = .systemRealFilesystem,
-        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
-            try FileManager.default.moveItem(atPath: src, toPath: dst)
-        }
+        verificationMode: BoundaryVerificationMode,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void
     ) {
         self.validator = IsolatedBoundaryValidator(
             workingRoot: workingRoot,
@@ -1924,6 +1949,39 @@ private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
             self.isRealFilesystemMode = false
         }
         self.moveHandler = moveHandler
+    }
+
+    /// 替身构造：强制固定 `.lexicalStubOnly`，`moveHandler` 必填，彻底杜绝落到 `FileManager` 或 `lstat`。
+    static func stub(
+        workingRoot: URL,
+        trashRoot: URL,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void
+    ) -> IsolatedDirectoryUndoRestoreAdapter {
+        IsolatedDirectoryUndoRestoreAdapter(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            verificationMode: .lexicalStubOnly,
+            moveHandler: moveHandler
+        )
+    }
+
+    /// 真实夹具构造：强制固定 `.realFilesystem`，默认使用系统 `realpath` 与 `FileManager.default.moveItem`。
+    static func real(
+        workingRoot: URL,
+        trashRoot: URL,
+        resolver: (@Sendable (String) -> String?)? = nil,
+        moveHandler: @escaping @Sendable (String, String) throws -> Void = { src, dst in
+            try FileManager.default.moveItem(atPath: src, toPath: dst)
+        }
+    ) -> IsolatedDirectoryUndoRestoreAdapter {
+        let mode: BoundaryVerificationMode = resolver.map { .realFilesystem(resolver: $0) }
+            ?? .systemRealFilesystem
+        return IsolatedDirectoryUndoRestoreAdapter(
+            workingRoot: workingRoot,
+            trashRoot: trashRoot,
+            verificationMode: mode,
+            moveHandler: moveHandler
+        )
     }
 
     func restoreItem(from trashPath: String, to originalPath: String) throws {
