@@ -239,6 +239,39 @@ final class ShellTests: XCTestCase {
         XCTAssertTrue(shellState.sentinelState.isLowSpaceWarning)
     }
 
+    @MainActor
+    func testMenuRadarShowsDisabledForEitherLegacyValueAndBothLanguages() {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        for legacyPause in [false, true] {
+            let shell = AppShellState(
+                sentinelState: MenuBarSentinelState(isRadarPaused: legacyPause),
+                localization: localization,
+                fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
+            )
+            let menu = MenuBarSentinelView(shellState: shell)
+            localization.setPreference(.zhHans)
+            let chinese = menu.radarControls
+            XCTAssertEqual(chinese.statusText, "后台写入雷达：未启用")
+            XCTAssertEqual(chinese.pauseTitle, "暂停后台雷达")
+            XCTAssertFalse(chinese.canPause)
+            XCTAssertFalse(chinese.isPaused.wrappedValue)
+
+            // 即使直接向控件绑定写入，也不该翻转旧的占位状态。
+            chinese.isPaused.wrappedValue = true
+            XCTAssertEqual(shell.sentinelState.isRadarPaused, legacyPause)
+            XCTAssertFalse(chinese.isPaused.wrappedValue)
+
+            localization.setPreference(.en)
+            let english = menu.radarControls
+            XCTAssertEqual(english.statusText, "Background Write Radar: Not enabled")
+            XCTAssertEqual(english.pauseTitle, "Pause Radar")
+            XCTAssertFalse(english.canPause)
+        }
+    }
+
     func testLocalizableXcstringsCompletenessAndValidity() {
         let catalog = LocalizedCatalog.load()
         XCTAssertEqual(catalog.sourceLanguage, "zh-Hans")

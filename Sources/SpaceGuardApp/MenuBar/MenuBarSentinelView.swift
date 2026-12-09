@@ -33,7 +33,7 @@ struct MenuBarSentinelView: View {
             Divider()
             burstDirectoriesSection
             Divider()
-            radarPlaceholderSection
+            radarSection
             Divider()
             footerActions
         }
@@ -110,25 +110,34 @@ struct MenuBarSentinelView: View {
         }
     }
 
-    private var radarPlaceholderSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(
-                localization.text(
-                    shellState.sentinelState.isRadarPaused ? "menubar.radar.paused" : "menubar.radar.running"
-                )
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+    struct RadarControls {
+        let statusText: String
+        let pauseTitle: String
+        let isPaused: Binding<Bool>
+        let canPause: Bool
+    }
 
-            Toggle(
-                localization.text("menubar.radar.toggle"),
-                isOn: Binding(
-                    get: { shellState.sentinelState.isRadarPaused },
-                    set: { _ in shellState.toggleRadarPaused() }
-                )
-            )
-            .toggleStyle(.switch)
-            .controlSize(.small)
+    var radarControls: RadarControls {
+        RadarControls(
+            // 菜单尚未接入采集服务：旧的展示布尔不是运行或暂停证据。
+            statusText: localization.text("menubar.radar.not_enabled"),
+            pauseTitle: localization.text("menubar.radar.toggle"),
+            isPaused: .constant(false),
+            canPause: false
+        )
+    }
+
+    private var radarSection: some View {
+        let controls = radarControls
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(controls.statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Toggle(controls.pauseTitle, isOn: controls.isPaused)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!controls.canPause)
         }
     }
 
