@@ -16,6 +16,82 @@ extension FeatureLedger {
         }
     }
 
+    /// 原子写入已由调用者验证的日志世代及有序变化。重试须沿用同一收据 ID 和原始批次，
+    /// 返回原行号；新收据与已有事件重叠时整批拒绝。此收据不是游标、范围或日志完整性证明。
+    /// 每批 1–1024 项、每路径最多 4096 UTF-8 字节，合计最多 128 KiB 路径字节。
+    @discardableResult
+    public func recordFileEventReplay(
+        receiptID: UUID, journalID: UUID, volumeID: UInt64, changes: [FileEvent]
+    ) throws -> [Int64] {
+        let records = try ReplayChange.encode(changes, for: volumeID)
+        let receipt = SQLValue.text(receiptID.uuidString)
+        let journal = SQLValue.text(journalID.uuidString)
+        let volume = SQLValue.ledgerBits(volumeID)
+        return try database.transaction {
+            if let existing = try replayReceiptRows(
+                receipt, journalID: journalID, volumeID: volumeID, matching: records
+            ) {
+                return existing
+            }
+            try database.run(
+                "INSERT INTO FileEventReplayReceipt (id, journal_id, volume_id, event_count) VALUES (?, ?, ?, ?)",
+                [receipt, journal, volume, .integer(Int64(records.count))]
+            )
+            return try records.enumerated().map { index, record in
+                // 仅捕获同日志事件冲突；其他约束错误必须使事务失败。
+                let ids = try database.query(
+                    """
+                    INSERT INTO FileEvent (kind, event_id, volume_id, path, observed_at, resolution_state,
+                        replay_receipt_id, replay_journal_id, replay_position, replay_initial_resolution)
+                    VALUES ('change', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(replay_journal_id, event_id, path COLLATE BINARY)
+                        WHERE replay_journal_id IS NOT NULL DO NOTHING
+                    RETURNING id
+                    """,
+                    [.integer(record.eventID), volume, .text(record.path), .integer(record.observedAt),
+                     .text(record.initialResolution), receipt, journal, .integer(Int64(index)),
+                     .text(record.initialResolution)],
+                    decode: { try $0.integer(0) }
+                )
+                guard let id = ids.first else { throw invalid("replayed change overlaps a recorded identity") }
+                return id
+            }
+        }
+    }
+
+    private func replayReceiptRows(
+        _ receipt: SQLValue, journalID: UUID, volumeID: UInt64, matching records: [ReplayChange]
+    ) throws -> [Int64]? {
+        let header = try database.query(
+            "SELECT journal_id, volume_id, event_count FROM FileEventReplayReceipt WHERE id = ?", [receipt]
+        ) { row in
+            try (row.ledgerUUID(0), UInt64(bitPattern: row.integer(1)), row.integer(2))
+        }.first
+        guard let (storedJournal, storedVolume, count) = header else { return nil }
+        guard storedJournal == journalID, storedVolume == volumeID, count == Int64(records.count) else {
+            throw invalid("replay receipt conflicts with original batch")
+        }
+        // 核对原始事实而非当前解析状态；解析可以在第一次提交后独立变化。
+        var index = 0
+        let ids = try database.query(
+            """
+            SELECT id, replay_position, event_id, path, observed_at, replay_initial_resolution
+            FROM FileEvent
+            WHERE replay_receipt_id = ? AND replay_journal_id = ? AND volume_id = ? ORDER BY replay_position
+            """,
+            [receipt, .text(journalID.uuidString), .ledgerBits(volumeID)]
+        ) { row in
+            guard records.indices.contains(index), try row.integer(1) == Int64(index),
+                  try records[index].matches(row) else {
+                throw invalid("replay receipt conflicts with original batch")
+            }
+            index += 1
+            return try row.integer(0)
+        }
+        guard ids.count == records.count else { throw invalid("replay receipt has missing change rows") }
+        return ids
+    }
+
     /// 半开观察时间窗口 [from, before)，按观察时间和行号倒序，不跨卷合并。
     public func fileEvents(
         volumeID: UInt64, from: Date, before: Date, kind: FileEventKind? = nil, limit: Int = 1_000
@@ -96,5 +172,37 @@ extension FeatureLedger {
             }
         }
         return try WritingProcess(pid: pid, name: row.optionalText(9), parentChain: chain)
+    }
+}
+
+private struct ReplayChange {
+    let eventID: Int64
+    let path: String
+    let observedAt: Int64
+    let initialResolution: String
+
+    static func encode(_ changes: [FileEvent], for volumeID: UInt64) throws -> [Self] {
+        guard (1...1024).contains(changes.count) else { throw invalid("invalid replay batch size") }
+        var remainingBytes = 128 * 1024
+        return try changes.map { event in
+            let bytes = event.path.utf8.count
+            guard bytes <= 4_096, bytes <= remainingBytes, event.volumeID == volumeID,
+                  case let .change(eventID, resolution) = event.detail,
+                  case let .text(path) = try SQLValue.ledgerPath(event.path),
+                  case let .integer(time) = try SQLValue.ledgerTime(event.observedAt) else {
+                throw invalid("invalid replay change or batch path budget")
+            }
+            remainingBytes -= bytes
+            return Self(
+                eventID: Int64(bitPattern: eventID), path: path, observedAt: time,
+                initialResolution: resolution.rawValue
+            )
+        }
+    }
+
+    func matches(_ row: SQLRow) throws -> Bool {
+        // Swift String 相等会折叠规范等价字符；与 SQLite BINARY 一致按原 UTF-8 核对。
+        try eventID == row.integer(2) && path.utf8.elementsEqual(row.text(3).utf8)
+            && observedAt == row.integer(4) && initialResolution == row.text(5)
     }
 }
