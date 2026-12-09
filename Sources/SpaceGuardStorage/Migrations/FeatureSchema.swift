@@ -115,4 +115,38 @@ extension StorageSchema {
         CREATE INDEX FileEvent_volume_time ON FileEvent(volume_id, observed_at DESC, id DESC);
         CREATE INDEX FileEvent_volume_kind_time ON FileEvent(volume_id, kind, observed_at DESC, id DESC);
         """
+
+    static let version3Tables = ["FileEventReplayReceipt"]
+
+    // 旧变化的日志世代未知，保持旧唯一键，不给存量数据猜测或回填世代。
+    static let createVersion3 = """
+        CREATE TABLE FileEventReplayReceipt (
+            id TEXT NOT NULL PRIMARY KEY CHECK (length(id) = 36),
+            journal_id TEXT NOT NULL CHECK (length(journal_id) = 36),
+            volume_id INTEGER NOT NULL,
+            event_count INTEGER NOT NULL CHECK (event_count BETWEEN 1 AND 1024)
+        ) STRICT;
+        ALTER TABLE FileEvent ADD COLUMN replay_receipt_id TEXT REFERENCES FileEventReplayReceipt(id);
+        ALTER TABLE FileEvent ADD COLUMN replay_journal_id TEXT;
+        ALTER TABLE FileEvent ADD COLUMN replay_position INTEGER;
+        ALTER TABLE FileEvent ADD COLUMN replay_initial_resolution TEXT
+            CHECK (
+                (replay_receipt_id IS NULL AND replay_journal_id IS NULL AND replay_position IS NULL
+                    AND replay_initial_resolution IS NULL)
+                OR
+                (kind = 'change' AND replay_receipt_id IS NOT NULL
+                    AND replay_journal_id IS NOT NULL AND length(replay_journal_id) = 36
+                    AND replay_position IS NOT NULL AND replay_position BETWEEN 0 AND 1023
+                    AND replay_initial_resolution IS NOT NULL
+                    AND replay_initial_resolution IN ('pending', 'resolved', 'needsRescan'))
+            );
+
+        DROP INDEX FileEvent_change_identity;
+        CREATE UNIQUE INDEX FileEvent_change_identity
+            ON FileEvent(volume_id, event_id, path) WHERE kind = 'change' AND replay_journal_id IS NULL;
+        CREATE UNIQUE INDEX FileEvent_replay_identity
+            ON FileEvent(replay_journal_id, event_id, path COLLATE BINARY) WHERE replay_journal_id IS NOT NULL;
+        CREATE UNIQUE INDEX FileEvent_replay_order
+            ON FileEvent(replay_receipt_id, replay_position) WHERE replay_receipt_id IS NOT NULL;
+        """
 }

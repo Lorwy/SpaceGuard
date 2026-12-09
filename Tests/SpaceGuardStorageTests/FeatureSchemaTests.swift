@@ -39,6 +39,24 @@ private struct FeatureFixture {
         try db.close()
     }
 
+    func versionTwo(adding statement: String? = nil) throws {
+        try versionOne()
+        let db = try openRaw()
+        try db.enableConnectionOptions()
+        try db.transaction {
+            try db.execute(StorageSchema.createVersion2)
+            try db.run(
+                """
+                INSERT INTO FileEvent (id, kind, event_id, volume_id, path, observed_at, resolution_state)
+                VALUES (42, 'change', -1, -1, '/fixture/legacy', ?, 'pending')
+                """, [try .ledgerTime(clock)]
+            )
+            try db.execute("PRAGMA user_version = 2")
+            if let statement { try db.execute(statement) }
+        }
+        try db.close()
+    }
+
     func openRaw() throws -> SQLiteDatabase { try SQLiteDatabase(url: url) }
 }
 
@@ -67,6 +85,13 @@ private func manifestItem(
         id: id, identity: installation, canonicalPath: "/fixture/\(name)", fileType: .regularFile, logicalBytes: 23,
         modifiedAt: Date(timeIntervalSinceReferenceDate: 721_692_800.1234567), riskLevel: risk, ruleID: "fixture.rule"
     )
+}
+
+private func replayChange(
+    _ path: String, eventID: UInt64 = .max, volumeID: UInt64 = .max,
+    time: Date = clock, resolution: FileEventResolution = .pending
+) -> FileEvent {
+    FileEvent(volumeID: volumeID, path: path, observedAt: time, detail: .change(eventID: eventID, resolution: resolution))
 }
 
 @Suite
@@ -109,12 +134,12 @@ struct FeatureSchemaTests {
         #expect(try await reopened.ownershipEdges(fileNodeID: oldFile.id) == [evidence])
         try await reopened.close()
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 2)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 3)
         #expect(try after.query("PRAGMA journal_mode", decode: { try $0.text(0) }) == ["wal"])
         #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
         #expect(try tableNames(after) == [
-            "AppIdentity", "CleanupRule", "DirectorySnapshot", "FileEvent", "FileNode", "Operation",
-            "OperationItem", "OwnershipEdge", "RulePackVersion", "Scan"
+            "AppIdentity", "CleanupRule", "DirectorySnapshot", "FileEvent", "FileEventReplayReceipt", "FileNode",
+            "Operation", "OperationItem", "OwnershipEdge", "RulePackVersion", "Scan"
         ])
         try after.close()
     }
@@ -371,6 +396,208 @@ struct FeatureSchemaTests {
         }
         await #expect(throws: SpaceGuardError.self) { try await ledger.appendFileEvents([unknown, change]) }
         #expect(try await ledger.fileEvents(volumeID: volume, from: clock, before: boundary.observedAt).count == 3)
+        try await ledger.close()
+    }
+
+    @Test func upgradesRealV2KeepingUnknownLegacySeparateFromReplayJournals() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionTwo()
+        let before = try fixture.openRaw()
+        #expect(try sqliteNumber(before, "PRAGMA user_version") == 2)
+        #expect(try sqliteNumber(before, "SELECT id FROM FileEvent") == 42)
+        try before.close()
+
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let storage = try StorageActor(databaseURL: fixture.url)
+        #expect(try await storage.scan(id: 7)?.rootPath == "/fixture/v1")
+        let event = replayChange("/fixture/legacy")
+        await #expect(throws: SpaceGuardError.self) { try await ledger.appendFileEvents([event]) }
+        let first = try await ledger.recordFileEventReplay(
+            receiptID: UUID(), journalID: UUID(), volumeID: .max, changes: [event]
+        )
+        let second = try await ledger.recordFileEventReplay(
+            receiptID: UUID(), journalID: UUID(), volumeID: .max, changes: [event]
+        )
+        let visible = try await ledger.fileEvents(volumeID: .max, from: clock, before: clock.addingTimeInterval(1))
+        #expect(visible.map(\.id) == second + first + [42])
+        #expect(visible.map(\.event) == [event, event, event])
+        try await ledger.close()
+        try await storage.close()
+
+        let after = try fixture.openRaw()
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 3)
+        #expect(try sqliteNumber(after, "SELECT id FROM FileEvent WHERE replay_journal_id IS NULL") == 42)
+        #expect(try after.query("PRAGMA foreign_key_check", decode: { try $0.text(0) }).isEmpty)
+        #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
+        try after.close()
+    }
+
+    @Test func lateV3MigrationFailureLeavesV2RowsVersionAndUniqueIndex() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionTwo(adding: "CREATE INDEX FileEvent_replay_order ON FileEvent(volume_id)")
+        #expect(throws: SpaceGuardError.self) { try FeatureLedger(databaseURL: fixture.url) }
+        let after = try fixture.openRaw()
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 2)
+        #expect(try sqliteNumber(after, "SELECT id FROM FileEvent") == 42)
+        #expect(try sqliteNumber(after, "SELECT count(*) FROM pragma_table_info('FileEvent')") == 12)
+        #expect(try sqliteNumber(after, "SELECT count(*) FROM sqlite_master WHERE name = 'FileEventReplayReceipt'") == 0)
+        #expect(try after.query(
+            "SELECT sql FROM sqlite_master WHERE name = 'FileEvent_change_identity'", decode: { try $0.text(0) }
+        ).first?.contains("replay_journal_id") == false)
+        try after.execute("DROP INDEX FileEvent_replay_order")
+        try after.close()
+        let repaired = try FeatureLedger(databaseURL: fixture.url)
+        try await repaired.close()
+    }
+
+    @Test func sameReceiptIsExactAcrossConcurrentConnectionsAndReopenAfterResolution() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let writer = try FeatureLedger(databaseURL: fixture.url)
+        let rival = try FeatureLedger(databaseURL: fixture.url)
+        let journal = UUID()
+        let receipt = UUID()
+        let changes = [replayChange("/fixture/first"), replayChange("/fixture/second", eventID: 5)]
+        async let left = writer.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: changes
+        )
+        async let right = rival.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: changes
+        )
+        let (first, retry) = try await (left, right)
+        #expect(first.count == 2 && first == retry)
+        let resolvedID = try #require(first.first)
+        try await rival.updateFileEventResolution(id: resolvedID, to: .resolved)
+        try await writer.close()
+        try await rival.close()
+
+        let reopened = try FeatureLedger(databaseURL: fixture.url)
+        #expect(try await reopened.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: changes
+        ) == first)
+        let visible = try await reopened.fileEvents(volumeID: .max, from: clock, before: clock.addingTimeInterval(1))
+        #expect(visible.map(\.id) == first.reversed())
+        #expect(visible.last?.event.detail == .change(eventID: .max, resolution: .resolved))
+        let raw = try fixture.openRaw()
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM FileEventReplayReceipt") == 1)
+        try raw.close()
+        try await reopened.close()
+    }
+
+    @Test func receiptChecksScopeOrderObservedTimeAndInitialState() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let receipt = UUID()
+        let journal = UUID()
+        let first = replayChange("/fixture/start")
+        let second = replayChange("/fixture/end", eventID: 2)
+        let original = try await ledger.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: [first, second]
+        )
+        let conflicts: [(UUID, UInt64, [FileEvent])] = [
+            (UUID(), .max, [first, second]),
+            (journal, 5, [replayChange(first.path, volumeID: 5), replayChange(second.path, eventID: 2, volumeID: 5)]),
+            (journal, .max, [first]),
+            (journal, .max, [second, first]),
+            (journal, .max, [first, replayChange(second.path, eventID: 3)]),
+            (journal, .max, [first, replayChange(second.path, eventID: 2, time: clock.addingTimeInterval(1))]),
+            (journal, .max, [first, replayChange(second.path, eventID: 2, resolution: .needsRescan)])
+        ]
+        for (otherJournal, volume, batch) in conflicts {
+            await #expect(throws: SpaceGuardError.storageError(reason: "replay receipt conflicts with original batch")) {
+                try await ledger.recordFileEventReplay(
+                    receiptID: receipt, journalID: otherJournal, volumeID: volume, changes: batch
+                )
+            }
+        }
+        #expect(try await ledger.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: [first, second]
+        ) == original)
+        try await ledger.close()
+    }
+
+    @Test func byteDistinctPathsCanShareEventIDButCannotReplaceOriginalPath() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let receipt = UUID()
+        let journal = UUID()
+        let precomposed = replayChange("/fixture/caf\u{E9}")
+        let decomposed = replayChange("/fixture/cafe\u{301}")
+        #expect(precomposed.path == decomposed.path)
+        #expect(Array(precomposed.path.utf8) != Array(decomposed.path.utf8))
+        let original = try await ledger.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: [precomposed, decomposed]
+        )
+        #expect(Set(original).count == 2)
+        await #expect(throws: SpaceGuardError.storageError(reason: "replay receipt conflicts with original batch")) {
+            try await ledger.recordFileEventReplay(
+                receiptID: receipt, journalID: journal, volumeID: .max, changes: [decomposed, precomposed]
+            )
+        }
+        let visible = try await ledger.fileEvents(volumeID: .max, from: clock, before: clock.addingTimeInterval(1))
+        #expect(visible.map { Array($0.event.path.utf8) } == [decomposed, precomposed].map { Array($0.path.utf8) })
+        try await ledger.close()
+    }
+
+    @Test func overlappingChangeRollsBackEarlierEventAndDoesNotConsumeReceipt() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let receipt = UUID()
+        let journal = UUID()
+        let old = replayChange("/fixture/old")
+        let new = replayChange("/fixture/new")
+        let initial = try await ledger.recordFileEventReplay(
+            receiptID: UUID(), journalID: journal, volumeID: .max, changes: [old]
+        )
+        await #expect(throws: SpaceGuardError.storageError(reason: "replayed change overlaps a recorded identity")) {
+            try await ledger.recordFileEventReplay(
+                receiptID: receipt, journalID: journal, volumeID: .max, changes: [new, old]
+            )
+        }
+        let raw = try fixture.openRaw()
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM FileEventReplayReceipt") == 1)
+        #expect(try sqliteNumber(raw, "SELECT count(*) FROM FileEvent") == 1)
+        let appended = try await ledger.recordFileEventReplay(
+            receiptID: receipt, journalID: journal, volumeID: .max, changes: [new]
+        )
+        #expect(appended.count == 1 && initial != appended)
+        try raw.close()
+        try await ledger.close()
+    }
+
+    @Test func rejectsEmptyOversizedOrMixedReplayBatchesBeforePersisting() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let change = replayChange("/fixture/Radar")
+        let long = replayChange("/" + String(repeating: "a", count: 4_096))
+        let within = replayChange("/" + String(repeating: "界", count: 1_365))
+        let burst = FileEvent(
+            volumeID: .max, path: change.path, observedAt: clock,
+            detail: .burstWrite(deltaBytes: 32, windowStartedAt: clock.addingTimeInterval(-1), process: nil)
+        )
+        let batches: [([FileEvent], String)] = [
+            ([], "invalid replay batch size"),
+            (Array(repeating: change, count: 1_025), "invalid replay batch size"),
+            ([long], "invalid replay change or batch path budget"),
+            (Array(repeating: within, count: 33), "invalid replay change or batch path budget"),
+            ([burst], "invalid replay change or batch path budget"),
+            ([replayChange(change.path, volumeID: 2)], "invalid replay change or batch path budget")
+        ]
+        for (batch, reason) in batches {
+            await #expect(throws: SpaceGuardError.storageError(reason: reason)) {
+                try await ledger.recordFileEventReplay(receiptID: UUID(), journalID: UUID(), volumeID: .max, changes: batch)
+            }
+        }
+        let reader = try fixture.openRaw()
+        #expect(try sqliteNumber(reader, "SELECT count(*) FROM FileEventReplayReceipt") == 0)
+        #expect(try sqliteNumber(reader, "SELECT count(*) FROM FileEvent") == 0)
+        try reader.close()
         try await ledger.close()
     }
 }

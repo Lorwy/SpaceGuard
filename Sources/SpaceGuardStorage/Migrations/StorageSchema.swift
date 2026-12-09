@@ -4,7 +4,8 @@ enum StorageSchema {
     // 迁移按序追加，数组下标与 user_version 固定对应；同一事务推进所有待执行步骤。
     private static let migrations: [(sql: String, tables: [String])] = [
         (createVersion1, ["Scan", "FileNode", "DirectorySnapshot"]),
-        (createVersion2, version2Tables)
+        (createVersion2, version2Tables),
+        (createVersion3, version3Tables)
     ]
     static let currentVersion = Int64(migrations.count)
 
