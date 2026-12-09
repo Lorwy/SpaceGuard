@@ -85,10 +85,33 @@ public final class RadarOutlineRowItem: NSObject {
         return materialized[index]
     }
 
-    /// 加载下一批被分页折叠的剩余子项。
+    /// 加载下一批被分页折叠的剩余子项（仅增量追加新页行，保留前页已物化子行与展开态）。
     public func loadNextPage() {
         visibleLimit += pageSize
-        cachedChildren = nil
+        guard var retained = cachedChildren else {
+            return
+        }
+        if retained.last?.isTruncationNotice == true {
+            retained.removeLast()
+        }
+        let total = node.children.count
+        let newSliceCount = min(total, visibleLimit)
+        if retained.count < newSliceCount {
+            let appended = node.children[retained.count..<newSliceCount].map {
+                RadarOutlineRowItem(node: $0, pageSize: pageSize)
+            }
+            retained.append(contentsOf: appended)
+        }
+        if total > newSliceCount {
+            retained.append(
+                RadarOutlineRowItem(
+                    truncationRemainingCount: total - newSliceCount,
+                    parentRow: self,
+                    pageSize: pageSize
+                )
+            )
+        }
+        cachedChildren = retained
     }
 
     /// 统计当前节点及其已惰性展开子树中已实际创建的行对象总数（用于单测验证惰性门禁）。
@@ -336,6 +359,16 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             }
         }
 
+        private func loadNextPage(for parentRow: RadarOutlineRowItem) {
+            guard let outlineView else { return }
+            isSyncingSelection = true
+            defer { isSyncingSelection = false }
+
+            parentRow.loadNextPage()
+            outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
+            syncSelection(selectedNodeID: parent.selectedNodeID)
+        }
+
         @objc func handleDoubleClick(_ sender: Any?) {
             guard let outlineView else { return }
             let clickedRow = outlineView.clickedRow
@@ -344,8 +377,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
                 return
             }
             if rowItem.isTruncationNotice, let parentRow = rowItem.parentRow {
-                parentRow.loadNextPage()
-                outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
+                loadNextPage(for: parentRow)
                 return
             }
             if rowItem.node.isDirectory {
@@ -414,8 +446,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             let selectedRow = outlineView.selectedRow
             if selectedRow >= 0, let rowItem = outlineView.item(atRow: selectedRow) as? RadarOutlineRowItem {
                 if rowItem.isTruncationNotice, let parentRow = rowItem.parentRow {
-                    parentRow.loadNextPage()
-                    outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
+                    loadNextPage(for: parentRow)
                     return
                 }
                 parent.onSelectNode(rowItem.node.id)
