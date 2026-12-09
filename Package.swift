@@ -34,7 +34,7 @@ let package = Package(
         ),
         .target(
             name: "SpaceGuardRadar",
-            dependencies: ["SpaceGuardCore", "SpaceGuardStorage"]
+            dependencies: ["SpaceGuardCore", "SpaceGuardStorage", "SpaceGuardScanner"]
         ),
         .target(
             name: "SpaceGuardRules",

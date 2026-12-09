@@ -30,6 +30,12 @@ public actor RadarLiveTracker {
 
     public func progress() -> RadarProgress { state.progress }
 
+    /// 先等采集任务和输入收束；故障或丢失标记已存在时，才允许本地只读重扫。
+    func stoppedRecoveryContext() -> RadarRecoveryContext? {
+        guard !state.captureOpen, let loss = state.loss else { return nil }
+        return RadarRecoveryContext(generation: state.generation, loss: loss, lastEventID: state.cursor?.eventID)
+    }
+
     /// 打开原生监听前必须持久记录采集开始。若上次未留正常停止证据，初始化会要求重扫。
     @discardableResult
     public func beginCapture() throws -> RadarProgress {
