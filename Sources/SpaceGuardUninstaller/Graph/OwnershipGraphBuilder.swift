@@ -130,13 +130,15 @@ public struct OwnershipGraphBuilder: Sendable {
 
             // 3. 生成沙盒容器与 Group Container 归属边
             for container in record.containers {
+                let normalizedContainerPath = InstalledAppRecord.normalizeLexicalAbsolutePath(container.containerPath)
+                    ?? container.containerPath
                 let evidence: OwnershipEvidence = container.isGroupContainer ? .sharedBy : .ownedBy
                 let reason = container.isGroupContainer
                     ? "沙盒共享容器 \(container.metadataIdentifier)"
                     : "沙盒独占容器 \(container.metadataIdentifier)"
                 allEdges.append(
                     OwnershipGraphEdge(
-                        targetPath: container.containerPath,
+                        targetPath: normalizedContainerPath,
                         appInstallationKey: record.installationKey,
                         evidence: evidence,
                         confidence: 0.95,
@@ -150,9 +152,10 @@ public struct OwnershipGraphBuilder: Sendable {
             // 4. 生成安装包收据线索边（阶段稿仅作归属线索，待绑定目标对象身份后再提升强归属）
             for receipt in record.packageReceipts {
                 for ownedPath in receipt.ownedPaths {
+                    let normalizedOwnedPath = InstalledAppRecord.normalizeLexicalAbsolutePath(ownedPath) ?? ownedPath
                     allEdges.append(
                         OwnershipGraphEdge(
-                            targetPath: ownedPath,
+                            targetPath: normalizedOwnedPath,
                             appInstallationKey: record.installationKey,
                             evidence: .references,
                             confidence: 0.65,
