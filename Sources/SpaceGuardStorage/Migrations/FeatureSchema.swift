@@ -149,4 +149,21 @@ extension StorageSchema {
         CREATE UNIQUE INDEX FileEvent_replay_order
             ON FileEvent(replay_receipt_id, replay_position) WHERE replay_receipt_id IS NOT NULL;
         """
+
+    // 没有可靠来源 ID 或卷日志世代的旧突增保留原状；不按时间和路径猜测回填。
+    static let createVersion4 = """
+        ALTER TABLE FileEvent ADD COLUMN radar_burst_id TEXT;
+        ALTER TABLE FileEvent ADD COLUMN radar_burst_journal_id TEXT
+            CHECK (
+                (radar_burst_id IS NULL AND radar_burst_journal_id IS NULL)
+                OR
+                (kind = 'burstWrite' AND radar_burst_id IS NOT NULL AND length(radar_burst_id) = 36
+                    AND radar_burst_journal_id IS NOT NULL AND length(radar_burst_journal_id) = 36
+                    AND volume_id <> 0 AND process_pid IS NULL)
+            );
+        CREATE UNIQUE INDEX FileEvent_radar_burst_identity
+            ON FileEvent(radar_burst_id) WHERE radar_burst_id IS NOT NULL;
+        CREATE INDEX FileEvent_radar_burst_history
+            ON FileEvent(radar_burst_journal_id, observed_at DESC, id DESC) WHERE radar_burst_journal_id IS NOT NULL;
+        """
 }
