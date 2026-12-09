@@ -116,10 +116,15 @@ public final class GrowthDiffViewModel {
 /// 历史目录快照 Diff 与近期新增文件只读视图。
 public struct GrowthDiffView: View {
     @Bindable private var viewModel: GrowthDiffViewModel
+    private let presentation: InsightPresentation
 
     /// 创建增长追踪视图。
-    public init(viewModel: GrowthDiffViewModel) {
+    public init(
+        viewModel: GrowthDiffViewModel,
+        presentation: InsightPresentation = .scan
+    ) {
         self.viewModel = viewModel
+        self.presentation = presentation
     }
 
     public var body: some View {
@@ -140,11 +145,17 @@ public struct GrowthDiffView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("增长追踪与近期新增")
-                    .font(.title2.bold())
-                Text("只读快照对比与三时间口径洞察，不执行任何直接删除。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                if presentation == .example {
+                    Text("只读快照对比（示例数据 · 未读取本机账本）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("增长追踪与近期新增")
+                        .font(.title2.bold())
+                    Text("只读快照对比与三时间口径洞察，不执行任何直接删除。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
@@ -188,8 +199,10 @@ public struct GrowthDiffView: View {
 
             if report.entries.isEmpty {
                 emptyStateCard(
-                    title: "暂无可展示的目录变化记录",
-                    subtitle: "请先完成至少两次同卷同根目录的完整扫描，以生成可比对的历史快照。"
+                    title: presentation == .example ? "示例空数据：暂无目录变化记录" : "暂无可展示的目录变化记录",
+                    subtitle: presentation == .example
+                        ? "当前处于空数据示例场景，未读取本机历史快照；可切换回「标准示例」查看对比结果。"
+                        : "请先完成至少两次同卷同根目录的完整扫描，以生成可比对的历史快照。"
                 )
             } else {
                 List(report.entries) { entry in
@@ -292,8 +305,10 @@ public struct GrowthDiffView: View {
 
             if sections.isEmpty {
                 emptyStateCard(
-                    title: "近 30 天内暂无新增文件记录",
-                    subtitle: "完成扫盘后，此处将按时间边界展示新发现的文件并区分早期 birthtime 产物。"
+                    title: presentation == .example ? "示例空数据：暂无近期新增文件记录" : "近 30 天内暂无新增文件记录",
+                    subtitle: presentation == .example
+                        ? "当前示例场景无近期新增记录，未扫描本机磁盘或读取真实历史账本。"
+                        : "完成扫盘后，此处将按时间边界展示新发现的文件并区分早期 birthtime 产物。"
                 )
             } else {
                 List {

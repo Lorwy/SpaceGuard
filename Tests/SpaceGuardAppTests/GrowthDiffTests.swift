@@ -1,7 +1,10 @@
+import AppKit
+import ApplicationServices
 import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
 import SpaceGuardStorage
+import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 
@@ -561,6 +564,531 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertTrue(staleReport.isStaleBaselineForWindow)
         XCTAssertTrue(staleReport.actualSpanDescription.contains("7 天前"))
         XCTAssertTrue(staleReport.actualSpanDescription.contains("陈旧基线"))
+    }
+
+    @MainActor
+    func testExampleDatasetStandardScenarioCoversFourWindowsTopFiveAndMissingAsUnknown() {
+        let payload = InsightExampleDataset.payload(for: .standard)
+        XCTAssertFalse(OverviewDashboardViewModel.allowsDirectDeletion)
+        XCTAssertEqual(payload.currentBatch?.rootPath, InsightExampleDataset.rootPath)
+        XCTAssertTrue(payload.currentBatch?.rootPath.hasPrefix("spaceguard-example:/") ?? false)
+        XCTAssertEqual(payload.capacityBreakdown?.logicalBytes, 42_800_000_000)
+        XCTAssertEqual(payload.capacityBreakdown?.allocatedBytes, 36_200_000_000)
+        XCTAssertEqual(payload.capacityBreakdown?.estimatedReclaimableBytes, 4_800_000_000)
+        XCTAssertNil(payload.capacityBreakdown?.actualFreedBytes)
+        XCTAssertEqual(payload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
+        XCTAssertTrue(payload.coverageSummary?.isCompleteCoverage ?? false)
+
+        let overviewVM = OverviewDashboardViewModel(
+            capacityBreakdown: payload.capacityBreakdown,
+            coverageSummary: payload.coverageSummary,
+            historicalBatches: payload.historicalBatches,
+            currentBatch: payload.currentBatch,
+            topGrowthWindow: .oneHour
+        )
+        let growthVM = GrowthDiffViewModel(
+            historicalBatches: payload.historicalBatches,
+            currentBatch: payload.currentBatch,
+            recentItems: payload.recentItems,
+            selectedWindow: .oneHour,
+            referenceDate: payload.referenceDate
+        )
+
+        var netDeltas: [GrowthTimeWindow: Int64] = [:]
+        for window in GrowthTimeWindow.allCases {
+            overviewVM.topGrowthWindow = window
+            growthVM.selectedWindow = window
+
+            let report = growthVM.diffReport
+            XCTAssertTrue(report.comparability.isComparable, "窗口 \(window.shortLabel) 应保持同卷同根可比")
+            XCTAssertFalse(report.isStaleBaselineForWindow, "窗口 \(window.shortLabel) 应匹配对应基线而非陈旧基线")
+            XCTAssertNotNil(report.totalNetDeltaBytes)
+            netDeltas[window] = report.totalNetDeltaBytes
+
+            // 6 个净增长目录在总览严格截断为 Top 5，且不包含缺失或缩减目录
+            let topFive = overviewVM.topGrowthEntries
+            XCTAssertEqual(topFive.count, 5)
+            XCTAssertTrue(topFive.allSatisfy { ($0.deltaBytes ?? 0) > 0 && ($0.status == .expanded || $0.status == .added) })
+
+            // 缩减目录保持 .shrunk
+            let shrunk = report.entries.first { $0.displayName == "TempExports" }
+            XCTAssertEqual(shrunk?.status, .shrunk)
+            XCTAssertLessThan(shrunk?.deltaBytes ?? 0, 0)
+
+            // 当前批次缺席但无独立存在性证据的目录必须保守标为 .unknown，绝不误判为 .removed
+            let missing = report.entries.first { $0.displayName == "ThresholdArchive" }
+            XCTAssertEqual(missing?.status, .unknown)
+            XCTAssertNil(missing?.deltaBytes)
+            XCTAssertFalse(topFive.contains { $0.displayName == "ThresholdArchive" })
+        }
+
+        // 四个窗口的全局净增长应严格递增：1h < 24h < 7d < 30d
+        XCTAssertLessThan(netDeltas[.oneHour] ?? 0, netDeltas[.twentyFourHours] ?? 0)
+        XCTAssertLessThan(netDeltas[.twentyFourHours] ?? 0, netDeltas[.sevenDays] ?? 0)
+        XCTAssertLessThan(netDeltas[.sevenDays] ?? 0, netDeltas[.thirtyDays] ?? 0)
+
+        // 近期新增三时间口径与 30 天边界校验（不把首次观测当创建）
+        let sections = growthVM.recentSections
+        XCTAssertEqual(
+            sections.map(\.group),
+            [.today, .lastSevenDays, .lastThirtyDays, .olderOriginRecentlyDiscovered]
+        )
+        XCTAssertFalse(sections.flatMap(\.items).contains { $0.name == "old-baseline-snapshot.bin" })
+        let todayItem = sections[0].items.first
+        XCTAssertEqual(todayItem?.formattedDateAddedAt(), "—")
+        XCTAssertEqual(todayItem?.isFirstSeenBackedByPersistentLedger, false)
+        let olderItem = sections[3].items.first
+        XCTAssertEqual(olderItem?.name, "legacy-sdk-archive.tar")
+        XCTAssertNotEqual(olderItem?.formattedFirstSeen(), olderItem?.formattedCreatedAt())
+    }
+
+    @MainActor
+    func testExampleDatasetUnknownCoverageAndEmptyScenarios() {
+        let unknownPayload = InsightExampleDataset.payload(for: .unknownCoverage)
+        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedEstimatedReclaimableBytes, "未知")
+        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
+        XCTAssertEqual(unknownPayload.coverageSummary?.isCompleteCoverage, false)
+        XCTAssertTrue(unknownPayload.coverageSummary?.honestCoverageLabel.contains("未达 100%") ?? false)
+
+        let unknownGrowthVM = GrowthDiffViewModel(
+            historicalBatches: unknownPayload.historicalBatches,
+            currentBatch: unknownPayload.currentBatch,
+            recentItems: unknownPayload.recentItems,
+            selectedWindow: .twentyFourHours,
+            referenceDate: unknownPayload.referenceDate
+        )
+        let unknownReport = unknownGrowthVM.diffReport
+        XCTAssertFalse(unknownReport.comparability.isComparable)
+        XCTAssertNil(unknownReport.totalNetDeltaBytes)
+        XCTAssertEqual(GrowthDiffViewModel.formatDeltaBytes(unknownReport.totalNetDeltaBytes), "未知")
+        XCTAssertTrue(unknownReport.topGrowthEntries(limit: 5).isEmpty)
+        XCTAssertTrue(unknownReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
+
+        let emptyPayload = InsightExampleDataset.payload(for: .empty)
+        XCTAssertNil(emptyPayload.capacityBreakdown)
+        XCTAssertNil(emptyPayload.coverageSummary)
+        let emptyGrowthVM = GrowthDiffViewModel(
+            historicalBatches: emptyPayload.historicalBatches,
+            currentBatch: emptyPayload.currentBatch,
+            recentItems: emptyPayload.recentItems,
+            selectedWindow: .twentyFourHours,
+            referenceDate: emptyPayload.referenceDate
+        )
+        XCTAssertFalse(emptyGrowthVM.diffReport.comparability.isComparable)
+        XCTAssertTrue(emptyGrowthVM.diffReport.entries.isEmpty)
+        XCTAssertNil(emptyGrowthVM.diffReport.totalNetDeltaBytes)
+        XCTAssertTrue(emptyGrowthVM.recentSections.isEmpty)
+    }
+
+    @MainActor
+    func testExampleScenarioSwitchingAndReadOnlyGuideNavigation() {
+        var navigated: [AppDestination] = []
+        let standard = InsightExampleDataset.payload(for: .standard)
+        let overviewVM = OverviewDashboardViewModel(
+            capacityBreakdown: standard.capacityBreakdown,
+            coverageSummary: standard.coverageSummary,
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch,
+            onRequestNavigate: { destination in
+                navigated.append(destination.appDestination)
+            }
+        )
+        let growthVM = GrowthDiffViewModel(
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch,
+            recentItems: standard.recentItems,
+            referenceDate: standard.referenceDate
+        )
+
+        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
+        XCTAssertFalse(growthVM.recentSections.isEmpty)
+
+        let unknown = InsightExampleDataset.payload(for: .unknownCoverage)
+        overviewVM.updateOverview(
+            capacityBreakdown: unknown.capacityBreakdown,
+            coverageSummary: unknown.coverageSummary,
+            historicalBatches: unknown.historicalBatches,
+            currentBatch: unknown.currentBatch
+        )
+        growthVM.updateData(
+            historicalBatches: unknown.historicalBatches,
+            currentBatch: unknown.currentBatch,
+            recentItems: unknown.recentItems,
+            referenceDate: unknown.referenceDate
+        )
+        XCTAssertTrue(overviewVM.topGrowthEntries.isEmpty)
+        XCTAssertNil(overviewVM.capacityBreakdown?.estimatedReclaimableBytes)
+        XCTAssertTrue(growthVM.recentSections.isEmpty)
+
+        let empty = InsightExampleDataset.payload(for: .empty)
+        overviewVM.updateOverview(
+            capacityBreakdown: empty.capacityBreakdown,
+            coverageSummary: empty.coverageSummary,
+            historicalBatches: empty.historicalBatches,
+            currentBatch: empty.currentBatch
+        )
+        growthVM.updateData(
+            historicalBatches: empty.historicalBatches,
+            currentBatch: empty.currentBatch,
+            recentItems: empty.recentItems,
+            referenceDate: empty.referenceDate
+        )
+        XCTAssertNil(overviewVM.capacityBreakdown)
+        XCTAssertNil(overviewVM.coverageSummary)
+        XCTAssertTrue(growthVM.diffReport.entries.isEmpty)
+
+        overviewVM.updateOverview(
+            capacityBreakdown: standard.capacityBreakdown,
+            coverageSummary: standard.coverageSummary,
+            historicalBatches: standard.historicalBatches,
+            currentBatch: standard.currentBatch
+        )
+        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
+
+        overviewVM.navigate(to: .radar)
+        overviewVM.navigate(to: .growth)
+        overviewVM.navigate(to: .clean)
+        XCTAssertEqual(navigated, [.radar, .growth, .clean])
+    }
+
+    @MainActor
+    func testMainWindowMountsOverviewAndGrowthExamplePagesAcrossRouteSwitches() {
+        let shellState = AppShellState(selectedDestination: .overview)
+        let hostingView = NSHostingView(rootView: MainWindowView(shellState: shellState))
+        hostingView.frame = NSRect(x: 0, y: 0, width: 1100, height: 720)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
+        XCTAssertGreaterThan(hostingView.fittingSize.height, 0)
+
+        let routes: [AppDestination] = [.overview, .growth, .radar, .clean, .overview, .growth]
+        for destination in routes {
+            shellState.navigate(to: destination)
+            XCTAssertEqual(shellState.selectedDestination, destination)
+            hostingView.layoutSubtreeIfNeeded()
+        }
+
+        // 在主窗口最小允许尺寸下验证布局无崩溃
+        hostingView.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(shellState.selectedDestination, .growth)
+    }
+
+    @MainActor
+    func testMainWindowPreservesFDAGuideCardForOverviewAndGrowthWithInjectedStates() throws {
+        let deniedChecker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .denied),
+            observableScope: .unverified,
+            openURLHandler: { _ in }
+        )
+        let deniedState = AppShellState(
+            selectedDestination: .overview,
+            fdaChecker: deniedChecker
+        )
+        let guideTitle = deniedState.localization.text("fda.guide.title")
+        let recheckTitle = deniedState.localization.text("fda.action.recheck")
+        let settingsTitle = deniedState.localization.text("fda.action.open_settings")
+
+        let deniedTitle = "SpaceGuard-Test-Denied-\(UUID().uuidString)"
+        let (deniedWindow, deniedHosting) = mountMainWindow(shellState: deniedState, title: deniedTitle, size: NSSize(width: 1100, height: 760))
+        defer {
+            deniedWindow.orderOut(nil)
+            deniedWindow.contentView = nil
+        }
+        let deniedAX = try XCTUnwrap(findAXWindow(title: deniedTitle))
+
+        // 1. 有缺口/未授权时，总览必须同时呈现原有 FDA 引导与示例数据标识
+        var texts = collectAXTexts(in: deniedAX)
+        var segments = collectSegmentedControls(in: deniedHosting)
+        XCTAssertTrue(texts.contains(guideTitle), "总览页应呈现 FDA 引导标题")
+        XCTAssertTrue(texts.contains(recheckTitle), "总览页应呈现重新检测按钮")
+        XCTAssertTrue(texts.contains(settingsTitle), "未授权总览页应呈现前往系统设置按钮")
+        XCTAssertTrue(texts.contains("本机权限状态（与下方内存示例数据独立，未自动探测或改动系统权限）"))
+        XCTAssertTrue(texts.contains("示例数据"))
+        XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
+
+        // 2. 有缺口/未授权时，切到增长页必须保留原有 FDA 引导卡片
+        deniedState.navigate(to: .growth)
+        pumpWindow(deniedWindow, hostingView: deniedHosting)
+        texts = collectAXTexts(in: deniedAX)
+        segments = collectSegmentedControls(in: deniedHosting)
+        XCTAssertTrue(texts.contains(guideTitle), "存在覆盖缺口时增长页应呈现 FDA 引导标题")
+        XCTAssertTrue(texts.contains(recheckTitle), "存在覆盖缺口时增长页应呈现重新检测按钮")
+        XCTAssertTrue(texts.contains(settingsTitle), "未授权且有覆盖缺口时增长页应呈现前往系统设置按钮")
+        XCTAssertTrue(texts.contains("示例数据"))
+        XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
+        XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+
+        // 3. 已授权且完整覆盖时，总览仍显示 FDA 引导（无系统设置按钮），增长页则按原条件隐藏 FDA 引导
+        let grantedChecker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            observableScope: .verifiedComplete,
+            openURLHandler: { _ in }
+        )
+        XCTAssertFalse(grantedChecker.hasCoverageGap)
+        let grantedState = AppShellState(
+            selectedDestination: .overview,
+            fdaChecker: grantedChecker
+        )
+        let grantedTitle = "SpaceGuard-Test-Granted-\(UUID().uuidString)"
+        let (grantedWindow, grantedHosting) = mountMainWindow(shellState: grantedState, title: grantedTitle, size: NSSize(width: 1100, height: 760))
+        defer {
+            grantedWindow.orderOut(nil)
+            grantedWindow.contentView = nil
+        }
+        let grantedAX = try XCTUnwrap(findAXWindow(title: grantedTitle))
+
+        texts = collectAXTexts(in: grantedAX)
+        XCTAssertTrue(texts.contains(guideTitle), "已授权且完整覆盖时总览仍应保留 FDA 引导卡片")
+        XCTAssertTrue(texts.contains(recheckTitle))
+        XCTAssertFalse(texts.contains(settingsTitle), "已授权时总览不应显示前往系统设置按钮")
+
+        grantedState.navigate(to: .growth)
+        pumpWindow(grantedWindow, hostingView: grantedHosting)
+        texts = collectAXTexts(in: grantedAX)
+        segments = collectSegmentedControls(in: grantedHosting)
+        XCTAssertFalse(texts.contains(guideTitle), "已授权且无覆盖缺口时增长页不应显示 FDA 引导卡片")
+        XCTAssertFalse(texts.contains(recheckTitle))
+        XCTAssertFalse(texts.contains(settingsTitle))
+        XCTAssertTrue(texts.contains("示例数据"))
+        XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+    }
+
+    @MainActor
+    func testMainWindowInteractiveExampleFlowSwitchingAndReturnReset() throws {
+        let checker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .denied),
+            observableScope: .unverified,
+            openURLHandler: { _ in }
+        )
+        let shellState = AppShellState(
+            selectedDestination: .overview,
+            fdaChecker: checker
+        )
+        let windowTitle = "SpaceGuard-Test-Interactive-\(UUID().uuidString)"
+        let (window, hostingView) = mountMainWindow(shellState: shellState, title: windowTitle, size: NSSize(width: 1100, height: 760))
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        let axWindow = try XCTUnwrap(findAXWindow(title: windowTitle))
+
+        // 1. 总览页初始渲染与场景切换：「标准示例」->「未知覆盖」->「空数据」->「标准示例」
+        var texts = collectAXTexts(in: axWindow)
+        XCTAssertTrue(texts.contains("示例数据"))
+        XCTAssertTrue(texts.contains("四口径容量拆解"))
+        XCTAssertTrue(texts.contains("DerivedData"))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
+        texts = collectAXTexts(in: axWindow)
+        XCTAssertTrue(texts.contains("当前无法安全对比历史增长："))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
+        texts = collectAXTexts(in: axWindow)
+        XCTAssertTrue(texts.contains("当前为示例空数据场景（无合成快照），未读取本机扫描结果。"))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "标准示例"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("DerivedData"))
+
+        // 2. 总览页时间窗口切换：1h -> 30d -> 24h
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "1h"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 0)
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "30d"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 3)
+
+        // 3. 通过真实 AXButton 点击「查看完整增长追踪」跳转到增长页
+        XCTAssertTrue(pressAXButton(in: axWindow, matching: OverviewGuideDestination.growth.actionTitle))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(shellState.selectedDestination, .growth)
+        texts = collectAXTexts(in: axWindow)
+        XCTAssertTrue(texts.contains("未知/不可比"))
+
+        // 4. 增长页真实控件点击：切换「未知覆盖」->「空数据」->「标准示例」，并切换分栏与时间窗口
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("快照不可比：已拦截潜在误报"))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("示例空数据：暂无目录变化记录"))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "标准示例"))
+        pumpWindow(window, hostingView: hostingView)
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["目录暴涨排行", "近期新增文件"], targetLabel: "近期新增文件"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertFalse(
+            collectSegmentedControls(in: hostingView).contains { $0.labels == ["1h", "24h", "7d", "30d"] },
+            "切换到近期新增分栏后时间窗口选择器应隐藏"
+        )
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("legacy-sdk-archive.tar"))
+
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["目录暴涨排行", "近期新增文件"], targetLabel: "目录暴涨排行"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "7d"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 2)
+
+        // 5. 离开切换到其他侧栏入口（雷达、清理）再缩至最小尺寸切回增长与总览，确认场景恢复默认「标准示例」
+        shellState.navigate(to: .radar)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("Demo Disk"))
+
+        shellState.navigate(to: .clean)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains(shellState.localization.text("nav.clean.placeholder")))
+
+        window.setContentSize(NSSize(width: 840, height: 560))
+        shellState.navigate(to: .growth)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
+
+        shellState.navigate(to: .overview)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("DerivedData"))
+    }
+
+    // MARK: - 实时窗口与进程内 AX / AppKit 控件遍历辅助
+
+    @MainActor
+    private func mountMainWindow(
+        shellState: AppShellState,
+        title: String,
+        size: NSSize
+    ) -> (NSWindow, NSHostingView<MainWindowView>) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: 120, y: 120), size: size),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = title
+        let hostingView = NSHostingView(rootView: MainWindowView(shellState: shellState))
+        hostingView.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hostingView
+        window.makeKeyAndOrderFront(nil)
+        pumpWindow(window, hostingView: hostingView)
+        return (window, hostingView)
+    }
+
+    @MainActor
+    private func pumpWindow(_ window: NSWindow, hostingView: NSView) {
+        hostingView.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    }
+
+    private func findAXWindow(title: String) -> AXUIElement? {
+        let selfApp = AXUIElementCreateApplication(getpid())
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(selfApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return nil
+        }
+        return windows.first { element in
+            var titleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef)
+            return (titleRef as? String) == title
+        }
+    }
+
+    private func collectAXTexts(in element: AXUIElement, depth: Int = 0) -> [String] {
+        guard depth < 40 else { return [] }
+        var texts: [String] = []
+        for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success,
+               let text = ref as? String, !text.isEmpty {
+                texts.append(text)
+            }
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children {
+                texts.append(contentsOf: collectAXTexts(in: child, depth: depth + 1))
+            }
+        }
+        return texts
+    }
+
+    private func pressAXButton(in element: AXUIElement, matching target: String, depth: Int = 0) -> Bool {
+        guard depth < 40 else { return false }
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        if (roleRef as? String) == (kAXButtonRole as String) {
+            var titleRef: CFTypeRef?
+            var descRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef)
+            AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descRef)
+            if (titleRef as? String) == target || (descRef as? String) == target {
+                return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+            }
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement] {
+            for child in children {
+                if pressAXButton(in: child, matching: target, depth: depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @MainActor
+    private func collectSegmentedControls(in view: NSView) -> [(labels: [String], selected: Int)] {
+        var result: [(labels: [String], selected: Int)] = []
+        if let segmented = view as? NSSegmentedControl {
+            let labels = (0..<segmented.segmentCount).map { segmented.label(forSegment: $0) ?? "" }
+            result.append((labels: labels, selected: segmented.selectedSegment))
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: collectSegmentedControls(in: subview))
+        }
+        return result
+    }
+
+    @MainActor
+    private func selectedSegmentIndex(in view: NSView, groupLabels: [String]) -> Int? {
+        collectSegmentedControls(in: view).first { $0.labels == groupLabels }?.selected
+    }
+
+    @MainActor
+    private func selectSegment(in view: NSView, groupLabels: [String], targetLabel: String) -> Bool {
+        if let segmented = view as? NSSegmentedControl {
+            let labels = (0..<segmented.segmentCount).map { segmented.label(forSegment: $0) ?? "" }
+            if labels == groupLabels, let index = labels.firstIndex(of: targetLabel) {
+                segmented.selectedSegment = index
+                if let action = segmented.action {
+                    NSApp.sendAction(action, to: segmented.target, from: segmented)
+                }
+                return true
+            }
+        }
+        for subview in view.subviews {
+            if selectSegment(in: subview, groupLabels: groupLabels, targetLabel: targetLabel) {
+                return true
+            }
+        }
+        return false
     }
 
     private func makeBatch(

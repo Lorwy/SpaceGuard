@@ -15,9 +15,22 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 290)
         } detail: {
             Group {
-                if shellState.selectedDestination == .radar {
+                switch shellState.selectedDestination {
+                case .overview:
+                    OverviewExamplePage(
+                        fdaChecker: shellState.fdaChecker,
+                        localization: localization
+                    ) { destination in
+                        shellState.navigate(to: destination.appDestination)
+                    }
+                case .radar:
                     RadarExamplePage(localization: localization)
-                } else {
+                case .growth:
+                    GrowthExamplePage(
+                        fdaChecker: shellState.fdaChecker,
+                        localization: localization
+                    )
+                default:
                     detailContent(for: shellState.selectedDestination)
                 }
             }
@@ -45,6 +58,11 @@ struct MainWindowView: View {
         .frame(minWidth: 840, minHeight: 560)
     }
 
+    /// 按原主窗口规则判定是否需要展示本机 FDA 权限引导卡片（总览始终显示，其余页面在存在覆盖缺口时显示）。
+    static func shouldShowFDAGuide(for destination: AppDestination, fdaChecker: FDAChecker) -> Bool {
+        destination == .overview || fdaChecker.hasCoverageGap
+    }
+
     private func detailContent(for destination: AppDestination) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -64,7 +82,7 @@ struct MainWindowView: View {
                     }
                 }
 
-                if destination == .overview || shellState.fdaChecker.hasCoverageGap {
+                if Self.shouldShowFDAGuide(for: destination, fdaChecker: shellState.fdaChecker) {
                     FDAGuideCard(
                         fdaChecker: shellState.fdaChecker,
                         localization: localization

@@ -2,17 +2,26 @@ import Observation
 import SwiftUI
 
 /// 只读总览仪表盘视图（四口径容量拆解、覆盖率缺口、近期暴涨 Top 5 与只读跳转引导）。
-public struct OverviewDashboardView: View {
+public struct OverviewDashboardView<SupplementaryHeader: View>: View {
     @Bindable private var viewModel: OverviewDashboardViewModel
+    private let presentation: InsightPresentation
+    private let supplementaryHeader: SupplementaryHeader
 
-    /// 创建只读总览仪表盘视图。
-    public init(viewModel: OverviewDashboardViewModel) {
+    /// 创建带附加顶部区域的只读总览仪表盘视图。
+    public init(
+        viewModel: OverviewDashboardViewModel,
+        presentation: InsightPresentation = .scan,
+        @ViewBuilder supplementaryHeader: () -> SupplementaryHeader
+    ) {
         self.viewModel = viewModel
+        self.presentation = presentation
+        self.supplementaryHeader = supplementaryHeader()
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                supplementaryHeader
                 headerSection
                 capacitySection
                 coverageSection
@@ -27,14 +36,20 @@ public struct OverviewDashboardView: View {
     private var headerSection: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text("SpaceGuard 总览仪表盘")
-                    .font(.title2.bold())
-                Text("只读磁盘洞察：先看清口径与权限缺口，再前往对应视图预览（不提供一键清理）。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                if presentation == .example {
+                    Text("只读总览指标（示例数据 · 未扫描本机磁盘）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("SpaceGuard 总览仪表盘")
+                        .font(.title2.bold())
+                    Text("只读磁盘洞察：先看清口径与权限缺口，再前往对应视图预览（不提供一键清理）。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
-            Label("只读模式", systemImage: "lock.shield")
+            Label(presentation == .example ? "示例只读" : "只读模式", systemImage: "lock.shield")
                 .font(.caption.bold())
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -71,14 +86,18 @@ public struct OverviewDashboardView: View {
                     )
                 }
             } else {
-                placeholderBanner("尚未执行扫描，暂无四口径容量统计。")
+                placeholderBanner(
+                    presentation == .example
+                        ? "当前为示例空数据场景（无合成快照），未读取本机扫描结果。"
+                        : "尚未执行扫描，暂无四口径容量统计。"
+                )
             }
         }
     }
 
     private var coverageSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("扫描覆盖率与权限缺口")
+            Text(presentation == .example ? "扫描覆盖率与权限缺口（示例数据）" : "扫描覆盖率与权限缺口")
                 .font(.headline)
 
             if let coverage = viewModel.coverageSummary {
@@ -91,7 +110,7 @@ public struct OverviewDashboardView: View {
                     }
 
                     HStack(spacing: 16) {
-                        Text("已扫描条目：\(coverage.scannedCount)")
+                        Text("\(presentation == .example ? "示例条目数" : "已扫描条目")：\(coverage.scannedCount)")
                         Text("权限缺口：\(coverage.inaccessibleCount)")
                         Text("跳过云占位目录：\(coverage.datalessSkippedCount)")
                         Text("未跨越卷边界：\(coverage.volumeBoundaryCount)")
@@ -103,7 +122,11 @@ public struct OverviewDashboardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             } else {
-                placeholderBanner("尚未执行扫描，覆盖率与权限缺口待探测。")
+                placeholderBanner(
+                    presentation == .example
+                        ? "当前为示例空数据场景（无覆盖摘要），未探测本机权限。"
+                        : "尚未执行扫描，覆盖率与权限缺口待探测。"
+                )
             }
         }
     }
@@ -220,5 +243,17 @@ public struct OverviewDashboardView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+public extension OverviewDashboardView where SupplementaryHeader == EmptyView {
+    /// 创建标准只读总览仪表盘视图（无附加顶部区域）。
+    init(
+        viewModel: OverviewDashboardViewModel,
+        presentation: InsightPresentation = .scan
+    ) {
+        self.init(viewModel: viewModel, presentation: presentation) {
+            EmptyView()
+        }
     }
 }
