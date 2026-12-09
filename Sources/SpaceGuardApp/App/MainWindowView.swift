@@ -14,8 +14,14 @@ struct MainWindowView: View {
             SidebarView(shellState: shellState)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 290)
         } detail: {
-            detailContent(for: shellState.selectedDestination)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Group {
+                if shellState.selectedDestination == .radar {
+                    RadarExamplePage(localization: localization)
+                } else {
+                    detailContent(for: shellState.selectedDestination)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {

@@ -17,6 +17,8 @@ public struct RadarEvidenceInspectorView: View {
     /// 是否使用英文界面
     public let isEnglish: Bool
 
+    private let showsFileEvidence: Bool
+
     /// 创建右侧证据检视器视图。
     public init(
         selectedNode: RadarTreeNode?,
@@ -25,17 +27,29 @@ public struct RadarEvidenceInspectorView: View {
         onTriggerQuickLook: @escaping () -> Void,
         onDrillDown: @escaping (String) -> Void
     ) {
+        self.init(selectedNode: selectedNode, quickLookDecision: quickLookDecision, isEnglish: isEnglish,
+                  onTriggerQuickLook: onTriggerQuickLook, onDrillDown: onDrillDown, showsFileEvidence: true)
+    }
+
+    init(
+        selectedNode: RadarTreeNode?,
+        quickLookDecision: QuickLookPreviewDecision?,
+        isEnglish: Bool,
+        onTriggerQuickLook: @escaping () -> Void,
+        onDrillDown: @escaping (String) -> Void,
+        showsFileEvidence: Bool
+    ) {
         self.selectedNode = selectedNode
         self.quickLookDecision = quickLookDecision
         self.isEnglish = isEnglish
         self.onTriggerQuickLook = onTriggerQuickLook
         self.onDrillDown = onDrillDown
+        self.showsFileEvidence = showsFileEvidence
     }
 
     public var body: some View {
         ScrollView {
             if let node = selectedNode {
-                let policyDecision = QuickLookPreviewPolicy.evaluate(node)
                 VStack(alignment: .leading, spacing: 14) {
                     headerSection(for: node)
                     Divider()
@@ -48,10 +62,12 @@ public struct RadarEvidenceInspectorView: View {
                         title: isEnglish ? "Four Timestamps (Separated)" : "四时间维度（严格分离）",
                         rows: RadarFormatting.fourTimestampRows(for: node.timestamps, isEnglish: isEnglish)
                     )
-                    Divider()
-                    safetyEvidenceSection(for: node)
-                    Divider()
-                    quickLookSection(for: node, policyDecision: policyDecision)
+                    if showsFileEvidence {
+                        Divider()
+                        safetyEvidenceSection(for: node)
+                        Divider()
+                        quickLookSection(for: node, policyDecision: QuickLookPreviewPolicy.evaluate(node))
+                    }
                 }
                 .padding(14)
             } else {
@@ -83,18 +99,20 @@ public struct RadarEvidenceInspectorView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
 
-            HStack(spacing: 12) {
-                Text("volumeID: \(node.identity.volumeID)")
-                Text("fileID: \(node.identity.fileID)")
+            if showsFileEvidence {
+                HStack(spacing: 12) {
+                    Text("volumeID: \(node.identity.volumeID)")
+                    Text("fileID: \(node.identity.fileID)")
+                }
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
             }
-            .font(.caption2.monospaced())
-            .foregroundStyle(.secondary)
 
             if node.isDirectory {
                 Button {
                     onDrillDown(node.id)
                 } label: {
-                    Label("下钻进入此目录", systemImage: "arrow.down.right.square")
+                    Label(isEnglish ? "Open Directory" : "下钻进入此目录", systemImage: "arrow.down.right.square")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
