@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Quartz
+import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
@@ -894,6 +895,439 @@ final class RadarLayoutTests: XCTestCase {
         coordinator.updateRoot(studio, selectedNodeID: renders.id, isEnglish: false)
         XCTAssertEqual(outline.selectedRow, 0)
         XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? RadarOutlineRowItem)?.node.id, renders.id)
+    }
+
+    // MARK: - #61 MBP 实窗验证大目录分页与选择（纯内存合成树）
+
+    private struct LargeTreeFixture {
+        let root: RadarTreeNode
+        let totalNodeCount: Int
+        let bulkChildCount: Int
+        let nestedChildCount: Int
+        let deepGrandchildCount: Int
+        let unopenedChildCount: Int
+    }
+
+    private func makeLargeSyntheticTree() -> LargeTreeFixture {
+        let deepGrandchildCount = 200
+        let nestedDirectCount = 50 // 1 deep-bucket + 49 files
+        let bulkFileCount = 10_119 // 1 nested-dir + 10_119 files = 10_120 (> defaultPageSize 10_000)
+        let unopenedChildCount = 150
+
+        let deepChildren: [RadarTreeNode] = (0..<deepGrandchildCount).map { idx in
+            let name = String(format: "deep-%03d.log", idx)
+            return makeFileNode(
+                id: String(format: "deep-file-%03d", idx),
+                name: name,
+                path: "spaceguard-example:/large-tree/BulkArchive/NestedLogs/DeepBucket/\(name)",
+                allocatedBytes: 4_096,
+                permissionState: .unknown,
+                datalessState: .unknown,
+                cloneStatus: .unknown,
+                isResolvedFileURLConfirmed: false
+            )
+        }
+        let deepBucket = makeFileNode(
+            id: "deep-bucket",
+            name: "DeepBucket",
+            path: "spaceguard-example:/large-tree/BulkArchive/NestedLogs/DeepBucket",
+            allocatedBytes: deepChildren.reduce(0) { $0 + $1.size.allocatedBytes },
+            entryType: .directory,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false,
+            children: deepChildren
+        )
+
+        var nestedChildren: [RadarTreeNode] = [deepBucket]
+        nestedChildren.reserveCapacity(nestedDirectCount)
+        for idx in 1..<nestedDirectCount {
+            let name = String(format: "nested-%03d.txt", idx)
+            nestedChildren.append(
+                makeFileNode(
+                    id: String(format: "nested-file-%03d", idx),
+                    name: name,
+                    path: "spaceguard-example:/large-tree/BulkArchive/NestedLogs/\(name)",
+                    allocatedBytes: 2_048,
+                    permissionState: .unknown,
+                    datalessState: .unknown,
+                    cloneStatus: .unknown,
+                    isResolvedFileURLConfirmed: false
+                )
+            )
+        }
+        let nestedDir = makeFileNode(
+            id: "nested-dir",
+            name: "NestedLogs",
+            path: "spaceguard-example:/large-tree/BulkArchive/NestedLogs",
+            allocatedBytes: nestedChildren.reduce(0) { $0 + $1.size.allocatedBytes },
+            entryType: .directory,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false,
+            children: nestedChildren
+        )
+
+        var bulkChildren: [RadarTreeNode] = [nestedDir]
+        bulkChildren.reserveCapacity(1 + bulkFileCount)
+        for idx in 1...bulkFileCount {
+            let id = String(format: "bulk-file-%05d", idx)
+            let name = "\(id).bin"
+            bulkChildren.append(
+                makeFileNode(
+                    id: id,
+                    name: name,
+                    path: "spaceguard-example:/large-tree/BulkArchive/\(name)",
+                    allocatedBytes: Int64(20_000 - idx),
+                    permissionState: .unknown,
+                    datalessState: .unknown,
+                    cloneStatus: .unknown,
+                    isResolvedFileURLConfirmed: false
+                )
+            )
+        }
+        let bulkDir = makeFileNode(
+            id: "bulk-dir",
+            name: "BulkArchive",
+            path: "spaceguard-example:/large-tree/BulkArchive",
+            allocatedBytes: bulkChildren.reduce(0) { $0 + $1.size.allocatedBytes },
+            entryType: .directory,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false,
+            children: bulkChildren
+        )
+
+        let unopenedChildren: [RadarTreeNode] = (0..<unopenedChildCount).map { idx in
+            let name = String(format: "unopened-%03d.dat", idx)
+            return makeFileNode(
+                id: String(format: "unopened-file-%03d", idx),
+                name: name,
+                path: "spaceguard-example:/large-tree/UnopenedArchive/\(name)",
+                allocatedBytes: 8_192,
+                permissionState: .unknown,
+                datalessState: .unknown,
+                cloneStatus: .unknown,
+                isResolvedFileURLConfirmed: false
+            )
+        }
+        let unopenedDir = makeFileNode(
+            id: "unopened-dir",
+            name: "UnopenedArchive",
+            path: "spaceguard-example:/large-tree/UnopenedArchive",
+            allocatedBytes: unopenedChildren.reduce(0) { $0 + $1.size.allocatedBytes },
+            entryType: .directory,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false,
+            children: unopenedChildren
+        )
+
+        let summaryFile = makeFileNode(
+            id: "summary-file",
+            name: "summary.dat",
+            path: "spaceguard-example:/large-tree/summary.dat",
+            allocatedBytes: 1_048_576,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false
+        )
+
+        let rootChildren = [bulkDir, unopenedDir, summaryFile]
+        let root = makeFileNode(
+            id: "large-root",
+            name: "SyntheticLargeRoot",
+            path: "spaceguard-example:/large-tree",
+            allocatedBytes: rootChildren.reduce(0) { $0 + $1.size.allocatedBytes },
+            entryType: .directory,
+            permissionState: .unknown,
+            datalessState: .unknown,
+            cloneStatus: .unknown,
+            isResolvedFileURLConfirmed: false,
+            children: rootChildren
+        )
+
+        // 1(root) + 1(bulk) + 1(nested) + 1(deepBucket) + 200 + 49 + 10119 + 1(unopened) + 150 + 1(summary) = 10_524
+        let totalCount = 1 + 1 + 1 + nestedDirectCount + deepGrandchildCount + bulkFileCount + 1 + unopenedChildCount + 1
+        return LargeTreeFixture(
+            root: root,
+            totalNodeCount: totalCount,
+            bulkChildCount: 1 + bulkFileCount,
+            nestedChildCount: nestedDirectCount,
+            deepGrandchildCount: deepGrandchildCount,
+            unopenedChildCount: unopenedChildCount
+        )
+    }
+
+    @MainActor
+    private func findOutlineView(in view: NSView) -> RadarSpaceOutlineView? {
+        if let outline = view as? RadarSpaceOutlineView {
+            return outline
+        }
+        for subview in view.subviews {
+            if let found = findOutlineView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func pumpMainRunLoop(window: NSWindow, duration: TimeInterval = 0.02) {
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
+        window.layoutIfNeeded()
+    }
+
+    @MainActor
+    private func mountRealRadarWindow(viewModel: RadarViewModel) throws -> (window: NSWindow, outlineView: RadarSpaceOutlineView) {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(
+            rootView: SpaceRadarMapView(viewModel: viewModel, localization: nil, mode: .example)
+        )
+        window.contentView = hostingView
+        window.layoutIfNeeded()
+
+        var foundOutline: RadarSpaceOutlineView?
+        for _ in 0..<50 {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            window.layoutIfNeeded()
+            if let outline = findOutlineView(in: hostingView) {
+                foundOutline = outline
+                break
+            }
+        }
+        let outlineView = try XCTUnwrap(foundOutline, "真实 AppKit 窗口应挂载 RadarSpaceOutlineView")
+        return (window, outlineView)
+    }
+
+    @MainActor
+    private func countMaterializedRowItems(in outlineView: NSOutlineView) -> Int {
+        var total = 1 // currentRootItem 本身
+        for row in 0..<outlineView.numberOfRows where outlineView.level(forRow: row) == 0 {
+            if let topItem = outlineView.item(atRow: row) as? RadarOutlineRowItem {
+                total += topItem.countMaterializedItems()
+            }
+        }
+        return total
+    }
+
+    @MainActor
+    private func findLoadedRow(in outlineView: NSOutlineView, matching predicate: (RadarOutlineRowItem) -> Bool) -> (row: Int, item: RadarOutlineRowItem)? {
+        for row in 0..<outlineView.numberOfRows {
+            if let item = outlineView.item(atRow: row) as? RadarOutlineRowItem, predicate(item) {
+                return (row, item)
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    func testLargeTreeRealWindowExpandCollapseAndLazyMaterialization() throws {
+        let fixture = makeLargeSyntheticTree()
+        XCTAssertEqual(fixture.totalNodeCount, 10_524)
+
+        let viewModel = RadarViewModel(rootNode: fixture.root)
+        let mounted = try mountRealRadarWindow(viewModel: viewModel)
+        let window = mounted.window
+        let outline = mounted.outlineView
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        XCTAssertNil(viewModel.quickLookCoordinator)
+        XCTAssertFalse(viewModel.isScanning)
+        XCTAssertNil(viewModel.coverageSummary)
+        XCTAssertEqual(outline.numberOfRows, 3, "初始未展开仅应展示 3 个顶层节点")
+
+        let initialMaterialized = countMaterializedRowItems(in: outline)
+        XCTAssertEqual(initialMaterialized, 4, "初始仅物化根与 3 个顶层行")
+
+        let bulkEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-dir" })
+        let unopenedEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "unopened-dir" })
+        XCTAssertFalse(bulkEntry.item.hasMaterializedChildren)
+        XCTAssertFalse(unopenedEntry.item.hasMaterializedChildren)
+
+        let clock = ContinuousClock()
+        var expandDurationsMs: [Double] = []
+        for cycle in 1...3 {
+            let start = clock.now
+            outline.expandItem(bulkEntry.item)
+            pumpMainRunLoop(window: window)
+            let elapsed = clock.now - start
+            let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+            expandDurationsMs.append(ms)
+
+            XCTAssertEqual(outline.numberOfRows, 3 + RadarOutlineRowItem.defaultPageSize + 1, "第 \(cycle) 轮展开仅应物化单页 10,000 + 1 条截断提示")
+            let noticeRow = 1 + RadarOutlineRowItem.defaultPageSize
+            let noticeItem = try XCTUnwrap(outline.item(atRow: noticeRow) as? RadarOutlineRowItem)
+            XCTAssertTrue(noticeItem.isTruncationNotice)
+            XCTAssertEqual(noticeItem.remainingHiddenCount, fixture.bulkChildCount - RadarOutlineRowItem.defaultPageSize)
+
+            let nestedEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "nested-dir" })
+            XCTAssertFalse(nestedEntry.item.hasMaterializedChildren, "未展开子目录绝不提前物化后代")
+            XCTAssertFalse(unopenedEntry.item.hasMaterializedChildren, "未展开同级目录绝不提前物化")
+            XCTAssertEqual(countMaterializedRowItems(in: outline), 1 + 3 + RadarOutlineRowItem.defaultPageSize + 1)
+
+            outline.collapseItem(bulkEntry.item)
+            pumpMainRunLoop(window: window)
+            XCTAssertEqual(outline.numberOfRows, 3, "第 \(cycle) 轮收起后应恢复为 3 行")
+        }
+
+        print("[RadarLargeTreeVerify] test=expand_collapse nodes=\(fixture.totalNodeCount) cycles=3 expand_ms=\(expandDurationsMs.map { String(format: "%.2f", $0) }.joined(separator: ","))")
+    }
+
+    @MainActor
+    func testLargeTreeRealWindowPaginationPreservesExpandedSubtreeAndSelectionSync() throws {
+        let fixture = makeLargeSyntheticTree()
+        let viewModel = RadarViewModel(rootNode: fixture.root)
+        let mounted = try mountRealRadarWindow(viewModel: viewModel)
+        let window = mounted.window
+        let outline = mounted.outlineView
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        let bulkEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-dir" })
+        let unopenedEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "unopened-dir" })
+        outline.expandItem(bulkEntry.item)
+        pumpMainRunLoop(window: window)
+
+        let nestedEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "nested-dir" })
+        outline.expandItem(nestedEntry.item)
+        pumpMainRunLoop(window: window)
+
+        XCTAssertTrue(outline.isItemExpanded(nestedEntry.item))
+        XCTAssertEqual(outline.numberOfRows, 3 + RadarOutlineRowItem.defaultPageSize + 1 + fixture.nestedChildCount)
+        let deepBucketEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "deep-bucket" })
+        XCTAssertFalse(deepBucketEntry.item.hasMaterializedChildren, "深层未展开孙节点绝不提前物化")
+
+        // 先模拟用户选中第 1 页中的文件 bulk-file-00001
+        let page1Entry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-00001" })
+        outline.selectRowIndexes(IndexSet(integer: page1Entry.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.selectedNodeID, "bulk-file-00001")
+        XCTAssertEqual(viewModel.selectedNode?.name, "bulk-file-00001.bin")
+
+        // 点击截断提示行触发加载下一页
+        let noticeEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.isTruncationNotice })
+        let clock = ContinuousClock()
+        let paginateStart = clock.now
+        outline.selectRowIndexes(IndexSet(integer: noticeEntry.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        let paginateElapsed = clock.now - paginateStart
+        let paginateMs = Double(paginateElapsed.components.seconds) * 1000.0 + Double(paginateElapsed.components.attoseconds) / 1e15
+
+        XCTAssertNil(findLoadedRow(in: outline) { $0.isTruncationNotice }, "加载完剩余 120 项后截断提示行应消失")
+        XCTAssertTrue(outline.isItemExpanded(nestedEntry.item), "加载下一页后已展开的子目录必须保持展开状态")
+        XCTAssertEqual(outline.numberOfRows, 3 + fixture.bulkChildCount + fixture.nestedChildCount)
+        XCTAssertFalse(deepBucketEntry.item.hasMaterializedChildren)
+        XCTAssertFalse(unopenedEntry.item.hasMaterializedChildren)
+
+        // 点击截断行加载下一页不应丢失原模型选中或同步状态
+        XCTAssertEqual(viewModel.selectedNodeID, "bulk-file-00001")
+        let syncedPage1Row = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-00001" })
+        XCTAssertEqual(outline.selectedRow, syncedPage1Row.row)
+
+        // 选中第 2 页新增出来的项 bulk-file-10080
+        let page2Entry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-10080" })
+        outline.selectRowIndexes(IndexSet(integer: page2Entry.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.selectedNodeID, "bulk-file-10080")
+        XCTAssertEqual(viewModel.selectedNode?.name, "bulk-file-10080.bin")
+
+        // 模型反向切换选中第 1 页和第 2 页节点，验证实窗选区实时同步
+        viewModel.selectNode(id: "bulk-file-00002")
+        pumpMainRunLoop(window: window)
+        let expectedPage1 = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-00002" })
+        XCTAssertEqual(outline.selectedRow, expectedPage1.row)
+
+        viewModel.selectNode(id: "bulk-file-10100")
+        pumpMainRunLoop(window: window)
+        let expectedPage2 = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-10100" })
+        XCTAssertEqual(outline.selectedRow, expectedPage2.row)
+
+        print("[RadarLargeTreeVerify] test=nested_pagination_sync paginate_ms=\(String(format: "%.2f", paginateMs)) rows=\(outline.numberOfRows) materialized=\(countMaterializedRowItems(in: outline))")
+    }
+
+    @MainActor
+    func testLargeTreeRealWindowDrilledRootPaginationAndTreemapInspectorConsistency() throws {
+        let fixture = makeLargeSyntheticTree()
+        let viewModel = RadarViewModel(rootNode: fixture.root)
+        let mounted = try mountRealRadarWindow(viewModel: viewModel)
+        let window = mounted.window
+        let outline = mounted.outlineView
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        viewModel.drillDown(to: "bulk-dir")
+        pumpMainRunLoop(window: window)
+
+        XCTAssertEqual(viewModel.breadcrumbStack.map(\.id), ["large-root", "bulk-dir"])
+        XCTAssertEqual(outline.numberOfRows, RadarOutlineRowItem.defaultPageSize + 1)
+        let nestedEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "nested-dir" })
+        XCTAssertFalse(nestedEntry.item.hasMaterializedChildren)
+
+        // 下钻状态下，parentRow === currentRootItem 的截断行点击加载下一页
+        let noticeEntry = try XCTUnwrap(findLoadedRow(in: outline) { $0.isTruncationNotice })
+        let clock = ContinuousClock()
+        let start = clock.now
+        outline.selectRowIndexes(IndexSet(integer: noticeEntry.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        let elapsed = clock.now - start
+        let paginateMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+
+        XCTAssertEqual(outline.numberOfRows, fixture.bulkChildCount)
+        XCTAssertNil(findLoadedRow(in: outline) { $0.isTruncationNotice })
+        XCTAssertEqual(viewModel.selectedNodeID, "nested-dir")
+        XCTAssertEqual(outline.selectedRow, nestedEntry.row)
+
+        // 选中第 2 页项并验证 Treemap、检视器源数据与大纲三端一致
+        let page2Entry = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "bulk-file-10080" })
+        outline.selectRowIndexes(IndexSet(integer: page2Entry.row), byExtendingSelection: false)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.selectedNodeID, "bulk-file-10080")
+        XCTAssertEqual(viewModel.selectedNode?.name, "bulk-file-10080.bin")
+
+        let treemapItems = viewModel.treemapItems(in: CGRect(x: 0, y: 0, width: 760, height: 320))
+        XCTAssertEqual(treemapItems.count, fixture.bulkChildCount)
+        XCTAssertTrue(treemapItems.contains { $0.nodeID == "bulk-file-10080" })
+
+        // 模拟地图点击第 1 个大矩形（nested-dir）
+        let topTile = try XCTUnwrap(treemapItems.first { $0.nodeID == "nested-dir" })
+        let hit = try XCTUnwrap(
+            TreemapLayoutEngine.hitTest(
+                point: CGPoint(x: topTile.rect.midX, y: topTile.rect.midY),
+                in: treemapItems
+            )
+        )
+        viewModel.selectNode(id: hit.nodeID)
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(viewModel.selectedNodeID, "nested-dir")
+        XCTAssertEqual(outline.selectedRow, nestedEntry.row)
+
+        // 面包屑返回根目录应恢复为 3 行
+        viewModel.navigateToBreadcrumb(nodeID: "large-root")
+        pumpMainRunLoop(window: window)
+        XCTAssertEqual(outline.numberOfRows, 3)
+
+        print("[RadarLargeTreeVerify] test=drilled_root_pagination paginate_ms=\(String(format: "%.2f", paginateMs)) treemap_items=\(treemapItems.count)")
     }
 
 }
