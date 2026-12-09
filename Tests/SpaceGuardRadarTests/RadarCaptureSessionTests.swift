@@ -57,6 +57,7 @@ private actor ScriptedRadarInput {
     let didBeginStop = CaptureGate()
     let didReadFirst = CaptureGate()
     let didReadSecond = CaptureGate()
+    let didReadThird = CaptureGate()
     private(set) var stopCalls = 0
     private(set) var readCalls = 0
 
@@ -79,6 +80,7 @@ private actor ScriptedRadarInput {
         readCalls += 1
         if readCalls == 1 { await didReadFirst.release() }
         if readCalls == 2 { await didReadSecond.release() }
+        if readCalls == 3 { await didReadThird.release() }
         guard let step = await nextBeforeFixtureDeadline(stream) else { throw ScriptFailure.deadline }
         return try step.get()
     }
@@ -159,6 +161,34 @@ private struct CaptureFixture: Sendable {
     func state() throws -> RadarJournalState {
         let file = directory.appendingPathComponent("radar-state-v1.json")
         return try JSONDecoder().decode(RadarJournalState.self, from: Data(contentsOf: file))
+    }
+
+    func openMeasuredSession(stopGate: CaptureGate? = nil) async throws
+        -> (RadarCaptureSession, ScriptedRadarInput, RadarProgress) {
+        let source = ScriptedRadarInput(stopGate: stopGate)
+        let session = RadarCaptureSession(tracker: try tracker()) { _, _ in source.asInput() }
+        return (session, source, try await session.start())
+    }
+
+    func expectNoBurst(_ closed: RadarProgress?, pending: [UInt64], gap: RadarLossReason? = nil) throws {
+        let progress = try #require(closed)
+        #expect(progress.requiresRescan == gap && progress.recentBursts.isEmpty)
+        #expect(progress.pendingChanges == pending.map(event))
+        #expect(try state().bursts.isEmpty)
+    }
+
+    func observed(
+        _ id: UInt64, generation: UUID, seconds: Int, bytes: Int64, measuredScope: RadarVolumeScope? = nil,
+        trigger: RadarChange? = nil, samplePath: String? = nil, repeatTrigger: Bool = false
+    ) -> RadarCaptureInput.Read {
+        let change = event(id)
+        return .observedChanges(repeatTrigger ? [change, change] : [change], RadarCaptureInput.Measurement(
+            generation: generation, scope: measuredScope ?? scope, trigger: trigger ?? change,
+            sample: RadarDirectorySample(
+                path: samplePath ?? scope.rootPath, time: Date(timeIntervalSinceReferenceDate: Double(seconds)),
+                allocatedBytes: bytes
+            )
+        ))
     }
 
     func event(_ id: UInt64) -> RadarChange {
@@ -256,6 +286,90 @@ struct RadarCaptureSessionTests {
         #expect(closed?.requiresRescan == .unexpectedStop && closed?.resumeMode == nil)
         let saved = try fixture.state()
         #expect(!saved.captureOpen && saved.loss == .unexpectedStop && saved.cursor?.eventID == 8)
+    }
+
+    @Test func injectedFreshRootMeasurementsCreateUnattributedBurstInReopenedJournal() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let expected: RadarBurstWrite
+        do {
+            let (session, source, started) = try await fixture.openMeasuredSession()
+            await source.send(fixture.observed(7, generation: started.generation, seconds: 50, bytes: 1_000))
+            await source.send(fixture.observed(8, generation: started.generation, seconds: 55, bytes: 350_001_000))
+            try #require(await source.didReadThird.wait())
+            let closed = try #require(try await session.stop())
+            #expect(closed.requiresRescan == nil && closed.pendingChanges == [fixture.event(7), fixture.event(8)])
+            expected = try #require(closed.recentBursts.first)
+            #expect(expected.path == fixture.scope.rootPath && expected.increaseBytes == 350_000_000)
+            #expect(expected.attribution == .unknown)
+        }
+
+        let reopened = try fixture.tracker()
+        #expect(await reopened.progress().recentBursts == [expected])
+        #expect(try fixture.state().bursts == [expected])
+    }
+
+    @Test func rejectedMeasurementsKeepRealChangesWithoutAddingGrowthOrConsumingAfterLoss() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let (session, source, started) = try await fixture.openMeasuredSession()
+        let generation = started.generation
+        let unrelated = try RadarVolumeScope(volumeID: UUID(), rootPath: fixture.scope.rootPath,
+                                             deviceRelativePath: fixture.scope.deviceRelativePath)
+        let spike: Int64 = 350_001_000
+        await source.send(fixture.observed(7, generation: generation, seconds: 50, bytes: 1_000))
+        for ignored in [
+            fixture.observed(8, generation: UUID(), seconds: 51, bytes: spike),
+            fixture.observed(10, generation: generation, seconds: 52, bytes: spike, measuredScope: unrelated),
+            fixture.observed(11, generation: generation, seconds: 53, bytes: spike, trigger: fixture.event(19)),
+            fixture.observed(12, generation: generation, seconds: 54, bytes: spike, samplePath: fixture.event(12).path),
+            fixture.observed(13, generation: generation, seconds: 55, bytes: spike, repeatTrigger: true),
+            fixture.observed(13, generation: generation, seconds: 56, bytes: spike),
+            fixture.observed(14, generation: generation, seconds: 49, bytes: spike)
+        ] {
+            await source.send(ignored)
+        }
+        await source.send(.signal(.historyLost(.nativeOverflow)))
+        await source.send(fixture.observed(15, generation: generation, seconds: 57, bytes: spike))
+        try fixture.expectNoBurst(try await session.waitForEnd(), pending: [7, 8, 10, 11, 12, 13, 14], gap: .nativeOverflow)
+    }
+
+    @Test func observationsFromResumedHistoryCannotAddGrowthEvenWithPreexistingBaseline() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let tracker = try fixture.tracker()
+        try await tracker.beginCapture()
+        try await tracker.seedGrowthBaseline([RadarDirectorySample(
+            path: fixture.scope.rootPath, time: Date(timeIntervalSinceReferenceDate: 50), allocatedBytes: 1_000
+        )])
+        _ = try await tracker.ingest(.changes([fixture.event(7)]))
+        try await tracker.finishCapture()
+
+        let source = ScriptedRadarInput()
+        let session = RadarCaptureSession(tracker: tracker) { _, resume in
+            #expect(resume == .after(6))
+            return source.asInput()
+        }
+        let started = try await session.start()
+        await source.send(fixture.observed(8, generation: started.generation, seconds: 55, bytes: 350_001_000))
+        try #require(await source.didReadSecond.wait())
+        try fixture.expectNoBurst(try await session.stop(), pending: [7, 8])
+    }
+
+    @Test func measurementReturningAfterStopCannotRecordBurstButDeliveredEventIsKept() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let releaseStop = CaptureGate()
+        let (session, source, started) = try await fixture.openMeasuredSession(stopGate: releaseStop)
+        await source.send(fixture.observed(7, generation: started.generation, seconds: 50, bytes: 1_000))
+        try #require(await source.didReadSecond.wait())
+
+        async let stopping = session.stop()
+        try #require(await source.didBeginStop.wait())
+        await source.send(fixture.observed(8, generation: started.generation, seconds: 55, bytes: 350_001_000))
+        await releaseStop.release()
+        try fixture.expectNoBurst(try await stopping, pending: [7, 8])
+        #expect(await source.stopCalls == 1)
     }
 
     @Test func failedOpenIsDurablyUncleanAndNeverLeavesAnActiveCapture() async throws {

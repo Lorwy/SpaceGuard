@@ -3,8 +3,18 @@ import Foundation
 /// 会话独占的单消费者输入。取消必须使 read 最终返回，并等待输入方释放资源、报告尚未交付的缺口。
 /// 注入的打开、读取与取消必须配合收束；没有用固定超时替代实际释放或强制写入干净停止标记。
 struct RadarCaptureInput: Sendable {
+    /// 输入方随同批变化提供已取得的根目录测量。消费端不启动测量，不接收进程归因。
+    struct Measurement: Sendable {
+        let generation: UUID
+        let scope: RadarVolumeScope
+        let trigger: RadarChange
+        let sample: RadarDirectorySample
+    }
+
     enum Read: Sendable {
         case signal(RadarSignal)
+        /// 读取/停机仍遵守同一协作收束约定，不从这里另起后台采样。
+        case observedChanges([RadarChange], Measurement)
         /// 仅表示输入响应会话的取消请求并已停止交付，不等于没有缺口。
         case stopped
         /// 未解释的 EOF，即使与显式停机并发也不能视为正常停止。
@@ -118,7 +128,7 @@ actor RadarCaptureSession {
         var readLoss: RadarLossReason?
         var readError: (any Error)?
         do {
-            readLoss = try await consume(input, using: tracker, shutdown: shutdown)
+            readLoss = try await consume(input, using: tracker, checkpoint: checkpoint, shutdown: shutdown)
         } catch {
             readLoss = .unexpectedStop
             readError = error
@@ -130,20 +140,53 @@ actor RadarCaptureSession {
     }
 
     private static func consume(
-        _ input: RadarCaptureInput, using tracker: RadarLiveTracker, shutdown: RadarCaptureShutdown
+        _ input: RadarCaptureInput, using tracker: RadarLiveTracker, checkpoint: RadarProgress,
+        shutdown: RadarCaptureShutdown
     ) async throws -> RadarLossReason? {
         while true {
+            let signal: RadarSignal
+            let samples: [RadarDirectorySample]
             switch try await input.read() {
-            case let .signal(signal):
-                let result = try await tracker.ingest(signal)
-                if let loss = result.progress.requiresRescan { return loss }
+            case let .signal(received):
+                signal = received
+                samples = []
+            case let .observedChanges(batch, observation):
+                signal = .changes(batch)
+                samples = await eligibleMeasurement(
+                    observation, from: batch, using: tracker, checkpoint: checkpoint, shutdown: shutdown
+                )
             case .stopped:
                 // 输入未经会话请求停止，或宿主丢弃了会话，不能留下正常停机证据。
                 return await shutdown.intent == .explicit ? nil : .unexpectedStop
             case .ended:
                 return .unexpectedStop
             }
+            let result = try await tracker.ingest(signal, samples: samples)
+            if let loss = result.progress.requiresRescan { return loss }
         }
+    }
+
+    private static func eligibleMeasurement(
+        _ observation: RadarCaptureInput.Measurement, from batch: [RadarChange], using tracker: RadarLiveTracker,
+        checkpoint: RadarProgress, shutdown: RadarCaptureShutdown
+    ) async -> [RadarDirectorySample] {
+        // 续读批可能混有历史事件；没有可供消费端证明的实时分界时，整次续读不做增量测量。
+        let scope = tracker.scope
+        guard checkpoint.resumeMode == .fromNow, checkpoint.generation == observation.generation,
+              scope.volumeID == observation.scope.volumeID,
+              scope.rootPath.utf8.elementsEqual(observation.scope.rootPath.utf8),
+              scope.deviceRelativePath.utf8.elementsEqual(observation.scope.deviceRelativePath.utf8),
+              observation.sample.path.utf8.elementsEqual(scope.rootPath.utf8),
+              observation.sample.allocatedBytes >= 0, observation.sample.time.timeIntervalSinceReferenceDate.isFinite,
+              (1...1024).contains(batch.count), batch.last?.eventID == observation.trigger.eventID else { return [] }
+        let current = await tracker.progress()
+        let prior = current.lastEventID ?? 0
+        guard current.generation == checkpoint.generation, current.requiresRescan == nil,
+              batch.allSatisfy({ $0.eventID > prior }), batch.lazy.filter({
+                  $0.eventID == observation.trigger.eventID && $0.path.utf8.elementsEqual(observation.trigger.path.utf8)
+              }).prefix(2).count == 1, await shutdown.intent == nil else { return [] }
+        // 仍由 Tracker 在同一事务校验变化与测量；无关联的可选测量不能抹去已交付的文件事实。
+        return [observation.sample]
     }
 
     private static func finish(
