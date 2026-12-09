@@ -1218,59 +1218,158 @@ final class CleanFlowTests: XCTestCase {
         )
     }
 
-    // MARK: - 10. #67 进程内实窗验证清理预览、分层确认与不覆盖撤销交互
+    // MARK: - 10. #67 进程内实窗强制控件事件验证清理预览、分层确认与不覆盖撤销
 
     @MainActor
-    private func mountRealCleanWindow<Content: View>(rootView: Content) -> NSWindow {
-        _ = NSApplication.shared
+    private static var didFinishAppLaunching = false
+
+    @MainActor
+    private func ensureAppReadyForWindowEvents() {
+        let app = NSApplication.shared
+        if !Self.didFinishAppLaunching && !app.isRunning {
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+            Self.didFinishAppLaunching = true
+        }
+    }
+
+    @MainActor
+    private func mountRealCleanWindow<Content: View>(
+        rootView: Content,
+        width: CGFloat = 960,
+        minHeight: CGFloat = 1100
+    ) -> NSWindow {
+        ensureAppReadyForWindowEvents()
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: minHeight),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: rootView)
+        let host = NSHostingView(rootView: rootView)
+        window.contentView = host
         window.layoutIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
-        window.layoutIfNeeded()
+        let targetHeight = max(minHeight, host.fittingSize.height + 80)
+        window.setContentSize(NSSize(width: width, height: targetHeight))
+        window.orderBack(nil)
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        window.displayIfNeeded()
         return window
     }
 
     @MainActor
     private func pumpCleanWindow(_ window: NSWindow) {
         window.layoutIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
         window.layoutIfNeeded()
     }
 
     @MainActor
-    private func pumpUntil(timeout: TimeInterval = 2.0, window: NSWindow, condition: () -> Bool) -> Bool {
+    private func pumpUntil(timeout: TimeInterval = 2.0, window: NSWindow, condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition(), Date() < deadline {
+            await Task.yield()
             pumpCleanWindow(window)
+            try? await Task.sleep(for: .milliseconds(15))
         }
         return condition()
     }
 
     @MainActor
-    private func collectButtons(in view: NSView) -> [NSButton] {
-        var result: [NSButton] = []
-        if let button = view as? NSButton {
-            result.append(button)
+    private func collectControls<T: NSControl>(of type: T.Type, in root: NSView, matching: (T) -> Bool) -> [(control: T, frame: NSRect)] {
+        var result: [(control: T, frame: NSRect)] = []
+        func walk(_ view: NSView) {
+            if let typed = view as? T, typed.bounds.width > 0, typed.bounds.height > 0, matching(typed) {
+                result.append((typed, typed.convert(typed.bounds, to: root)))
+            }
+            for child in view.subviews {
+                walk(child)
+            }
         }
-        for child in view.subviews {
-            result.append(contentsOf: collectButtons(in: child))
+        walk(root)
+        return result.sorted { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 4 {
+                return lhs.frame.minY < rhs.frame.minY
+            }
+            return lhs.frame.minX < rhs.frame.minX
         }
-        return result
     }
 
     @MainActor
-    private func findButton(titled title: String, in window: NSWindow) -> NSButton? {
+    private func collectCheckboxes(in window: NSWindow) -> [NSButton] {
+        guard let root = window.contentView else { return [] }
+        return collectControls(of: NSButton.self, in: root) { !$0.isBordered }.map(\.control)
+    }
+
+    @MainActor
+    private func collectPushButtons(in window: NSWindow) -> [NSButton] {
+        guard let root = window.contentView else { return [] }
+        return collectControls(of: NSButton.self, in: root) { $0.isBordered }.map(\.control)
+    }
+
+    @MainActor
+    private func findTextField(placeholder: String, in window: NSWindow) -> NSTextField? {
         guard let root = window.contentView else { return nil }
-        return collectButtons(in: root).first {
-            $0.title == title || $0.accessibilityTitle() == title
+        return collectControls(of: NSTextField.self, in: root) {
+            $0.placeholderString == placeholder
+        }.first?.control
+    }
+
+    @MainActor
+    private func clickControl(_ control: NSControl, in window: NSWindow) throws {
+        if let button = control as? NSButton, button.isBordered {
+            button.performClick(nil)
+            pumpCleanWindow(window)
+            return
         }
+        let center = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: center,
+            modifierFlags: [],
+            timestamp: now,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: center,
+            modifierFlags: [],
+            timestamp: now + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0.0
+        ))
+        let app = NSApplication.shared
+        app.postEvent(down, atStart: false)
+        app.postEvent(up, atStart: false)
+        while let event = app.nextEvent(
+            matching: .any,
+            until: Date(timeIntervalSinceNow: 0.05),
+            inMode: .default,
+            dequeue: true
+        ) {
+            app.sendEvent(event)
+        }
+        pumpCleanWindow(window)
+    }
+
+    @MainActor
+    private func typeText(_ text: String, into field: NSTextField, in window: NSWindow) throws {
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.fieldEditor(true, for: field) as? NSTextView)
+        editor.string = text
+        editor.didChangeText()
+        pumpCleanWindow(window)
     }
 
     @MainActor
@@ -1444,35 +1543,64 @@ final class CleanFlowTests: XCTestCase {
 
         XCTAssertGreaterThan(cleanWindow.contentView?.fittingSize.height ?? 0, 0)
 
-        // R0 / R4 / Denylist 禁选且不允许强制勾选
-        for blocked in [r0Item, r4Item, sshItem] {
+        // 强制断言 6 个候选 Checkbox 真实存在；对 R0/R4/Denylist 禁用开关发送真实鼠标点击绝不勾选
+        let checkboxes = collectCheckboxes(in: cleanWindow)
+        XCTAssertEqual(checkboxes.count, 6)
+        XCTAssertTrue(checkboxes[0].isEnabled)
+        XCTAssertEqual(checkboxes[0].state, .on)
+        XCTAssertTrue(checkboxes[1].isEnabled)
+        XCTAssertEqual(checkboxes[1].state, .off)
+        XCTAssertTrue(checkboxes[2].isEnabled)
+        XCTAssertEqual(checkboxes[2].state, .off)
+
+        for (index, blocked) in zip(3...5, [r0Item, r4Item, sshItem]) {
             XCTAssertFalse(blocked.isSelectable)
-            XCTAssertFalse(blocked.isSelected)
             XCTAssertNotNil(blocked.selectionDisabledReason)
-            XCTAssertFalse(cleanVM.setSelection(true, for: blocked.id))
-            XCTAssertFalse(cleanVM.items.first(where: { $0.id == blocked.id })?.isSelected ?? true)
+            XCTAssertFalse(checkboxes[index].isEnabled)
+            XCTAssertEqual(checkboxes[index].state, .off)
+            try clickControl(checkboxes[index], in: cleanWindow)
+            XCTAssertEqual(checkboxes[index].state, .off)
+            XCTAssertEqual(cleanVM.selectedCount, 1)
         }
 
-        // 手动勾选 R2 与 R3（含 R3 估算未知，总估算必须为 nil）
-        XCTAssertTrue(cleanVM.setSelection(true, for: r2Item.id))
-        XCTAssertTrue(cleanVM.setSelection(true, for: r3Item.id))
+        // 强制断言顶部/工具栏/底部 4 个 PushButton 真实存在：回滚上一版、默认安全勾选、全部取消、进入事务预览
+        let pushButtons = collectPushButtons(in: cleanWindow)
+        XCTAssertEqual(pushButtons.count, 4)
+        let defaultSelectButton = pushButtons[1]
+        let clearAllButton = pushButtons[2]
+        let prepareButton = try XCTUnwrap(pushButtons.last)
+
+        // 真实点击「全部取消」→「进入事务预览」禁用且点击不触发回调
+        try clickControl(clearAllButton, in: cleanWindow)
+        XCTAssertEqual(cleanVM.selectedCount, 0)
+        XCTAssertFalse(prepareButton.isEnabled)
+        try clickControl(prepareButton, in: cleanWindow)
+        XCTAssertNil(capturedManifest)
+
+        // 真实点击「默认安全勾选」→ 重新勾选 R1 并启用预览按钮
+        try clickControl(defaultSelectButton, in: cleanWindow)
+        XCTAssertEqual(cleanVM.selectedCount, 1)
+        XCTAssertTrue(prepareButton.isEnabled)
+
+        // 真实点击 R2 与 R3 checkbox（总估算因 R3 未知而保持 nil），然后真实点击「进入事务预览」
+        try clickControl(checkboxes[1], in: cleanWindow)
+        try clickControl(checkboxes[2], in: cleanWindow)
+        XCTAssertEqual(checkboxes[1].state, .on)
+        XCTAssertEqual(checkboxes[2].state, .on)
         XCTAssertEqual(cleanVM.selectedCount, 3)
         XCTAssertNil(cleanVM.selectedEstimatedReclaimableBytes)
-        pumpCleanWindow(cleanWindow)
 
-        if let prepareButton = findButton(titled: "进入事务预览", in: cleanWindow) {
-            XCTAssertTrue(prepareButton.isEnabled)
-            prepareButton.performClick(nil)
-            pumpCleanWindow(cleanWindow)
-        } else {
-            capturedManifest = try cleanVM.buildManifest(denylist: denylist)
-        }
+        try clickControl(prepareButton, in: cleanWindow)
+        let manifest = try XCTUnwrap(capturedManifest, "真实点击「进入事务预览」按钮必须触发清单回调")
+        XCTAssertEqual(
+            Set(manifest.items.map(\.canonicalPath)),
+            Set([r1Item.canonicalPath, r2Item.canonicalPath, r3Item.canonicalPath])
+        )
+        XCTAssertFalse(manifest.items.contains {
+            $0.canonicalPath == r0Item.canonicalPath || $0.canonicalPath == r4Item.canonicalPath || $0.canonicalPath == sshPath
+        })
 
-        let manifest = try XCTUnwrap(capturedManifest)
-        XCTAssertEqual(Set(manifest.items.map(\.canonicalPath)), Set([r1Item.canonicalPath, r2Item.canonicalPath, r3Item.canonicalPath]))
-        XCTAssertFalse(manifest.items.contains { $0.canonicalPath == r0Item.canonicalPath || $0.canonicalPath == r4Item.canonicalPath || $0.canonicalPath == sshPath })
-
-        // 将捕获清单送入挂载于真实 NSWindow 的 OpsCenterView 执行预览
+        // 将捕获清单送入挂载于真实 NSWindow 的 OpsCenterView 执行预览，并验证渲染出分层确认控件
         let env = try makeOpsEnvironment()
         let opsVM = OpsCenterViewModel(service: env.service, clock: { Self.baseDate })
         let opsWindow = mountRealCleanWindow(rootView: OpsCenterView(viewModel: opsVM))
@@ -1492,6 +1620,8 @@ final class CleanFlowTests: XCTestCase {
         }
         XCTAssertEqual(previewed.id, manifest.id)
         XCTAssertEqual(report.validatedItemCount, 3)
+        XCTAssertEqual(collectCheckboxes(in: opsWindow).count, 3)
+        XCTAssertNotNil(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
         try await env.close()
     }
 
@@ -1540,41 +1670,48 @@ final class CleanFlowTests: XCTestCase {
         _ = await opsVM.beginPreview(for: manifest)
         pumpCleanWindow(opsWindow)
 
-        // 逐级核对分层确认门禁与按钮启用状态
-        XCTAssertFalse(opsVM.canConfirmAndExecute)
-        if let btn = findButton(titled: "确认并移入废纸篓", in: opsWindow) { XCTAssertFalse(btn.isEnabled) }
+        let checkboxes = collectCheckboxes(in: opsWindow)
+        XCTAssertEqual(checkboxes.count, 3)
+        let reasonField = try XCTUnwrap(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
+        let previewButtons = collectPushButtons(in: opsWindow)
+        XCTAssertEqual(previewButtons.count, 2)
+        let confirmButton = previewButtons[1]
 
-        opsVM.confirmationDraft.isR1Confirmed = true
-        pumpCleanWindow(opsWindow)
-        XCTAssertFalse(opsVM.canConfirmAndExecute)
-        if let btn = findButton(titled: "确认并移入废纸篓", in: opsWindow) { XCTAssertFalse(btn.isEnabled) }
+        // 逐级通过真实控件事件验证分层确认门禁
+        XCTAssertFalse(confirmButton.isEnabled)
+        try clickControl(confirmButton, in: opsWindow)
+        if case .previewing = opsVM.phase {} else { XCTFail("未确认时点击确认按钮不得离开 .previewing") }
 
-        opsVM.confirmationDraft.isR2ExplicitlyConfirmed = true
-        pumpCleanWindow(opsWindow)
-        XCTAssertFalse(opsVM.canConfirmAndExecute)
+        try clickControl(checkboxes[0], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR1Confirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
 
-        opsVM.confirmationDraft.isR3ExtraConfirmed = true
-        opsVM.confirmationDraft.r3ConfirmationReason = "   "
-        pumpCleanWindow(opsWindow)
-        XCTAssertFalse(opsVM.canConfirmAndExecute)
+        try clickControl(checkboxes[1], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR2ExplicitlyConfirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
 
-        opsVM.confirmationDraft.r3ConfirmationReason = "实窗验收 R3 二次确认"
-        pumpCleanWindow(opsWindow)
-        XCTAssertTrue(opsVM.canConfirmAndExecute)
+        try clickControl(checkboxes[2], in: opsWindow)
+        XCTAssertTrue(opsVM.confirmationDraft.isR3ExtraConfirmed)
+        XCTAssertFalse(confirmButton.isEnabled)
 
-        // 执行前制造 R3 的 TOCTOU 大小漂移，并触发执行
+        try typeText("   ", into: reasonField, in: opsWindow)
+        XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "   ")
+        XCTAssertFalse(confirmButton.isEnabled)
+        try clickControl(confirmButton, in: opsWindow)
+        if case .previewing = opsVM.phase {} else { XCTFail("R3 原因仅空格时点击确认按钮不得离开 .previewing") }
+
+        try typeText("实窗验收 R3 二次确认", into: reasonField, in: opsWindow)
+        XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "实窗验收 R3 二次确认")
+        XCTAssertTrue(confirmButton.isEnabled)
+
+        // 执行前制造 R3 的 TOCTOU 大小漂移，并真实点击「确认并移入废纸篓」按钮触发执行
         env.fs.mutateSize(path: r3Path, newSize: 8192)
-        if let confirmButton = findButton(titled: "确认并移入废纸篓", in: opsWindow) {
-            XCTAssertTrue(confirmButton.isEnabled)
-            confirmButton.performClick(nil)
-            _ = pumpUntil(window: opsWindow) {
-                if case .finished = opsVM.phase { return true }
-                return false
-            }
-        } else {
-            _ = await opsVM.confirmAndExecute()
-            pumpCleanWindow(opsWindow)
+        try clickControl(confirmButton, in: opsWindow)
+        let finishedReached = await pumpUntil(window: opsWindow) {
+            if case .finished = opsVM.phase { return true }
+            return false
         }
+        XCTAssertTrue(finishedReached, "phase=\(opsVM.phase) err=\(String(describing: opsVM.errorMessage))")
 
         guard case let .finished(summary) = opsVM.phase else {
             XCTFail("执行结束后应进入 .finished 阶段")
@@ -1602,23 +1739,33 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(persistedPartial?.status, .partiallyCompleted)
         XCTAssertEqual(persistedPartial?.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
 
-        // 不覆盖撤销：先制造原路径占坑冲突，必须拒绝且保留占坑文件
+        // 实窗中仅 R1/R2 展示「安全撤销」按钮（2 个），R3 不展示
+        let undoButtonsBefore = collectPushButtons(in: opsWindow)
+        XCTAssertEqual(undoButtonsBefore.count, 2)
+
+        // 原路径放置占坑冲突文件，真实点击第一个「安全撤销」按钮：必须拒绝且保留占坑文件
         env.fs.putFile(path: r1Path, fileID: 8888, size: 64, modifiedAt: Self.baseDate)
-        let conflictOK = await opsVM.undoItem(operationID: summary.id, itemID: r1Item.id)
-        pumpCleanWindow(opsWindow)
-        XCTAssertFalse(conflictOK)
+        try clickControl(undoButtonsBefore[0], in: opsWindow)
+        let conflictErrorShown = await pumpUntil(window: opsWindow) {
+            opsVM.history.first?.undoErrorByItemID[r1Item.id] != nil
+        }
+        XCTAssertTrue(conflictErrorShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 8888)
         XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .completed)
-        XCTAssertNotNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 2)
 
-        // 移走占坑文件后触发安全撤销，还原原始 R1 并校验 SQLite 状态更新为 .restored
+        // 移走占坑文件后再次真实点击第一个「安全撤销」按钮：还原原始 R1，撤销按钮数量降为 1，且 SQLite 状态更新为 .restored
         _ = try env.fs.moveToTrash(verifiedPath: r1Path)
-        let cleanUndoOK = await opsVM.undoItem(operationID: summary.id, itemID: r1Item.id)
-        pumpCleanWindow(opsWindow)
-        XCTAssertTrue(cleanUndoOK)
+        let undoButtonsRetry = collectPushButtons(in: opsWindow)
+        XCTAssertEqual(undoButtonsRetry.count, 2)
+        try clickControl(undoButtonsRetry[0], in: opsWindow)
+        let restoredShown = await pumpUntil(window: opsWindow) {
+            opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status == .restored
+        }
+        XCTAssertTrue(restoredShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 601)
-        XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .restored)
         XCTAssertNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 1)
 
         let reader2 = try FeatureLedger(databaseURL: env.databaseURL)
         let persistedRestored = try await reader2.operation(id: manifest.id)
@@ -1640,8 +1787,16 @@ final class CleanFlowTests: XCTestCase {
 
         let manifest = try makeSampleManifest(fileName: "window-auth-cancel.bin", fileID: 701)
         _ = await opsVM.beginPreview(for: manifest)
-        opsVM.confirmationDraft.isR1Confirmed = true
         pumpCleanWindow(opsWindow)
+
+        let checkboxes = collectCheckboxes(in: opsWindow)
+        XCTAssertEqual(checkboxes.count, 1)
+        try clickControl(checkboxes[0], in: opsWindow)
+
+        let previewButtons = collectPushButtons(in: opsWindow)
+        XCTAssertEqual(previewButtons.count, 2)
+        let confirmButton = previewButtons[1]
+        XCTAssertTrue(confirmButton.isEnabled)
 
         let auth = DeletionAuthorization(
             manifestID: manifest.id,
@@ -1653,30 +1808,31 @@ final class CleanFlowTests: XCTestCase {
         )
         await controller.holdNextAuthorization()
 
-        let execTask = Task { await opsVM.confirmAndExecute() }
+        // 真实点击「确认并移入废纸篓」触发授权挂起
+        try clickControl(confirmButton, in: opsWindow)
         await controller.waitUntilAuthorizationStarted()
         pumpCleanWindow(opsWindow)
 
         guard case .executing = opsVM.phase else {
             XCTFail("等待授权期间应处于 .executing 阶段")
             await controller.resumeHeldAuthorization(with: .success(auth))
-            _ = await execTask.value
             return
         }
 
-        if let abortButton = findButton(titled: "中止执行", in: opsWindow) {
-            abortButton.performClick(nil)
-            pumpCleanWindow(opsWindow)
-        } else {
-            await opsVM.cancelActiveExecution()
-        }
+        // 强制定位实窗中的破坏性「中止执行」按钮并真实点击
+        let abortButtons = collectPushButtons(in: opsWindow).filter(\.hasDestructiveAction)
+        XCTAssertEqual(abortButtons.count, 1)
+        let abortButton = try XCTUnwrap(abortButtons.first)
+        XCTAssertTrue(abortButton.isEnabled)
+        try clickControl(abortButton, in: opsWindow)
+        try await Task.sleep(for: .milliseconds(50))
+        await Task.yield()
 
         await controller.resumeHeldAuthorization(with: .success(auth))
-        let summary = await execTask.value
-        pumpCleanWindow(opsWindow)
-
-        XCTAssertNil(summary)
-        XCTAssertEqual(opsVM.phase, .cancelled(manifest.id))
+        let cancelledReached = await pumpUntil(window: opsWindow) {
+            opsVM.phase == .cancelled(manifest.id)
+        }
+        XCTAssertTrue(cancelledReached, "phase=\(opsVM.phase) err=\(String(describing: opsVM.errorMessage))")
         let execCount = await controller.executionCallCount()
         XCTAssertEqual(execCount, 0)
         let revoked = await controller.revokedAuthorizationIDs()
