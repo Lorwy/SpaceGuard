@@ -282,9 +282,58 @@ public final class URLSessionOTAHTTPTransport: OTAHTTPTransporting, @unchecked S
     }
 }
 
+/// 顺序无关的一次性传输终态状态机：无论取消/完成回调发生在 continuation 登记之前、之中还是之后，
+/// 均保证最终只向等待者交付一次结果，彻底消除提前取消导致的永久挂起或二次 resume 崩溃。
+internal final class OTAOneShotTransferState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<OTAHTTPResponse, Error>?
+    private var settledResult: Result<OTAHTTPResponse, Error>?
+    private var hasResumed = false
+
+    var isSettled: Bool {
+        lock.withLock { settledResult != nil }
+    }
+
+    /// 登记等待者 continuation；若此前已记录终态，则立即消费并返回该终态（且不应再启动底层任务）。
+    func attach(
+        continuation: CheckedContinuation<OTAHTTPResponse, Error>
+    ) -> (immediateResult: Result<OTAHTTPResponse, Error>?, shouldStartTask: Bool) {
+        lock.withLock {
+            if let existing = settledResult, !hasResumed {
+                hasResumed = true
+                return (existing, false)
+            }
+            if hasResumed {
+                return (nil, false)
+            }
+            self.continuation = continuation
+            return (nil, true)
+        }
+    }
+
+    /// 写入终态结果；若已存在终态则忽略，若等待者已登记则取出 continuation 供锁外立即 resume。
+    func settle(
+        _ result: Result<OTAHTTPResponse, Error>
+    ) -> (continuation: CheckedContinuation<OTAHTTPResponse, Error>, result: Result<OTAHTTPResponse, Error>)? {
+        lock.withLock {
+            guard settledResult == nil else {
+                return nil
+            }
+            settledResult = result
+            guard let cont = continuation, !hasResumed else {
+                return nil
+            }
+            continuation = nil
+            hasResumed = true
+            return (cont, result)
+        }
+    }
+}
+
 /// 管理单次 `URLSessionDataTask` 流式有界读取与一次性 Continuation 收敛的内部委托。
 private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let transferState = OTAOneShotTransferState()
     private let maxBytes: Int
     private let allowedHosts: Set<String>
 
@@ -293,8 +342,6 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
     private var finalURL: URL?
     private var expectedContentLength: Int64?
     private var terminalError: Error?
-    private var continuation: CheckedContinuation<OTAHTTPResponse, Error>?
-    private var isCompleted = false
     private weak var session: URLSession?
     private weak var task: URLSessionDataTask?
 
@@ -311,14 +358,26 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
     }
 
     func start(continuation: CheckedContinuation<OTAHTTPResponse, Error>) {
-        let taskToResume: URLSessionDataTask? = lock.withLock {
-            self.continuation = continuation
-            return self.task
+        if Task.isCancelled {
+            _ = transferState.settle(.failure(SpaceGuardError.cancelled))
         }
+
+        let attachment = transferState.attach(continuation: continuation)
+        if let immediateResult = attachment.immediateResult {
+            let targets = lock.withLock { (task, session) }
+            targets.0?.cancel()
+            targets.1?.invalidateAndCancel()
+            continuation.resume(with: immediateResult)
+            return
+        }
+
+        guard attachment.shouldStartTask else { return }
+
         if Task.isCancelled {
             cancelFromCaller()
             return
         }
+        let taskToResume = lock.withLock { self.task }
         taskToResume?.resume()
     }
 
@@ -329,8 +388,12 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
             }
             return (task, session)
         }
+        let pending = transferState.settle(.failure(SpaceGuardError.cancelled))
         targets.0?.cancel()
         targets.1?.invalidateAndCancel()
+        if let pending {
+            pending.continuation.resume(with: pending.result)
+        }
     }
 
     func urlSession(
@@ -365,13 +428,19 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
             return
         }
 
-        if let responseURL = httpResponse.url {
-            do {
-                try OTAEndpointConfiguration.validateRequestURL(responseURL, allowedHosts: allowedHosts)
-            } catch {
-                failBeforeFinish(error, completionHandler: completionHandler)
-                return
-            }
+        guard let responseURL = httpResponse.url else {
+            failBeforeFinish(
+                SpaceGuardError.invalidRulePack(reason: "OTA 响应缺少最终 URL 证据"),
+                completionHandler: completionHandler
+            )
+            return
+        }
+
+        do {
+            try OTAEndpointConfiguration.validateRequestURL(responseURL, allowedHosts: allowedHosts)
+        } catch {
+            failBeforeFinish(error, completionHandler: completionHandler)
+            return
         }
 
         guard httpResponse.statusCode == 200 else {
@@ -395,13 +464,14 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
 
         lock.withLock {
             statusCode = httpResponse.statusCode
-            finalURL = httpResponse.url
+            finalURL = responseURL
             expectedContentLength = expected >= 0 ? expected : nil
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !transferState.isSettled else { return }
         var exceededError: SpaceGuardError?
         lock.withLock {
             guard terminalError == nil else { return }
@@ -421,45 +491,47 @@ private final class BoundedOTADataTaskDelegate: NSObject, URLSessionDataDelegate
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let resolution: (CheckedContinuation<OTAHTTPResponse, Error>?, Result<OTAHTTPResponse, Error>, URLSession?) = lock.withLock {
-            guard !isCompleted else { return (nil, .failure(SpaceGuardError.cancelled), nil) }
-            isCompleted = true
-            let cont = continuation
-            continuation = nil
+        let outcome: (Result<OTAHTTPResponse, Error>, URLSession?) = lock.withLock {
             let activeSession = self.session
 
             if let recorded = terminalError {
-                return (cont, .failure(recorded), activeSession)
+                return (.failure(recorded), activeSession)
             }
             if let error {
                 let nsError = error as NSError
                 if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) || Task.isCancelled {
-                    return (cont, .failure(SpaceGuardError.cancelled), activeSession)
+                    return (.failure(SpaceGuardError.cancelled), activeSession)
                 }
                 return (
-                    cont,
                     .failure(SpaceGuardError.invalidRulePack(reason: "OTA 网络请求失败: \(error.localizedDescription)")),
                     activeSession
                 )
             }
-            guard !buffer.isEmpty else {
+            guard let verifiedStatus = statusCode,
+                  verifiedStatus == 200,
+                  let verifiedURL = finalURL else {
                 return (
-                    cont,
-                    .failure(SpaceGuardError.invalidRulePack(reason: "OTA 响应内容为空")),
+                    .failure(SpaceGuardError.invalidRulePack(reason: "OTA 响应缺少已验证的 HTTP 200 状态码或最终 URL 证据")),
                     activeSession
                 )
             }
+            guard !buffer.isEmpty else {
+                return (.failure(SpaceGuardError.invalidRulePack(reason: "OTA 响应内容为空")), activeSession)
+            }
             let response = OTAHTTPResponse(
-                statusCode: statusCode ?? 200,
+                statusCode: verifiedStatus,
                 body: buffer,
-                finalURL: finalURL,
+                finalURL: verifiedURL,
                 expectedContentLength: expectedContentLength
             )
-            return (cont, .success(response), activeSession)
+            return (.success(response), activeSession)
         }
 
-        resolution.2?.invalidateAndCancel()
-        resolution.0?.resume(with: resolution.1)
+        let pending = transferState.settle(outcome.0)
+        outcome.1?.invalidateAndCancel()
+        if let pending {
+            pending.continuation.resume(with: pending.result)
+        }
     }
 
     private func failBeforeFinish(
@@ -536,15 +608,18 @@ public struct HTTPSOTAFetcher: OTAFetching, Sendable {
             allowedHosts: configuration.allowedHosts
         )
 
-        // 双重防御复核：即使注入自定义 transport 也不能绕过状态码、主机白名单、非空与字节上限
+        // 双重防御复核：即使注入自定义 transport 也不能绕过状态码、最终 URL 证据、主机白名单、非空与字节上限
         guard response.statusCode == 200 else {
             throw SpaceGuardError.invalidRulePack(
                 reason: "OTA \(artifactLabel) 响应状态码非 200（实际 \(response.statusCode)）"
             )
         }
-        if let finalURL = response.finalURL {
-            try OTAEndpointConfiguration.validateRequestURL(finalURL, allowedHosts: configuration.allowedHosts)
+        guard let finalURL = response.finalURL else {
+            throw SpaceGuardError.invalidRulePack(
+                reason: "OTA \(artifactLabel) 响应缺少最终 URL 证据"
+            )
         }
+        try OTAEndpointConfiguration.validateRequestURL(finalURL, allowedHosts: configuration.allowedHosts)
         if let expected = response.expectedContentLength, expected > Int64(maxBytes) {
             throw SpaceGuardError.invalidRulePack(
                 reason: "OTA \(artifactLabel) 声明字节数超过上限 \(maxBytes)"

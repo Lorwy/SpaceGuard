@@ -1399,6 +1399,8 @@ private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
     enum StubAction: Sendable {
         case success(statusCode: Int, headers: [String: String], chunks: [Data])
         case redirect(statusCode: Int, location: URL)
+        case rawFinishWithoutResponse
+        case hangUntilStopped
     }
 
     private static let lock = NSLock()
@@ -1479,6 +1481,21 @@ private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
             }
             let nextRequest = URLRequest(url: location)
             client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: response)
+        case .rawFinishWithoutResponse:
+            if !isStopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        case .hangUntilStopped:
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: 200,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: [:]
+                  ) else {
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         }
     }
 
@@ -1765,5 +1782,163 @@ struct HTTPSOTAFetcherTests {
         await #expect(throws: SpaceGuardError.self) {
             try await transport.send(notFoundReq, maxBytes: 250, allowedHosts: [host])
         }
+    }
+
+    @Test("顺序无关一次性状态机保证先取消后登记及途中取消均确定性返回")
+    func oneShotTransferStateIsOrderIndependentAcrossCancelBeforeAttachAndAfterAttach() async throws {
+        // 1. 先 settle(.cancelled) 再 attach(continuation)：必须立即返回 cancelled 且不启动任务，后续 settle 忽略
+        let preSettledState = OTAOneShotTransferState()
+        let firstSettle = preSettledState.settle(.failure(SpaceGuardError.cancelled))
+        #expect(firstSettle == nil)
+
+        var shouldStartFromAttach = true
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<OTAHTTPResponse, Error>) in
+                let attachment = preSettledState.attach(continuation: continuation)
+                shouldStartFromAttach = attachment.shouldStartTask
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
+            }
+            Issue.record("先取消后登记应当抛出 SpaceGuardError.cancelled")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+        #expect(!shouldStartFromAttach)
+
+        let duplicateSettle = preSettledState.settle(
+            .success(OTAHTTPResponse(statusCode: 200, body: Data("late".utf8), finalURL: nil))
+        )
+        #expect(duplicateSettle == nil)
+
+        // 2. 先 attach(continuation) 再 settle(.cancelled)：必须立即唤醒等待者并拒绝后续重复 settle
+        let postSettledState = OTAOneShotTransferState()
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<OTAHTTPResponse, Error>) in
+                let attachment = postSettledState.attach(continuation: continuation)
+                #expect(attachment.immediateResult == nil)
+                #expect(attachment.shouldStartTask)
+                let pending = postSettledState.settle(.failure(SpaceGuardError.cancelled))
+                #expect(pending != nil)
+                if let pending {
+                    pending.continuation.resume(with: pending.result)
+                }
+            }
+            Issue.record("先登记后取消应当抛出 SpaceGuardError.cancelled")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+        #expect(postSettledState.settle(.failure(SpaceGuardError.cancelled)) == nil)
+
+        // 3. 提前已取消的 Task 与挂起请求途中取消，均在离线环境下确定性返回 .cancelled
+        let host = "cancel-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer { StubOTAURLProtocol.unregister(host: host) }
+        StubOTAURLProtocol.register(host: host) { _ in .hangUntilStopped }
+
+        let transport = URLSessionOTAHTTPTransport(
+            timeoutInterval: 10,
+            protocolClasses: [StubOTAURLProtocol.self]
+        )
+        let hangURL = try #require(URL(string: "https://\(host)/ota/hang.json"))
+
+        let preCancelledTask = Task {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            return try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
+        }
+        preCancelledTask.cancel()
+        do {
+            _ = try await preCancelledTask.value
+            Issue.record("提前取消的 Task 不应成功返回")
+        } catch is CancellationError {
+            // 睡眠阶段已感知取消
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+
+        let inFlightTask = Task {
+            try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        inFlightTask.cancel()
+        do {
+            _ = try await inFlightTask.value
+            Issue.record("运行中取消的传输不应成功返回")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+    }
+
+    @Test("缺少运输层状态或最终 URL 证据必须拒绝，绝不默认 HTTP 200")
+    func missingTransportEvidenceRejectedWithoutDefaultingToHTTP200() async throws {
+        let host = "evidence-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer { StubOTAURLProtocol.unregister(host: host) }
+        StubOTAURLProtocol.register(host: host) { _ in .rawFinishWithoutResponse }
+
+        let transport = URLSessionOTAHTTPTransport(
+            timeoutInterval: 10,
+            protocolClasses: [StubOTAURLProtocol.self]
+        )
+        let missingRespReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/no-response.json")))
+        do {
+            _ = try await transport.send(missingRespReq, maxBytes: 512, allowedHosts: [host])
+            Issue.record("缺少 URLResponse 的传输完成绝不能默认成 HTTP 200")
+        } catch let error as SpaceGuardError {
+            guard case .invalidRulePack = error else {
+                Issue.record("期望 invalidRulePack，实际为: \(error)")
+                return
+            }
+        }
+
+        // MockOTAHTTPTransport 返回 statusCode 200 但 finalURL 为 nil 时，HTTPSOTAFetcher 同样必须拒绝且不影响已激活版本
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-no-url-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_780_200_000)
+        let builtinPack = try makeBuiltinPack()
+        let validV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.evidence.v1", packVersion: "1.0.0", path: "~/Library/Caches/EvidenceV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        let config = try OTAEndpointConfiguration(baseURL: try #require(URL(string: "https://\(host)/ota")))
+        let mockTransport = MockOTAHTTPTransport()
+        await mockTransport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.signatureData, finalURL: req.url)
+        }
+        await mockTransport.setResponse(forPathSuffix: "manifest.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.manifestData, finalURL: req.url)
+        }
+        await mockTransport.setResponse(forPathSuffix: "rules.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.rulesData, finalURL: req.url)
+        }
+
+        let fetcher = HTTPSOTAFetcher(configuration: config, transport: mockTransport)
+        let manager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        _ = try await manager.applyUpdate()
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        // 下一次更新返回 finalURL: nil（缺失最终 URL 证据）-> 拒绝，且 1.0.0 完好
+        await mockTransport.setResponse(forPathSuffix: "manifest.sig") { _, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.signatureData, finalURL: nil)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
     }
 }
