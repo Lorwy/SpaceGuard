@@ -134,3 +134,103 @@ struct CompanionTests {
         return try #require(value)
     }
 }
+
+extension CompanionTests {
+    @Test func intentSessionOnlyReturnsTheCurrentConfirmedOpaqueTargetOnce() async throws {
+        let diary = IntentTestClock()
+        let session = CompanionIntentSession(now: { diary.instant() })
+        let target = try reference("/Fixtures/Selected-Album")
+        let incoming = try CompanionURLCodec.encode(.openSpaceGuard(tab: .radar, target: target))
+        let other = try CompanionURLCodec.encode(.openSpaceGuard(tab: .growth, target: nil))
+        let prompt = try intentPrompt(await session.receive(incoming))
+        #expect(prompt.purpose == .proposeReadOnlyPreview(.radar))
+        #expect(!String(reflecting: prompt).contains("Selected-Album"))
+        #expect(await session.receive(other) == .pendingRequestExists)
+
+        // 模拟宿主双击一次确认：只一次得到当前意图。
+        async let one = session.confirm(prompt)
+        async let two = session.confirm(prompt)
+        let outcomes = await [one, two]
+        #expect(outcomes.filter { $0 == .intent(.preview(.radar, target)) }.count == 1)
+        #expect(outcomes.filter { $0 == .notCurrent }.count == 1)
+
+        let next = try intentPrompt(await session.receive(other))
+        #expect(next.purpose == .navigateToTab(.growth))
+        #expect(await session.confirm(next) == .intent(.navigate(.growth)))
+    }
+
+    @Test func intentSessionDeclineCancelAndDeadlineDiscardPendingAction() async throws {
+        let clock = IntentTestClock()
+        let session = CompanionIntentSession(now: { clock.instant() })
+        let wire = try CompanionURLCodec.encode(.openSpaceGuard(tab: .overview, target: nil))
+        let declined = try intentPrompt(await session.receive(wire))
+        #expect(await session.decline(declined) == .declined)
+        #expect(await session.confirm(declined) == .notCurrent)
+
+        let cancelled = try intentPrompt(await session.receive(wire))
+        #expect(await session.cancel(cancelled))
+        #expect(await session.confirm(cancelled) == .notCurrent)
+
+        let expired = try intentPrompt(await session.receive(wire))
+        clock.advance(.seconds(60))
+        #expect(await session.confirm(expired) == .expired)
+        #expect(await session.confirm(expired) == .notCurrent)
+
+        let replacement = try intentPrompt(await session.receive(wire))
+        clock.advance(.seconds(59))
+        #expect(await session.confirm(replacement) == .intent(.navigate(.overview)))
+    }
+
+    @Test func intentSessionEndAndLazyExpiryNeverCarryPendingAcrossNewPresentation() async throws {
+        let clock = IntentTestClock()
+        let session = CompanionIntentSession(now: { clock.instant() })
+        let wire = try CompanionURLCodec.encode(.openSpaceGuard(tab: .growth, target: nil))
+        let expired = try intentPrompt(await session.receive(wire))
+        clock.advance(.seconds(75))
+        let newer = try intentPrompt(await session.receive(wire))
+        #expect(expired != newer)
+        #expect(await session.confirm(expired) == .notCurrent)
+        #expect(await session.cancel(expired) == false)
+        await session.end()
+        #expect(await session.confirm(newer) == .sessionEnded)
+        #expect(await session.receive(wire) == .sessionEnded)
+
+        let nextSession = CompanionIntentSession(now: { clock.instant() })
+        let prompt = try intentPrompt(await nextSession.receive(wire))
+        #expect(await nextSession.confirm(prompt) == .intent(.navigate(.growth)))
+    }
+
+    @Test func intentSessionOutgoingFlowRequiresLocalProposalAndCurrentInstallation() async throws {
+        let target = try reference("/Fixtures/Album")
+        let outgoingText = try CompanionURLCodec.encode(.photoHarborSimilarScan(target: target))
+        let clock = IntentTestClock()
+        let session = CompanionIntentSession(now: { clock.instant() })
+
+        #expect(await session.receive(outgoingText) == .unsupportedDirection)
+        #expect(await session.proposePhotoHarborHandoff(selectedTarget: target) == .photoHarborInstallationUnknown)
+        #expect(await session.proposePhotoHarborHandoff(selectedTarget: target, installation: .notInstalled) == .photoHarborInstallInfo)
+
+        let staleInstall = try intentPrompt(await session.proposePhotoHarborHandoff(selectedTarget: target, installation: .installed))
+        #expect(staleInstall.purpose == .shareSelectedTargetWithPhotoHarbor)
+        #expect(await session.confirm(staleInstall, installation: .notInstalled) == .photoHarborInstallInfo)
+        #expect(await session.confirm(staleInstall, installation: .installed) == .notCurrent)
+
+        let current = try intentPrompt(await session.proposePhotoHarborHandoff(selectedTarget: target, installation: .installed))
+        #expect(await session.confirm(current, installation: .installed) == .intent(.handoff(target)))
+        #expect(await session.confirm(current, installation: .installed) == .notCurrent)
+    }
+
+    private func intentPrompt(_ outcome: CompanionIntentSession.RequestOutcome) throws -> CompanionIntentPrompt {
+        let value: CompanionIntentPrompt?
+        if case let .needsConfirmation(prompt) = outcome { value = prompt } else { value = nil }
+        return try #require(value)
+    }
+
+    private final class IntentTestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = ContinuousClock.now
+
+        func instant() -> ContinuousClock.Instant { lock.withLock { current } }
+        func advance(_ amount: Duration) { lock.withLock { current = current.advanced(by: amount) } }
+    }
+}
