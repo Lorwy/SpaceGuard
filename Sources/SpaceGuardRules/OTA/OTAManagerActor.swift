@@ -2,8 +2,60 @@ import CryptoKit
 import Foundation
 import SpaceGuardCore
 
+/// OTA 档案可信恢复结果。
+public struct OTARecoveryResult: Sendable, Equatable {
+    /// 恢复后生效的 OTA 规则包版本号（`nil` 表示已安全恢复至 `local + builtin` 基线）
+    public let activeVersion: String?
+
+    /// 若原磁盘存在损坏档案，返回其隔离取证备份路径
+    public let backupArchivePath: String?
+
+    /// 恢复后保留的防版本倒退水位线
+    public let preservedWatermark: Date?
+
+    /// 创建 OTA 恢复结果。
+    public init(activeVersion: String?, backupArchivePath: String?, preservedWatermark: Date?) {
+        self.activeVersion = activeVersion
+        self.backupArchivePath = backupArchivePath
+        self.preservedWatermark = preservedWatermark
+    }
+}
+
+/// OTA 运行时只读状态快照（供宿主调度器与 UI 状态展示消费）。
+public struct OTAStatusSnapshot: Sendable, Equatable {
+    /// 当前生效的 OTA 规则包版本号（未启用、已过期或锁定时为 `nil`）
+    public let activeVersion: String?
+
+    /// 持久化档案中可回滚的历史版本号列表
+    public let availableRollbackVersions: [String]
+
+    /// 是否因档案损坏或一致性校验失败处于暂停切换锁定状态
+    public let isArchiveLocked: Bool
+
+    /// 锁定原因（若处于锁定状态）
+    public let lockReason: String?
+
+    /// 当前已知最高防版本倒退水位线
+    public let highestPublishedAt: Date?
+
+    /// 创建 OTA 状态快照。
+    public init(
+        activeVersion: String?,
+        availableRollbackVersions: [String],
+        isArchiveLocked: Bool,
+        lockReason: String?,
+        highestPublishedAt: Date?
+    ) {
+        self.activeVersion = activeVersion
+        self.availableRollbackVersions = availableRollbackVersions
+        self.isArchiveLocked = isArchiveLocked
+        self.lockReason = lockReason
+        self.highestPublishedAt = highestPublishedAt
+    }
+}
+
 /// OTA 线上签名规则热更管理器：基于单一原子持久化档案，提供 Ed25519 验签、
-/// Denylist 冲突拦截、防版本倒退、并发切换隔离、档案损坏锁定门禁、运行期过期自动失效与持久化一键回滚。
+/// Denylist 冲突拦截、防版本倒退、并发切换隔离、档案损坏锁定门禁、受控可信恢复、运行期过期自动失效与持久化一键回滚。
 public actor OTAManagerActor {
     private let archiveStore: OTASignedArchiveStore
     private let verifier: OTASignatureVerifier
@@ -20,6 +72,7 @@ public actor OTAManagerActor {
     private var isTransitioning: Bool = false
     private var isArchiveLocked: Bool
     private var archiveLockReason: String?
+    private var preservedLockedWatermark: Date?
 
     /// 初始化 OTA 热更管理器，严格区分「首次启动档案不存在」与「档案读取失败/损坏/不一致」：
     /// - 仅当档案文件确实不存在时按空档案初始化；
@@ -50,12 +103,14 @@ public actor OTAManagerActor {
         var restoredExpiresAt: Date?
         var locked = false
         var lockReason: String?
+        var decodedWatermark: Date?
 
         do {
             switch try store.load() {
             case .notFound:
                 restoredState = OTASignedArchiveState()
             case let .loaded(loadedState):
+                decodedWatermark = loadedState.highestPublishedAt
                 try Self.validateArchiveConsistency(loadedState, verifier: sigVerifier)
                 restoredState = loadedState
 
@@ -92,6 +147,7 @@ public actor OTAManagerActor {
         self.activeExpiresAt = restoredExpiresAt
         self.isArchiveLocked = locked
         self.archiveLockReason = lockReason
+        self.preservedLockedWatermark = locked ? decodedWatermark : nil
     }
 
     /// 拉取并应用最新 OTA 规则包。
@@ -281,7 +337,135 @@ public actor OTAManagerActor {
         isArchiveLocked
     }
 
+    /// 返回当前 OTA 状态快照（自动处理运行期缓存过期失效）。
+    public func currentStatusSnapshot() -> OTAStatusSnapshot {
+        evictExpiredOTACacheIfNeeded()
+        return OTAStatusSnapshot(
+            activeVersion: currentOTAPack?.packVersion,
+            availableRollbackVersions: archiveState.rollbackStack,
+            isArchiveLocked: isArchiveLocked,
+            lockReason: archiveLockReason,
+            highestPublishedAt: preservedLockedWatermark ?? archiveState.highestPublishedAt
+        )
+    }
+
+    /// 受控恢复策略（基线模式）：仅当档案处于锁定状态时，备份原损坏档案并重建干净的 `local + builtin` 基线档案，
+    /// 严格保留或提升已知防版本倒退水位线，绝不降低水位线。
+    @discardableResult
+    public func recoverLockedArchiveToBaseline(minimumPublishedAtFloor: Date? = nil) throws -> OTARecoveryResult {
+        try ensureRecoveryAllowed()
+        isTransitioning = true
+        defer { isTransitioning = false }
+
+        let baselineEngine = try validator.validateAndBuildEngine(
+            builtinPack: builtinPack,
+            localPack: localPack,
+            otaPack: nil
+        )
+        let effectiveWatermark = Self.maxDate(preservedLockedWatermark, minimumPublishedAtFloor)
+        let cleanState = OTASignedArchiveState(
+            schemaVersion: 1,
+            activeVersion: nil,
+            rollbackStack: [],
+            highestPublishedAt: effectiveWatermark,
+            seenVersions: [],
+            records: [:]
+        )
+
+        let backupURL = try archiveStore.backupCorruptedArchiveIfPresent(suffix: UUID().uuidString)
+        try archiveStore.save(cleanState)
+
+        archiveState = cleanState
+        currentEngine = baselineEngine
+        currentOTAPack = nil
+        activeExpiresAt = nil
+        isArchiveLocked = false
+        archiveLockReason = nil
+        preservedLockedWatermark = nil
+
+        return OTARecoveryResult(
+            activeVersion: nil,
+            backupArchivePath: backupURL?.path,
+            preservedWatermark: effectiveWatermark
+        )
+    }
+
+    /// 受控恢复策略（已验签包模式）：仅当档案处于锁定状态时，先对新载荷执行完整 Ed25519 验签、水位线不倒退校验与 Denylist 冲突扫描，
+    /// 全部通过后才备份原损坏档案、原子写入新可信档案并解除锁定；任意校验失败则原损坏档案与锁定状态保持不变。
+    @discardableResult
+    public func recoverLockedArchive(
+        with payload: OTAFetchPayload,
+        minimumPublishedAtFloor: Date? = nil
+    ) throws -> OTARecoveryResult {
+        try ensureRecoveryAllowed()
+        isTransitioning = true
+        defer { isTransitioning = false }
+
+        let verified = try verifier.verify(payload: payload)
+        if let floor = Self.maxDate(preservedLockedWatermark, minimumPublishedAtFloor),
+           verified.manifest.publishedAt <= floor {
+            throw SpaceGuardError.invalidRulePack(
+                reason: "用于可信恢复的 OTA 清单发布时间早于或等于已知防倒退水位线，拒绝降级恢复"
+            )
+        }
+
+        let candidateEngine = try validator.validateAndBuildEngine(
+            builtinPack: builtinPack,
+            localPack: localPack,
+            otaPack: verified.pack
+        )
+
+        let record = OTASignedArchiveRecord(
+            manifestData: payload.manifestData,
+            rulesData: verified.rulesData,
+            signatureData: verified.signatureEd25519
+        )
+        let nextState = OTASignedArchiveState(
+            schemaVersion: 1,
+            activeVersion: verified.pack.packVersion,
+            rollbackStack: [verified.pack.packVersion],
+            highestPublishedAt: verified.manifest.publishedAt,
+            seenVersions: [verified.pack.packVersion],
+            records: [verified.pack.packVersion: record]
+        )
+
+        let backupURL = try archiveStore.backupCorruptedArchiveIfPresent(suffix: UUID().uuidString)
+        try archiveStore.save(nextState)
+
+        archiveState = nextState
+        currentEngine = candidateEngine
+        currentOTAPack = verified.pack
+        activeExpiresAt = verified.manifest.expiresAt
+        isArchiveLocked = false
+        archiveLockReason = nil
+        preservedLockedWatermark = nil
+
+        return OTARecoveryResult(
+            activeVersion: verified.pack.packVersion,
+            backupArchivePath: backupURL?.path,
+            preservedWatermark: verified.manifest.publishedAt
+        )
+    }
+
     // MARK: - 内部门禁、一致性核对与过期失效辅助
+
+    private func ensureRecoveryAllowed() throws {
+        guard isArchiveLocked else {
+            throw SpaceGuardError.invalidRulePack(reason: "当前 OTA 档案未处于锁定暂停状态，拒绝执行锁定恢复")
+        }
+        guard !isTransitioning else {
+            throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发恢复")
+        }
+    }
+
+    private static func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case let (l?, r?): return max(l, r)
+        case let (l?, nil): return l
+        case let (nil, r?): return r
+        case (nil, nil): return nil
+        }
+    }
 
     private func ensureWritableTransitionAllowed() throws {
         guard !isArchiveLocked else {

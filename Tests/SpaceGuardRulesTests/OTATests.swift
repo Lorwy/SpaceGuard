@@ -1942,3 +1942,259 @@ struct HTTPSOTAFetcherTests {
         #expect(await manager.activeOTAVersion() == "1.0.0")
     }
 }
+
+// MARK: - OTA 可信恢复与显式更新调度器测试（100% 离线）
+
+private actor CountingOTAFetcher: OTAFetching {
+    private var nextPayload: OTAFetchPayload
+    private var delayNanoseconds: UInt64 = 0
+    private(set) var fetchCount = 0
+
+    init(payload: OTAFetchPayload) {
+        self.nextPayload = payload
+    }
+
+    func setPayload(_ payload: OTAFetchPayload) {
+        self.nextPayload = payload
+    }
+
+    func setDelay(nanoseconds: UInt64) {
+        self.delayNanoseconds = nanoseconds
+    }
+
+    func fetchLatest() async throws -> OTAFetchPayload {
+        fetchCount += 1
+        if delayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayNanoseconds)
+        }
+        return nextPayload
+    }
+}
+
+@Suite("OTA 可信恢复与显式更新调度器测试")
+struct OTARecoveryAndSyncCoordinatorTests {
+    @Test("锁定档案拒绝无效或降级恢复包并保留原损坏文件，校验通过后备份并保留水位线解除锁定")
+    func lockedArchiveRecoveryRejectsInvalidOrDowngradedPayloadAndPreservesCorruptFileUntilVerified() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-recovery-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_000_000)
+        let builtinPack = try makeBuiltinPack()
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.rec.v1", packVersion: "1.0.0", path: "~/Library/Caches/RecV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.rec.v2", packVersion: "2.0.0", path: "~/Library/Caches/RecV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(7200)
+        )
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let fetcher = CountingOTAFetcher(payload: v1)
+
+        // 1. 正常安装 v1，随后写入不一致的伪造索引导致重启进入锁定状态（但保留 decodedWatermark）
+        do {
+            let manager = try OTAManagerActor(
+                archiveURL: archiveURL,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(10) }
+            )
+            _ = try await manager.applyUpdate()
+            // 未锁定时拒绝恢复
+            await #expect(throws: SpaceGuardError.self) {
+                try await manager.recoverLockedArchiveToBaseline()
+            }
+        }
+
+        let store = OTASignedArchiveStore(archiveURL: archiveURL)
+        guard case var .loaded(corruptedState) = try store.load() else {
+            Issue.record("期望读取到已保存的 OTA 档案")
+            return
+        }
+        corruptedState.rollbackStack.append("9.9.9-missing")
+        try store.save(corruptedState)
+        let corruptSnapshotBytes = try Data(contentsOf: archiveURL)
+
+        let lockedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(200) }
+        )
+        #expect(await lockedManager.isArchivePausedForRecovery())
+        #expect(await lockedManager.activeOTAVersion() == nil)
+
+        // 2. 用损坏签名或早于等于已知水位线的 v1 尝试恢复均必须失败，原损坏文件完好且不产生备份
+        var tamperedV2Sig = v2.signatureData
+        tamperedV2Sig[0] ^= 0xFF
+        let badV2 = OTAFetchPayload(manifestData: v2.manifestData, rulesData: v2.rulesData, signatureData: tamperedV2Sig)
+        await #expect(throws: SpaceGuardError.self) {
+            try await lockedManager.recoverLockedArchive(with: badV2)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await lockedManager.recoverLockedArchive(with: v1)
+        }
+        #expect(await lockedManager.isArchivePausedForRecovery())
+        #expect(try Data(contentsOf: archiveURL) == corruptSnapshotBytes)
+        let filesBeforeValidRecovery = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        #expect(!filesBeforeValidRecovery.contains(where: { $0.contains(".corrupt.") }))
+
+        // 3. 使用已验签且高于水位线的 v2 成功恢复：原损坏档案被备份，v2 立即生效并持久保留水位线
+        let recoveryResult = try await lockedManager.recoverLockedArchive(with: v2)
+        #expect(recoveryResult.activeVersion == "2.0.0")
+        #expect(recoveryResult.preservedWatermark == baseDate.addingTimeInterval(120))
+        if let backupPath = recoveryResult.backupArchivePath {
+            #expect(try Data(contentsOf: URL(fileURLWithPath: backupPath)) == corruptSnapshotBytes)
+        } else {
+            Issue.record("期望生成损坏档案取证备份")
+        }
+        #expect(!(await lockedManager.isArchivePausedForRecovery()))
+        #expect(await lockedManager.activeOTAVersion() == "2.0.0")
+
+        // 4. 模拟 JSON 彻底损坏后使用基线模式恢复并显式传入防倒退水位线
+        let rawGarbage = Data("{not-json".utf8)
+        try rawGarbage.write(to: archiveURL, options: [.atomic])
+        let garbageLockedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(250) }
+        )
+        #expect(await garbageLockedManager.isArchivePausedForRecovery())
+
+        let baselineResult = try await garbageLockedManager.recoverLockedArchiveToBaseline(
+            minimumPublishedAtFloor: baseDate.addingTimeInterval(120)
+        )
+        #expect(baselineResult.activeVersion == nil)
+        #expect(baselineResult.preservedWatermark == baseDate.addingTimeInterval(120))
+        #expect(!(await garbageLockedManager.isArchivePausedForRecovery()))
+
+        // 恢复后旧包 v1 仍被水位线拒绝，绝不发生版本倒退
+        await fetcher.setPayload(v1)
+        await #expect(throws: SpaceGuardError.self) {
+            try await garbageLockedManager.applyUpdate()
+        }
+    }
+
+    @Test("OTASyncCoordinator 默认关闭自动检查、节流冷却并支持单飞互斥与手动触发")
+    func syncCoordinatorDefaultsDisabledThrottlesScheduledChecksAndForwardsManualAndRollback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_100_000)
+        let clock = MutableClock(baseDate)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v1", packVersion: "1.0.0", path: "~/Library/Caches/SyncV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v2", packVersion: "2.0.0", path: "~/Library/Caches/SyncV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(300),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let fetcher = CountingOTAFetcher(payload: v1)
+        let manager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { clock.now() }
+        )
+
+        let coordinator = OTASyncCoordinator(manager: manager, clock: { clock.now() })
+
+        // 1. 默认关闭自动检查：scheduled 直接跳过且零网络调用
+        let initialScheduled = try await coordinator.checkForUpdates(trigger: .scheduled)
+        #expect(initialScheduled == .skippedDisabled)
+        #expect(await fetcher.fetchCount == 0)
+
+        // 2. 显式手动触发绕过自动开关，成功拉取激活 v1
+        let manualOutcome = try await coordinator.checkForUpdates(trigger: .manual)
+        #expect(manualOutcome == .updated(packVersion: "1.0.0"))
+        #expect(await fetcher.fetchCount == 1)
+
+        // 3. 开启自动检查（最小冷却 3600s）：冷却期内跳过，跨过冷却期后拉取 v2
+        await coordinator.updatePolicy(try OTASyncPolicy(isAutomaticCheckEnabled: true, minimumCheckInterval: 3600))
+        clock.advance(by: 600)
+        let cooldownOutcome = try await coordinator.checkForUpdates(trigger: .scheduled)
+        if case let .skippedCooldown(nextAllowedAt) = cooldownOutcome {
+            #expect(nextAllowedAt == baseDate.addingTimeInterval(3600))
+        } else {
+            Issue.record("期望处于冷却期跳过，实际为: \(cooldownOutcome)")
+        }
+        #expect(await fetcher.fetchCount == 1)
+
+        await fetcher.setPayload(v2)
+        clock.advance(by: 3100)
+        let scheduledSuccess = try await coordinator.checkForUpdates(trigger: .scheduled)
+        #expect(scheduledSuccess == .updated(packVersion: "2.0.0"))
+        #expect(await fetcher.fetchCount == 2)
+
+        // 4. 单飞互斥：并发检查时后发请求被拒绝且不触发额外拉取
+        await fetcher.setDelay(nanoseconds: 120_000_000)
+        let v3 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "3.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v3", packVersion: "3.0.0", path: "~/Library/Caches/SyncV3", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(600),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        await fetcher.setPayload(v3)
+
+        let firstTask = Task {
+            try await coordinator.checkForUpdates(trigger: .manual)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        await #expect(throws: SpaceGuardError.self) {
+            try await coordinator.checkForUpdates(trigger: .manual)
+        }
+        let firstOutcome = try await firstTask.value
+        #expect(firstOutcome == .updated(packVersion: "3.0.0"))
+        #expect(await fetcher.fetchCount == 3)
+
+        // 5. 一键回滚与状态快照校验
+        let rolledBack = try await coordinator.rollbackToPrevious()
+        #expect(rolledBack == "2.0.0")
+        let status = await coordinator.status()
+        #expect(status.managerSnapshot.activeVersion == "2.0.0")
+        #expect(status.lastErrorMessage == nil)
+    }
+}

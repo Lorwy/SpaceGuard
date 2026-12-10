@@ -129,6 +129,34 @@ public struct OTASignedArchiveStore: Sendable {
         }
     }
 
+    /// 若当前磁盘存在原档案文件，则在同级目录生成只读取证备份；若文件确实不存在则返回 `nil`。
+    public func backupCorruptedArchiveIfPresent(suffix: String) throws -> URL? {
+        let rawData: Data
+        do {
+            rawData = try Data(contentsOf: archiveURL)
+        } catch {
+            if Self.isDefiniteFileNotFoundError(error) {
+                return nil
+            }
+            throw SpaceGuardError.storageError(
+                reason: "读取待备份的损坏 OTA 档案失败: \(error.localizedDescription)"
+            )
+        }
+
+        let sanitizedSuffix = suffix.replacingOccurrences(of: "/", with: "_")
+        let backupURL = archiveURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("\(archiveURL.lastPathComponent).corrupt.\(sanitizedSuffix).bak")
+        do {
+            try rawData.write(to: backupURL, options: [.atomic])
+            return backupURL
+        } catch {
+            throw SpaceGuardError.storageError(
+                reason: "写入损坏 OTA 档案取证备份失败: \(error.localizedDescription)"
+            )
+        }
+    }
+
     /// 仅当系统明确报告文件不存在（`NSFileReadNoSuchFileError` 且底层非权限错误，或 `POSIXError.ENOENT`）时返回 `true`。
     private static func isDefiniteFileNotFoundError(_ error: Error) -> Bool {
         let nsError = error as NSError
