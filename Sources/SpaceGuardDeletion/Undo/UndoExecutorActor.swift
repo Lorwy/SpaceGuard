@@ -12,11 +12,28 @@ public protocol UndoRestoreAdapting: Sendable {
     ///   - trashPath: 废纸篓内的源路径。
     ///   - originalPath: 期望还原回的原绝对路径。
     func restoreItem(from trashPath: String, to originalPath: String) throws
+
+    /// 基于不可变清单条目执行不覆盖还原（透传原清单对象元数据用于安全核对或拒绝）。
+    ///
+    /// 该入口仅透传原清单中的 `OperationManifestItem`；若底层实现无法证明待还原源对象身份的原子一致性，
+    /// 必须保持安全拒绝，不得记为还原成功。
+    /// - Parameters:
+    ///   - verifiedItem: 原删除清单中的不可变条目（携带期望的 `FileIdentity`、类型与字节数）。
+    ///   - trashPath: 废纸篓内的源路径。
+    ///   - originalPath: 期望还原回的原绝对路径。
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws
+}
+
+public extension UndoRestoreAdapting {
+    /// 默认向后兼容实现：未覆写清单条目透传入口的还原适配器仍委托至 `restoreItem(from:to:)`。
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws {
+        try restoreItem(from: trashPath, to: originalPath)
+    }
 }
 
 /// 阶段稿默认启用的显式停用还原适配器。
 ///
-/// 真实系统还原适配器与实机绑定留待后续 PR 另验；本阶段仅提供无副作用的停用接口与协议抽象。
+/// 在具备可验证的源身份原子保证或等价受控前提前，不可证明源身份的还原操作保持默认停用拒绝，绝不覆盖或篡改文件。
 public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
     /// 创建默认停用的还原适配器。
     public init() {}
@@ -27,6 +44,10 @@ public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
             path: originalPath,
             errnoCode: ENOTSUP
         )
+    }
+
+    public func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws {
+        try restoreItem(from: trashPath, to: originalPath)
     }
 }
 
@@ -226,7 +247,7 @@ public actor UndoExecutorActor {
         }
 
         do {
-            try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
+            try restoreAdapter.restoreItem(verifiedItem: manifestItem, from: trashPath, to: originalPath)
         } catch {
             try reconciliationJournal.markPendingReconciliation(
                 operationID: operationID,

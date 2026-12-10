@@ -1317,6 +1317,116 @@ final class ExecutionTests: XCTestCase {
         XCTAssertEqual(moveCalls.count, 2)
     }
 
+    func testExecutionForwardsVerifiedManifestItemAndRefusedSourceIdentityNeverRecordsSuccess() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/unverified-source-exec.bin"
+        env.fs.putFile(path: filePath, fileID: 201, size: 2048, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [2048])
+        let expectedItem = try XCTUnwrap(manifest.items.first)
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let refusingTrash = RecordingRefusingTrashAdapter()
+        let executor = try makeExecutor(env: env, authority: authority, trashAdapter: refusingTrash)
+        await assertThrowsStorageError {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+        }
+        try await executor.close()
+
+        let recordedCalls = refusingTrash.calls
+        XCTAssertEqual(recordedCalls.count, 1)
+        XCTAssertEqual(recordedCalls.first?.item, expectedItem)
+        XCTAssertEqual(recordedCalls.first?.resolvedPath, filePath)
+
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let storedOperation = try await ledger.operation(id: manifest.id)
+        try await ledger.close()
+
+        XCTAssertEqual(storedOperation?.status, .pending)
+        let outcome = try XCTUnwrap(storedOperation?.outcomes.first(where: { $0.itemID == expectedItem.id }))
+        XCTAssertEqual(outcome.status, .pending)
+        XCTAssertNil(outcome.trashPath)
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pendingRecords = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pendingRecords.count, 1)
+        XCTAssertEqual(pendingRecords.first?.state, .unresolvedExecution)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+
+        XCTAssertThrowsError(try DisabledTrashAdapter().moveToTrash(verifiedItem: expectedItem, resolvedPath: filePath)) { error in
+            guard case let SpaceGuardError.systemCallFailed(operation, path, errnoCode) = error else {
+                XCTFail("期望 DisabledTrashAdapter.moveToTrash(verifiedItem:) 返回 systemCallFailed，实际为: \(error)")
+                return
+            }
+            XCTAssertEqual(operation, "trashItem(disabled)")
+            XCTAssertEqual(path, filePath)
+            XCTAssertEqual(errnoCode, ENOTSUP)
+        }
+    }
+
+    func testUndoForwardsVerifiedManifestItemAndRefusedSourceIdentityNeverRecordsRestored() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/unverified-source-undo.bin"
+        env.fs.putFile(path: filePath, fileID: 202, size: 4096, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [4096])
+        let expectedItem = try XCTUnwrap(manifest.items.first)
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+        XCTAssertEqual(execResult.operation.status, .completed)
+        let trashPath = try XCTUnwrap(execResult.operation.outcomes.first(where: { $0.itemID == expectedItem.id })?.trashPath)
+
+        let refusingUndo = RecordingRefusingUndoRestoreAdapter()
+        let undoActor = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: refusingUndo,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        await assertThrowsStorageError {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: expectedItem.id)
+        }
+        try await undoActor.close()
+
+        let recordedCalls = refusingUndo.calls
+        XCTAssertEqual(recordedCalls.count, 1)
+        XCTAssertEqual(recordedCalls.first?.item, expectedItem)
+        XCTAssertEqual(recordedCalls.first?.trashPath, trashPath)
+        XCTAssertEqual(recordedCalls.first?.originalPath, filePath)
+
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let storedOperation = try await ledger.operation(id: manifest.id)
+        try await ledger.close()
+
+        let outcome = try XCTUnwrap(storedOperation?.outcomes.first(where: { $0.itemID == expectedItem.id }))
+        XCTAssertEqual(outcome.status, .completed)
+        XCTAssertEqual(outcome.trashPath, trashPath)
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pendingRecords = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pendingRecords.count, 1)
+        XCTAssertEqual(pendingRecords.first?.state, .unresolvedUndo)
+        XCTAssertTrue(env.fs.exists(at: trashPath))
+        XCTAssertFalse(env.fs.exists(at: filePath))
+
+        XCTAssertThrowsError(try DisabledUndoRestoreAdapter().restoreItem(verifiedItem: expectedItem, from: trashPath, to: filePath)) { error in
+            guard case let SpaceGuardError.systemCallFailed(operation, path, errnoCode) = error else {
+                XCTFail("期望 DisabledUndoRestoreAdapter.restoreItem(verifiedItem:) 返回 systemCallFailed，实际为: \(error)")
+                return
+            }
+            XCTAssertEqual(operation, "restoreItem(disabled)")
+            XCTAssertEqual(path, filePath)
+            XCTAssertEqual(errnoCode, ENOTSUP)
+        }
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -1996,5 +2106,59 @@ private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
             }
         }
         try moveHandler(trashPath, originalPath)
+    }
+}
+
+/// 记录收到的清单条目并安全拒绝搬移的注入替身（用于验证源身份未证明时绝不记为成功）。
+private final class RecordingRefusingTrashAdapter: TrashAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [(item: OperationManifestItem, resolvedPath: String)] = []
+
+    var calls: [(item: OperationManifestItem, resolvedPath: String)] {
+        lock.withLock { recorded }
+    }
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "moveToTrash(unverified-source-identity)",
+            path: verifiedPath,
+            errnoCode: ENOTSUP
+        )
+    }
+
+    func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
+        lock.withLock { recorded.append((verifiedItem, resolvedPath)) }
+        throw SpaceGuardError.systemCallFailed(
+            operation: "moveToTrash(unverified-source-identity)",
+            path: resolvedPath,
+            errnoCode: ENOTSUP
+        )
+    }
+}
+
+/// 记录收到的清单条目并安全拒绝还原的注入替身（用于验证源身份未证明时绝不记为已还原）。
+private final class RecordingRefusingUndoRestoreAdapter: UndoRestoreAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [(item: OperationManifestItem, trashPath: String, originalPath: String)] = []
+
+    var calls: [(item: OperationManifestItem, trashPath: String, originalPath: String)] {
+        lock.withLock { recorded }
+    }
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "restoreItem(unverified-source-identity)",
+            path: originalPath,
+            errnoCode: ENOTSUP
+        )
+    }
+
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws {
+        lock.withLock { recorded.append((verifiedItem, trashPath, originalPath)) }
+        throw SpaceGuardError.systemCallFailed(
+            operation: "restoreItem(unverified-source-identity)",
+            path: originalPath,
+            errnoCode: ENOTSUP
+        )
     }
 }
