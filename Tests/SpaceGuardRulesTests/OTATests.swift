@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import SpaceGuardCore
-import SpaceGuardRules
+@testable import SpaceGuardRules
 import SpaceGuardStorage
 import Testing
 
@@ -1342,5 +1342,603 @@ struct OTATests {
         #expect(await finalManager.activeOTAVersion() == "v1")
         #expect(try await finalLedger.activeRulePack(source: .ota)?.version == "v1")
         try await finalLedger.close()
+    }
+}
+
+// MARK: - HTTPS OTA 更新源与传输安全门禁测试（100% 离线）
+
+/// 线程安全的离线 HTTP 传输替身，用于记录请求顺序、请求头与返回注入响应，绝不触网。
+private actor MockOTAHTTPTransport: OTAHTTPTransporting {
+    struct RecordedRequest: Sendable {
+        let url: URL
+        let method: String?
+        let cachePolicy: URLRequest.CachePolicy
+        let shouldHandleCookies: Bool
+        let maxBytes: Int
+        let allowedHosts: Set<String>
+    }
+
+    private var responders: [String: @Sendable (URLRequest, Int, Set<String>) throws -> OTAHTTPResponse] = [:]
+    private var recordedRequests: [RecordedRequest] = []
+
+    func setResponse(
+        forPathSuffix suffix: String,
+        handler: @escaping @Sendable (URLRequest, Int, Set<String>) throws -> OTAHTTPResponse
+    ) {
+        responders[suffix] = handler
+    }
+
+    func requests() -> [RecordedRequest] {
+        recordedRequests
+    }
+
+    func send(_ request: URLRequest, maxBytes: Int, allowedHosts: Set<String>) async throws -> OTAHTTPResponse {
+        guard let url = request.url else {
+            throw SpaceGuardError.invalidRulePack(reason: "缺少请求 URL")
+        }
+        recordedRequests.append(
+            RecordedRequest(
+                url: url,
+                method: request.httpMethod,
+                cachePolicy: request.cachePolicy,
+                shouldHandleCookies: request.httpShouldHandleCookies,
+                maxBytes: maxBytes,
+                allowedHosts: allowedHosts
+            )
+        )
+        let lastComponent = url.lastPathComponent
+        guard let handler = responders[lastComponent] else {
+            throw SpaceGuardError.invalidRulePack(reason: "未配置离线响应: \(lastComponent)")
+        }
+        return try handler(request, maxBytes, allowedHosts)
+    }
+}
+
+/// 仅通过 `URLSessionConfiguration.protocolClasses` 注入单次测试会话的离线 `URLProtocol`，按唯一主机名隔离路由。
+private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
+    enum StubAction: Sendable {
+        case success(statusCode: Int, headers: [String: String], chunks: [Data])
+        case redirect(statusCode: Int, location: URL)
+        case rawFinishWithoutResponse
+        case hangUntilStopped
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var routes: [String: @Sendable (URLRequest) -> StubAction] = [:]
+    private nonisolated(unsafe) static var hitCounts: [String: Int] = [:]
+
+    static func register(host: String, handler: @escaping @Sendable (URLRequest) -> StubAction) {
+        lock.withLock {
+            routes[host.lowercased()] = handler
+            hitCounts[host.lowercased()] = 0
+        }
+    }
+
+    static func unregister(host: String) {
+        lock.withLock {
+            routes.removeValue(forKey: host.lowercased())
+            hitCounts.removeValue(forKey: host.lowercased())
+        }
+    }
+
+    static func hitCount(forHost host: String) -> Int {
+        lock.withLock { hitCounts[host.lowercased()] ?? 0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        return lock.withLock { routes[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    private var isStopped = false
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host?.lowercased() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let handler: (@Sendable (URLRequest) -> StubAction)? = Self.lock.withLock {
+            Self.hitCounts[host, default: 0] += 1
+            return Self.routes[host]
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+
+        switch handler(request) {
+        case let .success(statusCode, headers, chunks):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: headers
+                  ) else {
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                if isStopped { return }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            if !isStopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        case let .redirect(statusCode, location):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: ["Location": location.absoluteString]
+                  ) else {
+                return
+            }
+            let nextRequest = URLRequest(url: location)
+            client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: response)
+        case .rawFinishWithoutResponse:
+            if !isStopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        case .hangUntilStopped:
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: 200,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: [:]
+                  ) else {
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+    }
+
+    override func stopLoading() {
+        isStopped = true
+    }
+}
+
+@Suite("HTTPS OTA 更新源与传输安全门禁测试")
+struct HTTPSOTAFetcherTests {
+    @Test("端点配置拒绝非 HTTPS、凭据、查询参数、片段、路径穿越与非法边界")
+    func endpointConfigurationRejectsInsecureSchemesCredentialsQueryFragmentAndInvalidBounds() throws {
+        let invalidURLStrings = [
+            "http://ota.spaceguard.test/v1",
+            "file:///tmp/ota",
+            "https://user:pass@ota.spaceguard.test/v1",
+            "https://ota.spaceguard.test/v1?token=abc",
+            "https://ota.spaceguard.test/v1#frag",
+            "https://ota.spaceguard.test/v1/../secret",
+            "https:///missing-host/v1"
+        ]
+        for urlString in invalidURLStrings {
+            let url = try #require(URL(string: urlString))
+            #expect(throws: SpaceGuardError.self) {
+                try OTAEndpointConfiguration(baseURL: url)
+            }
+        }
+
+        let validURL = try #require(URL(string: "https://ota.spaceguard.test/rules"))
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, allowedHosts: [])
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, allowedHosts: ["cdn.spaceguard.test"])
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, manifestPathComponent: "../manifest.json")
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, manifestPathComponent: "same.json", rulesPathComponent: "same.json")
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, timeoutInterval: 0.5)
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, timeoutInterval: 61)
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, maxSignatureBytes: 32)
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, maxManifestBytes: 2_000_000)
+        }
+        #expect(throws: SpaceGuardError.self) {
+            try OTAEndpointConfiguration(baseURL: validURL, maxRulesBytes: 32_000_000)
+        }
+
+        let validConfig = try OTAEndpointConfiguration(baseURL: validURL, allowedHosts: ["OTA.SpaceGuard.TEST"])
+        #expect(validConfig.allowedHosts == ["ota.spaceguard.test"])
+        #expect(try validConfig.signatureURL().lastPathComponent == "manifest.sig")
+        #expect(try validConfig.manifestURL().lastPathComponent == "manifest.json")
+        #expect(try validConfig.rulesURL().lastPathComponent == "rules.json")
+    }
+
+    @Test("HTTPSOTAFetcher 顺序拉取三元组并接入 OTAManagerActor 完成验签生效与异常保护")
+    func httpsFetcherEndToEndAppliesVerifiedUpdateAndRollsBackWithOTAManagerActor() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-https-ota-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_780_000_000)
+        let builtinPack = try makeBuiltinPack()
+        let payloadV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.https.v1", packVersion: "1.0.0", path: "~/Library/Caches/HTTPSV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        let config = try OTAEndpointConfiguration(
+            baseURL: try #require(URL(string: "https://ota.spaceguard.test/prod")),
+            maxSignatureBytes: 512,
+            maxManifestBytes: 65_536,
+            maxRulesBytes: 1_048_576
+        )
+        let transport = MockOTAHTTPTransport()
+        await transport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: payloadV1.signatureData, finalURL: req.url)
+        }
+        await transport.setResponse(forPathSuffix: "manifest.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: payloadV1.manifestData, finalURL: req.url)
+        }
+        await transport.setResponse(forPathSuffix: "rules.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: payloadV1.rulesData, finalURL: req.url)
+        }
+
+        let fetcher = HTTPSOTAFetcher(configuration: config, transport: transport)
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+
+        let applied = try await manager.applyUpdate()
+        #expect(applied.packVersion == "1.0.0")
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        let recorded = await transport.requests()
+        #expect(recorded.map(\.url.lastPathComponent) == ["manifest.sig", "manifest.json", "rules.json"])
+        #expect(recorded.map(\.maxBytes) == [512, 65_536, 1_048_576])
+        for req in recorded {
+            #expect(req.method == "GET")
+            #expect(req.cachePolicy == .reloadIgnoringLocalAndRemoteCacheData)
+            #expect(!req.shouldHandleCookies)
+        }
+
+        // 后续更新遇到 500、空载荷、跨主机 finalURL 或超限载荷时，绝不覆盖现有已激活规则包
+        await transport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 500, body: Data("err".utf8), finalURL: req.url)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        let evilHostURL = try #require(URL(string: "https://evil.other-host.test/manifest.sig"))
+        await transport.setResponse(forPathSuffix: "manifest.sig") { _, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: payloadV1.signatureData, finalURL: evilHostURL)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        await transport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: Data(repeating: 0x41, count: 600), finalURL: req.url)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        await transport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: Data(), finalURL: req.url)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        // 回滚至内置基线验证档案完整
+        let rolled = try await manager.rollbackToPrevious()
+        #expect(rolled == nil)
+        #expect(await manager.activeOTAVersion() == nil)
+    }
+
+    @Test("加固 URLSession 配置强制禁用 Cookie、缓存、持久凭据并要求 TLS 1.2+")
+    func urlSessionHardenedConfigurationDisablesCookiesCacheCredentialsAndEnforcesTLS() {
+        let config = URLSessionOTAHTTPTransport.makeHardenedConfiguration(timeoutInterval: 12)
+        #expect(config.requestCachePolicy == .reloadIgnoringLocalAndRemoteCacheData)
+        #expect(config.urlCache == nil)
+        #expect(!config.httpShouldSetCookies)
+        #expect(config.httpCookieAcceptPolicy == .never)
+        #expect(config.httpCookieStorage == nil)
+        #expect(config.urlCredentialStorage == nil)
+        #expect(!config.waitsForConnectivity)
+        #expect(config.tlsMinimumSupportedProtocolVersion == .TLSv12)
+        #expect(config.timeoutIntervalForRequest == 12)
+        #expect(config.timeoutIntervalForResource == 12)
+    }
+
+    @Test("真实 URLSession 注入离线 URLProtocol 拦截重定向、超限分块、空响应与非 200 状态")
+    func urlSessionTransportRealURLProtocolBlocksRedirectsOversizedChunksAndReadsValidTripleOffline() async throws {
+        let host = "ota-\(UUID().uuidString.lowercased()).spaceguard.test"
+        let redirectHost = "redirect-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer {
+            StubOTAURLProtocol.unregister(host: host)
+            StubOTAURLProtocol.unregister(host: redirectHost)
+        }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_780_100_000)
+        let payload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.proto.v2", packVersion: "2.0.0", path: "~/Library/Caches/ProtoV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        StubOTAURLProtocol.register(host: host) { req in
+            switch req.url?.lastPathComponent {
+            case "manifest.sig":
+                return .success(statusCode: 200, headers: [:], chunks: [payload.signatureData])
+            case "manifest.json":
+                return .success(statusCode: 200, headers: [:], chunks: [payload.manifestData])
+            case "rules.json":
+                let mid = payload.rulesData.count / 2
+                return .success(
+                    statusCode: 200,
+                    headers: [:],
+                    chunks: [Data(payload.rulesData.prefix(mid)), Data(payload.rulesData.dropFirst(mid))]
+                )
+            case "redirect.sig":
+                let target = URL(string: "https://\(redirectHost)/evil.sig") ?? URL(fileURLWithPath: "/")
+                return .redirect(statusCode: 302, location: target)
+            case "header-too-large.json":
+                return .success(
+                    statusCode: 200,
+                    headers: ["Content-Length": "1000"],
+                    chunks: [Data(repeating: 0x42, count: 100)]
+                )
+            case "chunk-too-large.json":
+                return .success(
+                    statusCode: 200,
+                    headers: [:],
+                    chunks: [
+                        Data(repeating: 0x41, count: 100),
+                        Data(repeating: 0x42, count: 100),
+                        Data(repeating: 0x43, count: 100)
+                    ]
+                )
+            case "empty.json":
+                return .success(statusCode: 200, headers: ["Content-Length": "0"], chunks: [])
+            default:
+                return .success(statusCode: 404, headers: [:], chunks: [Data("not found".utf8)])
+            }
+        }
+        StubOTAURLProtocol.register(host: redirectHost) { _ in
+            .success(statusCode: 200, headers: [:], chunks: [Data("redirected".utf8)])
+        }
+
+        let transport = URLSessionOTAHTTPTransport(
+            timeoutInterval: 10,
+            protocolClasses: [StubOTAURLProtocol.self]
+        )
+        let config = try OTAEndpointConfiguration(
+            baseURL: try #require(URL(string: "https://\(host)/ota"))
+        )
+        let fetcher = HTTPSOTAFetcher(configuration: config, transport: transport)
+
+        // 1. 离线真实 URLSession 拉取分块三元组并通过 Ed25519 验签
+        let fetched = try await fetcher.fetchLatest()
+        let verifier = OTASignatureVerifier(publicKey: keyPair.publicKey, clock: { baseDate.addingTimeInterval(30) })
+        let verified = try verifier.verify(payload: fetched)
+        #expect(verified.pack.packVersion == "2.0.0")
+
+        // 2. 302 重定向被彻底阻断且二次目标请求计数严格为 0
+        let redirectReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/redirect.sig")))
+        await #expect(throws: SpaceGuardError.self) {
+            try await transport.send(redirectReq, maxBytes: 512, allowedHosts: [host, redirectHost])
+        }
+        #expect(StubOTAURLProtocol.hitCount(forHost: redirectHost) == 0)
+
+        // 3. Content-Length 声明超限与流式分块超限均触发熔断
+        let headerLargeReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/header-too-large.json")))
+        await #expect(throws: SpaceGuardError.self) {
+            try await transport.send(headerLargeReq, maxBytes: 250, allowedHosts: [host])
+        }
+
+        let chunkLargeReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/chunk-too-large.json")))
+        await #expect(throws: SpaceGuardError.self) {
+            try await transport.send(chunkLargeReq, maxBytes: 250, allowedHosts: [host])
+        }
+
+        // 4. 空响应与 404 状态均被拒绝
+        let emptyReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/empty.json")))
+        await #expect(throws: SpaceGuardError.self) {
+            try await transport.send(emptyReq, maxBytes: 250, allowedHosts: [host])
+        }
+
+        let notFoundReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/missing.json")))
+        await #expect(throws: SpaceGuardError.self) {
+            try await transport.send(notFoundReq, maxBytes: 250, allowedHosts: [host])
+        }
+    }
+
+    @Test("顺序无关一次性状态机保证先取消后登记及途中取消均确定性返回")
+    func oneShotTransferStateIsOrderIndependentAcrossCancelBeforeAttachAndAfterAttach() async throws {
+        // 1. 先 settle(.cancelled) 再 attach(continuation)：必须立即返回 cancelled 且不启动任务，后续 settle 忽略
+        let preSettledState = OTAOneShotTransferState()
+        let firstSettle = preSettledState.settle(.failure(SpaceGuardError.cancelled))
+        #expect(firstSettle == nil)
+
+        var shouldStartFromAttach = true
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<OTAHTTPResponse, Error>) in
+                let attachment = preSettledState.attach(continuation: continuation)
+                shouldStartFromAttach = attachment.shouldStartTask
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
+            }
+            Issue.record("先取消后登记应当抛出 SpaceGuardError.cancelled")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+        #expect(!shouldStartFromAttach)
+
+        let duplicateSettle = preSettledState.settle(
+            .success(OTAHTTPResponse(statusCode: 200, body: Data("late".utf8), finalURL: nil))
+        )
+        #expect(duplicateSettle == nil)
+
+        // 2. 先 attach(continuation) 再 settle(.cancelled)：必须立即唤醒等待者并拒绝后续重复 settle
+        let postSettledState = OTAOneShotTransferState()
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<OTAHTTPResponse, Error>) in
+                let attachment = postSettledState.attach(continuation: continuation)
+                #expect(attachment.immediateResult == nil)
+                #expect(attachment.shouldStartTask)
+                let pending = postSettledState.settle(.failure(SpaceGuardError.cancelled))
+                #expect(pending != nil)
+                if let pending {
+                    pending.continuation.resume(with: pending.result)
+                }
+            }
+            Issue.record("先登记后取消应当抛出 SpaceGuardError.cancelled")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+        #expect(postSettledState.settle(.failure(SpaceGuardError.cancelled)) == nil)
+
+        // 3. 提前已取消的 Task 与挂起请求途中取消，均在离线环境下确定性返回 .cancelled
+        let host = "cancel-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer { StubOTAURLProtocol.unregister(host: host) }
+        StubOTAURLProtocol.register(host: host) { _ in .hangUntilStopped }
+
+        let transport = URLSessionOTAHTTPTransport(
+            timeoutInterval: 10,
+            protocolClasses: [StubOTAURLProtocol.self]
+        )
+        let hangURL = try #require(URL(string: "https://\(host)/ota/hang.json"))
+
+        let preCancelledTask = Task {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            return try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
+        }
+        preCancelledTask.cancel()
+        do {
+            _ = try await preCancelledTask.value
+            Issue.record("提前取消的 Task 不应成功返回")
+        } catch is CancellationError {
+            // 睡眠阶段已感知取消
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+
+        let inFlightTask = Task {
+            try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        inFlightTask.cancel()
+        do {
+            _ = try await inFlightTask.value
+            Issue.record("运行中取消的传输不应成功返回")
+        } catch let error as SpaceGuardError {
+            #expect(error == .cancelled)
+        }
+    }
+
+    @Test("缺少运输层状态或最终 URL 证据必须拒绝，绝不默认 HTTP 200")
+    func missingTransportEvidenceRejectedWithoutDefaultingToHTTP200() async throws {
+        let host = "evidence-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer { StubOTAURLProtocol.unregister(host: host) }
+        StubOTAURLProtocol.register(host: host) { _ in .rawFinishWithoutResponse }
+
+        let transport = URLSessionOTAHTTPTransport(
+            timeoutInterval: 10,
+            protocolClasses: [StubOTAURLProtocol.self]
+        )
+        let missingRespReq = URLRequest(url: try #require(URL(string: "https://\(host)/ota/no-response.json")))
+        do {
+            _ = try await transport.send(missingRespReq, maxBytes: 512, allowedHosts: [host])
+            Issue.record("缺少 URLResponse 的传输完成绝不能默认成 HTTP 200")
+        } catch let error as SpaceGuardError {
+            guard case .invalidRulePack = error else {
+                Issue.record("期望 invalidRulePack，实际为: \(error)")
+                return
+            }
+        }
+
+        // MockOTAHTTPTransport 返回 statusCode 200 但 finalURL 为 nil 时，HTTPSOTAFetcher 同样必须拒绝且不影响已激活版本
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-no-url-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_780_200_000)
+        let builtinPack = try makeBuiltinPack()
+        let validV1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.evidence.v1", packVersion: "1.0.0", path: "~/Library/Caches/EvidenceV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(3600)
+        )
+
+        let config = try OTAEndpointConfiguration(baseURL: try #require(URL(string: "https://\(host)/ota")))
+        let mockTransport = MockOTAHTTPTransport()
+        await mockTransport.setResponse(forPathSuffix: "manifest.sig") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.signatureData, finalURL: req.url)
+        }
+        await mockTransport.setResponse(forPathSuffix: "manifest.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.manifestData, finalURL: req.url)
+        }
+        await mockTransport.setResponse(forPathSuffix: "rules.json") { req, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.rulesData, finalURL: req.url)
+        }
+
+        let fetcher = HTTPSOTAFetcher(configuration: config, transport: mockTransport)
+        let manager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(30) }
+        )
+        _ = try await manager.applyUpdate()
+        #expect(await manager.activeOTAVersion() == "1.0.0")
+
+        // 下一次更新返回 finalURL: nil（缺失最终 URL 证据）-> 拒绝，且 1.0.0 完好
+        await mockTransport.setResponse(forPathSuffix: "manifest.sig") { _, _, _ in
+            OTAHTTPResponse(statusCode: 200, body: validV1.signatureData, finalURL: nil)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            try await manager.applyUpdate()
+        }
+        #expect(await manager.activeOTAVersion() == "1.0.0")
     }
 }
