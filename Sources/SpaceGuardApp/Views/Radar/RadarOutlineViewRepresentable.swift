@@ -159,15 +159,20 @@ public final class RadarOutlineRowItem: NSObject {
     }
 }
 
-/// 支持空格键触发 Quick Look 门禁检查的自定义 `NSOutlineView`。
+/// 仅消费当前视图明确处理的快捷键，其余按键保留 AppKit 原有行为。
 final class RadarSpaceOutlineView: NSOutlineView {
     var onSpaceKeyPressed: (() -> Void)?
+    var onReturnKeyPressed: (() -> Bool)?
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49, let onSpaceKeyPressed {
             onSpaceKeyPressed()
             return
         }
+        // 小键盘 Enter 可附带 numericPad 标记；它不是用户修饰键。
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.numericPad)
+        if (event.keyCode == 36 || event.keyCode == 76), modifiers.isEmpty, !event.isARepeat,
+           onReturnKeyPressed?() == true { return }
         super.keyDown(with: event)
     }
 }
@@ -281,7 +286,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         outlineView.delegate = context.coordinator
         outlineView.target = context.coordinator
         outlineView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
-        outlineView.onSpaceKeyPressed = quickLookKeyboardAction(context.coordinator)
+        updateKeyboardActions(for: context.coordinator, outline: outlineView)
 
         scrollView.documentView = outlineView
         context.coordinator.outlineView = outlineView
@@ -291,13 +296,27 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
 
     public func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.outlineView?.onSpaceKeyPressed = quickLookKeyboardAction(context.coordinator)
+        if let outline = context.coordinator.outlineView {
+            updateKeyboardActions(for: context.coordinator, outline: outline)
+        }
         context.coordinator.updateRoot(rootNode, selectedNodeID: selectedNodeID, isEnglish: isEnglish)
     }
 
-    private func quickLookKeyboardAction(_ coordinator: Coordinator) -> (() -> Void)? {
-        guard allowsQuickLook else { return nil }
-        return { [weak coordinator] in coordinator?.parent.onRequestQuickLook() }
+    private func updateKeyboardActions(for coordinator: Coordinator, outline: RadarSpaceOutlineView) {
+        if allowsQuickLook {
+            outline.onSpaceKeyPressed = { [weak coordinator] in coordinator?.parent.onRequestQuickLook() }
+        } else {
+            outline.onSpaceKeyPressed = nil
+        }
+        // 宿主只在显式选定目录模式使用「本次观察」，其余入口均保留 AppKit 默认回车行为。
+        if !allowsQuickLook, lastTimestamp == .currentObservation {
+            outline.onReturnKeyPressed = { [weak coordinator, weak outline] in
+                guard let row = outline?.selectedRow else { return false }
+                return coordinator?.drillDownFromKeyboard(at: row) ?? false
+            }
+        } else {
+            outline.onReturnKeyPressed = nil
+        }
     }
 
     @MainActor
@@ -373,6 +392,14 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             parentRow.loadNextPage()
             outlineView.reloadItem(parentRow === currentRootItem ? nil : parentRow, reloadChildren: true)
             syncSelection(selectedNodeID: parent.selectedNodeID)
+        }
+
+        func drillDownFromKeyboard(at row: Int) -> Bool {
+            guard let outlineView, row >= 0, row < outlineView.numberOfRows,
+                  let item = outlineView.item(atRow: row) as? RadarOutlineRowItem,
+                  !item.isTruncationNotice, item.node.isDirectory else { return false }
+            parent.onDrillDown(item.node.id)
+            return true
         }
 
         @objc func handleDoubleClick(_ sender: Any?) {
