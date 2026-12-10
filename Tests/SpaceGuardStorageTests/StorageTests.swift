@@ -428,6 +428,67 @@ struct StorageTests {
         try raw.close()
     }
 
+    @Test func selectedHistoryPublishesOnlyDirectoriesAndHonorsRollbackAndLatestFailure() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let raw = try f.database()
+        try raw.execute("""
+            CREATE TRIGGER FixtureRejectSelectedHistory BEFORE UPDATE OF status ON Scan
+            WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'fixture update failure'); END;
+            """)
+        let volume = UUID()
+        let root = "/fixture/selected"
+        let childPath = root + "/child"
+        let childID = FileIdentity(volumeID: identity.volumeID, fileID: 8)
+        let end = instant.addingTimeInterval(1)
+        let coverage = ScanSnapshotCoverage(
+            volumeUUID: volume, rootIdentity: identity, rootAllocatedBytes: 8192,
+            minimumAllocatedBytes: 0, directoryCount: 2
+        )
+        let nodes = [directory(childPath, identity: childID), directory(root, identity: identity)]
+        let snapshots = [
+            DirectorySnapshot(identity: identity, path: root, capturedAt: end, allocatedBytes: 8192, fileCount: 1),
+            DirectorySnapshot(identity: childID, path: childPath, capturedAt: end, allocatedBytes: 8192, fileCount: 1)
+        ]
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await store.saveSelectedHistory(
+                rootPath: root, startedAt: instant, finishedAt: end, coverage: coverage, directories: nodes, snapshots: snapshots
+            )
+        }
+        for table in ["Scan", "FileNode", "DirectorySnapshot", "ScanSnapshotBatch"] {
+            #expect(try integer(raw, "SELECT COUNT(*) FROM \(table)") == 0)
+        }
+        try raw.execute("DROP TRIGGER FixtureRejectSelectedHistory")
+        let scanID = try await store.saveSelectedHistory(
+            rootPath: root, startedAt: instant, finishedAt: end, coverage: coverage, directories: nodes, snapshots: snapshots
+        )
+        let rootNode = try #require(try await store.fileNodes(scanID: scanID).first)
+        #expect(rootNode.node.path == root)
+        #expect(try await store.fileNodes(scanID: scanID, parentID: rootNode.id).map(\.node.path) == [childPath])
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await store.saveSelectedHistory(
+                rootPath: root, startedAt: instant, finishedAt: end, coverage: coverage,
+                directories: [directory(root, identity: identity), file(childPath)], snapshots: snapshots
+            )
+        }
+        #expect(try integer(raw, "SELECT COUNT(*) FROM Scan") == 1)
+        #expect(try integer(raw, "SELECT COUNT(*) FROM FileNode WHERE file_type <> 'directory'") == 0)
+        try await store.recordSelectedHistoryFailure(
+            rootPath: root, volumeUUID: volume, startedAt: end, finishedAt: end.addingTimeInterval(1)
+        )
+        if case let .unverified(latest) = try await store.latestSnapshotBatch(rootPath: root) {
+            #expect(latest.id > scanID && latest.status == .failed)
+            #expect(try await store.fileNodes(scanID: latest.id).isEmpty)
+        } else {
+            Issue.record("已确认失败的最新尝试不得回退成旧快照")
+        }
+        #expect(try integer(raw, "SELECT COUNT(*) FROM FileNode") == 2)
+        #expect(try integer(raw, "SELECT COUNT(*) FROM ScanSnapshotBatch") == 1)
+        try raw.close()
+        try await store.close()
+    }
+
     private func directory(_ path: String, identity: FileIdentity, parent: Int64? = nil) -> FileNode {
         FileNode(
             parentID: parent, name: (path as NSString).lastPathComponent, path: path, identity: identity,

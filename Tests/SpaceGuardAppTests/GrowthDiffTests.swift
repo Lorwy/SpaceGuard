@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
@@ -12,6 +13,192 @@ import XCTest
 final class GrowthDiffTests: XCTestCase {
     private let volumeA = UUID(uuidString: "11111111-1111-1111-1111-111111111111") ?? UUID()
     private let volumeB = UUID(uuidString: "22222222-2222-2222-2222-222222222222") ?? UUID()
+
+    @MainActor
+    func testExplicitGrowthHistoryCaptureCancelAndFirstSaveAreSeparate() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let controller = GrowthHistoryController(openStore: { try GrowthHistoryLocalStore.open(in: f.support) })
+        XCTAssertEqual(controller.phase, .idle)
+        controller.select(nil)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+        controller.select(f.root.appendingPathComponent("not-created"))
+        XCTAssertEqual(controller.phase, .unavailable)
+        controller.select(f.root)
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+        controller.cancel()
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .cancelled)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+
+        let nested = f.root.appendingPathComponent("ordinary", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try Data(repeating: 37, count: 16_384).write(to: nested.appendingPathComponent("not-indexed.dat"))
+        controller.select(f.root)
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .saved)
+        guard case let .baselineUnavailable(current, reason) = controller.result else {
+            return XCTFail("首次真实采集应保存批次但没有历史端点")
+        }
+        XCTAssertEqual(reason, .noAttemptAtCutoff)
+        XCTAssertEqual(current.scan.rootPath, f.root.path)
+        XCTAssertEqual(Set(current.directories.map(\.path)), [f.root.path, nested.path])
+        XCTAssertGreaterThan(current.coverage.rootAllocatedBytes, 0)
+        let privateFolder = try XCTUnwrap(try FileManager.default.contentsOfDirectory(
+            at: f.support, includingPropertiesForKeys: nil
+        ).first)
+        let directoryMode = try FileManager.default.attributesOfItem(atPath: privateFolder.path)[.posixPermissions] as? NSNumber
+        let db = privateFolder.appendingPathComponent("directory-history.sqlite3")
+        let dbMode = try FileManager.default.attributesOfItem(atPath: db.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(directoryMode?.intValue, 0o700)
+        XCTAssertEqual(dbMode?.intValue, 0o600)
+        let reopened = try GrowthHistoryLocalStore.open(in: f.support)
+        let roots = try await reopened.fileNodes(scanID: current.scan.id)
+        let root = try XCTUnwrap(roots.first)
+        let children = try await reopened.fileNodes(scanID: current.scan.id, parentID: root.id)
+        XCTAssertEqual(children.map(\.node.path), [nested.path])
+        let leaves = try await reopened.fileNodes(scanID: current.scan.id, parentID: try XCTUnwrap(children.first).id)
+        XCTAssertTrue(leaves.isEmpty)
+        try await reopened.close()
+    }
+
+    @MainActor
+    func testExplicitGrowthHistoryCancellationDuringPreparationCreatesNoStore() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let opened = AsyncStream<Void>.makeStream()
+        let resume = AsyncStream<Void>.makeStream()
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            prepareCapture: { capture in
+                opened.continuation.yield(())
+                var iterator = resume.stream.makeAsyncIterator()
+                _ = await iterator.next()
+                return await capture.prepare()
+            }
+        )
+        controller.select(f.root)
+        guard controller.phase == .selected else { return XCTFail("未持有所选夹具根") }
+        let task = Task { await controller.captureAndSave() }
+        let began = await withTaskGroup(of: Bool.self) { tasks in
+            tasks.addTask {
+                var starting = opened.stream.makeAsyncIterator()
+                return await starting.next() != nil
+            }
+            tasks.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return false
+            }
+            let first = await tasks.next() ?? false
+            tasks.cancelAll()
+            return first
+        }
+        controller.cancel()
+        XCTAssertTrue(began)
+        XCTAssertEqual(controller.phase, .cancelling)
+        XCTAssertFalse(controller.canSelect)
+        resume.continuation.finish()
+        opened.continuation.finish()
+        await task.value
+        XCTAssertEqual(controller.phase, .cancelled)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+    }
+
+    @MainActor
+    func testExplicitGrowthHistoryShowsPersistedFixtureBaselineAndActualSpan() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let initial = try SelectedDirectorySampler(selectedDirectoryURL: f.root)
+        let scope = try XCTUnwrap(initial.historyVolumeIdentity())
+        let time = Date().addingTimeInterval(-7200)
+        let old = try GrowthHistoryLocalStore.open(in: f.support)
+        let baseline = try await old.saveSelectedHistory(
+            rootPath: scope.rootPath, startedAt: time, finishedAt: time,
+            coverage: ScanSnapshotCoverage(
+                volumeUUID: scope.volumeUUID, rootIdentity: scope.rootIdentity, rootAllocatedBytes: 0,
+                minimumAllocatedBytes: 0, directoryCount: 1
+            ),
+            directories: [FileNode(
+                name: f.root.lastPathComponent, path: f.root.path, identity: scope.rootIdentity, fileType: .directory,
+                size: SizeMetrics(logicalBytes: 0, allocatedBytes: 0),
+                timestamps: TimestampSet(firstSeenAt: time), lastSeenAt: time, permissionState: .accessible
+            )],
+            snapshots: [DirectorySnapshot(
+                identity: scope.rootIdentity, path: f.root.path, capturedAt: time, allocatedBytes: 0, fileCount: 0
+            )]
+        )
+        try await old.close()
+        try Data(repeating: 42, count: 16_384).write(to: f.root.appendingPathComponent("new-fixture.dat"))
+
+        let controller = GrowthHistoryController(openStore: { try GrowthHistoryLocalStore.open(in: f.support) })
+        controller.select(f.root)
+        await controller.captureAndSave()
+        guard case let .comparison(current, previous, span) = controller.result else {
+            return XCTFail("真实当前采集应与临时库中的旧作用域比对")
+        }
+        XCTAssertEqual(previous.scan.id, baseline)
+        XCTAssertEqual(current.coverage.rootIdentity, scope.rootIdentity)
+        XCTAssertGreaterThan(current.coverage.rootAllocatedBytes, previous.coverage.rootAllocatedBytes)
+        let persistedPrevious = try XCTUnwrap(previous.scan.finishedAt)
+        let persistedCurrent = try XCTUnwrap(current.scan.finishedAt)
+        XCTAssertEqual(persistedPrevious.timeIntervalSince(time), 0, accuracy: 0.000_001)
+        XCTAssertEqual(span, persistedCurrent.timeIntervalSince(persistedPrevious))
+        XCTAssertGreaterThanOrEqual(span, 7200)
+        controller.window = .twentyFourHours
+        await controller.refresh()
+        if case let .baselineUnavailable(_, reason) = controller.result {
+            XCTAssertEqual(reason, .noAttemptAtCutoff)
+        } else {
+            XCTFail("换窗口应重新核对 SQLite 历史，不继续展示上一个窗口")
+        }
+    }
+
+    @MainActor
+    func testExplicitGrowthHistoryUnknownVolumeDoesNotOpenStoreAndVerifiedFailureStoresOnlyAttempt() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let unavailable = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) }, prepareCapture: { _ in .unavailable }
+        )
+        unavailable.select(f.root)
+        await unavailable.captureAndSave()
+        XCTAssertEqual(unavailable.phase, .unavailable)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: f.root)
+        let scope = try XCTUnwrap(sampler.historyVolumeIdentity())
+        let time = Date()
+        let failed = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            prepareCapture: { _ in .failed(scope, startedAt: time, finishedAt: time) }
+        )
+        failed.select(f.root)
+        await failed.captureAndSave()
+        XCTAssertEqual(failed.phase, .failed)
+        XCTAssertNil(failed.result)
+        let reopened = try GrowthHistoryLocalStore.open(in: f.support)
+        guard case let .unverified(scan) = try await reopened.latestSnapshotBatch(rootPath: f.root.path) else {
+            return XCTFail("有可信根的失败应保留可辨认的尝试")
+        }
+        XCTAssertEqual(scan.status, .failed)
+        let nodes = try await reopened.fileNodes(scanID: scan.id)
+        XCTAssertTrue(nodes.isEmpty)
+        try await reopened.close()
+    }
+
+    private func makeGrowthHistoryFixture() throws -> (home: URL, root: URL, support: URL) {
+        let canonical = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(canonical) }
+        let temporary = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+        let home = temporary.appendingPathComponent("spaceguard-history-test-\(UUID().uuidString)", isDirectory: true)
+        let root = home.appendingPathComponent("chosen-directory", isDirectory: true)
+        let support = home.appendingPathComponent("app-data", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+        return (home, root, support)
+    }
 
     func testSnapshotDiffAcrossAllTimeWindows() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
