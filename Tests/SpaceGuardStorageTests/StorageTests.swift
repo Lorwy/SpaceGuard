@@ -59,6 +59,134 @@ private func strings(_ database: SQLiteDatabase, _ sql: String) throws -> [Strin
 
 @Suite
 struct StorageTests {
+    @Test func versionFourUpgradeDoesNotCertifyLegacySnapshots() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let previous = try f.database()
+        try previous.transaction {
+            for migration in [StorageSchema.createVersion1, StorageSchema.createVersion2,
+                              StorageSchema.createVersion3, StorageSchema.createVersion4] {
+                try previous.execute(migration)
+            }
+            try previous.execute("""
+                INSERT INTO Scan (root_path, started_at, finished_at, status)
+                    VALUES ('/fixture/old-root', 1700000000, 1700000001, 'completed');
+                INSERT INTO DirectorySnapshot (captured_at, volume_id, file_id, path, allocated_size, file_count)
+                    VALUES (1700000001, 42, 9, '/fixture/old-root', 4096, 1);
+                PRAGMA user_version = 4;
+                """)
+        }
+        try previous.close()
+
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let old = try await store.snapshots(for: FileIdentity(volumeID: 42, fileID: 9))
+        #expect(old.first?.allocatedBytes == 4096)
+        if case let .unverified(scan) = try await store.latestSnapshotBatch(rootPath: "/fixture/old-root") {
+            #expect(scan.id == 1 && scan.status == .completed)
+        } else {
+            Issue.record("旧 v4 快照必须保持未认证")
+        }
+        let db = try f.database()
+        #expect(try integer(db, "PRAGMA user_version") == StorageSchema.currentVersion)
+        #expect(try integer(db, "SELECT COUNT(*) FROM DirectorySnapshot WHERE scan_id IS NULL") == 1)
+        #expect(try integer(db, "SELECT COUNT(*) FROM ScanSnapshotBatch") == 0)
+        try db.close()
+        try await store.close()
+    }
+
+    @Test func invalidScopeRollsBackAndLatestNeverFallsBackAfterRunningOrFailed() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let root = "/fixture/batch"
+        let volume = UUID()
+        let scan = try await store.beginScan(rootPath: root, volumeUUID: volume, startedAt: instant)
+        let target = FileIdentity(volumeID: identity.volumeID, fileID: 2)
+        let rows = try await store.appendFileNodes([directory(root, identity: identity)], scanID: scan)
+        let rootRow = try #require(rows.first)
+        _ = try await store.appendFileNodes([directory(root + "/child", identity: target, parent: rootRow)], scanID: scan)
+        let end = instant.addingTimeInterval(1)
+        let coverage = ScanSnapshotCoverage(
+            volumeUUID: volume, rootIdentity: identity, rootAllocatedBytes: 4096,
+            minimumAllocatedBytes: 0, directoryCount: 2
+        )
+        let rootSnapshot = DirectorySnapshot(identity: identity, path: root, capturedAt: end, allocatedBytes: 4096, fileCount: 1)
+        let badSnapshot = DirectorySnapshot(
+            identity: target, path: root + "/other", capturedAt: end, allocatedBytes: 1024, fileCount: 1
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await store.finishScanWithSnapshots(
+                id: scan, status: .completed, finishedAt: end, inaccessibleCount: 0,
+                snapshots: [rootSnapshot, badSnapshot], coverage: coverage
+            )
+        }
+        let raw = try f.database()
+        #expect(try integer(raw, "SELECT COUNT(*) FROM ScanSnapshotBatch") == 0)
+        #expect(try await store.scan(id: scan)?.status == .running)
+        #expect(try await store.snapshots(for: identity).isEmpty)
+        try raw.close()
+
+        let child = DirectorySnapshot(
+            identity: target, path: root + "/child", capturedAt: end, allocatedBytes: 1024, fileCount: 1
+        )
+        try await store.finishScanWithSnapshots(
+            id: scan, status: .completed, finishedAt: end, inaccessibleCount: 0,
+            snapshots: [rootSnapshot, child], coverage: coverage
+        )
+        if case let .overLimit(record) = try await store.latestSnapshotBatch(rootPath: root, limit: 1) {
+            #expect(record.id == scan)
+        } else {
+            Issue.record("读取上限不得截断并冒充完整")
+        }
+        let writer = try f.database()
+        // 另一连接占有写锁时，WAL 读仍可核实完整批次，不等待写连接释放。
+        try writer.execute("BEGIN IMMEDIATE")
+        if case let .complete(batch) = try await store.latestSnapshotBatch(rootPath: root) {
+            #expect(batch.snapshots == [rootSnapshot, child])
+            #expect(batch.directories.map(\.identity) == [identity, target])
+        } else {
+            Issue.record("应读回完整快照以及目录观测")
+        }
+
+        try writer.execute("ROLLBACK")
+        try writer.close()
+
+        // 新尝试的时间偏移不影响以开始顺序确定的最新记录。
+        let latest = try await store.beginScan(rootPath: root, volumeUUID: volume, startedAt: instant.addingTimeInterval(-1))
+        if case let .unverified(record) = try await store.latestSnapshotBatch(rootPath: root) {
+            #expect(record.id == latest && record.status == .running)
+        } else {
+            Issue.record("进行中的较新尝试不得被较旧批次覆盖")
+        }
+        try await store.finishScan(id: latest, status: .failed, finishedAt: end, inaccessibleCount: 1)
+        if case let .unverified(record) = try await store.latestSnapshotBatch(rootPath: root) {
+            #expect(record.id == latest && record.status == .failed)
+        } else {
+            Issue.record("失败的较新尝试不得被较旧批次覆盖")
+        }
+
+        // 仍允许既有保留策略压缩同一身份；缺了批次成员则保守拒绝。
+        try await store.appendSnapshots([DirectorySnapshot(
+            identity: target, path: child.path, capturedAt: end.addingTimeInterval(1), allocatedBytes: 2048, fileCount: 1
+        )])
+        let removed = try await store.compactSnapshots(for: target, before: end.addingTimeInterval(2), keepingLatest: 1)
+        #expect(removed == 1)
+        if case let .incomplete(record) = try await store.snapshotBatch(scanID: scan) {
+            #expect(record.id == scan)
+        } else {
+            Issue.record("旧快照压缩不得被当成真实目录变化")
+        }
+        try await store.close()
+    }
+
+    private func directory(_ path: String, identity: FileIdentity, parent: Int64? = nil) -> FileNode {
+        FileNode(
+            parentID: parent, name: (path as NSString).lastPathComponent, path: path, identity: identity,
+            fileType: .directory, size: SizeMetrics(logicalBytes: 0, allocatedBytes: 0),
+            timestamps: TimestampSet(firstSeenAt: instant), lastSeenAt: instant, permissionState: .accessible
+        )
+    }
+
     @Test func opensScanTablesInRealWALAndRetainsDataAfterReopen() async throws {
         let f = try Fixture()
         defer { f.clean() }
