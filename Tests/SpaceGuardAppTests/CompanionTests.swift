@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import SpaceGuardApp
 
@@ -232,5 +234,77 @@ extension CompanionTests {
 
         func instant() -> ContinuousClock.Instant { lock.withLock { current } }
         func advance(_ amount: Duration) { lock.withLock { current = current.advanced(by: amount) } }
+    }
+}
+
+extension CompanionTests {
+    @Test @MainActor
+    func localPromptCopiesDistinguishActionsInBothLanguages() {
+        let navigation = CompanionLocalPrompt.confirmation(.navigateToTab(.uninstall))
+        let preview = CompanionLocalPrompt.confirmation(.proposeReadOnlyPreview(.clean))
+        let handoff = CompanionLocalPrompt.confirmation(.shareSelectedTargetWithPhotoHarbor)
+        #expect(navigation.copy(isEnglish: false).title == "切换到「卸载」页？")
+        #expect(navigation.copy(isEnglish: true).title == "Go to the Uninstall page?")
+        #expect(navigation.copy(isEnglish: false).detail.contains("只切换"))
+        #expect(preview.copy(isEnglish: false).confirm == "同意只读查看")
+        #expect(preview.copy(isEnglish: true).confirm == "Allow read-only view")
+        #expect(preview.copy(isEnglish: true).detail.contains("No files are deleted, changed, or sent"))
+        #expect(handoff.copy(isEnglish: false).confirm == "同意交接")
+        #expect(handoff.copy(isEnglish: true).confirm == "Allow handoff")
+        #expect(handoff.copy(isEnglish: true).detail.contains("current selection"))
+        for intent in [navigation, preview, handoff] {
+            #expect(intent.copy(isEnglish: false).cancel == "取消")
+            #expect(intent.copy(isEnglish: true).cancel == "Cancel")
+        }
+    }
+
+    @Test @MainActor
+    func localPromptUsesOnlyTheInjectedResponseInAnInvisibleWindow() {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 210),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        var received: [CompanionLocalPromptView.Response] = []
+        let component = CompanionLocalPromptView(
+            presentation: .confirmation(.proposeReadOnlyPreview(.radar)),
+            isEnglish: true, onResponse: { received.append($0) }
+        )
+        let hosted = NSHostingView(rootView: component)
+        window.contentView = hosted
+        window.layoutIfNeeded()
+        hosted.layoutSubtreeIfNeeded()
+        #expect(hosted.window === window)
+        #expect(!window.isVisible)
+        #expect(!window.isKeyWindow)
+        #expect(received.isEmpty)
+        component.respond(.cancel)
+        component.respond(.confirm)
+        #expect(received == [.cancel, .confirm])
+    }
+
+    @Test @MainActor
+    func localPromptInstallationFeedbackIsPlainTextWithoutActions() throws {
+        #expect(CompanionLocalPrompt(installation: .installed) == nil)
+        let missing = try #require(CompanionLocalPrompt(installation: .notInstalled))
+        let unknown = try #require(CompanionLocalPrompt(installation: .unknown))
+        #expect(missing != unknown)
+        #expect(missing.copy(isEnglish: false).title == "未安装 PhotoHarbor")
+        #expect(unknown.copy(isEnglish: false).title == "暂无法确认 PhotoHarbor 是否已安装")
+        #expect(missing.copy(isEnglish: true).title != unknown.copy(isEnglish: true).title)
+        var received: [CompanionLocalPromptView.Response] = []
+        for feedback in [missing, unknown] {
+            let component = CompanionLocalPromptView(
+                presentation: feedback, isEnglish: false, onResponse: { received.append($0) }
+            )
+            #expect(component.copy.confirm == nil)
+            #expect(component.copy.cancel == nil)
+            #expect(!component.copy.detail.contains("://"))
+            component.respond(.confirm)
+            component.respond(.cancel)
+        }
+        #expect(received.isEmpty)
     }
 }
