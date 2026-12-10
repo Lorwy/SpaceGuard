@@ -93,8 +93,10 @@ struct SQLRow {
 final class SQLiteDatabase {
     private var handle: OpaquePointer?
     private var lastErrorCode: Int32?
+    private var historyWriterLease: (any Sendable)?
 
-    init(url: URL) throws {
+    init(url: URL, historyWriterLease: (any Sendable)? = nil) throws {
+        self.historyWriterLease = historyWriterLease
         guard url.isFileURL, url.path.hasPrefix("/"), !url.hasDirectoryPath,
               !url.path.utf8.contains(0) else {
             throw invalid("storage requires an absolute local database file URL")
@@ -116,6 +118,60 @@ final class SQLiteDatabase {
         handle = pointer
     }
 
+    /// 从已校验且无活动日志的数据库句柄读取有界内存副本。SQLite 永不接触原文件路径。
+    init(readOnlyHistoryFrom descriptor: Int32) throws {
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+              (100...(128 * 1024 * 1024)).contains(before.st_size),
+              let buffer = sqlite3_malloc64(UInt64(before.st_size))?.assumingMemoryBound(to: UInt8.self) else {
+            throw invalid("growth history database is unavailable or exceeds its read limit")
+        }
+        let count = Int(before.st_size)
+        var ownsBuffer = true
+        defer { if ownsBuffer { sqlite3_free(buffer) } }
+        var offset = 0
+        while offset < count {
+            try Task.checkCancellation()
+            let copied = pread(descriptor, buffer.advanced(by: offset), min(count - offset, 1 << 20), off_t(offset))
+            if copied < 0 && errno == EINTR { continue }
+            guard copied > 0 else { throw invalid("could not copy growth history database") }
+            offset += copied
+        }
+        var after = stat()
+        guard fstat(descriptor, &after) == 0,
+              after.st_size == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec,
+              UnsafeBufferPointer(start: buffer, count: 16).elementsEqual("SQLite format 3\0".utf8),
+              buffer[18] == buffer[19], buffer[18] == 1 || buffer[18] == 2 else {
+            throw invalid("growth history database changed or has an invalid header")
+        }
+
+        // SQLite 内存反序列化不支持 WAL：只将独立、已确认无活动日志的副本切到 rollback 文件头。
+        // 不触碰原库，亦不对活跃 WAL 选择跳过或回退。
+        buffer[18] = 1
+        buffer[19] = 1
+        var pointer: OpaquePointer?
+        let code = sqlite3_open_v2(":memory:", &pointer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        guard code == SQLITE_OK, let pointer else {
+            if let pointer { sqlite3_close_v2(pointer) }
+            throw Self.failure("open memory", code)
+        }
+        ownsBuffer = false // FREEONCLOSE 也负责反序列化失败时释放缓冲区。
+        let status = sqlite3_deserialize(
+            pointer, "main", buffer, Int64(count), Int64(count),
+            UInt32(SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY)
+        )
+        guard status == SQLITE_OK else {
+            sqlite3_close_v2(pointer)
+            throw Self.failure("deserialize history", status)
+        }
+        handle = pointer
+        try execute("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY")
+    }
+
     deinit {
         if let handle { sqlite3_close_v2(handle) }
     }
@@ -124,6 +180,7 @@ final class SQLiteDatabase {
         guard let handle else { return }
         try check(sqlite3_close(handle), "close")
         self.handle = nil
+        historyWriterLease = nil
     }
 
     func enableConnectionOptions() throws {

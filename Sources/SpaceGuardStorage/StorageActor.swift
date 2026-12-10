@@ -83,6 +83,23 @@ public actor StorageActor {
         self.database = database
     }
 
+    /// 只供私有增长历史写库使用；借据必须与 SQLite 连接同寿命。
+    package init(databaseURL: URL, historyWriterLease: any Sendable) throws {
+        let database = try SQLiteDatabase(url: databaseURL, historyWriterLease: historyWriterLease)
+        try StorageSchema.prepare(database)
+        self.database = database
+    }
+
+    /// 使用独立只读内存副本；不迁移历史版本，也不创建磁盘数据库或日志。
+    package init(readOnlyHistoryFrom descriptor: Int32) throws {
+        let database = try SQLiteDatabase(readOnlyHistoryFrom: descriptor)
+        let version = try database.query("PRAGMA user_version", decode: { try $0.integer(0) }).first
+        guard version == StorageSchema.currentVersion else {
+            throw invalid("unsupported read-only growth history schema")
+        }
+        self.database = database
+    }
+
     /// 关闭自己的连接，不删除数据库或快照；重复调用没有副作用。
     public func close() throws {
         try database.close()

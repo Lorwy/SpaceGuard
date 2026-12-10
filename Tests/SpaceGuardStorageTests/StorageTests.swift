@@ -739,3 +739,47 @@ struct StorageTests {
         try await store.close()
     }
 }
+
+@Suite
+struct ReadOnlyGrowthDatabaseTests {
+    @Test func checkpointedWALImageOpensWithoutDiskWritesAndRejectsMutations() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let writer = try StorageActor(databaseURL: f.databaseURL)
+        let id = try await writer.beginScan(rootPath: "/fixture", startedAt: instant)
+        try await writer.finishScan(id: id, status: .completed, finishedAt: instant, inaccessibleCount: 0)
+        try await writer.close()
+        let bytes = try Data(contentsOf: f.databaseURL)
+        #expect(bytes[18] == 2)
+        #expect(bytes[19] == 2)
+        let names = try FileManager.default.contentsOfDirectory(atPath: f.directory.path).sorted()
+        let descriptor = open(f.databaseURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        let reader = try StorageActor(readOnlyHistoryFrom: descriptor)
+        #expect(try await reader.scan(id: id)?.rootPath == "/fixture")
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await reader.beginScan(rootPath: "/must-not-write")
+        }
+        try await reader.close()
+        #expect(try Data(contentsOf: f.databaseURL) == bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: f.directory.path).sorted() == names)
+    }
+
+    @Test func oldVersionIsNotMigratedByReadOnlyHistory() throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let seed = try f.database()
+        try seed.execute(StorageSchema.createVersion1)
+        try seed.execute("PRAGMA user_version = 1")
+        try seed.close()
+        let before = try Data(contentsOf: f.databaseURL)
+        let descriptor = open(f.databaseURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        #expect(throws: SpaceGuardError.self) {
+            _ = try StorageActor(readOnlyHistoryFrom: descriptor)
+        }
+        #expect(try Data(contentsOf: f.databaseURL) == before)
+    }
+}

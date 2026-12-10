@@ -881,6 +881,102 @@
         }
       }
     },
+    "growth.history.viewSaved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Saved History"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看已有历史"
+          }
+        }
+      }
+    },
+    "growth.history.readingSaved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading saved history on this Mac…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在只读查看本机历史…"
+          }
+        }
+      }
+    },
+    "growth.history.historyLoaded": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved snapshots only. No new scan was run."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅展示已保存的快照，未执行新采集。"
+          }
+        }
+      }
+    },
+    "growth.history.historyNoRecords": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saved history for this folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此目录暂无已保存的快照。"
+          }
+        }
+      }
+    },
+    "growth.history.historyUnavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved history cannot be verified. If a writer is still open, close SpaceGuard and reopen it before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核验已有历史。如果写入连接仍打开，请退出再打开 SpaceGuard 后重试。"
+          }
+        }
+      }
+    },
+    "growth.history.historyPermissionDenied": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No permission to read saved history."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有读取已有历史的权限。"
+          }
+        }
+      }
+    },
     "growth.history.idle": {
       "localizations": {
         "en": {
