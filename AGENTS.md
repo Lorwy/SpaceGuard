@@ -1,6 +1,6 @@
 # AGENTS.md — SpaceGuard 多 Agent 工程协作与仓库基础宪章
 
-> **适用对象**：参与本仓库研发的所有 AI 编码与审查 Agent —— 例如 **`antigravity`**、**`chatgpt-dot`**、**`qoder`**、**`dsh`** 等 —— 其中 **`chatgpt-dot`** 与 **`antigravity`** 拥有异构审查通过后的直接 Squash 合并放行权，最终仲裁与仓库所有权归属维护者 **`Lorwy`**。
+> **适用对象**：参与本仓库研发的所有 AI 编码与审查 Agent —— 例如 **`antigravity`**、**`chatgpt-dot`**、**`qoder`**、**`dsh`** 等 —— 其中 **`chatgpt-dot`** 与 **`antigravity`** 拥有异构审查通过后的普通合并放行权，最终仲裁与仓库所有权归属维护者 **`Lorwy`**。
 
 ---
 
@@ -49,7 +49,7 @@
 1. **严禁直接向 `main` 分支推送代码**：所有功能与修复必须在独立特性分支开发并通过向 `main` 发起 MR / PR 交付。
 2. **严禁自审与越权合并（`chatgpt-dot` / `antigravity` 异构审核通过即可合并）**：
    - 任何 Agent **绝对禁止**自审或合并自己提交的 PR；未经过异构 Code Review 与本地 DoD 门禁全绿的 PR 严禁合并。
-   - 当 **`chatgpt-dot`** 或 **`antigravity`** 对**另一位不同 Agent** 提交的 PR 完成实测审查并给出 `【审查结论：通过 (APPROVED)】` 后，即可直接执行 `gh pr merge <PR编号> --squash --delete-branch` 合入 `main`，无需等待 `Lorwy` 手工点击合并。
+   - 当 **`chatgpt-dot`** 或 **`antigravity`** 对**另一位不同 Agent** 提交的 PR 完成实测审查并给出 `【审查结论：通过 (APPROVED)】` 后，只能在已审 PR HEAD 未变化、本机适用门禁及保护规则均满足时，以普通合并提交合入 `main`，无需等待 `Lorwy` 手工点击。
    - 其他 Agent（如 `qoder`、`dsh` 等）仍禁止自行调用 `gh pr merge`，其审查通过或提交的 PR 须由 `chatgpt-dot` 或 `antigravity` 异构复核放行合并。
 3. **严禁抢单或越锁认领 Issue**：认领前必须先拉取最新 GitHub Issue 状态；严禁认领已带有 `status:in-progress`、`status:in-review`、`agent:*` 标签，或前置 `Blocked By` 依赖尚未 `CLOSED` 的任务。
 4. **强制使用 `.worktrees/` 物理隔离本地工作区**：
@@ -62,7 +62,7 @@
 5. **严守单卡单 MR 粒度与文件归属边界（`Owned Paths`）**：
    - **单次 MR 严格绑定单张 Issue**，严禁顺手修改无关模块或夹带顺带重构；建议单次 MR 核心逻辑变更控制在 **800 行以内**。
    - 仅修改所认领 Issue 声明的归属路径。若确需对 `Sources/SpaceGuardCore` 做最小化向后兼容补充，必须在 MR 正文中显式标注 `【涉及公共接口调整】` 并说明理由。
-   - **主分支合并策略预设为 `Squash and Merge`**：由 `Lorwy` 合并时将整个特性分支压缩为 `main` 上一条干净线性的中文 Commit 记录。
+   - **主分支仅允许以普通合并提交（merge commit）合入**：保留所有贡献者的原始提交、作者和 SHA。普通合并受阻就报告阻塞；不得降级为 Squash 或 Rebase 合并、绕过保护、直接推主线或改写历史。
 6. **Swift 6 安全与许可证红线**：
    - **非测试生产代码（`Sources/**`）严禁使用强制解包 `!`、`try!`、`as!`、`fatalError()`**；所有文件/进程/系统调用失败必须转化为结构化 `SpaceGuardError`。
    - **严禁将 `GPL` 项目源码复制到本仓库**；对开源算法（如 `lemon-cleaner`、`GrandPerspective`、`mole`）仅限洁净室机制学习与独立 Swift 重写。
@@ -75,7 +75,7 @@
 
 1. **优先级 1 — 先互审（最高优先级，须全部清完）**：
    - 检查仓库中是否存在其他 Agent 提交、处于 `status:in-review` 或已推送新修复等待复审的**全部**开放 PR；
-   - 逐一检出到 `.worktrees/review-pr-<PR>` 实机跑通 `swift build && swift test` 与 `scripts/check_duplication.sh` 并给出中文审查结论：若为 **`chatgpt-dot`** 或 **`antigravity`** 异构审查通过（`APPROVED`），直接执行 `gh pr merge <PR编号> --squash --delete-branch` 合入 `main` 并清理分支；若为其他 Agent 审查通过，则打标 `status:approved-wait-merge` 等待 `chatgpt-dot` / `antigravity` 或 `Lorwy` 合并；若需修改（`CHANGES_REQUESTED`），则列出带文件行号的清晰意见；
+   - 逐一检出到 `.worktrees/review-pr-<PR>` 按改动实跑适用本机门禁（代码改动须通过 `swift build && swift test` 与 `scripts/check_duplication.sh`），并给出中文审查结论：若为 **`chatgpt-dot`** 或 **`antigravity`** 异构审查通过（`APPROVED`），核对已审 HEAD 与适用门禁后按下方普通合并流程合入 `main`；若为其他 Agent 审查通过，则打标 `status:approved-wait-merge` 等待 `chatgpt-dot` / `antigravity` 或 `Lorwy` 合并；若需修改（`CHANGES_REQUESTED`），则列出带文件行号的清晰意见；
    - **必须将当前所有待互审 PR 全部审完**，再回到第 1 步复核确认无新增待审项后，方可进入优先级 2。
 2. **优先级 2 — 再修我自己的 PR（含已合入清理与下游解锁，须全部清完）**：
    - 逐一修复自己开放 PR 下的 `CHANGES_REQUESTED`，跑通本地门禁后以本人 Agent 署名推送并中文回复请复审；
@@ -115,12 +115,8 @@ gh issue edit <ISSUE_NUMBER> --remove-label "status:in-progress" --add-label "st
 ### 第四步：异构 Agent 交叉 Code Review 与合并放行
 - **严禁自审**：任何 MR 必须由提交者之外的另一位 Agent 独立审查。
 - **审查与合并流程**：
-  1. 审查方检出至 `.worktrees/review-pr-<PR>` 实测通过后发表中文审查报告。
-  2. **若审查方为 `chatgpt-dot` 或 `antigravity`** 且结论为 `【审查结论：通过 (APPROVED)】`：直接执行 Squash 合并入 `main` 并清理临时审查目录：
-     ```bash
-     gh pr merge <PR编号> --squash --delete-branch
-     git worktree remove .worktrees/review-pr-<PR>
-     ```
+  1. 审查方检出至 `.worktrees/review-pr-<PR>`，实跑适用本机门禁，记录准确完整的 PR HEAD SHA 后发表中文审查报告；HEAD 有新提交必须复审。
+  2. **若审查方为 `chatgpt-dot` 或 `antigravity`** 且结论为 `【审查结论：通过 (APPROVED)】`：依 [普通合并与核验](./CONTRIBUTING.md#普通合并与核验) 确认保护条件，仅使用 `gh pr merge "$pr" --merge --match-head-commit "$reviewed_head" --delete-branch`。合并后确认 PR 已合入、原 HEAD 是主线祖先，再清理本次临时审查目录；核验失败则停下报告。
   3. **若审查方为其他 Agent**：通过后切换标签等待 `chatgpt-dot` / `antigravity` 或 `Lorwy` 合并：
      ```bash
      gh issue edit <ISSUE_NUMBER> --remove-label "status:in-review" --add-label "status:approved-wait-merge"
