@@ -90,3 +90,53 @@ final class XPCConfigurationAndPermissionTests: XCTestCase {
         XCTAssertTrue(XPCTestFixtures.validIdentity.isValidFormat())
     }
 }
+
+extension XPCConfigurationAndPermissionTests {
+    func testEnabledConfigurationWithoutTransportStillDegradesAfterPreflightChecks() async {
+        let store = InMemoryXPCPermissionStore(initialState: .granted)
+        let client = ReadOnlyXPCClient(
+            configuration: XPCTestFixtures.makeEnabledConfiguration(installationState: .notInstalled),
+            clientIdentity: XPCTestFixtures.validIdentity, permissionStore: store
+        )
+
+        let notInstalled = await client.evaluateAvailability()
+        XCTAssertEqual(notInstalled, .degraded(reason: .helperNotInstalled))
+
+        await client.updateConfiguration(XPCTestFixtures.makeEnabledConfiguration())
+        let disconnected = await client.evaluateAvailability()
+        XCTAssertEqual(disconnected, .degraded(reason: .transportUnavailable))
+        XCTAssertFalse(disconnected.isAvailable)
+
+        let status = await client.queryHelperStatus()
+        let snapshots = await client.listLocalAPFSSnapshots()
+        XCTAssertEqual(status, .failure(.transportUnavailable))
+        XCTAssertEqual(snapshots, .failure(.transportUnavailable))
+
+        await client.revokePermission()
+        let revoked = await client.evaluateAvailability()
+        XCTAssertEqual(revoked, .degraded(reason: .permissionRevoked))
+    }
+
+    func testInjectedTransportAvailabilityDoesNotSendAProbe() async {
+        let transport = AvailabilityProbeCounter()
+        let client = ReadOnlyXPCClient(
+            configuration: XPCTestFixtures.makeEnabledConfiguration(),
+            clientIdentity: XPCTestFixtures.validIdentity,
+            permissionStore: InMemoryXPCPermissionStore(initialState: .granted),
+            transport: transport
+        )
+        let availability = await client.evaluateAvailability()
+        let sends = await transport.sends
+        XCTAssertEqual(availability, .available, "状态只代表满足配置和权限门禁、不证明已联通")
+        XCTAssertEqual(sends, 0)
+    }
+
+    private actor AvailabilityProbeCounter: ReadOnlyXPCTransport {
+        private(set) var sends = 0
+
+        func send(_ request: ReadOnlyXPCRequest) async -> Result<ReadOnlyXPCResponse, ReadOnlyXPCError> {
+            sends += 1
+            return .failure(.transportUnavailable)
+        }
+    }
+}
