@@ -121,6 +121,10 @@ struct GrowthExamplePage: View {
                     .onChange(of: history.window) { _, _ in Task { await history.refresh() } }
                     historyResult
                 }
+                Divider()
+                SelectedDirectoryFileObservationView(
+                    isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+                )
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)

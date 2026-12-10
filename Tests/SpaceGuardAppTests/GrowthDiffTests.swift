@@ -2502,3 +2502,105 @@ extension GrowthDiffTests {
         XCTAssertNil(viewer.directoryRanking)
     }
 }
+
+extension GrowthDiffTests {
+    @MainActor
+    func testSelectedFileObservationExplicitlyLoadsNativeMetadataAndCapsDisplay() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        for index in 0...100 {
+            let path = fixture.root.appendingPathComponent("fixture-\(index).bin")
+            try Data([UInt8(index)]).write(to: path)
+        }
+        let subdirectory = fixture.root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: false)
+
+        let controller = SelectedDirectoryFileObservationController()
+        XCTAssertNil(controller.observe())
+        controller.select(fixture.root)
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertNil(controller.result)
+        let operation = try XCTUnwrap(controller.observe())
+        await operation.value
+
+        XCTAssertEqual(controller.phase, .completed)
+        let result = try XCTUnwrap(controller.result)
+        XCTAssertEqual(result.observedPathCount, 101)
+        XCTAssertEqual(result.rows.count, SelectedDirectoryFileObservation.displayLimit)
+        XCTAssertFalse(result.hasCoverageGap)
+        XCTAssertEqual(Set(result.rows.map(\.relativePath)).count, 100)
+        XCTAssertTrue(result.rows.allSatisfy {
+            $0.relativePath.hasPrefix("fixture-") && $0.createdAt != nil && $0.observedAt >= ($0.createdAt ?? .distantFuture)
+        })
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.support.path).isEmpty)
+    }
+
+    @MainActor
+    func testSelectedFileObservationCannotPublishAfterCancelOrReplacement() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        try Data([23]).write(to: fixture.root.appendingPathComponent("old.bin"))
+        let seeded = SelectedDirectoryFileObservationController()
+        seeded.select(fixture.root)
+        let seedOperation = try XCTUnwrap(seeded.observe())
+        await seedOperation.value
+        let stale = try XCTUnwrap(seeded.result)
+        let (started, signalStarted) = AsyncStream<Void>.makeStream()
+        let (release, signalRelease) = AsyncStream<Void>.makeStream()
+        let prior = fixture.root
+        let controller = SelectedDirectoryFileObservationController { url in
+            if url == prior {
+                signalStarted.yield()
+                for await _ in release { break }
+                return stale
+            }
+            return nil
+        }
+        controller.select(prior)
+        let oldOperation = try XCTUnwrap(controller.observe())
+        var startedIterator = started.makeAsyncIterator()
+        _ = await startedIterator.next()
+        controller.cancel()
+        XCTAssertEqual(controller.phase, .cancelled)
+        XCTAssertNil(controller.result)
+        let newer = fixture.home.appendingPathComponent("other", isDirectory: true)
+        controller.select(newer)
+        let newOperation = try XCTUnwrap(controller.observe())
+        signalRelease.yield()
+        signalRelease.finish()
+        signalStarted.finish()
+        await newOperation.value
+        await oldOperation.value
+        XCTAssertEqual(controller.selectedURL, newer)
+        XCTAssertEqual(controller.phase, .failed)
+        XCTAssertNil(controller.result)
+        controller.reset()
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertNil(controller.selectedURL)
+    }
+}
+
+
+extension GrowthDiffTests {
+    @MainActor
+    func testSelectedFileObservationDisclosesDepthCoverageWithoutClaimingAbsence() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        try Data([1]).write(to: fixture.root.appendingPathComponent("visible.bin"))
+        let deeper = (0..<16).reduce(fixture.root) { directory, _ in
+            directory.appendingPathComponent("nested", isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: deeper, withIntermediateDirectories: true)
+        try Data([2]).write(to: deeper.appendingPathComponent("outside-budget.bin"))
+
+        let controller = SelectedDirectoryFileObservationController()
+        controller.select(fixture.root)
+        let operation = try XCTUnwrap(controller.observe())
+        await operation.value
+
+        let result = try XCTUnwrap(controller.result)
+        XCTAssertTrue(result.hasCoverageGap)
+        XCTAssertEqual(result.observedPathCount, 1)
+        XCTAssertEqual(result.rows.map(\.relativePath), ["visible.bin"])
+    }
+}
