@@ -6,6 +6,7 @@ struct OverviewExamplePage: View {
     let localization: LocalizationController
     let onGuideNavigate: (OverviewGuideDestination) -> Void
 
+    @State private var showingSavedDirectory = false
     @State private var scenario: InsightExampleScenario = .standard
     @State private var viewModel: OverviewDashboardViewModel
 
@@ -31,6 +32,25 @@ struct OverviewExamplePage: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Button(localization.text("growth.history.example")) { showingSavedDirectory = false }
+                    .disabled(!showingSavedDirectory)
+                Button(isEnglish ? "Saved folder summary" : "已存目录摘要") { showingSavedDirectory = true }
+                    .disabled(showingSavedDirectory)
+            }
+            .padding(12)
+            if showingSavedDirectory {
+                SelectedDirectoryOverviewView(isEnglish: isEnglish)
+            } else {
+                exampleContent
+            }
+        }
+    }
+
+    private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
+
+    private var exampleContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             InsightExampleBanner(
                 title: localization.text(AppDestination.overview.titleKey),
