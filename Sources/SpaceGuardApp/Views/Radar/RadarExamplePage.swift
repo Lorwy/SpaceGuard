@@ -4,7 +4,7 @@ import SwiftUI
 
 /// 示例入口只展示合成内存数据，不连接任何扫描或文件预览动作。
 enum RadarMapPresentation {
-    case example, scan
+    case example, scan, selectedDirectory
 
     var allowsFileActions: Bool { self == .scan }
 

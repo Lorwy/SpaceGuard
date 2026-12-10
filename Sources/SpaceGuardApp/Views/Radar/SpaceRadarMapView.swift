@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import SpaceGuardCore
 import SpaceGuardScanner
 import SwiftUI
 
@@ -170,6 +171,146 @@ public final class RadarViewModel {
         }
     }
 
+    // MARK: - 正式选定目录（与既有夹具入口相互隔离）
+
+    typealias DirectoryRun = @Sendable (@escaping ScannerActor.ProgressHandler) async throws -> ScanResult
+
+    enum SelectedDirectoryNotice: Equatable {
+        case cancelled, permissionDenied, unavailable
+    }
+
+    private struct SelectedWork: Sendable {
+        let generation: UInt64
+        let path: String
+        let run: DirectoryRun
+    }
+
+    private enum SelectedOutcome: Sendable {
+        case map(RadarScanCoverageSummary, RadarTreeNode)
+        case cancelled, permissionDenied, unavailable
+    }
+
+    private(set) var selectedDirectoryPath: String?
+    private(set) var selectedDirectoryNotice: SelectedDirectoryNotice?
+    @ObservationIgnored private var selectedDirectoryQueue: SelectedWork?
+    @ObservationIgnored private var selectedDirectoryPump: Task<Void, Never>?
+    @ObservationIgnored private var selectedDirectoryWorker: Task<SelectedOutcome, Never>?
+
+    /// 仅由目录选择器确认后调用。nil 表示取消选择，保留现有地图和运行状态。
+    @discardableResult
+    func acceptSelectedDirectory(
+        _ url: URL?,
+        makeRun: (URL) throws -> DirectoryRun = RadarViewModel.makeSelectedDirectoryRun
+    ) -> Task<Void, Never>? {
+        guard let url else { return nil }
+        currentScanGeneration &+= 1
+        let generation = currentScanGeneration
+        selectedDirectoryWorker?.cancel()
+        selectedDirectoryQueue = nil
+        selectedDirectoryPath = url.path
+        selectedDirectoryNotice = nil
+        coverageSummary = nil
+        scanProgress = nil
+        scanErrorMessage = nil
+        applyLoadedTree(nil)
+
+        do {
+            let run = try makeRun(url)
+            selectedDirectoryQueue = SelectedWork(generation: generation, path: url.path, run: run)
+            isScanning = true
+            if selectedDirectoryPump == nil {
+                selectedDirectoryPump = Task { [weak self] in
+                    await self?.drainSelectedDirectoryQueue()
+                }
+            }
+            return selectedDirectoryPump
+        } catch SpaceGuardError.permissionDenied {
+            isScanning = false
+            selectedDirectoryNotice = .permissionDenied
+            return nil
+        } catch {
+            isScanning = false
+            selectedDirectoryNotice = .unavailable
+            return nil
+        }
+    }
+
+    /// 即刻停更；正在执行的本地 I/O 只能协作结束，不会为其创建并行替代任务。
+    func cancelSelectedDirectoryScan() {
+        guard isScanning else { return }
+        currentScanGeneration &+= 1
+        selectedDirectoryQueue = nil
+        selectedDirectoryWorker?.cancel()
+        isScanning = false
+        scanProgress = nil
+        selectedDirectoryNotice = .cancelled
+    }
+
+    private func drainSelectedDirectoryQueue() async {
+        while let work = selectedDirectoryQueue {
+            selectedDirectoryQueue = nil
+            let progress: ScannerActor.ProgressHandler = { [weak self] value in
+                await self?.receiveSelectedProgress(value, generation: work.generation)
+            }
+            let worker = Task.detached(priority: .userInitiated) {
+                do {
+                    try Task.checkCancellation()
+                    let result = try await work.run(progress)
+                    try Task.checkCancellation()
+                    guard result.status != .cancelled else { return SelectedOutcome.cancelled }
+                    if result.status == .failed, result.gaps.contains(where: {
+                        $0.kind == .permissionDenied || $0.kind == .sipProtected
+                    }) { return .permissionDenied }
+                    guard result.status == .completed,
+                          result.rootPath.utf8.elementsEqual(work.path.utf8),
+                          let tree = RadarTreeNode.buildTree(from: result) else { return .unavailable }
+                    try Task.checkCancellation()
+                    return .map(RadarScanCoverageSummary(scanResult: result), tree)
+                } catch is CancellationError {
+                    return .cancelled
+                } catch SpaceGuardError.permissionDenied {
+                    return .permissionDenied
+                } catch {
+                    return .unavailable
+                }
+            }
+            selectedDirectoryWorker = worker
+            let outcome = await worker.value
+            selectedDirectoryWorker = nil
+            guard currentScanGeneration == work.generation else { continue }
+            isScanning = false
+            scanProgress = nil
+            switch outcome {
+            case let .map(summary, tree):
+                coverageSummary = summary
+                applyLoadedTree(tree)
+            case .cancelled:
+                selectedDirectoryNotice = .cancelled
+            case .permissionDenied:
+                selectedDirectoryNotice = .permissionDenied
+            case .unavailable:
+                selectedDirectoryNotice = .unavailable
+            }
+        }
+        selectedDirectoryPump = nil
+    }
+
+    private func receiveSelectedProgress(_ progress: ScanProgress, generation: UInt64) {
+        guard isScanning, currentScanGeneration == generation else { return }
+        scanProgress = progress
+    }
+
+    private nonisolated static func makeSelectedDirectoryRun(_ url: URL) throws -> DirectoryRun {
+        // 在选择确认时获得目录能力；实际目录遍历和建图不占用主线程。
+        let scanner = ScannerActor(sampler: try SelectedDirectorySampler(selectedDirectoryURL: url))
+        return { progress in
+            try await scanner.scan(
+                rootURL: url, configuration: ScanConfiguration(followMountPoints: false, maxDepth: 64),
+                storage: nil, onProgress: progress
+            )
+        }
+    }
+
     /// 选中指定节点（同步 Treemap、`NSOutlineView`、右侧检视器，并清理前序预览）。
     public func selectNode(id: String?) {
         if selectedNodeID != id {
@@ -261,6 +402,7 @@ public struct SpaceRadarMapView: View {
     private let localization: LocalizationController?
     private let mode: RadarMapPresentation
     @State private var quickLookCoordinator: QuickLookCoordinator?
+    @State private var selectedDirectoryPicker: NSOpenPanel?
 
     private var viewModel: RadarViewModel {
         externalViewModel ?? ownedViewModel
@@ -289,7 +431,11 @@ public struct SpaceRadarMapView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if mode.allowsFileActions { scanHeaderBar }
+            if mode == .selectedDirectory {
+                selectedDirectoryHeader
+            } else if mode.allowsFileActions {
+                scanHeaderBar
+            }
             Divider()
 
             TreemapBreadcrumbBar(
@@ -302,7 +448,7 @@ public struct SpaceRadarMapView: View {
             Divider()
 
             if let currentRoot = viewModel.currentRootNode {
-                if mode == .example {
+                if mode != .scan {
                     GeometryReader { geometry in
                         if mode.showsSideInspector(at: geometry.size.width) {
                             splitMap(currentRoot)
@@ -328,6 +474,12 @@ public struct SpaceRadarMapView: View {
         }
         .onDisappear {
             quickLookCoordinator?.clearPreview()
+            if mode == .selectedDirectory {
+                let panel = selectedDirectoryPicker
+                selectedDirectoryPicker = nil
+                panel?.cancel(nil)
+                viewModel.cancelSelectedDirectoryScan()
+            }
         }
     }
 
@@ -391,6 +543,10 @@ public struct SpaceRadarMapView: View {
         }
         let description = if mode == .example {
             isEnglish ? "No disk was scanned." : "没有执行磁盘扫描。"
+        } else if mode == .selectedDirectory {
+            isEnglish
+                ? "Choose a local directory to view its space map. Nothing is scanned until you choose."
+                : "选择一个本地目录查看空间地图。确认前不会扫描任何内容。"
         } else {
             isEnglish
                 ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
@@ -403,6 +559,74 @@ public struct SpaceRadarMapView: View {
     private func requestQuickLook() {
         guard mode.allowsFileActions, let quickLookCoordinator else { return }
         viewModel.triggerQuickLookForSelected(using: quickLookCoordinator)
+    }
+
+    private var selectedDirectoryHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button {
+                    showSelectedDirectoryPicker()
+                } label: {
+                    Label(
+                        isEnglish ? "Choose Directory & Scan" : "选择目录只读扫描",
+                        systemImage: "folder.badge.magnifyingglass"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedDirectoryPicker != nil)
+
+                if viewModel.isScanning {
+                    ProgressView().controlSize(.small)
+                    Text(scanProgressText).font(.caption).lineLimit(1)
+                    Button(isEnglish ? "Cancel Scan" : "取消扫描") {
+                        viewModel.cancelSelectedDirectoryScan()
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if let path = viewModel.selectedDirectoryPath {
+                Text(path).font(.caption).lineLimit(1).truncationMode(.middle).help(path)
+            }
+            if let notice = viewModel.selectedDirectoryNotice {
+                switch notice {
+                case .cancelled:
+                    Text(isEnglish ? "Scan cancelled." : "扫描已取消。")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .permissionDenied:
+                    Text(isEnglish
+                         ? "No read access to the selected directory. Choose another directory."
+                         : "没有所选目录的读取权限。请选择其他目录。")
+                        .font(.caption).foregroundStyle(.orange)
+                case .unavailable:
+                    Text(isEnglish
+                         ? "Could not read the selected directory. Choose another local directory."
+                         : "无法读取所选目录。请选择其他本地目录。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } else if let summary = viewModel.coverageSummary {
+                Text(summary.selectedDirectoryBanner(isEnglish: isEnglish))
+                    .font(.caption).foregroundStyle(summary.isComplete ? Color.secondary : Color.orange)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.background)
+    }
+
+    private func showSelectedDirectoryPicker() {
+        guard mode == .selectedDirectory, selectedDirectoryPicker == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.prompt = isEnglish ? "Scan (Read-Only)" : "只读扫描"
+        selectedDirectoryPicker = panel
+        panel.begin { response in
+            guard selectedDirectoryPicker === panel else { return }
+            selectedDirectoryPicker = nil
+            viewModel.acceptSelectedDirectory(response == .OK ? panel.url : nil)
+        }
     }
 
     private var scanHeaderBar: some View {
