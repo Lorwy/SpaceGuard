@@ -14,6 +14,13 @@ package struct SelectedDirectoryVolumeIdentity: Sendable, Equatable {
     }
 }
 
+/// 选定目录会话内部使用的不透明短期借用凭据，不授予系统权限，也不包含原始路径文字。
+package struct SelectedDirectoryFileReadPermit: Sendable {
+    fileprivate let sessionID: UUID
+    fileprivate let lookupKey: Data
+    fileprivate let deadline: ContinuousClock.Instant
+}
+
 /// 仅供用户明确选择目录后的只读扫描。持有选中目录对象，不以可变绝对路径重新打开。
 /// 选择、遍历与发布不是文件系统原子快照；未知边界一律报告缺口。
 public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Sendable {
@@ -31,6 +38,13 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
     private let denylist: HardcodedDenylist
     private let limit: Int
     private let lock = NSLock()
+    private let contentBorrowLock = NSLock()
+    private let contentSessionID = UUID()
+    private let contentNow: @Sendable () -> ContinuousClock.Instant
+    private static let maximumContentObservations = 4_096
+    private var contentReadsEnabled: Bool
+    private var observedRegularFiles: [Data: FileObservation] = [:]
+    private var contentObservationAttempts = 0
     // 变动只在 lock 内；只登记已从上一级目录句柄观察到的同卷目录。
     private var observedDirectories: [Data: FileIdentity] = [:]
     private var admittedEntryCount = 0
@@ -42,7 +56,18 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
         try self.init(selectedDirectoryURL: selectedDirectoryURL, maximumEntries: 100_000)
     }
 
-    init(selectedDirectoryURL: URL, maximumEntries: Int) throws {
+    /// 受信包内调用方专用；仅在已明确选择本地目录并确认内容用途后开启。
+    package convenience init(selectedDirectoryURL: URL, enableContentObservation: Bool) throws {
+        try self.init(
+            selectedDirectoryURL: selectedDirectoryURL, maximumEntries: 100_000,
+            enableContentObservation: enableContentObservation
+        )
+    }
+
+    init(
+        selectedDirectoryURL: URL, maximumEntries: Int, enableContentObservation: Bool = false,
+        contentNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) throws {
         let path = selectedDirectoryURL.path
         let denylist = HardcodedDenylist()
         guard selectedDirectoryURL.isFileURL,
@@ -58,6 +83,8 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
         self.denylist = denylist
         self.limit = max(1, maximumEntries)
         self.root = acquired.directory
+        self.contentReadsEnabled = enableContentObservation
+        self.contentNow = contentNow
     }
 
     public func canonicalizeRootPath(_ path: String) -> String {
@@ -148,6 +175,8 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
             // 下游以 String 建树；若文件系统的两个名字会被 Swift 合并，不猜测其归属。
             var names = Set<String>()
             var directories: [Data: FileIdentity] = [:]
+            var contentObservations: [Data: FileObservation] = [:]
+            let canRecordContent = lock.withLock { contentReadsEnabled }
             var logicalBytes: Int64 = 0
             var allocatedBytes: Int64 = 0
             for child in listing.entries {
@@ -164,6 +193,13 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
                     && child.datalessState == .local && child.identity.volumeID == rootIdentity.volumeID {
                     directories[Data(child.path.utf8)] = child.identity
                 }
+                if canRecordContent, child.fileType == .regularFile, child.permissionState == .accessible,
+                   child.datalessState == .local, child.identity.volumeID == identity.volumeID, !Task.isCancelled,
+                   reserveContentObservationAttempt(),
+                   let observed = Self.contentObservation(for: child, parentPath: path, parent: directory,
+                                                          parentIdentity: identity) {
+                    contentObservations[Data(child.path.utf8)] = observed
+                }
             }
             if Task.isCancelled { throw Self.cancelled(path) }
             try lock.withLock {
@@ -176,11 +212,196 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
                     }
                 }
                 for (key, identity) in directories { observedDirectories[key] = identity }
+                if contentReadsEnabled {
+                    for (key, observation) in contentObservations {
+                        if let previous = observedRegularFiles[key] {
+                            // 不以重复枚举覆盖旧证据；两次事实不一致时停用该内容会话。
+                            if previous != observation {
+                                contentReadsEnabled = false
+                                observedRegularFiles.removeAll()
+                                break
+                            }
+                        } else if observedRegularFiles.count < Self.maximumContentObservations {
+                            observedRegularFiles[key] = observation
+                        }
+                    }
+                }
                 admittedEntryCount += listing.entries.count
                 admittedLogicalBytes = mergedLogical
                 admittedAllocatedBytes = mergedAllocated
             }
             return listing.entries
+        }
+    }
+
+    /// 从已返回的扫描条目取得短期凭据。路径仅索引本会话登记簿，不能触发任意目标打开。
+    package func contentReadPermit(for entry: ScannedEntry) -> SelectedDirectoryFileReadPermit? {
+        guard !Task.isCancelled else { return nil }
+        let key = Data(entry.node.path.utf8)
+        return lock.withLock {
+            guard contentReadsEnabled, let observation = observedRegularFiles[key],
+                  observation.matches(entry) else { return nil }
+            return SelectedDirectoryFileReadPermit(
+                sessionID: contentSessionID, lookupKey: key, deadline: contentNow().advanced(by: .seconds(60))
+            )
+        }
+    }
+
+    /// 结束后不可重新启用；已进入的同步体无法被强制中断，但其结果不再交付。
+    package func endContentObservation() {
+        lock.withLock {
+            contentReadsEnabled = false
+            observedRegularFiles.removeAll()
+        }
+    }
+
+    /// 短时同步借用一个只读描述符，调用方不得关闭、保留 fd 或去掉线程云占位保护。
+    /// 调用方只返回内存派生值，不可跨 await、创建持久副本或据此获得清理权限。
+    /// 元数据复核非原子快照；底层 open 不承诺并发变化下的原子普通文件限定。
+    package func withObservedRegularFileDescriptor<Value>(
+        _ permit: SelectedDirectoryFileReadPermit, _ body: (Int32) throws -> Value
+    ) throws -> Value {
+        let result = withReadPolicy(path: rootPath) {
+            guard contentBorrowLock.try() else { throw Self.invalidScope(rootPath) }
+            defer { contentBorrowLock.unlock() }
+            let observation = try currentObservation(permit)
+            let (parent, parentIdentity) = try openObservedDirectory(at: observation.parentPath)
+            guard parentIdentity == observation.parentIdentity else { throw Self.invalidScope(rootPath) }
+            try Self.checkLocalMount(parent.fd, path: rootPath)
+            let before = try Self.regularFileState(named: observation.name, parent: parent, path: rootPath)
+            guard before == observation.file else { throw Self.invalidScope(rootPath) }
+            _ = try currentObservation(permit)
+
+            // 不跟随末段链接，不等待特殊对象；真正交付前还需对已打开对象独立复核。
+            let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+            let fd = withExtendedLifetime(parent) { openat(parent.fd, observation.name, flags) }
+            guard fd >= 0 else { throw Self.openFailure(rootPath, errno) }
+            defer { _ = Darwin.close(fd) }
+            try verifyBorrow(fd: fd, observation: observation, permit: permit)
+            let value = try body(fd)
+            try verifyBorrow(fd: fd, observation: observation, permit: permit)
+            return value
+        }
+        return try result.get()
+    }
+
+    private func currentObservation(_ permit: SelectedDirectoryFileReadPermit) throws -> FileObservation {
+        if Task.isCancelled { throw Self.cancelled(rootPath) }
+        return try lock.withLock {
+            guard permit.sessionID == contentSessionID, contentNow() < permit.deadline,
+                  contentReadsEnabled, let observation = observedRegularFiles[permit.lookupKey] else {
+                throw Self.invalidScope(rootPath)
+            }
+            return observation
+        }
+    }
+
+    private func verifyBorrow(
+        fd: Int32, observation: FileObservation, permit: SelectedDirectoryFileReadPermit
+    ) throws {
+        try Self.checkLocalMount(fd, path: rootPath)
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, flags & O_ACCMODE == O_RDONLY else { throw Self.invalidScope(rootPath) }
+        let (parent, parentIdentity) = try openObservedDirectory(at: observation.parentPath)
+        guard parentIdentity == observation.parentIdentity,
+              try Self.regularFileState(named: observation.name, parent: parent, path: rootPath) == observation.file else {
+            throw Self.invalidScope(rootPath)
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw Self.openFailure(rootPath, errno) }
+        guard RegularFileState(info) == observation.file,
+              try currentObservation(permit) == observation else { throw Self.invalidScope(rootPath) }
+    }
+
+    private static func checkLocalMount(_ fd: Int32, path: String) throws {
+        var mount = statfs()
+        guard fstatfs(fd, &mount) == 0 else { throw openFailure(path, errno) }
+        guard mount.f_flags & UInt32(MNT_LOCAL) != 0 else { throw invalidScope(path) }
+    }
+
+    /// 成功和失败都占尝试预算，避免缺口多时对整树反复核对。
+    private func reserveContentObservationAttempt() -> Bool {
+        lock.withLock {
+            guard contentReadsEnabled, contentObservationAttempts < Self.maximumContentObservations else { return false }
+            contentObservationAttempts += 1
+            return true
+        }
+    }
+
+    private static func contentObservation(
+        for child: PosixSampledMetadata, parentPath: String, parent: OpenDirectory, parentIdentity: FileIdentity
+    ) -> FileObservation? {
+        guard !Task.isCancelled, let state = try? regularFileState(named: child.name, parent: parent, path: parentPath),
+              child.identity == state.identity, child.logicalBytes == state.bytes,
+              child.timestamps.modifiedAt == state.modified.date,
+              child.flags == UInt64(state.flags), child.linkCount == UInt64(state.links) else { return nil }
+        return FileObservation(
+            parentPath: parentPath, name: child.name, parentIdentity: parentIdentity,
+            observedAt: child.timestamps.firstSeenAt, file: state
+        )
+    }
+
+    private static func regularFileState(named name: String, parent: OpenDirectory, path: String) throws -> RegularFileState {
+        var info = stat()
+        let status = withExtendedLifetime(parent) { fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) }
+        guard status == 0 else { throw openFailure(path, errno) }
+        guard let state = RegularFileState(info) else { throw invalidScope(path) }
+        return state
+    }
+
+    private struct FileObservation: Equatable {
+        let parentPath: String
+        let name: String
+        let parentIdentity: FileIdentity
+        let observedAt: Date
+        let file: RegularFileState
+
+        func matches(_ entry: ScannedEntry) -> Bool {
+            let node = entry.node
+            return node.name.utf8.elementsEqual(name.utf8) && node.identity == file.identity
+                && node.fileType == .regularFile && node.size.logicalBytes == file.bytes
+                && node.permissionState == .accessible && entry.datalessState == .local
+                && node.timestamps.modifiedAt == file.modified.date && node.lastSeenAt == observedAt
+                && node.flags == UInt64(file.flags) && entry.linkCount == UInt64(file.links)
+        }
+    }
+
+    private struct RegularFileState: Equatable {
+        struct Stamp: Equatable {
+            let seconds: Int
+            let nanoseconds: Int
+
+            init?(_ value: timespec) {
+                guard value.tv_sec > 0, (0..<1_000_000_000).contains(value.tv_nsec) else { return nil }
+                seconds = value.tv_sec
+                nanoseconds = value.tv_nsec
+            }
+
+            var date: Date { Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1_000_000_000) }
+        }
+
+        let identity: FileIdentity
+        let bytes: Int64
+        let flags: UInt32
+        let links: UInt16
+        let mode: mode_t
+        let generation: UInt32
+        let modified: Stamp
+        let changed: Stamp
+
+        init?(_ info: stat) {
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  info.st_flags & UInt32(SF_DATALESS) == 0, info.st_dev != 0, info.st_ino != 0,
+                  info.st_size >= 0, info.st_nlink > 0,
+                  let modified = Stamp(info.st_mtimespec), let changed = Stamp(info.st_ctimespec) else { return nil }
+            identity = FileIdentity(volumeID: UInt64(UInt32(bitPattern: info.st_dev)), fileID: UInt64(info.st_ino))
+            bytes = info.st_size
+            flags = info.st_flags
+            links = info.st_nlink
+            mode = info.st_mode
+            generation = info.st_gen
+            self.modified = modified
+            self.changed = changed
         }
     }
 
