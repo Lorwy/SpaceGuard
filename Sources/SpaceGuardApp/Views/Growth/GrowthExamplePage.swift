@@ -157,6 +157,11 @@ struct GrowthExamplePage: View {
         case nil:
             Text(text("reading"))
         }
+        if let changes = history.presenceChanges {
+            SelectedDirectoryPresenceChangesView(
+                changes: changes, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+            )
+        }
     }
 
     private func captured(_ batch: ScanSnapshotBatch) -> some View {
@@ -227,6 +232,10 @@ final class GrowthHistoryController {
     /// 与现有已选目录/窗口的结果共用同一状态，不另存可能过期的排行。
     var directoryRanking: SelectedDirectoryGrowthRanking? {
         SelectedDirectoryGrowthRanking.from(result, window: window)
+    }
+
+    var presenceChanges: SelectedDirectoryPresenceChanges? {
+        SelectedDirectoryPresenceChanges.from(result, window: window)
     }
 
     private let openStore: @Sendable () throws -> StorageActor
