@@ -2807,3 +2807,83 @@ extension GrowthDiffTests {
         XCTAssertEqual(viewer.presenceChanges, expected)
     }
 }
+
+extension GrowthDiffTests {
+    func testCreationFilterUsesScanCompletionInclusiveBoundsAndCountsBeforeTruncation() throws {
+        let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let offsets: [TimeInterval?] = Array(repeating: -60, count: 101) + [
+            0, -86_400, -86_401, -604_800, -604_801, nil, 1,
+        ]
+        let result = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: offsets))
+        XCTAssertEqual(result.finishedAt, completedAt)
+        XCTAssertEqual(result.matchingCount(.all), 108)
+        XCTAssertEqual(result.matchingCount(.last24Hours), 103)
+        XCTAssertEqual(result.matchingCount(.last7Days), 105)
+        XCTAssertEqual(result.unknownCreationCount, 2)
+        XCTAssertEqual(result.displayedRows(.last24Hours).count, 100)
+        XCTAssertEqual(result.displayedRows(.last7Days).count, 100)
+        XCTAssertEqual(result.displayedRows(.last24Hours).first?.createdAt, completedAt)
+        XCTAssertTrue(result.hasCoverageGap)
+    }
+
+    func testCreationFilterKeepsZeroWindowMatchesDistinctFromUnknownAndOlderRows() throws {
+        let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let result = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [-86_401, nil, 1]))
+        XCTAssertEqual(result.matchingCount(.all), 3)
+        XCTAssertEqual(result.unknownCreationCount, 2)
+        XCTAssertEqual(result.matchingCount(.last24Hours), 0)
+        XCTAssertTrue(result.displayedRows(.last24Hours).isEmpty)
+        XCTAssertEqual(result.displayedRows(.last7Days).map(\.relativePath), ["file-0"])
+        XCTAssertEqual(result.displayedRows(.all).map(\.createdAt), [completedAt.addingTimeInterval(-86_401), nil, nil])
+        XCTAssertTrue(result.hasCoverageGap)
+    }
+
+    @MainActor
+    func testCreationWindowSwitchDoesNotReloadAndChangingFolderResetsState() async throws {
+        let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [-10]))
+        let second = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [nil]))
+        let source = URL(fileURLWithPath: "/synthetic-growth-first")
+        let destination = URL(fileURLWithPath: "/synthetic-growth-second")
+        let controller = SelectedDirectoryFileObservationController { url in url == source ? first : second }
+        controller.select(source)
+        let initial = try XCTUnwrap(controller.observe())
+        await initial.value
+        controller.creationWindow = .last24Hours
+        XCTAssertEqual(controller.result?.matchingCount(controller.creationWindow), 1)
+        XCTAssertEqual(controller.phase, .completed)
+        controller.select(destination)
+        XCTAssertEqual(controller.creationWindow, .all)
+        XCTAssertNil(controller.result)
+        let next = try XCTUnwrap(controller.observe())
+        await next.value
+        XCTAssertEqual(controller.result?.unknownCreationCount, 1)
+        XCTAssertEqual(controller.result?.matchingCount(.last24Hours), 0)
+    }
+
+    private func creationFilterObservation(completedAt: Date, offsets: [TimeInterval?]) -> SelectedDirectoryFileObservation? {
+        let root = "/synthetic-growth"
+        let entries = offsets.enumerated().map { index, offset in
+            let name = "file-\(index)"
+            let node = FileNode(
+                name: name, path: "\(root)/\(name)", identity: .init(volumeID: 1, fileID: UInt64(index + 2)),
+                fileType: .regularFile, size: .init(logicalBytes: 1, allocatedBytes: 1),
+                timestamps: .init(createdAt: offset.map { completedAt.addingTimeInterval($0) }, firstSeenAt: completedAt),
+                lastSeenAt: completedAt, permissionState: .accessible
+            )
+            return ScannedEntry(node: node, linkCount: 1, isDuplicateHardLink: false,
+                                datalessState: .local, cloneStatus: .unknown)
+        }
+        let scan = ScanResult(
+            scanID: nil, rootPath: root, rootVolumeID: 1, status: .completed,
+            coverageScope: .depthTruncated, coverageReasons: [],
+            startedAt: completedAt.addingTimeInterval(-2), finishedAt: completedAt,
+            entries: entries, snapshots: [], gaps: [], totalLogicalBytes: Int64(entries.count),
+            deduplicatedAllocatedBytes: Int64(entries.count), estimatedReclaimableBytes: nil,
+            knownReclaimableBytes: 0, hasUnknownReclaimableItems: true, inaccessibleCount: 0,
+            datalessFileCount: 0, datalessSkippedCount: 0, datalessUnknownCount: 0,
+            volumeBoundaryCount: 0, symlinkSkippedCount: 0, zeroByteFileCount: 0, hardLinkDuplicateCount: 0
+        )
+        return SelectedDirectoryFileObservation(scan: scan)
+    }
+}
