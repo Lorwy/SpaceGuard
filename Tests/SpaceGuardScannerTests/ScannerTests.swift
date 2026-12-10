@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Testing
 import SpaceGuardCore
-import SpaceGuardStorage
+@testable import SpaceGuardStorage
 @testable import SpaceGuardScanner
 
 @Suite("SpaceGuardScanner Tests")
@@ -533,6 +533,144 @@ struct ScannerTests {
         let storedSnapshots = try await storage.snapshots(for: rootID)
         #expect(storedSnapshots.isEmpty)
     }
+    @Test("终态事务失败不会提前公开扫描快照", arguments: [false, true])
+    func snapshotPublicationRollsBackWithTerminalState(bulk: Bool) async throws {
+        let temp = try makeTempDirectory(prefix: "snapshot-transaction")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = temp.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try Data(repeating: 17, count: 8_192).write(to: root.appendingPathComponent("fixture.dat"))
+        let url = temp.appendingPathComponent("index.sqlite")
+        let store = try StorageActor(databaseURL: url)
+        let fixtureDatabase = try SQLiteDatabase(url: url)
+        try fixtureDatabase.execute("""
+            CREATE TRIGGER FixtureRejectCompletion BEFORE UPDATE OF status ON Scan
+            WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'fixture terminal write failed'); END;
+            """)
+        try fixtureDatabase.close()
+
+        await #expect(throws: SpaceGuardError.self) {
+            if bulk {
+                _ = try await BulkScannerActor().scan(rootURL: root, storage: store)
+            } else {
+                _ = try await ScannerActor().scan(rootURL: root, storage: store)
+            }
+        }
+
+        let rootID = try sampleIdentityForTest(at: root.path)
+        #expect(try await store.scan(id: 1)?.status == .failed)
+        #expect(try await store.snapshots(for: rootID).isEmpty)
+        try await store.close()
+    }
+
+    @Test("P0 与 Bulk 对超过阈值而无快照的普通目录仍保留存在和根大小证据", arguments: [false, true])
+    func publishesThresholdIndependentScopeOnProductionEntry(bulk: Bool) async throws {
+        let temp = try makeTempDirectory(prefix: "snapshot-scope")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = temp.appendingPathComponent("root", isDirectory: true)
+        let sub = root.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try Data(repeating: 34, count: 16_384).write(to: root.appendingPathComponent("sample.dat"))
+
+        let dbURL = temp.appendingPathComponent("index.sqlite")
+        let store = try StorageActor(databaseURL: dbURL)
+        let p0 = ScannerActor()
+        let bulkScanner = BulkScannerActor()
+        let complete = ScanConfiguration(persistBatchSize: 1, snapshotMinAllocatedBytes: .max)
+        let original = try await (bulk
+            ? bulkScanner.scan(rootURL: root, configuration: BulkScanConfiguration(base: complete), storage: store)
+            : p0.scan(rootURL: root, configuration: complete, storage: store))
+        let scanID = try #require(original.scanID)
+        #expect(original.snapshots.isEmpty)
+        #expect(original.deduplicatedAllocatedBytes > 0)
+
+        try await store.close()
+        let reopened = try StorageActor(databaseURL: dbURL)
+        let readback = try await reopened.latestSnapshotBatch(rootPath: original.rootPath)
+        if case let .complete(batch) = readback {
+            #expect(batch.scan.id == scanID)
+            #expect(batch.snapshots.isEmpty)
+            #expect(batch.coverage.volumeUUID == batch.scan.volumeUUID)
+            #expect(batch.coverage.rootIdentity == (try sampleIdentityForTest(at: root.path)))
+            #expect(batch.coverage.rootAllocatedBytes == original.deduplicatedAllocatedBytes)
+            #expect(batch.coverage.minimumAllocatedBytes == .max)
+            #expect(Set(batch.directories.map(\.path)) == [root.path, sub.path])
+        } else {
+            Issue.record("完整扫描应跨连接读回独立目录存在证据")
+        }
+
+        let truncated = ScanConfiguration(maxDepth: 1)
+        let later = try await (bulk
+            ? bulkScanner.scan(rootURL: root, configuration: BulkScanConfiguration(base: truncated), storage: reopened)
+            : p0.scan(rootURL: root, configuration: truncated, storage: reopened))
+        if case let .unverified(latest) = try await reopened.latestSnapshotBatch(rootPath: original.rootPath) {
+            #expect(latest.id == later.scanID)
+            #expect(latest.status == .completed)
+        } else {
+            Issue.record("深度截断的最新扫描不得回退旧证据")
+        }
+        if case let .complete(prior) = try await reopened.snapshotBatch(scanID: scanID) {
+            #expect(prior.scan.id == scanID)
+        } else {
+            Issue.record("旧完整批次只能按明确历史 ID 读取")
+        }
+        try await reopened.close()
+    }
+
+    @Test("未知卷的完整采样不认证存在证明，也不影响旧读接口")
+    func unknownVolumeDoesNotCertifyProductionSnapshot() async throws {
+        let temp = try makeTempDirectory(prefix: "unknown-snapshot-volume")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = "/fixture/unknown-volume"
+        let identity = FileIdentity(volumeID: 42, fileID: 1)
+        let metadata = makeMockMetadata(
+            path: root, name: "unknown-volume", identity: identity, fileType: .directory, now: Date()
+        )
+        let sampler = MockFileSystemSampler(metadataByPath: [root: metadata], childrenByPath: [:])
+        let storage = try StorageActor(databaseURL: temp.appendingPathComponent("index.sqlite"))
+        let result = try await ScannerActor(sampler: sampler).scan(rootURL: URL(fileURLWithPath: root), storage: storage)
+        #expect(result.isBaselineSnapshotEligible)
+        if case let .unverified(scan) = try await storage.latestSnapshotBatch(rootPath: root) {
+            #expect(scan.id == result.scanID && scan.volumeUUID == nil)
+        } else {
+            Issue.record("未知卷不能凭设备号构造已认证批次")
+        }
+        #expect(try await storage.snapshots(for: identity).count == 1)
+        try await storage.close()
+    }
+
+    @Test("两种扫描器仅认证归属稳定的同目录硬链接", arguments: [false, true])
+    func hardLinkParentDeterminesWhetherPerDirectoryAllocationIsComparable(crossDirectory: Bool) async throws {
+        let temp = try makeTempDirectory(prefix: "snapshot-hard-link-parent")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let root = temp.appendingPathComponent("root", isDirectory: true)
+        let child = root.appendingPathComponent("child", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("sample.dat")
+        try Data(repeating: 21, count: 8192).write(to: file)
+        let peerParent = crossDirectory ? child : root
+        try FileManager.default.linkItem(at: file, to: peerParent.appendingPathComponent("peer.dat"))
+        let store = try StorageActor(databaseURL: temp.appendingPathComponent("index.sqlite"))
+        let p0 = try await ScannerActor().scan(rootURL: root, storage: store)
+        let bulk = try await BulkScannerActor().scan(rootURL: root, storage: store)
+        #expect(p0.hardLinkDuplicateCount == 1 && bulk.hardLinkDuplicateCount == 1)
+        #expect(p0.deduplicatedAllocatedBytes == bulk.deduplicatedAllocatedBytes)
+        for result in [p0, bulk] {
+            let id = try #require(result.scanID)
+            switch try await store.snapshotBatch(scanID: id) {
+            case let .complete(batch):
+                #expect(!crossDirectory && batch.coverage.rootAllocatedBytes == result.deduplicatedAllocatedBytes)
+            case let .unverified(scan):
+                #expect(crossDirectory && scan.status == .completed)
+            default:
+                Issue.record("硬链接仍应保留本次扫描的正确终态和证据状态")
+            }
+        }
+        let rootIdentity = try sampleIdentityForTest(at: root.path)
+        #expect(try await store.snapshots(for: rootIdentity).count == 2)
+        try await store.close()
+    }
+
     private func sampleIdentityForTest(at path: String) throws -> FileIdentity {
         switch LocalPosixFileSystemSampler().sampleMetadata(at: path, observedAt: Date()) {
         case let .success(meta):

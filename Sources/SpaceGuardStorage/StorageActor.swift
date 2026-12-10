@@ -1,6 +1,59 @@
 import Foundation
 import SpaceGuardCore
 
+/// 完整目录覆盖仅由本次生产扫描显式提供；默认无证明，不历史回填。
+package struct ScanSnapshotCoverage: Sendable {
+    package let volumeUUID: UUID
+    package let rootIdentity: FileIdentity
+    /// 普通文件按物理身份去重后的已分配块量；不代表 APFS 共享块去重或可释放量。
+    package let rootAllocatedBytes: Int64
+    package let minimumAllocatedBytes: Int64
+    package let directoryCount: Int
+
+    package init(
+        volumeUUID: UUID, rootIdentity: FileIdentity, rootAllocatedBytes: Int64,
+        minimumAllocatedBytes: Int64, directoryCount: Int
+    ) {
+        self.volumeUUID = volumeUUID
+        self.rootIdentity = rootIdentity
+        self.rootAllocatedBytes = rootAllocatedBytes
+        self.minimumAllocatedBytes = minimumAllocatedBytes
+        self.directoryCount = directoryCount
+    }
+}
+
+/// 同一扫描内独立于体积过滤门槛的目录存在观测。
+package struct ScanSnapshotDirectory: Sendable {
+    package let path: String
+    package let identity: FileIdentity
+}
+
+/// 完整、未裁剪的已提交扫描观察批次，不是文件系统的原子快照。
+/// 某个目录未达阈值时仍可有存在证明，但其大小未知。
+package struct ScanSnapshotBatch: Sendable {
+    package let scan: Scan
+    package let coverage: ScanSnapshotCoverage
+    package let directories: [ScanSnapshotDirectory]
+    package let snapshots: [DirectorySnapshot]
+
+    /// 路径逐字节匹配；设备号重分配、换卷/根或比较口径不同均保持未知。
+    package func hasSameComparisonScope(as previous: ScanSnapshotBatch) -> Bool {
+        coverage.volumeUUID == previous.coverage.volumeUUID
+            && coverage.rootIdentity == previous.coverage.rootIdentity
+            && coverage.minimumAllocatedBytes == previous.coverage.minimumAllocatedBytes
+            && scan.rootPath.utf8.elementsEqual(previous.scan.rootPath.utf8)
+    }
+}
+
+/// 查到扫描却不能提供完整对比证据时，仍返回该扫描，杜绝回退至更旧的完整记录。
+package enum ScanSnapshotBatchRead: Sendable {
+    case noScan
+    case unverified(Scan)
+    case incomplete(Scan)
+    case overLimit(Scan)
+    case complete(ScanSnapshotBatch)
+}
+
 /// 本地磁盘索引的单连接所有者。SQLite 操作和事务在 actor 内连续执行，
 /// 不通过 await 交出未提交的事务，也不遍历、不修改被索引的文件。
 public actor StorageActor {
@@ -46,24 +99,55 @@ public actor StorageActor {
 
     /// 查询一条扫描及其权限缺口。
     public func scan(id: Int64) throws -> Scan? {
-        try database.query(
-            "SELECT id, root_path, volume_uuid, started_at, finished_at, inaccessible_count, status FROM Scan WHERE id = ?",
-            [.integer(id)]
-        ) { row in
-            guard let status = try ScanStatus(rawValue: row.text(6)) else {
-                throw invalid("invalid stored scan status")
+        try database.query(Self.selectScan + " WHERE id = ?", [.integer(id)], decode: Self.decodeScan).first
+    }
+
+    /// 同一事务更新扫描终态、目录覆盖证明和快照。无覆盖证明时仍可写兼容快照，但不可用于判断缺失。
+    package func finishScanWithSnapshots(
+        id: Int64, status: ScanStatus, finishedAt: Date, inaccessibleCount: Int64,
+        snapshots: [DirectorySnapshot], coverage: ScanSnapshotCoverage?
+    ) throws {
+        try database.transaction {
+            if status == .completed { try Task.checkCancellation() }
+            guard status == .completed || (snapshots.isEmpty && coverage == nil) else {
+                throw invalid("only completed scans can publish snapshots")
             }
-            var volumeUUID: UUID?
-            if let text = try row.optionalText(2) {
-                guard let decoded = UUID(uuidString: text) else { throw invalid("invalid stored volume UUID") }
-                volumeUUID = decoded
+            if let coverage {
+                guard inaccessibleCount == 0, let scan = try scan(id: id), scan.status == .running,
+                      scan.volumeUUID == coverage.volumeUUID else {
+                    throw invalid("snapshot coverage requires an active scan on the same verified volume")
+                }
+                try insertSnapshotCoverage(coverage, scan: scan, snapshotCount: snapshots.count)
             }
-            return try Scan(
-                id: row.integer(0), rootPath: row.text(1), volumeUUID: volumeUUID,
-                startedAt: row.date(3), finishedAt: row.optionalDate(4),
-                inaccessibleCount: row.integer(5), status: status
-            )
-        }.first
+            try insertSnapshots(snapshots, scanID: coverage == nil ? nil : id)
+            if let coverage, try !snapshotRowsMatchCoverage(id: id, coverage: coverage, capturedAt: finishedAt) {
+                throw invalid("snapshots do not match the recorded scan and observed directories")
+            }
+            if status == .completed { try Task.checkCancellation() }
+            try finishScan(id: id, status: status, finishedAt: finishedAt, inaccessibleCount: inaccessibleCount)
+        }
+    }
+
+    /// 按扫描分配顺序读取原始根路径的最新一次尝试，不因失败/运行/深度截断而回退。
+    package func latestSnapshotBatch(rootPath: String, limit: Int = 10_000) throws -> ScanSnapshotBatchRead {
+        try Self.requirePath(rootPath)
+        try Self.requireSnapshotLimit(limit)
+        return try readSnapshotTransaction {
+            guard let latest = try database.query(
+                Self.selectScan + " WHERE root_path = ? COLLATE BINARY ORDER BY id DESC LIMIT 1",
+                [.text(rootPath)], decode: Self.decodeScan
+            ).first else { return .noScan }
+            return try readSnapshotBatch(scan: latest, limit: limit)
+        }
+    }
+
+    /// 读取指定批次，适合可信历史时间窗口的调用者；不凭邻近时间或全局快照补齐缺失。
+    package func snapshotBatch(scanID: Int64, limit: Int = 10_000) throws -> ScanSnapshotBatchRead {
+        try Self.requireSnapshotLimit(limit)
+        return try readSnapshotTransaction {
+            guard let scan = try scan(id: scanID) else { return .noScan }
+            return try readSnapshotBatch(scan: scan, limit: limit)
+        }
     }
 
     /// 全批成功才提交；返回与传入顺序一致的全局节点行号。
@@ -107,23 +191,9 @@ public actor StorageActor {
         )
     }
 
-    /// 在一个事务内保存一组目录聚合值。
+    /// 在一个事务内保存一组未绑定扫描的兼容目录聚合值。
     public func appendSnapshots(_ snapshots: [DirectorySnapshot]) throws {
-        try database.transaction {
-            _ = try database.batchInsert(
-                """
-                INSERT INTO DirectorySnapshot (volume_id, file_id, path, captured_at, allocated_size, file_count)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                records: snapshots
-            ) { snapshot in
-                try Self.requirePath(snapshot.path)
-                return try Self.identityValues(snapshot.identity) + [
-                    .text(snapshot.path), .date(snapshot.capturedAt),
-                    .integer(snapshot.allocatedBytes), .integer(snapshot.fileCount)
-                ]
-            }
-        }
+        try database.transaction { try insertSnapshots(snapshots, scanID: nil) }
     }
 
     /// 按目录身份取最新的快照，路径变化不打断历史。
@@ -167,6 +237,187 @@ public actor StorageActor {
         try database.run(
             "DELETE FROM DirectorySnapshot WHERE volume_id = ? AND file_id = ?", Self.identityValues(identity)
         )
+    }
+
+    private func insertSnapshots(_ snapshots: [DirectorySnapshot], scanID: Int64?) throws {
+        guard !snapshots.isEmpty else { return }
+        _ = try database.batchInsert(
+            """
+            INSERT INTO DirectorySnapshot (volume_id, file_id, path, captured_at, allocated_size, file_count, scan_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            records: snapshots
+        ) { snapshot in
+            try Self.requirePath(snapshot.path)
+            return try Self.identityValues(snapshot.identity) + [
+                .text(snapshot.path), .date(snapshot.capturedAt), .integer(snapshot.allocatedBytes),
+                .integer(snapshot.fileCount), .optionalInteger(scanID)
+            ]
+        }
+    }
+
+    private func insertSnapshotCoverage(_ coverage: ScanSnapshotCoverage, scan: Scan, snapshotCount: Int) throws {
+        guard coverage.rootIdentity.volumeID != 0, coverage.rootIdentity.fileID != 0,
+              coverage.minimumAllocatedBytes > 0 || coverage.directoryCount == snapshotCount,
+              try directoryRowsMatchCoverage(scan: scan, coverage: coverage) else {
+            throw invalid("complete coverage does not match the recorded directory set")
+        }
+        try database.run(
+            """
+            INSERT INTO ScanSnapshotBatch
+                (scan_id, root_volume_id, root_file_id, root_allocated_bytes, minimum_allocated_bytes,
+                 directory_count, snapshot_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [.integer(scan.id)] + Self.identityValues(coverage.rootIdentity) + [
+                .integer(coverage.rootAllocatedBytes), .integer(coverage.minimumAllocatedBytes),
+                .integer(Int64(coverage.directoryCount)), .integer(Int64(snapshotCount))
+            ]
+        )
+    }
+
+    private func directoryRowsMatchCoverage(scan: Scan, coverage: ScanSnapshotCoverage) throws -> Bool {
+        let prefix = scan.rootPath == "/" ? "/" : scan.rootPath + "/"
+        let facts = try database.query(
+            """
+            SELECT COUNT(*), COUNT(DISTINCT file_id),
+                   COALESCE(SUM(CASE WHEN path = ? COLLATE BINARY AND parent_id IS NULL AND file_id = ? THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN volume_id <> ? OR file_id = 0 OR permission_state <> 'accessible'
+                      OR (parent_id IS NULL AND path <> ? COLLATE BINARY)
+                      OR (parent_id IS NOT NULL AND instr(CAST(path AS BLOB), CAST(? AS BLOB)) <> 1)
+                      THEN 1 ELSE 0 END), 0)
+            FROM FileNode WHERE scan_id = ? AND file_type = 'directory'
+            """,
+            [
+                .text(scan.rootPath), .integer(Int64(bitPattern: coverage.rootIdentity.fileID)),
+                .integer(Int64(bitPattern: coverage.rootIdentity.volumeID)), .text(scan.rootPath),
+                .text(prefix), .integer(scan.id)
+            ],
+            decode: { try [$0.integer(0), $0.integer(1), $0.integer(2), $0.integer(3)] }
+        ).first
+        let count = Int64(coverage.directoryCount)
+        return count > 0 && facts == [count, count, 1, 0]
+    }
+
+    private func snapshotRowsMatchCoverage(id: Int64, coverage: ScanSnapshotCoverage, capturedAt: Date) throws -> Bool {
+        let mismatch = try database.query(
+            """
+            SELECT 1 FROM DirectorySnapshot AS snapshot WHERE snapshot.scan_id = ?
+              AND (snapshot.allocated_size < ? OR snapshot.allocated_size > ? OR snapshot.captured_at <> ?
+                   OR NOT EXISTS (
+                      SELECT 1 FROM FileNode AS node
+                      WHERE node.scan_id = snapshot.scan_id AND node.path = snapshot.path COLLATE BINARY
+                        AND node.volume_id = snapshot.volume_id AND node.file_id = snapshot.file_id
+                        AND node.file_type = 'directory'
+                   ))
+              LIMIT 1
+            """,
+            try [
+                .integer(id), .integer(coverage.minimumAllocatedBytes), .integer(coverage.rootAllocatedBytes),
+                .date(capturedAt)
+            ],
+            decode: { try $0.integer(0) }
+        ).first
+        guard mismatch == nil else { return false }
+        let rootBytes = try database.query(
+            """
+            SELECT allocated_size FROM DirectorySnapshot
+            WHERE scan_id = ? AND volume_id = ? AND file_id = ?
+            """,
+            [.integer(id)] + Self.identityValues(coverage.rootIdentity),
+            decode: { try $0.integer(0) }
+        )
+        return coverage.rootAllocatedBytes < coverage.minimumAllocatedBytes ? rootBytes.isEmpty
+            : rootBytes == [coverage.rootAllocatedBytes]
+    }
+
+    private func readSnapshotTransaction<T>(_ read: () throws -> T) throws -> T {
+        // WAL 读快照不会抢写锁；所有查询检查同一个版本，正常结束也无任何变更待提交。
+        try database.execute("BEGIN DEFERRED")
+        let result = Result { try read() }
+        do {
+            try database.execute("ROLLBACK")
+        } catch {
+            try? database.close()
+            throw invalid("snapshot read transaction could not be released; connection closed")
+        }
+        return try result.get()
+    }
+
+    private func readSnapshotBatch(scan: Scan, limit: Int) throws -> ScanSnapshotBatchRead {
+        guard scan.status == .completed, scan.inaccessibleCount == 0,
+              let volume = scan.volumeUUID, let capturedAt = scan.finishedAt else { return .unverified(scan) }
+        let header = try database.query(
+            """
+            SELECT root_volume_id, root_file_id, root_allocated_bytes, minimum_allocated_bytes, directory_count, snapshot_count
+            FROM ScanSnapshotBatch WHERE scan_id = ?
+            """,
+            [.integer(scan.id)]
+        ) { row in
+            try (
+                ScanSnapshotCoverage(
+                    volumeUUID: volume, rootIdentity: row.fileIdentity(0), rootAllocatedBytes: row.integer(2),
+                    minimumAllocatedBytes: row.integer(3), directoryCount: Int(row.integer(4))
+                ),
+                Int(row.integer(5))
+            )
+        }.first
+        guard let (coverage, expectedSnapshotCount) = header else { return .unverified(scan) }
+        guard max(coverage.directoryCount, expectedSnapshotCount) <= limit else { return .overLimit(scan) }
+
+        // 同一 SQLite 事务内观察两个集合以及其期望数；保留策略删掉快照后不得退化成部分证书。
+        guard try directoryRowsMatchCoverage(scan: scan, coverage: coverage),
+              try snapshotRowsMatchCoverage(id: scan.id, coverage: coverage, capturedAt: capturedAt) else {
+            return .incomplete(scan)
+        }
+        let args: [SQLValue] = [.integer(scan.id), .integer(Int64(limit + 1))]
+        let snapshots = try database.query(
+            """
+            SELECT volume_id, file_id, path, captured_at, allocated_size, file_count
+            FROM DirectorySnapshot WHERE scan_id = ? ORDER BY path LIMIT ?
+            """,
+            args
+        ) { row in
+            try DirectorySnapshot(
+                identity: row.fileIdentity(0), path: row.text(2), capturedAt: row.date(3),
+                allocatedBytes: row.integer(4), fileCount: row.integer(5)
+            )
+        }
+        guard snapshots.count == expectedSnapshotCount else { return .incomplete(scan) }
+        let directories = try database.query(
+            """
+            SELECT volume_id, file_id, path FROM FileNode
+            WHERE scan_id = ? AND file_type = 'directory' ORDER BY path LIMIT ?
+            """,
+            args
+        ) { row in
+            try ScanSnapshotDirectory(path: row.text(2), identity: row.fileIdentity(0))
+        }
+        guard directories.count == coverage.directoryCount else { return .incomplete(scan) }
+        return .complete(ScanSnapshotBatch(scan: scan, coverage: coverage, directories: directories, snapshots: snapshots))
+    }
+
+    private static let selectScan =
+        "SELECT id, root_path, volume_uuid, started_at, finished_at, inaccessible_count, status FROM Scan"
+
+    private static func decodeScan(_ row: SQLRow) throws -> Scan {
+        guard let status = try ScanStatus(rawValue: row.text(6)) else {
+            throw invalid("invalid stored scan status")
+        }
+        var volumeUUID: UUID?
+        if let text = try row.optionalText(2) {
+            guard let decoded = UUID(uuidString: text) else { throw invalid("invalid stored volume UUID") }
+            volumeUUID = decoded
+        }
+        return try Scan(
+            id: row.integer(0), rootPath: row.text(1), volumeUUID: volumeUUID,
+            startedAt: row.date(3), finishedAt: row.optionalDate(4),
+            inaccessibleCount: row.integer(5), status: status
+        )
+    }
+
+    private static func requireSnapshotLimit(_ limit: Int) throws {
+        guard (1...100_000).contains(limit) else { throw invalid("snapshot batch read limit is out of range") }
     }
 
     private static func requirePath(_ path: String) throws {

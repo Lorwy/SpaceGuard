@@ -173,12 +173,12 @@ struct FeatureSchemaTests {
         #expect(try await reopened.ownershipEdges(fileNodeID: oldFile.id) == [evidence])
         try await reopened.close()
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == StorageSchema.currentVersion)
         #expect(try after.query("PRAGMA journal_mode", decode: { try $0.text(0) }) == ["wal"])
         #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
         #expect(try tableNames(after) == [
             "AppIdentity", "CleanupRule", "DirectorySnapshot", "FileEvent", "FileEventReplayReceipt", "FileNode",
-            "Operation", "OperationItem", "OwnershipEdge", "RulePackVersion", "Scan"
+            "Operation", "OperationItem", "OwnershipEdge", "RulePackVersion", "Scan", "ScanSnapshotBatch"
         ])
         try after.close()
     }
@@ -465,7 +465,7 @@ struct FeatureSchemaTests {
         try await storage.close()
 
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == StorageSchema.currentVersion)
         #expect(try sqliteNumber(after, "SELECT id FROM FileEvent WHERE replay_journal_id IS NULL") == 42)
         #expect(try after.query("PRAGMA foreign_key_check", decode: { try $0.text(0) }).isEmpty)
         #expect(try after.query("PRAGMA integrity_check", decode: { try $0.text(0) }) == ["ok"])
@@ -700,7 +700,7 @@ extension FeatureSchemaTests {
             == [new.id])
         try await ledger.close()
         let after = try fixture.openRaw()
-        #expect(try sqliteNumber(after, "PRAGMA user_version") == 4)
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == StorageSchema.currentVersion)
         #expect(try after.query(
             "SELECT id FROM FileEvent WHERE radar_burst_id IS NULL AND radar_burst_journal_id IS NULL ORDER BY id",
             decode: { try $0.integer(0) }

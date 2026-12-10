@@ -51,6 +51,7 @@ public actor BulkScannerActor {
 
     private var cancelRequested = false
     private var pauseRequested = false
+    private var finalizing = false
     private var currentGeneration: UInt64 = 0
     private var resumeContinuations: [UUID: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)] = [:]
 
@@ -62,7 +63,7 @@ public actor BulkScannerActor {
 
     /// 暂停正在进行的扫描（在下一个调度检查点生效）。
     public func pause() {
-        guard state == .running else { return }
+        guard state == .running, !finalizing else { return }
         pauseRequested = true
         state = .paused
     }
@@ -77,7 +78,7 @@ public actor BulkScannerActor {
 
     /// 取消当前扫描（若处于暂停态会立即唤醒并进入取消收尾流程）。
     public func cancel() {
-        guard state == .running || state == .paused else { return }
+        guard !finalizing, state == .running || state == .paused else { return }
         cancelRequested = true
         pauseRequested = false
         state = .cancelling
@@ -145,6 +146,7 @@ public actor BulkScannerActor {
 
         defer {
             state = .idle
+            finalizing = false
             cancelRequested = false
             pauseRequested = false
             resumeAllWaiters(for: generation)
@@ -179,15 +181,16 @@ public actor BulkScannerActor {
             }
 
             if let storage, let scanID {
-                if result.isBaselineSnapshotEligible && !result.snapshots.isEmpty {
-                    try await storage.appendSnapshots(result.snapshots)
+                // 扫描器内最后取消点结束；外层 Task 取消仍可在 SQLite 事务发布前使其回滚。
+                finalizing = true
+                let coverage = result.storageSnapshotCoverage(configuration: configuration.base, volumeUUID: volumeUUID) {
+                    BulkAttrListReader.sampleRootMetadata(
+                        at: rootPath, observedAt: Date(), policyObserver: policyObserver
+                    )
+                } readVolumeUUID: {
+                    BulkAttrListReader.volumeUUID(for: rootPath, policyObserver: policyObserver)
                 }
-                try await storage.finishScan(
-                    id: scanID,
-                    status: result.status,
-                    finishedAt: result.finishedAt,
-                    inaccessibleCount: result.inaccessibleCount
-                )
+                result = try await result.publishSnapshotState(to: storage, scanID: scanID, coverage: coverage)
             }
 
             return result

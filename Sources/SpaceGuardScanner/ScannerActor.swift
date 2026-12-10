@@ -2,6 +2,74 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardStorage
 
+// 两条真实扫描入口使用同一覆盖资格与终态事务，不能由阈值快照反推目录存在。
+extension ScanResult {
+    func storageSnapshotCoverage(
+        configuration: ScanConfiguration,
+        volumeUUID: UUID?,
+        sampleRoot: () -> Result<PosixSampledMetadata, SpaceGuardError>,
+        readVolumeUUID: () -> UUID?
+    ) -> ScanSnapshotCoverage? {
+        guard status == .completed, isBaselineSnapshotEligible, inaccessibleCount == 0,
+              hasStableHardLinkAttribution,
+              !configuration.followMountPoints, let volumeUUID, let originalRoot = entries.first?.node,
+              let rootVolumeID, rootVolumeID != 0, originalRoot.identity.volumeID == rootVolumeID,
+              originalRoot.identity.fileID != 0, originalRoot.fileType == .directory,
+              originalRoot.path.utf8.elementsEqual(rootPath.utf8),
+              case let .success(finalRoot) = sampleRoot(),
+              finalRoot.identity == originalRoot.identity, finalRoot.fileType == .directory,
+              finalRoot.permissionState == .accessible, finalRoot.datalessState == .local,
+              finalRoot.path.utf8.elementsEqual(rootPath.utf8), readVolumeUUID() == volumeUUID else { return nil }
+
+        var directories = Set<FileIdentity>()
+        for entry in entries {
+            let node = entry.node
+            guard node.fileType == .directory || node.fileType == .regularFile else { continue }
+            guard node.identity.volumeID == rootVolumeID, node.identity.fileID != 0,
+                  node.permissionState == .accessible else { return nil }
+            if node.fileType == .directory, !directories.insert(node.identity).inserted { return nil }
+        }
+        return ScanSnapshotCoverage(
+            volumeUUID: volumeUUID, rootIdentity: originalRoot.identity, rootAllocatedBytes: deduplicatedAllocatedBytes,
+            minimumAllocatedBytes: configuration.snapshotMinAllocatedBytes, directoryCount: directories.count
+        )
+    }
+
+    private var hasStableHardLinkAttribution: Bool {
+        guard hardLinkDuplicateCount > 0 else { return true }
+        // 同一身份跨父目录时，两条累加器会把块量记到首先看到的路径，不能认证精确目录增量。
+        let repeated = Set(entries.lazy.filter(\.isDuplicateHardLink).map { $0.node.identity })
+        var first: [FileIdentity: (parent: Data, bytes: Int64)] = [:]
+        for entry in entries where repeated.contains(entry.node.identity) {
+            let path = entry.node.path.utf8
+            guard let separator = path.lastIndex(of: 47) else { return false }
+            let observation = (parent: Data(path[..<separator]), bytes: entry.node.size.allocatedBytes)
+            if let previous = first.updateValue(observation, forKey: entry.node.identity),
+               previous != observation { return false }
+        }
+        return true
+    }
+
+    func publishSnapshotState(
+        to storage: StorageActor, scanID: Int64, coverage: ScanSnapshotCoverage?
+    ) async throws -> ScanResult {
+        do {
+            try await storage.finishScanWithSnapshots(
+                id: scanID, status: status, finishedAt: finishedAt, inaccessibleCount: inaccessibleCount,
+                snapshots: isBaselineSnapshotEligible ? snapshots : [], coverage: coverage
+            )
+            return self
+        } catch is CancellationError {
+            let cancelled = downgradedToCancelled(finishedAt: Date())
+            try await storage.finishScan(
+                id: scanID, status: .cancelled, finishedAt: cancelled.finishedAt,
+                inaccessibleCount: cancelled.inaccessibleCount
+            )
+            return cancelled
+        }
+    }
+}
+
 /// 全盘只读扫盘引擎（Swift 6 `actor`）。
 ///
 /// 职责：
@@ -21,6 +89,7 @@ public actor ScannerActor {
 
     private var cancelRequested = false
     private var pauseRequested = false
+    private var finalizing = false
     private var currentGeneration: UInt64 = 0
     private var resumeContinuations: [UUID: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)] = [:]
 
@@ -32,7 +101,7 @@ public actor ScannerActor {
 
     /// 暂停正在进行的扫描（在下一个目录检查点生效，不跨越未恢复的线程 I/O 策略）。
     public func pause() {
-        guard state == .running else { return }
+        guard state == .running, !finalizing else { return }
         pauseRequested = true
         state = .paused
     }
@@ -47,7 +116,7 @@ public actor ScannerActor {
 
     /// 取消当前扫描（若处于暂停态会立即唤醒并进入收尾取消流程）。
     public func cancel() {
-        guard state == .running || state == .paused else { return }
+        guard !finalizing, state == .running || state == .paused else { return }
         cancelRequested = true
         pauseRequested = false
         state = .cancelling
@@ -125,6 +194,7 @@ public actor ScannerActor {
 
         defer {
             state = .idle
+            finalizing = false
             cancelRequested = false
             pauseRequested = false
             resumeAllWaiters(for: scanGeneration)
@@ -160,16 +230,14 @@ public actor ScannerActor {
             }
 
             if let storage, let scanID {
-                // 仅可比对的完整扫描才允许发布并持久化为目录增长基线快照
-                if result.isBaselineSnapshotEligible && !result.snapshots.isEmpty {
-                    try await storage.appendSnapshots(result.snapshots)
+                // 扫描器内最后取消点结束；外层 Task 取消仍可在 SQLite 事务发布前使其回滚。
+                finalizing = true
+                let coverage = result.storageSnapshotCoverage(configuration: configuration, volumeUUID: volumeUUID) {
+                    sampler.sampleMetadata(at: rootPath, observedAt: Date())
+                } readVolumeUUID: {
+                    sampler.volumeUUID(for: rootPath)
                 }
-                try await storage.finishScan(
-                    id: scanID,
-                    status: result.status,
-                    finishedAt: result.finishedAt,
-                    inaccessibleCount: result.inaccessibleCount
-                )
+                result = try await result.publishSnapshotState(to: storage, scanID: scanID, coverage: coverage)
             }
 
             return result

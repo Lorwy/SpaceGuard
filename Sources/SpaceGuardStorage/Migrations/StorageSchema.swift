@@ -6,7 +6,8 @@ enum StorageSchema {
         (createVersion1, ["Scan", "FileNode", "DirectorySnapshot"]),
         (createVersion2, version2Tables),
         (createVersion3, version3Tables),
-        (createVersion4, [])
+        (createVersion4, []),
+        (createVersion5, ["ScanSnapshotBatch"])
     ]
     static let currentVersion = Int64(migrations.count)
 
@@ -108,5 +109,23 @@ enum StorageSchema {
         ) STRICT;
         CREATE INDEX DirectorySnapshot_identity_time
             ON DirectorySnapshot(volume_id, file_id, captured_at DESC, id DESC);
+        """
+
+    // v5 起从同一扫描读取覆盖证据；旧快照保留 NULL，绝不推测历史归属。
+    static let createVersion5 = """
+        CREATE TABLE ScanSnapshotBatch (
+            scan_id INTEGER PRIMARY KEY REFERENCES Scan(id),
+            root_volume_id INTEGER NOT NULL,
+            root_file_id INTEGER NOT NULL,
+            root_allocated_bytes INTEGER NOT NULL CHECK (root_allocated_bytes >= 0),
+            minimum_allocated_bytes INTEGER NOT NULL CHECK (minimum_allocated_bytes >= 0),
+            directory_count INTEGER NOT NULL CHECK (directory_count > 0),
+            snapshot_count INTEGER NOT NULL CHECK (snapshot_count BETWEEN 0 AND directory_count)
+        ) STRICT;
+
+        ALTER TABLE DirectorySnapshot ADD COLUMN scan_id INTEGER REFERENCES ScanSnapshotBatch(scan_id);
+        CREATE UNIQUE INDEX DirectorySnapshot_scan_path ON DirectorySnapshot(scan_id, path);
+        CREATE INDEX Scan_root_attempt ON Scan(root_path, id DESC);
+        CREATE INDEX FileNode_scan_directories ON FileNode(scan_id, path) WHERE file_type = 'directory';
         """
 }
