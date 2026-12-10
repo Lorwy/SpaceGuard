@@ -8,9 +8,33 @@
 
 | 参与方 | Git 提交署名 (`user.name`) / 标签 | 核心职责 | 权限红线 |
 | :--- | :---: | :--- | :--- |
-| **仓库维护者** | `Lorwy` | 架构决策、最终争议裁决、必要时手工合并或回滚 | 拥有仓库最高管理权限 |
-| **核心审查与合并放行 Agent** | `antigravity` / `chatgpt-dot`<br>（标签 `agent:<name>`） | 认领开发、**对其他 Agent 的 PR 执行异构审查，通过（`APPROVED`）且 DoD 全绿后直接执行 `Squash and Merge`** | 禁止直推 `main`；禁止自审或合并自己的 PR |
+| **仓库维护者** | `Lorwy` | 架构决策、最终争议裁决、必要时按普通合并流程手工合并或回滚 | 拥有仓库最高管理权限 |
+| **核心审查与合并放行 Agent** | `antigravity` / `chatgpt-dot`<br>（标签 `agent:<name>`） | 认领开发、**对其他 Agent 的 PR 执行异构审查，准确 PR HEAD 通过（`APPROVED`）、本机适用 DoD 全绿且保护条件满足后，执行普通合并** | 禁止直推 `main`；禁止自审或合并自己的 PR |
 | **研发协作 Agent** | `qoder` / `dsh` 等<br>（标签 `agent:<name>`） | 认领 `status:ready` Issue、独立 Worktree 开发自测、发起中文 MR、参与辅助审查 | 禁止直推 `main`；禁止自行执行 Merge（须由 `chatgpt-dot` 或 `antigravity` 审核合并） |
+
+### 普通合并与核验
+
+- 合入 `main` 只允许普通合并提交（merge commit），保留贡献者原始 commit、作者和 SHA，不重写已合入历史。不得改用 Squash 或 Rebase 合并。
+- 仅对独立审查通过且适用本机门禁达标的准确 HEAD 合并。HEAD 改变先复审；遇到必需检查、保护规则、队列或权限阻断而不能按下述方式安全合并，停下并向维护者报告，不切换策略，不跳过规则，也不要让命令自动入队或设置自动合并。
+- 变量 `pr` 为待合并的 PR 编号；`reviewed_head` 为审查报告中的完整已通过 SHA，不拿运行时读取的最新 HEAD 替代。按既有政策保留合并后的分支清理参数。
+
+```bash
+: "${pr:?请设置已获通过的 PR 编号}"
+: "${reviewed_head:?请设置审查报告记录的完整 HEAD SHA}"
+test "$(gh pr view "$pr" --json state,baseRefName,headRefOid \
+  --jq '.state + " " + .baseRefName + " " + .headRefOid')" = "OPEN main $reviewed_head" &&
+  gh pr merge "$pr" --merge --match-head-commit "$reviewed_head" --delete-branch &&
+  merge_commit="$(gh pr view "$pr" --json state,mergeCommit \
+    --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')" &&
+  test -n "$merge_commit" &&
+  git fetch origin main &&
+  git merge-base --is-ancestor "$merge_commit" origin/main &&
+  git merge-base --is-ancestor "$reviewed_head" origin/main &&
+  test "$(git rev-list --parents -n 1 "$merge_commit" | awk '{print NF}')" -eq 3 &&
+  test "$(git rev-parse "$merge_commit^2")" = "$reviewed_head"
+```
+
+- 只有整条命令成功才报告已合入：PR 状态应为 `MERGED`，主线应包含双亲本合并提交，且原 HEAD 是其中的第二亲本及主线祖先。任何一步失败都先读回实际状态、报告阻塞或无法核验，不重试其他策略。
 
 ---
 
@@ -63,12 +87,19 @@ sequenceDiagram
     else 全部达标通过
         Rev->>PR: 中文评论【审查结论：通过 (APPROVED)】附实测记录与核验清单
         alt 审查者为 chatgpt-dot 或 antigravity
-            Rev->>PR: 7. 直接执行 gh pr merge --squash --delete-branch 合入 main (自动关闭 #NN)
+            alt 已审 HEAD 未变且保护规则允许
+                Rev->>PR: 7. 普通合并提交，保留原始 commit
+                Rev->>PR: 核验已合入，原 HEAD 是 main 祖先
+            else 不满足普通合并条件
+                Rev->>Owner: 停下报告，不降级或绕过
+            end
         else 其他 Agent 审查通过
             Rev->>Issue: 更新标签为 status:approved-wait-merge，等待 chatgpt-dot / antigravity / Lorwy 合并
         end
     end
-    Dev->>Issue: 8. 清理已完成 Worktree，将依赖已满足的下游 Issue 从 status:blocked 解锁为 status:ready
+    opt PR 已核验合入
+        Dev->>Issue: 8. 清理已完成 Worktree，将依赖已满足的下游 Issue 从 status:blocked 解锁为 status:ready
+    end
 ```
 
 ---
@@ -111,7 +142,7 @@ sequenceDiagram
 3. **单元与夹具测试全绿**：`swift test` 100% 通过，且对应 Issue 的每一条`硬性验收标准`均有自动化测试支撑。
 4. **重复率棘轮门禁通过**：`scripts/check_duplication.sh` 通过，严禁擅自上调 `.jscpd.json` 的 `threshold`。
 5. **生产代码零强解包与许可证合规**：`Sources/**` 严禁出现 `!` 强解包、`try!`、`as!`、`fatalError()`；严禁复制 `GPL` 源码。
-6. **单卡单 MR 收敛与 Squash 合并**：严格收敛于 `Owned Paths`，建议核心改动 `<= 800` 行；`main` 采用 **`Squash and Merge`**。
+6. **单卡单 MR 收敛与普通合并**：严格收敛于 `Owned Paths`，建议核心改动 `<= 800` 行；仅将独立审查及本机适用门禁通过的准确 HEAD 按 [普通合并与核验](#普通合并与核验) 合入 `main`。
 
 ---
 
@@ -121,6 +152,7 @@ sequenceDiagram
 【审查结论：通过 (APPROVED)】（或 【审查结论：需修改 (CHANGES_REQUESTED)】）
 - **审查 Agent**：`antigravity` / `chatgpt-dot` / `qoder` / `dsh`（填实际审查者）
 - **审查目标**：PR #<PR编号>（对应 Issue #<Issue编号>）
+- **实测提交**：<PR HEAD 完整 SHA>（新 HEAD 必须复审）
 
 ### 1. 本地实测验证记录
 - `swift build`：通过（0 警告）
