@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SpaceGuardCore
 import SpaceGuardStorage
 import Testing
 @testable import SpaceGuardScanner
@@ -122,6 +123,89 @@ struct SelectedDirectorySamplerTests {
         #expect(scan.coverageScope == .partialCancelled)
         #expect(scan.coverageReasons.contains(.cancelled))
         #expect(!scan.entries.contains { $0.node.path == leaf.path })
+    }
+
+    @Test("显式历史身份在普通本地目录句柄上读取同卷 UUID，默认地图保持未知")
+    func historyVolumeIdentityUsesSelectedDescriptors() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let first = try fixture.directory("history-one")
+        let second = try fixture.directory("history-two")
+        let left = try SelectedDirectorySampler(selectedDirectoryURL: first)
+        let right = try SelectedDirectorySampler(selectedDirectoryURL: second)
+
+        // 仅对本测试刚创建、稳定不改名的目录用 Foundation 作独立卷属性对照。
+        let expectedText = try #require(try first.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+        let expected = try #require(UUID(uuidString: expectedText))
+        var mount = statfs()
+        _ = try #require(statfs(first.path, &mount) == 0)
+        #expect(mount.f_flags & UInt32(MNT_LOCAL) != 0)
+        let filesystem = withUnsafeBytes(of: mount.f_fstypename) { bytes in
+            String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        let leftScope = try #require(left.historyVolumeIdentity())
+        let rightScope = try #require(right.historyVolumeIdentity())
+
+        #expect(leftScope.rootPath.utf8.elementsEqual(first.path.utf8))
+        #expect(rightScope.rootPath.utf8.elementsEqual(second.path.utf8))
+        #expect(leftScope.rootIdentity == (try left.sampleMetadata(at: first.path, observedAt: Date()).get().identity))
+        #expect(rightScope.rootIdentity == (try right.sampleMetadata(at: second.path, observedAt: Date()).get().identity))
+        #expect(leftScope.rootIdentity.volumeID == rightScope.rootIdentity.volumeID)
+        #expect(leftScope.rootIdentity.fileID != rightScope.rootIdentity.fileID)
+        #expect(leftScope.volumeUUID == expected && rightScope.volumeUUID == expected)
+        print("[selected-history-volume] fixture_filesystem=\(filesystem) independent_uuid_match=\(leftScope.volumeUUID == expected && rightScope.volumeUUID == expected)")
+        #expect(left.historyVolumeIdentity() == leftScope)
+        #expect(left.volumeUUID(for: first.path) == nil && right.volumeUUID(for: second.path) == nil)
+    }
+
+    @Test("缺卷属性、短返回、系统无 UUID 均不生成历史卷身份")
+    func historyVolumeReplyRejectsUnknownAndIncompleteRecords() throws {
+        let expected = try #require(UUID(uuidString: "caa26f94-dc9d-447f-af83-12239d476cae"))
+        let valid = volumeReply(uuid: expected.uuid, mask: UInt32(ATTR_VOL_UUID))
+        #expect(valid.withUnsafeBytes { SelectedDirectorySampler.decodeHistoryVolumeUUID($0) } == expected)
+
+        let nothing = [UInt8]()
+        let incomplete = Array(valid.dropLast())
+        let absent = volumeReply(uuid: expected.uuid, mask: 0)
+        let zero = volumeReply(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), mask: UInt32(ATTR_VOL_UUID))
+        let shortReported = volumeReply(uuid: expected.uuid, mask: UInt32(ATTR_VOL_UUID), reportedLength: 4)
+        for record in [nothing, incomplete, absent, zero, shortReported] {
+            #expect(record.withUnsafeBytes { SelectedDirectorySampler.decodeHistoryVolumeUUID($0) } == nil)
+        }
+    }
+
+    @Test("已取消的显式请求不生成已验证卷身份")
+    func preCancelledHistoryVolumeIdentityStaysUnknown() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return sampler.historyVolumeIdentity()
+        }
+        #expect(await task.value == nil)
+    }
+
+    @Test("选定根路径标签依字节区别，不能用 Swift 等价拼写混同历史范围")
+    func historyVolumeIdentityKeepsOriginalRootSpelling() {
+        let identity = FileIdentity(volumeID: 1, fileID: 2)
+        let uuid = UUID()
+        let a = SelectedDirectoryVolumeIdentity(rootPath: "/fixture/caf\u{00E9}", rootIdentity: identity, volumeUUID: uuid)
+        let b = SelectedDirectoryVolumeIdentity(rootPath: "/fixture/cafe\u{0301}", rootIdentity: identity, volumeUUID: uuid)
+        #expect(a.rootPath == b.rootPath)
+        #expect(a != b)
+    }
+
+    private func volumeReply(uuid: uuid_t, mask: UInt32, reportedLength: UInt32? = nil) -> [UInt8] {
+        let size = MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size + MemoryLayout<uuid_t>.size
+        var length = reportedLength ?? UInt32(size)
+        var returned = attribute_set_t()
+        returned.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+        returned.volattr = mask
+        var payload = uuid
+        return withUnsafeBytes(of: &length) { Array($0) }
+            + withUnsafeBytes(of: &returned) { Array($0) }
+            + withUnsafeBytes(of: &payload) { Array($0) }
     }
 
     private struct Fixture {
