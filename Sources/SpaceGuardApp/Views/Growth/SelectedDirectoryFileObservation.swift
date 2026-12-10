@@ -13,13 +13,41 @@ struct SelectedDirectoryFileObservation: Sendable {
         var id: Data { Data(relativePath.utf8) }
     }
 
+    enum CreationWindow: CaseIterable, Hashable {
+        case all, last24Hours, last7Days
+    }
+
     static let displayLimit = 100
     let rows: [Row]
     let observedPathCount: Int
     let hasCoverageGap: Bool
+    let finishedAt: Date
+    let unknownCreationCount: Int
+    private let last24HoursCount: Int
+    private let last7DaysCount: Int
+
+    func matchingCount(_ window: CreationWindow) -> Int {
+        switch window {
+        case .all: observedPathCount
+        case .last24Hours: last24HoursCount
+        case .last7Days: last7DaysCount
+        }
+    }
+
+    func displayedRows(_ window: CreationWindow) -> ArraySlice<Row> {
+        // 创建时间降序且未知在末尾；任一时间窗的匹配始终是同一排序的前缀。
+        rows.prefix(matchingCount(window))
+    }
 
     init?(scan: ScanResult) {
         guard scan.status == .completed, let rootVolumeID = scan.rootVolumeID else { return nil }
+        let anchor = scan.finishedAt
+        guard anchor.timeIntervalSinceReferenceDate.isFinite else { return nil }
+        let cutoff24Hours = anchor.addingTimeInterval(-86_400)
+        let cutoff7Days = anchor.addingTimeInterval(-604_800)
+        var unknownCount = 0
+        var count24h = 0
+        var count7d = 0
         let rootPrefix = Array((scan.rootPath + "/").utf8)
         var eligible: [Row] = []
         for entry in scan.entries {
@@ -30,10 +58,19 @@ struct SelectedDirectoryFileObservation: Sendable {
                   node.path.utf8.starts(with: rootPrefix) else { continue }
             let relativePath = String(decoding: node.path.utf8.dropFirst(rootPrefix.count), as: UTF8.self)
             guard !relativePath.isEmpty else { continue }
+            let createdAt = node.timestamps.createdAt.flatMap { date in
+                date.timeIntervalSinceReferenceDate.isFinite && date <= anchor ? date : nil
+            }
+            if let createdAt {
+                if createdAt >= cutoff24Hours { count24h += 1 }
+                if createdAt >= cutoff7Days { count7d += 1 }
+            } else {
+                unknownCount += 1
+            }
             eligible.append(Row(
                 relativePath: relativePath,
                 observedAt: node.lastSeenAt,
-                createdAt: node.timestamps.createdAt
+                createdAt: createdAt
             ))
         }
         eligible.sort {
@@ -43,6 +80,10 @@ struct SelectedDirectoryFileObservation: Sendable {
         }
         rows = Array(eligible.prefix(Self.displayLimit))
         observedPathCount = eligible.count
+        finishedAt = anchor
+        unknownCreationCount = unknownCount
+        last24HoursCount = count24h
+        last7DaysCount = count7d
         hasCoverageGap = !scan.coverageScope.isComplete || !scan.coverageReasons.isEmpty
     }
 }
@@ -55,6 +96,7 @@ final class SelectedDirectoryFileObservationController {
     private(set) var phase: Phase = .idle
     private(set) var selectedURL: URL?
     private(set) var result: SelectedDirectoryFileObservation?
+    var creationWindow: SelectedDirectoryFileObservation.CreationWindow = .all
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private let load: Loader
@@ -101,6 +143,7 @@ final class SelectedDirectoryFileObservationController {
         worker?.cancel()
         worker = nil
         result = nil
+        creationWindow = .all
     }
 }
 
@@ -147,18 +190,50 @@ struct SelectedDirectoryFileObservationView: View {
                 Text(label("已取消观察。", "Observation cancelled."))
             }
             if let result = controller.result {
+                let window = controller.creationWindow
+                let rows = result.displayedRows(window)
+                let matchingCount = result.matchingCount(window)
+                let outsideCount = result.observedPathCount - result.unknownCreationCount - matchingCount
+                Picker(label("按创建时间", "Filter by creation time"), selection: Binding(
+                    get: { controller.creationWindow },
+                    set: { controller.creationWindow = $0 }
+                )) {
+                    Text(label("全部", "All")).tag(SelectedDirectoryFileObservation.CreationWindow.all)
+                    Text(label("近 24 小时", "Last 24 hours")).tag(SelectedDirectoryFileObservation.CreationWindow.last24Hours)
+                    Text(label("近 7 天", "Last 7 days")).tag(SelectedDirectoryFileObservation.CreationWindow.last7Days)
+                }
+                LabeledContent(label("时间范围截至本次观察完成", "Windows end at scan completion")) {
+                    Text(result.finishedAt, format: .dateTime)
+                }
+                if result.unknownCreationCount > 0 {
+                    Text(label(
+                        "创建时间未知：\(result.unknownCreationCount) 个（不计入时间窗口）。",
+                        "Unknown creation time: \(result.unknownCreationCount) (excluded from time windows)."
+                    )).foregroundStyle(.secondary)
+                }
+                if window != .all && outsideCount > 0 {
+                    Text(label("时间窗口外：\(outsideCount) 个。", "Outside this time window: \(outsideCount)."))
+                        .foregroundStyle(.secondary)
+                }
                 if result.hasCoverageGap {
                     Text(label("观察范围不完整，未列出的文件可能存在。", "Coverage is incomplete. Other files may exist."))
                 }
-                if result.rows.isEmpty {
-                    Text(label("本次未观察到可显示的普通本地文件。", "No eligible regular local files were observed."))
+                if rows.isEmpty {
+                    if result.observedPathCount == 0 {
+                        Text(label("本次未观察到可显示的普通本地文件。", "No eligible regular local files were observed."))
+                    } else {
+                        Text(label(
+                            "本次观察的文件中，没有已知创建时间落入所选范围。",
+                            "None of the observed files have a known creation time in this window."
+                        ))
+                    }
                 } else {
                     Text(label(
-                        "显示 \(result.rows.count) / \(result.observedPathCount) 个已观察路径。",
-                        "Showing \(result.rows.count) of \(result.observedPathCount) observed paths."
+                        "显示符合筛选的 \(rows.count) / \(matchingCount) 个路径。",
+                        "Showing \(rows.count) of \(matchingCount) matching paths."
                     )).foregroundStyle(.secondary)
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(result.rows) { row in
+                        ForEach(rows) { row in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(row.relativePath).font(.callout.monospaced()).textSelection(.enabled)
                                 LabeledContent(label("本次观察", "Observed in this scan")) {
