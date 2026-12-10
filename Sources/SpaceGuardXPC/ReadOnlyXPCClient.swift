@@ -2,12 +2,12 @@ import Foundation
 
 /// 只读辅助入口的当前可用性评估结果。
 public enum ReadOnlyXPCAvailability: Sendable, Equatable {
-    /// 所有前置门禁均已满足，可发起白名单只读查询。
+    /// 配置及权限允许尝试白名单只读查询；不表示助手已连接或可达。
     case available
     /// 处于安全降级状态，附带固定本地文案的结构化原因。
     case degraded(reason: ReadOnlyXPCError)
 
-    /// 是否可直接发起只读辅助查询。
+    /// 是否可尝试发起只读辅助查询。
     public var isAvailable: Bool {
         if case .available = self {
             return true
@@ -62,10 +62,12 @@ public actor ReadOnlyXPCClient {
         self.configurationGeneration &+= 1
     }
 
-    /// 评估当前只读辅助入口是否可用，不可用时返回结构化降级原因（绝不抛异常，不影响主应用扫盘）。
+    /// 仅评估本地前置条件与已知禁用传输，不发请求，也不探测助手连接。
     public func evaluateAvailability() async -> ReadOnlyXPCAvailability {
         switch await checkPreflightGates() {
         case .success:
+            // 配置和权限就绪不代表已接入助手；默认禁用传输不可能完成请求。
+            if transport is DisabledReadOnlyXPCTransport { return .degraded(reason: .transportUnavailable) }
             return .available
         case .failure(let error):
             return .degraded(reason: error)
