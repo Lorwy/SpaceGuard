@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import Quartz
 import SwiftUI
@@ -1515,6 +1516,211 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(outline.numberOfRows, rootNode.children.count)
 
         print("[RadarTempScanVerify] inaccessible=\(coverage.inaccessibleCount) symlinks=\(coverage.symlinkSkippedCount) raw=\(rawAllocated) dedup=\(rootNode.size.allocatedBytes) ql_presents=\(fakePanel.presentCount) ql_closes=\(fakePanel.closeCount)")
+    }
+
+    // MARK: - 正式选定目录入口（不触发原生选择器或预览）
+
+    @MainActor
+    func testSelectedDirectoryMountsRealMapFromOwnTemporaryFixture() async throws {
+        let fm = FileManager.default
+        let parentPointer = try XCTUnwrap(realpath(fm.temporaryDirectory.path, nil))
+        defer { free(parentPointer) }
+        let parent = URL(fileURLWithPath: String(cString: parentPointer), isDirectory: true)
+        let root = parent.appendingPathComponent("sg-selected-map-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        try Data(repeating: 0x41, count: 16_384).write(to: root.appendingPathComponent("fixture.bin"))
+
+        let model = RadarViewModel()
+        XCTAssertNil(model.rootNode)
+        XCTAssertFalse(model.isScanning)
+        XCTAssertFalse(RadarMapPresentation.selectedDirectory.allowsFileActions)
+        let task = try XCTUnwrap(model.acceptSelectedDirectory(root))
+        await task.value
+
+        XCTAssertEqual(model.selectedDirectoryPath, root.path)
+        XCTAssertEqual(model.rootNode?.children.map(\.name), ["fixture.bin"])
+        XCTAssertEqual(model.coverageSummary?.totalLogicalBytes, 16_384)
+        XCTAssertEqual(model.coverageSummary?.isComplete, true)
+        XCTAssertNil(model.selectedDirectoryNotice)
+
+        let (window, outline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory)
+        defer { window.close() }
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertEqual(outline.numberOfRows, 1)
+        XCTAssertNil(model.quickLookCoordinator)
+    }
+
+    @MainActor
+    func testSelectedDirectorySerializesReplacementAndIgnoresLateProgress() async throws {
+        let model = RadarViewModel()
+        let first = URL(fileURLWithPath: "/sg-fixture-first")
+        let middle = URL(fileURLWithPath: "/sg-fixture-middle")
+        let newest = URL(fileURLWithPath: "/sg-fixture-newest")
+        let firstResult = selectedDirectoryResult(path: first.path)
+        let middleResult = selectedDirectoryResult(path: middle.path)
+        let newestResult = selectedDirectoryResult(path: newest.path)
+        let firstGate = SelectedDirectoryTestGate()
+        let newestGate = SelectedDirectoryTestGate()
+        let unexpectedMiddle = SelectedDirectoryTestGate()
+
+        let pump = try XCTUnwrap(model.acceptSelectedDirectory(first) { _ in
+            { progress in
+                await firstGate.hold()
+                await progress(Self.selectedDirectoryProgress(path: first.path))
+                return firstResult
+            }
+        })
+        defer {
+            Task { await firstGate.release(); await newestGate.release() }
+        }
+        let startedFirst = await firstGate.waitUntilStarted()
+        XCTAssertTrue(startedFirst)
+        guard startedFirst else { return }
+
+        model.cancelSelectedDirectoryScan()
+        XCTAssertEqual(model.selectedDirectoryNotice, .cancelled)
+        XCTAssertFalse(model.isScanning)
+        XCTAssertNil(model.scanProgress)
+        XCTAssertNil(model.rootNode)
+
+        model.acceptSelectedDirectory(middle) { _ in
+            { _ in
+                await unexpectedMiddle.release()
+                return middleResult
+            }
+        }
+        model.acceptSelectedDirectory(newest) { _ in
+            { _ in
+                await newestGate.hold()
+                return newestResult
+            }
+        }
+        let newestStartedEarly = await newestGate.didStart
+        XCTAssertFalse(newestStartedEarly)
+        XCTAssertEqual(model.selectedDirectoryPath, newest.path)
+        XCTAssertNil(model.rootNode)
+
+        await firstGate.release()
+        let newestStarted = await newestGate.waitUntilStarted()
+        XCTAssertTrue(newestStarted)
+        guard newestStarted else { return }
+        let ranMiddle = await unexpectedMiddle.didRelease
+        XCTAssertFalse(ranMiddle)
+        XCTAssertNil(model.scanProgress, "已取消旧任务的迟到进度不应污染后续任务")
+        XCTAssertNil(model.rootNode)
+        XCTAssertTrue(model.isScanning)
+
+        await newestGate.release()
+        await pump.value
+        XCTAssertFalse(model.isScanning)
+        XCTAssertEqual(model.rootNode?.path, newest.path)
+        XCTAssertNil(model.selectedDirectoryNotice)
+    }
+
+    @MainActor
+    func testSelectedDirectoryPartialCoveragePickerCancelAndFailureStayDistinct() async throws {
+        enum FixtureFailure: Error { case unavailable }
+        let model = RadarViewModel()
+        let partial = URL(fileURLWithPath: "/sg-fixture-partial")
+        let unavailable = URL(fileURLWithPath: "/sg-fixture-unavailable")
+        let result = selectedDirectoryResult(path: partial.path, partial: true)
+        let work = try XCTUnwrap(model.acceptSelectedDirectory(partial) { _ in { _ in result } })
+        await work.value
+
+        let banner = try XCTUnwrap(model.coverageSummary)
+        XCTAssertFalse(banner.isComplete)
+        XCTAssertTrue(banner.selectedDirectoryBanner(isEnglish: false).contains("不是目录总量"))
+        XCTAssertEqual(model.rootNode?.path, partial.path)
+        XCTAssertNil(model.acceptSelectedDirectory(nil))
+        XCTAssertEqual(model.rootNode?.path, partial.path)
+        XCTAssertEqual(model.coverageSummary, banner)
+
+        let failed = try XCTUnwrap(model.acceptSelectedDirectory(unavailable) { _ in
+            { _ in throw FixtureFailure.unavailable }
+        })
+        XCTAssertNil(model.rootNode)
+        XCTAssertNil(model.coverageSummary)
+        await failed.value
+        XCTAssertEqual(model.selectedDirectoryNotice, .unavailable)
+        XCTAssertEqual(model.selectedDirectoryPath, unavailable.path)
+        XCTAssertFalse(model.isScanning)
+        XCTAssertNil(model.rootNode)
+        XCTAssertNil(model.coverageSummary)
+
+        let denied = URL(fileURLWithPath: "/sg-fixture-denied")
+        XCTAssertNil(model.acceptSelectedDirectory(denied) { _ in
+            throw SpaceGuardError.permissionDenied(path: denied.path, errnoCode: EACCES)
+        })
+        XCTAssertEqual(model.selectedDirectoryNotice, .permissionDenied)
+        XCTAssertEqual(model.selectedDirectoryPath, denied.path)
+        XCTAssertFalse(model.isScanning)
+        XCTAssertNil(model.rootNode)
+    }
+
+    private nonisolated static func selectedDirectoryProgress(path: String) -> ScanProgress {
+        ScanProgress(
+            scannedCount: 1, inaccessibleCount: 0, datalessCount: 0,
+            datalessSkippedCount: 0, datalessUnknownCount: 0, volumeBoundaryCount: 0,
+            symlinkSkippedCount: 0, uniquePhysicalBytes: 0, logicalBytes: 0, currentPath: path
+        )
+    }
+
+    private func selectedDirectoryResult(path: String, partial: Bool = false) -> ScanResult {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let root = ScannedEntry(
+            node: FileNode(
+                name: URL(fileURLWithPath: path).lastPathComponent, path: path,
+                identity: FileIdentity(volumeID: 1, fileID: 1), fileType: .directory,
+                size: .zero, timestamps: TimestampSet(firstSeenAt: date),
+                lastSeenAt: date, permissionState: .accessible
+            ),
+            linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .unknown
+        )
+        return ScanResult(
+            scanID: nil, rootPath: path, rootVolumeID: 1, status: .completed,
+            coverageScope: partial ? .partialWithGaps : .complete,
+            coverageReasons: partial ? [.hasInaccessiblePaths] : [],
+            startedAt: date, finishedAt: date, entries: [root], snapshots: [], gaps: [],
+            totalLogicalBytes: 0, deduplicatedAllocatedBytes: 0, estimatedReclaimableBytes: nil,
+            knownReclaimableBytes: 0, hasUnknownReclaimableItems: partial,
+            inaccessibleCount: partial ? 1 : 0, datalessFileCount: 0, datalessSkippedCount: 0,
+            datalessUnknownCount: 0, volumeBoundaryCount: 0, symlinkSkippedCount: 0,
+            zeroByteFileCount: 0, hardLinkDuplicateCount: 0
+        )
+    }
+
+    private actor SelectedDirectoryTestGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private(set) var didStart = false
+        private(set) var didRelease = false
+
+        func hold() async {
+            didStart = true
+            guard !didRelease else { return }
+            let safeguard = Task.detached {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                await self.release()
+            }
+            defer { safeguard.cancel() }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func waitUntilStarted() async -> Bool {
+            let deadline = ContinuousClock().now + .seconds(1)
+            while !didStart && ContinuousClock().now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return didStart
+        }
+
+        func release() {
+            didRelease = true
+            continuation?.resume()
+            continuation = nil
+        }
     }
 
 }

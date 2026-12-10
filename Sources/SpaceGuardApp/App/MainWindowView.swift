@@ -24,7 +24,7 @@ struct MainWindowView: View {
                         shellState.navigate(to: destination.appDestination)
                     }
                 case .radar:
-                    RadarExamplePage(localization: localization)
+                    SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
                     GrowthExamplePage(
                         fdaChecker: shellState.fdaChecker,

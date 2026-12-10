@@ -115,13 +115,41 @@ public enum BulkAttrListReader {
         // 打开后立即通过 fstat(fd) 核对目录身份、卷边界与云占位状态（防止 TOCTOU 目录替换）
         try verifyDirectoryAnchor(fd: fd, anchor: anchor)
 
+        return try fromOpenedDirectory(fd: fd, path: anchor.path, observedAt: observedAt, entryLimit: nil)
+    }
+
+    /// 仅供已验证目录句柄的选定目录采样器复用；调用者保持 TN3150 同步区间和句柄所有权。
+    static func listSelectedDirectory(
+        descriptor: Int32,
+        anchor: BulkDirectoryAnchor,
+        observedAt: Date,
+        maximumEntries: Int
+    ) throws -> BulkDirectoryListing {
+        try verifyDirectoryAnchor(fd: descriptor, anchor: anchor)
+        return try fromOpenedDirectory(fd: descriptor, path: anchor.path, observedAt: observedAt, entryLimit: maximumEntries)
+    }
+
+    static func selectedRootMetadata(from st: stat, path: String, observedAt: Date) -> PosixSampledMetadata {
+        makeMetadataFromSingleStat(st, path: path, name: URL(fileURLWithPath: path).lastPathComponent, observedAt: observedAt)
+    }
+
+    private static func fromOpenedDirectory(
+        fd: Int32, path: String, observedAt: Date, entryLimit: Int?
+    ) throws -> BulkDirectoryListing {
         do {
-            return try readBulkEntries(fd: fd, directoryPath: anchor.path, observedAt: observedAt, requestExtended: true)
+            return try readBulkEntries(
+                fd: fd, directoryPath: path, observedAt: observedAt, requestExtended: true, entryLimit: entryLimit
+            )
         } catch let SpaceGuardError.systemCallFailed(_, _, errnoCode)
             where errnoCode == ENOTSUP || errnoCode == EINVAL {
-            // 若文件系统不支持 FSOPT_ATTR_CMN_EXTENDED，重置目录偏移并回退至基础属性集（cloneStatus 保守为 .unknown）
-            _ = lseek(fd, 0, SEEK_SET)
-            return try readBulkEntries(fd: fd, directoryPath: anchor.path, observedAt: observedAt, requestExtended: false)
+            // 若文件系统不支持扩展属性，重置目录偏移并回退，cloneStatus 保守为未知。
+            let offset = lseek(fd, 0, SEEK_SET)
+            if entryLimit != nil, offset != 0 {
+                throw mapErrno(offset < 0 ? errno : EIO, operation: "selectedDirectory.rewind", path: path)
+            }
+            return try readBulkEntries(
+                fd: fd, directoryPath: path, observedAt: observedAt, requestExtended: false, entryLimit: entryLimit
+            )
         }
     }
 
@@ -173,7 +201,8 @@ public enum BulkAttrListReader {
         fd: Int32,
         directoryPath: String,
         observedAt: Date,
-        requestExtended: Bool
+        requestExtended: Bool,
+        entryLimit: Int?
     ) throws -> BulkDirectoryListing {
         var attrList = attrlist()
         attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
@@ -204,8 +233,14 @@ public enum BulkAttrListReader {
 
         var entries: [PosixSampledMetadata] = []
         var entryGaps: [ScanGapRecord] = []
+        var consumedRecords = 0
 
         while true {
+            if entryLimit != nil, Task.isCancelled {
+                throw SpaceGuardError.systemCallFailed(
+                    operation: "selectedDirectory.cancelled", path: directoryPath, errnoCode: ECANCELED
+                )
+            }
             errno = 0
             guard let base = rawBuffer.baseAddress else { break }
             let count = getattrlistbulk(fd, &attrList, base, rawBuffer.count, options)
@@ -218,14 +253,27 @@ public enum BulkAttrListReader {
                 break
             }
 
+            if let entryLimit {
+                guard Int(count) <= entryLimit - consumedRecords else {
+                    throw SpaceGuardError.systemCallFailed(
+                        operation: "selectedDirectory.entryLimit", path: directoryPath, errnoCode: EOVERFLOW
+                    )
+                }
+                consumedRecords += Int(count)
+            }
+
             let parsedBatch = parseBulkBuffer(
                 buffer: UnsafeRawBufferPointer(rawBuffer),
                 entryCount: Int(count),
                 directoryPath: directoryPath,
                 observedAt: observedAt,
                 extendedRequested: requestExtended,
+                reportsVanishedEntries: entryLimit != nil,
                 fallbackStatProvider: { entryName in
-                    readFallbackStatAt(dirFD: fd, entryName: entryName)
+                    if entryLimit != nil, !SelectedDirectorySampler.isComponent(entryName) {
+                        return .failure(EINVAL)
+                    }
+                    return readFallbackStatAt(dirFD: fd, entryName: entryName)
                 }
             )
             entries.append(contentsOf: parsedBatch.entries)
@@ -250,6 +298,7 @@ public enum BulkAttrListReader {
         directoryPath: String,
         observedAt: Date,
         extendedRequested: Bool,
+        reportsVanishedEntries: Bool = false,
         fallbackStatProvider: FallbackStatProvider
     ) -> BulkDirectoryListing {
         var entries: [PosixSampledMetadata] = []
@@ -305,6 +354,7 @@ public enum BulkAttrListReader {
                 directoryPath: directoryPath,
                 observedAt: observedAt,
                 extendedRequested: extendedRequested,
+                reportsVanishedEntries: reportsVanishedEntries,
                 fallbackStatProvider: fallbackStatProvider
             )
 
@@ -338,6 +388,7 @@ public enum BulkAttrListReader {
         directoryPath: String,
         observedAt: Date,
         extendedRequested: Bool,
+        reportsVanishedEntries: Bool,
         fallbackStatProvider: FallbackStatProvider
     ) -> ParsedEntryOutcome {
         var cursor = MemoryLayout<UInt32>.size
@@ -447,7 +498,7 @@ public enum BulkAttrListReader {
 
         if let entryErrno, entryErrno != 0 {
             let err = Int32(bitPattern: entryErrno)
-            if err == ENOENT {
+            if err == ENOENT, !reportsVanishedEntries {
                 return .skip
             }
             let placeholder = makeErrorPlaceholder(

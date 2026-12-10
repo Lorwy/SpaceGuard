@@ -358,7 +358,32 @@ public struct RadarScanCoverageSummary: Sendable, Hashable {
 
     /// 是否完整覆盖（无取消、无深度截断、无权限或云占位缺口）。
     public var isComplete: Bool {
-        coverageScope.isComplete && coverageReasons.isEmpty
+        status == .completed && coverageScope.isComplete && coverageReasons.isEmpty
+    }
+
+    /// 正式局部地图只展示已观察占用，不将存在缺口的结果解释为目录总量。
+    func selectedDirectoryBanner(isEnglish: Bool) -> String {
+        let bytes = RadarFormatting.formatBytes(deduplicatedAllocatedBytes)
+        if isComplete {
+            return isEnglish ? "Selected directory scanned · \(bytes) deduplicated allocated"
+                : "所选目录扫描完成 · 去重物理占用 \(bytes)"
+        }
+        let observed = isEnglish ? "Observed allocated: \(bytes); not the directory total."
+            : "已观察去重物理占用 \(bytes)，不是目录总量。"
+        var limits: [String] = []
+        if inaccessibleCount > 0 {
+            limits.append(isEnglish ? "\(inaccessibleCount) unreadable or unprocessed" : "\(inaccessibleCount) 项不可访问或未处理")
+        }
+        if coverageReasons.contains(.depthTruncated) {
+            limits.append(isEnglish ? "depth limit" : "达到目录深度限制")
+        }
+        if datalessSkippedCount > 0 || coverageReasons.contains(.hasDatalessUnknown) {
+            limits.append(isEnglish ? "cloud placeholders excluded or unknown" : "跳过或无法确认云占位项")
+        }
+        if volumeBoundaryCount > 0 {
+            limits.append(isEnglish ? "volume boundaries not crossed" : "未跨越挂载边界")
+        }
+        return limits.isEmpty ? observed : observed + " " + limits.joined(separator: " · ")
     }
 
     /// 生成中英文覆盖状态提示文案。
