@@ -22,6 +22,10 @@ public struct DuplicatesView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if showsFullReportControls {
+                if let legacyCoverageNotice {
+                    Label(legacyCoverageNotice, systemImage: "exclamationmark.circle")
+                        .font(.callout.weight(.semibold))
+                }
                 headerSection
                 if viewModel.shouldShowPhotoHarborHint { photoHarborStaticBanner }
                 if viewModel.groups.isEmpty { emptyStateView } else { groupsListView }
@@ -50,6 +54,12 @@ public struct DuplicatesView: View {
         case .contentReaderUnavailable: word("没有可用的授权读取能力", "Authorized reading is unavailable")
         case .cancelled: word("本次分析已取消", "Analysis cancelled")
         }
+    }
+
+    /// 旧报告无覆盖凭证；有已报告的分组也不等于本次完整分析。
+    var legacyCoverageNotice: String? {
+        guard viewModel.batchDisplay == .legacyReport else { return nil }
+        return word("旧报告未提供完整范围证据。", "This legacy report does not establish complete coverage.")
     }
 
     private var coverageOnly: some View {
@@ -87,7 +97,7 @@ public struct DuplicatesView: View {
             case .cancelled:
                 Text(word("没有保留未完成的结果。", "Incomplete results were discarded."))
             case .legacyReport:
-                Text(word("旧报告未提供完整范围证据。", "This legacy report does not establish complete coverage."))
+                if let legacyCoverageNotice { Text(legacyCoverageNotice) }
             case .complete:
                 EmptyView()
             }
