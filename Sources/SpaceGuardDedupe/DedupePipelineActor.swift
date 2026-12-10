@@ -34,6 +34,74 @@ public actor DedupePipelineActor {
         self.streamChunkSize = max(1024, streamChunkSize)
     }
 
+    /// 在已声明的上游范围内执行最多一个有界批次。此入口不负责获得内容授权。
+    package func runBoundedBatch(
+        entries: [DedupeCandidateEntry],
+        coverage: DedupeBatchInputCoverage,
+        budget: DedupeBatchBudget = DedupeBatchBudget()
+    ) async -> DedupeBatchOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+        guard entries.count <= budget.candidateLimit else { return .budgetExceeded(.candidateCount) }
+        guard !(contentReader is DisabledDedupeContentReader) else { return .contentReaderUnavailable }
+
+        var eligible: [DedupeCandidateEntry] = []
+        var gaps: Set<DedupeBatchCoverageGap> = coverage == .verifiedCompleteSelection
+            ? [] : [.upstreamIncompleteOrUnverified]
+        var logicalBytes: Int64 = 0
+        var allocatedBytes: Int64 = 0
+        var identities: [FileIdentity: (logicalBytes: Int64, modifiedAt: Date)] = [:]
+        var paths: [String: FileIdentity] = [:]
+        for entry in entries {
+            if Task.isCancelled { return .cancelled }
+            // 零字节与已知非普通文件不在现有精确重复识别范围；未知类型不是已确认排除。
+            if entry.entryType == .unknown {
+                gaps.insert(.invalidCandidateFacts)
+                continue
+            }
+            guard entry.entryType == .regularFile else { continue }
+            guard entry.logicalBytes >= 0, entry.allocatedBytes >= 0 else {
+                gaps.insert(.invalidCandidateFacts)
+                continue
+            }
+            guard entry.logicalBytes > 0 else { continue }
+            guard stage1SkipReason(for: entry) == nil,
+                  let modified = entry.modifiedAt, modified.timeIntervalSince1970.isFinite else {
+                gaps.insert(.candidatesNotVerified)
+                continue
+            }
+            // 同一身份的矛盾事实或同一路径的不同身份不能进入不同大小桶或参与汇总。
+            if let prior = identities[entry.identity], prior.logicalBytes != entry.logicalBytes || prior.modifiedAt != modified {
+                return .partial(confirmedGroups: [], reasons: gaps.union([.invalidCandidateFacts]))
+            }
+            if let prior = paths[entry.path], prior != entry.identity {
+                return .partial(confirmedGroups: [], reasons: gaps.union([.invalidCandidateFacts]))
+            }
+            identities[entry.identity] = (entry.logicalBytes, modified)
+            paths[entry.path] = entry.identity
+            // 对遵循约定的 reader，两遍读取至多为已通过候选逻辑字节累计的两倍。
+            guard entry.logicalBytes <= budget.logicalByteLimit - logicalBytes else {
+                return .budgetExceeded(.logicalBytes)
+            }
+            logicalBytes += entry.logicalBytes
+            // 旧报告内部对各组分配字节求和；预先保证即使处理全批也不能溢出。
+            let (nextAllocated, overflow) = allocatedBytes.addingReportingOverflow(entry.allocatedBytes)
+            guard !overflow else { return .partial(confirmedGroups: [], reasons: gaps.union([.invalidCandidateFacts])) }
+            allocatedBytes = nextAllocated
+            eligible.append(entry)
+        }
+
+        let report = await runPipeline(entries: eligible)
+        guard !Task.isCancelled else { return .cancelled }
+        if !report.skippedEntries.isEmpty { gaps.insert(.candidatesNotVerified) }
+        if gaps.isEmpty { return .complete(report) }
+        return .partial(confirmedGroups: report.groups.map {
+            DuplicateGroup(
+                sha256Hex: $0.sha256Hex, logicalBytes: $0.logicalBytes, clusters: $0.clusters,
+                observedDuplicateAllocatedBytes: $0.observedDuplicateAllocatedBytes, estimatedReclaimableBytes: nil
+            )
+        }, reasons: gaps)
+    }
+
     /// 执行四级精确重复文件识别流水线。
     /// - Parameter entries: 待分析的候选条目列表。
     /// - Returns: 只读流水线分析报告（含确认重复组、各阶段计数与跳过审计记录）。
@@ -255,6 +323,7 @@ public actor DedupePipelineActor {
             var byPreHash: [String: [ClusteredCandidate]] = [:]
 
             for item in bucket {
+                if Task.isCancelled { break }
                 do {
                     let preHash = try contentReader.readPreHash(
                         entry: item.representative,
@@ -290,6 +359,7 @@ public actor DedupePipelineActor {
             var byFullHash: [String: [HardLinkCluster]] = [:]
 
             for item in bucket {
+                if Task.isCancelled { break }
                 do {
                     let fullHash = try contentReader.readFullSHA256(
                         entry: item.representative,
