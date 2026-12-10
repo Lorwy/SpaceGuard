@@ -29,6 +29,9 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     /// 四时间维度（`createdAt` / `modifiedAt` / `accessedAt` / `firstSeenAt` 严格分离）
     public let timestamps: TimestampSet
 
+    /// 仅由正式选定目录扫描提供的本轮观察值；不来自历史首见或占位回退。
+    let observedInCurrentScanAt: Date?
+
     /// 访问权限状态
     public let permissionState: PermissionState
 
@@ -65,6 +68,30 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         isResolvedFileURLConfirmed: Bool,
         children: [RadarTreeNode] = []
     ) {
+        self.init(
+            id: id, identity: identity, name: name, path: path, entryType: entryType, size: size,
+            rawPathAllocatedBytes: rawPathAllocatedBytes, timestamps: timestamps, permissionState: permissionState,
+            datalessState: datalessState, cloneStatus: cloneStatus,
+            isResolvedFileURLConfirmed: isResolvedFileURLConfirmed, children: children, observedInCurrentScanAt: nil
+        )
+    }
+
+    private init(
+        id: String? = nil,
+        identity: FileIdentity,
+        name: String,
+        path: String,
+        entryType: FileEntryType,
+        size: SizeMetrics,
+        rawPathAllocatedBytes: Int64?,
+        timestamps: TimestampSet,
+        permissionState: PermissionState,
+        datalessState: DatalessState,
+        cloneStatus: CloneShareStatus,
+        isResolvedFileURLConfirmed: Bool,
+        children: [RadarTreeNode],
+        observedInCurrentScanAt: Date?
+    ) {
         self.id = id ?? "\(identity.volumeID):\(identity.fileID):\(path)"
         self.identity = identity
         self.name = name
@@ -73,6 +100,7 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         self.size = size
         self.rawPathAllocatedBytes = rawPathAllocatedBytes
         self.timestamps = timestamps
+        self.observedInCurrentScanAt = observedInCurrentScanAt
         self.permissionState = permissionState
         self.datalessState = datalessState
         self.cloneStatus = cloneStatus
@@ -110,6 +138,14 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
     /// - Parameter scanResult: `#3` 扫盘输出报告。
     /// - Returns: 组装完成的空间地图根节点；若扫描无任何条目则返回 `nil`。
     public static func buildTree(from scanResult: ScanResult) -> RadarTreeNode? {
+        buildTree(from: scanResult, observation: nil)
+    }
+
+    static func buildSelectedDirectoryTree(from scanResult: ScanResult) -> RadarTreeNode? {
+        buildTree(from: scanResult, observation: ObservationContext(scanResult))
+    }
+
+    private static func buildTree(from scanResult: ScanResult, observation: ObservationContext?) -> RadarTreeNode? {
         guard !scanResult.entries.isEmpty else {
             return nil
         }
@@ -133,8 +169,33 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
             at: normalizedRoot,
             entriesByPath: entriesByPath,
             childrenByParent: childrenByParent,
-            fallbackDate: scanResult.startedAt
+            fallbackDate: scanResult.startedAt, observation: observation
         ).node
+    }
+
+    private struct ObservationContext {
+        let volumeID: UInt64
+        let startedAt: Date
+        let finishedAt: Date
+
+        init?(_ result: ScanResult) {
+            guard result.status == .completed, result.scanID == nil,
+                  let volumeID = result.rootVolumeID, volumeID != 0,
+                  result.startedAt.timeIntervalSince1970.isFinite,
+                  result.finishedAt.timeIntervalSince1970.isFinite, result.startedAt <= result.finishedAt else { return nil }
+            self.volumeID = volumeID
+            startedAt = result.startedAt
+            finishedAt = result.finishedAt
+        }
+
+        func observedAt(for entry: ScannedEntry) -> Date? {
+            let node = entry.node
+            let date = node.lastSeenAt
+            guard node.permissionState == .accessible, entry.datalessState == .local,
+                  node.identity.volumeID == volumeID, node.identity.fileID != 0,
+                  date.timeIntervalSince1970.isFinite, date >= startedAt, date <= finishedAt else { return nil }
+            return date
+        }
     }
 
     private struct SubtreeBuildOutput {
@@ -149,11 +210,15 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
         at path: String,
         entriesByPath: [String: ScannedEntry],
         childrenByParent: [String: [String]],
-        fallbackDate: Date
+        fallbackDate: Date,
+        observation: ObservationContext?
     ) -> SubtreeBuildOutput {
         let childPaths = childrenByParent[path] ?? []
         let childOutputs = childPaths.map {
-            buildSubtree(at: $0, entriesByPath: entriesByPath, childrenByParent: childrenByParent, fallbackDate: fallbackDate)
+            buildSubtree(
+                at: $0, entriesByPath: entriesByPath, childrenByParent: childrenByParent,
+                fallbackDate: fallbackDate, observation: observation
+            )
         }
 
         var mergedUniqueFiles: [FileIdentity: Int64] = [:]
@@ -260,7 +325,8 @@ public struct RadarTreeNode: Sendable, Identifiable, Hashable {
             datalessState: entry.datalessState,
             cloneStatus: entry.cloneStatus,
             isResolvedFileURLConfirmed: isConfirmedFile,
-            children: sortedChildren
+            children: sortedChildren,
+            observedInCurrentScanAt: observation?.observedAt(for: entry)
         )
 
         return SubtreeBuildOutput(
@@ -525,5 +591,33 @@ public enum RadarFormatting {
         case .unknown:
             return isEnglish ? "Clone Status Unknown" : "共享块状态未知（保守估算）"
         }
+    }
+}
+
+
+enum RadarLastTimestampPresentation: Equatable {
+    case firstSeen, currentObservation
+
+    func label(isEnglish: Bool) -> String {
+        switch self {
+        case .firstSeen: isEnglish ? "First Seen" : "首见时间"
+        case .currentObservation: isEnglish ? "Observed This Scan" : "本次观察"
+        }
+    }
+
+    func text(for node: RadarTreeNode, isEnglish: Bool) -> String {
+        switch self {
+        case .firstSeen:
+            RadarFormatting.formatTimestamp(node.timestamps.firstSeenAt)
+        case .currentObservation:
+            node.observedInCurrentScanAt.map(RadarFormatting.formatTimestamp) ?? (isEnglish ? "Unknown" : "未知")
+        }
+    }
+
+    func rows(for node: RadarTreeNode, isEnglish: Bool) -> [(label: String, value: String)] {
+        var result = RadarFormatting.fourTimestampRows(for: node.timestamps, isEnglish: isEnglish)
+        result.removeLast()
+        result.append((label(isEnglish: isEnglish), text(for: node, isEnglish: isEnglish)))
+        return result
     }
 }

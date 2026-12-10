@@ -18,6 +18,7 @@ public struct RadarEvidenceInspectorView: View {
     public let isEnglish: Bool
 
     private let showsFileEvidence: Bool
+    private let lastTimestamp: RadarLastTimestampPresentation
 
     /// 创建右侧证据检视器视图。
     public init(
@@ -37,7 +38,8 @@ public struct RadarEvidenceInspectorView: View {
         isEnglish: Bool,
         onTriggerQuickLook: @escaping () -> Void,
         onDrillDown: @escaping (String) -> Void,
-        showsFileEvidence: Bool
+        showsFileEvidence: Bool,
+        lastTimestamp: RadarLastTimestampPresentation = .firstSeen
     ) {
         self.selectedNode = selectedNode
         self.quickLookDecision = quickLookDecision
@@ -45,6 +47,7 @@ public struct RadarEvidenceInspectorView: View {
         self.onTriggerQuickLook = onTriggerQuickLook
         self.onDrillDown = onDrillDown
         self.showsFileEvidence = showsFileEvidence
+        self.lastTimestamp = lastTimestamp
     }
 
     public var body: some View {
@@ -60,8 +63,15 @@ public struct RadarEvidenceInspectorView: View {
                     Divider()
                     keyValueSection(
                         title: isEnglish ? "Four Timestamps (Separated)" : "四时间维度（严格分离）",
-                        rows: RadarFormatting.fourTimestampRows(for: node.timestamps, isEnglish: isEnglish)
+                        rows: timestampRows(for: node)
                     )
+                    if lastTimestamp == .currentObservation {
+                        Text(isEnglish
+                             ? "Observed in this scan only, not when the item was created or first seen."
+                             : "本次观察仅指此次扫描，不代表创建或历史首见。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if showsFileEvidence {
                         Divider()
                         safetyEvidenceSection(for: node)
@@ -82,6 +92,10 @@ public struct RadarEvidenceInspectorView: View {
             }
         }
         .background(.background)
+    }
+
+    func timestampRows(for node: RadarTreeNode) -> [(label: String, value: String)] {
+        lastTimestamp.rows(for: node, isEnglish: isEnglish)
     }
 
     private func headerSection(for node: RadarTreeNode) -> some View {
