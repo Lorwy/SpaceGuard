@@ -187,6 +187,103 @@ final class GrowthDiffTests: XCTestCase {
         try await reopened.close()
     }
 
+    @MainActor
+    func testSelectedDirectoryOverviewReadsSavedUsageAndTopFiveOnlyAfterExplicitAction() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let root = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)).historyVolumeIdentity())
+        let scopes = try (1...6).map { index in
+            let child = fixture.root.appendingPathComponent("fixture-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+            return try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: child)).historyVolumeIdentity())
+        }
+        let current = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        try await Self.seedOverviewHistory(
+            support: fixture.support, root: root, children: scopes, capturedAt: current
+        )
+
+        let controller = SelectedDirectoryOverviewController { .init(
+            openStore: { throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) }
+        ) }
+        XCTAssertNil(controller.readSaved())
+        controller.select(fixture.root)
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertNil(controller.summary)
+        let operation = try XCTUnwrap(controller.readSaved())
+        await operation.value
+
+        let summary = try XCTUnwrap(controller.summary)
+        XCTAssertEqual(summary.allocatedBytes, 8192)
+        XCTAssertEqual(summary.capturedAt, current)
+        guard case let .measured(rows, 0) = summary.comparison else {
+            return XCTFail("已保存快照应提供可比较排行")
+        }
+        XCTAssertEqual(rows.map(\.deltaBytes), [600, 500, 400, 300, 200])
+        XCTAssertEqual(rows.map { URL(fileURLWithPath: $0.path).lastPathComponent },
+                       ["fixture-6", "fixture-5", "fixture-4", "fixture-3", "fixture-2"])
+
+        let longer = try XCTUnwrap(controller.changeWindow(.sevenDays))
+        XCTAssertNil(controller.summary)
+        await longer.value
+        XCTAssertEqual(controller.summary?.comparison, .noBaseline)
+        XCTAssertEqual(controller.summary?.allocatedBytes, 8192)
+
+        let other = fixture.home.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        controller.select(other)
+        XCTAssertNil(controller.summary)
+        let unknown = try XCTUnwrap(controller.readSaved())
+        await unknown.value
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertNil(controller.summary)
+        controller.dismiss()
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertNil(controller.selectedPath)
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewDoesNotCreateMissingHistory() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let controller = SelectedDirectoryOverviewController { .init(
+            openStore: { throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) }
+        ) }
+        controller.select(fixture.root)
+        XCTAssertNil(controller.summary)
+        let operation = try XCTUnwrap(controller.readSaved())
+        await operation.value
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.support.path).isEmpty)
+        XCTAssertNil(controller.summary)
+    }
+
+    private static func seedOverviewHistory(
+        support: URL, root: SelectedDirectoryVolumeIdentity, children: [SelectedDirectoryVolumeIdentity], capturedAt: Date
+    ) async throws {
+        let store = try GrowthHistoryLocalStore.open(in: support)
+        let scopes = [root] + children
+        for baseline in [true, false] {
+            let time = baseline ? capturedAt.addingTimeInterval(-7200) : capturedAt
+            let amounts: [Int64] = baseline ? [4096] + Array(repeating: 0, count: children.count)
+                : [8192] + children.indices.map { Int64($0 + 1) * 100 }
+            _ = try await store.saveSelectedHistory(
+                rootPath: root.rootPath, startedAt: time, finishedAt: time,
+                coverage: .init(volumeUUID: root.volumeUUID, rootIdentity: root.rootIdentity,
+                                rootAllocatedBytes: amounts[0], minimumAllocatedBytes: 0, directoryCount: scopes.count),
+                directories: scopes.map {
+                    .init(name: URL(fileURLWithPath: $0.rootPath).lastPathComponent, path: $0.rootPath,
+                          identity: $0.rootIdentity, fileType: .directory, size: .init(logicalBytes: 0, allocatedBytes: 0),
+                          timestamps: .init(firstSeenAt: time), lastSeenAt: time, permissionState: .accessible)
+                },
+                snapshots: zip(scopes, amounts).map {
+                    .init(identity: $0.0.rootIdentity, path: $0.0.rootPath, capturedAt: time, allocatedBytes: $0.1, fileCount: 0)
+                }
+            )
+        }
+    }
+
     private func makeGrowthHistoryFixture() throws -> (home: URL, root: URL, support: URL) {
         let canonical = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
         defer { free(canonical) }

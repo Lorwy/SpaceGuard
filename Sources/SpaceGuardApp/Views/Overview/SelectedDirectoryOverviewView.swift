@@ -1,0 +1,235 @@
+import AppKit
+import Foundation
+import Observation
+import SpaceGuardStorage
+import SwiftUI
+
+/// 总览独立持有历史读取入口，不共享增长页的选择，也不暴露采集和写库动作。
+@MainActor @Observable
+final class SelectedDirectoryOverviewController {
+    enum Comparison: Equatable {
+        case noBaseline
+        case insufficient
+        case measured(rows: [SelectedDirectoryGrowthRanking.Row], unmeasured: Int)
+    }
+
+    struct Summary: Equatable {
+        let allocatedBytes: Int64
+        let capturedAt: Date
+        let comparison: Comparison
+    }
+
+    private var history: GrowthHistoryController
+    @ObservationIgnored private let makeHistory: @MainActor () -> GrowthHistoryController
+    @ObservationIgnored private var worker: Task<Void, Never>?
+
+    init(makeHistory: @escaping @MainActor () -> GrowthHistoryController = { GrowthHistoryController() }) {
+        self.makeHistory = makeHistory
+        history = makeHistory()
+    }
+
+    var selectedPath: String? { history.selectedRootPath }
+    var phase: GrowthHistoryController.Phase { history.phase }
+    var canRead: Bool { history.canUseSelection }
+    var window: GrowthTimeWindow { history.window }
+
+    var summary: Summary? {
+        guard phase == .historyLoaded else { return nil }
+        switch history.result {
+        case let .comparison(batch, _, _):
+            let comparison: Comparison
+            switch history.directoryRanking {
+            case let .measured(rows, _, unmeasured):
+                comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: unmeasured)
+            case .insufficientEvidence, nil:
+                comparison = .insufficient
+            }
+            return Self.summary(for: batch, comparison: comparison)
+        case let .baselineUnavailable(batch, reason):
+            let comparison: Comparison = reason == .noAttemptAtCutoff ? .noBaseline : .insufficient
+            return Self.summary(for: batch, comparison: comparison)
+        case .currentUnavailable, nil:
+            return nil
+        }
+    }
+
+    var currentUnavailable: Bool {
+        if case .currentUnavailable = history.result { return true }
+        return false
+    }
+
+    func select(_ url: URL) {
+        worker?.cancel()
+        worker = nil
+        history.select(url)
+    }
+
+    @discardableResult
+    func readSaved() -> Task<Void, Never>? {
+        guard canRead else { return nil }
+        worker?.cancel()
+        let task = Task { [history] in
+            guard !Task.isCancelled else { return }
+            await history.viewSavedHistory()
+        }
+        worker = task
+        return task
+    }
+
+    @discardableResult
+    func changeWindow(_ next: GrowthTimeWindow) -> Task<Void, Never>? {
+        guard phase == .historyLoaded, next != history.window else { return nil }
+        history.window = next
+        worker?.cancel()
+        let task = Task { [history] in
+            guard !Task.isCancelled else { return }
+            await history.refresh()
+        }
+        worker = task
+        return task
+    }
+
+    func dismiss() {
+        worker?.cancel()
+        worker = nil
+        history.cancel()
+        history = makeHistory()
+    }
+
+    private static func summary(for batch: ScanSnapshotBatch, comparison: Comparison) -> Summary? {
+        let proof = batch.coverage
+        guard batch.scan.status == .completed, batch.scan.inaccessibleCount == 0,
+              batch.scan.volumeUUID == proof.volumeUUID, proof.rootAllocatedBytes >= 0,
+              let finishedAt = batch.scan.finishedAt else { return nil }
+        return Summary(allocatedBytes: proof.rootAllocatedBytes, capturedAt: finishedAt, comparison: comparison)
+    }
+}
+
+struct SelectedDirectoryOverviewView: View {
+    let isEnglish: Bool
+
+    @State private var controller = SelectedDirectoryOverviewController()
+    @State private var folderPanel: NSOpenPanel?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(word("已存目录摘要", "Saved folder summary")).font(.title2.bold())
+                Text(word(
+                    "仅显示所选本地目录已有的历史数据，不代表整卷容量。不会重新扫描或保存。",
+                    "Shows saved evidence for the selected local folder only, not volume capacity. No new scan or save occurs."
+                )).foregroundStyle(.secondary)
+                HStack {
+                    Button(word("选择本地目录", "Choose local folder"), action: chooseDirectory)
+                        .disabled(folderPanel != nil)
+                    Button(word("读取已存摘要", "Read saved summary")) { controller.readSaved() }
+                        .disabled(!controller.canRead || folderPanel != nil)
+                    if controller.phase == .readingSaved { ProgressView().controlSize(.small) }
+                }
+                if let path = controller.selectedPath {
+                    Text(path).font(.callout.monospaced()).textSelection(.enabled)
+                }
+                if controller.phase == .historyLoaded {
+                    Picker(word("比较窗口", "Comparison window"), selection: Binding(
+                        get: { controller.window }, set: { controller.changeWindow($0) }
+                    )) {
+                        ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
+                    }.pickerStyle(.segmented)
+                }
+                if let summary = controller.summary {
+                    details(summary)
+                } else {
+                    Text(status).foregroundStyle(.secondary)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onDisappear {
+            let presentedPanel = folderPanel
+            folderPanel = nil
+            presentedPanel?.cancel(nil)
+            controller.dismiss()
+        }
+    }
+
+    private var status: String {
+        switch controller.phase {
+        case .selected:
+            word("已选目录，尚未读取。", "Folder selected. Nothing has been read.")
+        case .readingSaved:
+            word("正在读取已有记录。", "Reading existing records.")
+        case .historyNoRecords:
+            word("该目录没有已存记录。", "No saved records for this folder.")
+        case .historyPermissionDenied:
+            word("没有权限读取已有记录。", "Permission to read saved records was denied.")
+        case .historyUnavailable, .unavailable, .failed:
+            word("所选本地目录或其历史暂不可用。", "The local folder or its history is unavailable.")
+        case .historyLoaded:
+            controller.currentUnavailable
+                ? word("最新记录覆盖或身份不可信，不能显示用量与比较。", "The latest record lacks verified coverage or identity. Usage and growth are unavailable.")
+                : word("正在核对历史证据。", "Checking saved evidence.")
+        default:
+            word("请选择本地目录。", "Choose a local folder.")
+        }
+    }
+
+    private func details(_ summary: SelectedDirectoryOverviewController.Summary) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent(word("快照观测时间", "Snapshot observed")) { Text(summary.capturedAt, format: .dateTime) }
+            LabeledContent(word("目录已分配用量", "Folder allocated usage")) {
+                Text(GrowthDiffViewModel.formatBytes(summary.allocatedBytes))
+            }
+            LabeledContent(word("逻辑用量", "Logical usage"), value: word("未知", "Unknown"))
+            LabeledContent(word("估计可释放", "Estimated reclaimable"), value: word("未知", "Unknown"))
+            LabeledContent(word("实际已释放", "Actually reclaimed"), value: word("未知", "Unknown"))
+            Divider()
+            Text(word("可比较目录增长前五", "Top five comparable directory increases")).font(.headline)
+            switch summary.comparison {
+            case .noBaseline:
+                Text(word("该比较窗口没有历史基线。", "No historical baseline for this window."))
+            case .insufficient:
+                Text(word("历史范围、覆盖或时间证据不足，不能比较。", "The saved scope, coverage, or time evidence is insufficient for comparison."))
+            case let .measured(rows, unmeasured):
+                if rows.isEmpty {
+                    Text(word("已比较目录中没有正增长。", "No increase among comparable folders."))
+                } else {
+                    ForEach(rows) { row in
+                        LabeledContent {
+                            Text(GrowthDiffViewModel.formatDeltaBytes(row.deltaBytes))
+                        } label: {
+                            Text(row.path).textSelection(.enabled)
+                        }
+                    }
+                    Text(word("父子目录各自列出，不相加。", "Parent and child folders are shown separately and are not summed."))
+                        .foregroundStyle(.secondary)
+                }
+                if unmeasured > 0 {
+                    Text(word(
+                        "\(unmeasured) 个目录证据不足，未参与排行。",
+                        "\(unmeasured) folders were omitted because their evidence was incomplete."
+                    )).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func chooseDirectory() {
+        guard folderPanel == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.prompt = word("选此目录", "Select folder")
+        folderPanel = panel
+        panel.begin { response in
+            guard folderPanel === panel else { return }
+            folderPanel = nil
+            guard response == .OK, let url = panel.url else { return }
+            controller.select(url)
+        }
+    }
+
+    private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
+}
