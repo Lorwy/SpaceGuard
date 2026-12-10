@@ -383,6 +383,57 @@ struct RadarCaptureSessionTests {
         try fixture.expectNoBurst(try await session.waitForEnd(), pending: [7, 8, 10, 11, 12, 13, 14], gap: .nativeOverflow)
     }
 
+    @Test func cleanStopWithoutCursorDoesNotCompareAcrossCaptureSessions() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let tracker = try fixture.tracker()
+        let (old, _, previous) = try await fixture.openMeasuredSession(existingTracker: tracker)
+        #expect(previous.resumeMode == .fromNow)
+        try await tracker.seedGrowthBaseline([RadarDirectorySample(
+            path: fixture.scope.rootPath, time: Date(timeIntervalSinceReferenceDate: 50), allocatedBytes: 1_000
+        )])
+        try fixture.expectNoBurst(try await old.stop(), pending: [])
+
+        let (next, input, started) = try await fixture.openMeasuredSession(existingTracker: tracker)
+        #expect(started.resumeMode == .fromNow && started.lastEventID == nil)
+        await input.send(fixture.observed(7, generation: started.generation, seconds: 55, bytes: 350_001_000))
+        try #require(await input.didReadSecond.wait())
+        let first = await tracker.progress()
+        #expect(first.recentBursts.isEmpty)
+        #expect(first.pendingChanges == [fixture.event(7)] && first.lastEventID == 7 && first.requiresRescan == nil)
+
+        await input.send(fixture.observed(8, generation: started.generation, seconds: 60, bytes: 700_001_000))
+        try #require(await input.didReadThird.wait())
+        let stopped = try #require(try await next.stop())
+        let burst = try #require(stopped.recentBursts.first)
+        #expect(stopped.recentBursts.count == 1 && burst.increaseBytes == 350_000_000)
+        #expect(burst.windowStartedAt == Date(timeIntervalSinceReferenceDate: 55))
+        #expect(stopped.lastEventID == 8 && stopped.resumeMode == .after(7) && stopped.requiresRescan == nil)
+        #expect(stopped.pendingChanges == [fixture.event(7), fixture.event(8)])
+        #expect(try fixture.state().bursts == [burst])
+    }
+
+    @Test func explicitlySeededBaselineAfterCleanStopBelongsToNewCapture() async throws {
+        let fixture = try CaptureFixture()
+        defer { fixture.cleanup() }
+        let tracker = try fixture.tracker()
+        let (old, _, _) = try await fixture.openMeasuredSession(existingTracker: tracker)
+        try fixture.expectNoBurst(try await old.stop(), pending: [])
+        let seedTime = Date(timeIntervalSinceReferenceDate: 55)
+        try await tracker.seedGrowthBaseline([RadarDirectorySample(
+            path: fixture.scope.rootPath, time: seedTime, allocatedBytes: 1_000
+        )])
+
+        let (next, input, started) = try await fixture.openMeasuredSession(existingTracker: tracker)
+        await input.send(fixture.observed(7, generation: started.generation, seconds: 60, bytes: 350_001_000))
+        try #require(await input.didReadSecond.wait())
+        let progress = try #require(try await next.stop())
+        let burst = try #require(progress.recentBursts.first)
+        #expect(progress.recentBursts.count == 1 && burst.increaseBytes == 350_000_000)
+        #expect(burst.windowStartedAt == seedTime)
+        #expect(progress.lastEventID == 7 && progress.requiresRescan == nil)
+    }
+
     @Test func observationsFromResumedHistoryCannotAddGrowthEvenWithPreexistingBaseline() async throws {
         let fixture = try CaptureFixture()
         defer { fixture.cleanup() }
