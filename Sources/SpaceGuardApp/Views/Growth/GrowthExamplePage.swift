@@ -96,9 +96,11 @@ struct GrowthExamplePage: View {
                 HStack {
                     Button(text("select")) { chooseDirectory() }
                         .disabled(folderPanel != nil || !history.canSelect)
+                    Button(text("viewSaved")) { Task { await history.viewSavedHistory() } }
+                        .disabled(!history.canUseSelection)
                     Button(text("save")) { Task { await history.captureAndSave() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(history.phase != .selected)
+                        .disabled(!history.canUseSelection)
                     if history.canCancel {
                         Button(text("cancel")) { history.cancel() }
                     }
@@ -107,11 +109,11 @@ struct GrowthExamplePage: View {
                     Text(path).textSelection(.enabled).font(.callout.monospaced())
                 }
                 Text(text(history.phase.rawValue)).foregroundStyle(.secondary)
-                if history.phase == .capturing || history.phase == .cancelling || history.phase == .saving {
+                if history.phase == .capturing || history.phase == .cancelling || history.phase == .saving || history.phase == .readingSaved {
                     ProgressView().controlSize(.small)
                 }
 
-                if history.phase == .saved {
+                if history.phase == .saved || history.phase == .historyLoaded {
                     Picker(text("window"), selection: $history.window) {
                         ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
                     }
@@ -142,7 +144,7 @@ struct GrowthExamplePage: View {
             captured(current)
             Text(text(reason == .noAttemptAtCutoff ? "firstBaseline" : "unknownBaseline"))
         case .currentUnavailable:
-            Text(text("unknownCurrent"))
+            Text(text(history.phase == .historyLoaded ? "historyUnavailable" : "unknownCurrent"))
         case nil:
             Text(text("reading"))
         }
@@ -201,6 +203,7 @@ struct GrowthExamplePage: View {
 final class GrowthHistoryController {
     enum Phase: String {
         case idle, opening, selected, capturing, cancelling, saving, saved, unavailable, failed, cancelled
+        case readingSaved, historyLoaded, historyNoRecords, historyUnavailable, historyPermissionDenied
     }
 
     private(set) var phase: Phase = .idle
@@ -213,30 +216,46 @@ final class GrowthHistoryController {
     }
 
     private let openStore: @Sendable () throws -> StorageActor
+    private let openReadOnlyStore: @Sendable () throws -> StorageActor?
     private let prepareCapture: @Sendable (SelectedDirectoryHistoryCapture) async -> SelectedDirectoryHistoryCapture.Preparation
     @ObservationIgnored private var selection: SelectedDirectoryHistoryCapture?
     @ObservationIgnored private var activeCapture: Task<SelectedDirectoryHistoryCapture.Preparation, Never>?
     @ObservationIgnored private var store: StorageActor?
     @ObservationIgnored private var savedScope: SelectedDirectoryVolumeIdentity?
+    @ObservationIgnored private var historySampler: SelectedDirectorySampler?
+    @ObservationIgnored private var historyStore: StorageActor?
+    @ObservationIgnored private var activeHistoryRead: Task<(SelectedDirectoryVolumeIdentity, StorageActor?), any Error>?
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
     @ObservationIgnored private var generation: UInt64 = 0
 
     init(
         openStore: @escaping @Sendable () throws -> StorageActor = { try GrowthHistoryLocalStore.open() },
+        openReadOnlyStore: @escaping @Sendable () throws -> StorageActor? = { try GrowthHistoryLocalStore.openReadOnly() },
         prepareCapture: @escaping @Sendable (SelectedDirectoryHistoryCapture) async -> SelectedDirectoryHistoryCapture.Preparation = {
             await $0.prepare()
         }
     ) {
         self.openStore = openStore
+        self.openReadOnlyStore = openReadOnlyStore
         self.prepareCapture = prepareCapture
     }
 
     var canSelect: Bool { phase != .opening && phase != .capturing && phase != .cancelling && phase != .saving }
-    var canCancel: Bool { phase == .opening || phase == .selected || phase == .capturing }
+    var canCancel: Bool {
+        phase == .opening || phase == .selected || phase == .capturing || phase == .readingSaved || phase == .historyLoaded
+    }
+    var canUseSelection: Bool {
+        selection != nil && [.selected, .historyLoaded, .historyNoRecords, .historyUnavailable, .historyPermissionDenied].contains(phase)
+    }
 
     func select(_ url: URL?) {
         guard let url, canSelect else { return }
         generation &+= 1
+        activeHistoryRead?.cancel()
+        activeHistoryRead = nil
         selection = nil
+        historySampler = nil
+        historyStore = nil
         savedScope = nil
         result = nil
         selectedRootPath = nil
@@ -244,6 +263,7 @@ final class GrowthHistoryController {
         do {
             // 与选择确认同一同步步骤持有根句柄；保存时不再用路径打开该目录。
             selection = try SelectedDirectoryHistoryCapture(selectedDirectoryURL: url)
+            historySampler = try? SelectedDirectorySampler(selectedDirectoryURL: url)
             selectedRootPath = url.path
             phase = .selected
         } catch {
@@ -255,13 +275,67 @@ final class GrowthHistoryController {
         guard canCancel else { return }
         generation &+= 1
         activeCapture?.cancel()
+        activeHistoryRead?.cancel()
+        activeHistoryRead = nil
         selection = nil
+        historySampler = nil
+        historyStore = nil
+        savedScope = nil
         result = nil
         phase = activeCapture == nil ? .cancelled : .cancelling
     }
 
+    func viewSavedHistory() async {
+        guard canUseSelection else { return }
+        guard let sampler = historySampler else { phase = .historyUnavailable; return }
+        generation &+= 1
+        let current = generation
+        historyStore = nil
+        savedScope = nil
+        result = nil
+        phase = .readingSaved
+        let open = openReadOnlyStore
+        do {
+            let worker = Task.detached {
+                try Task.checkCancellation()
+                guard let scope = sampler.historyVolumeIdentity() else {
+                    throw GrowthHistoryLocalStore.ReadFailure.unavailable
+                }
+                let database = try open()
+                guard sampler.historyVolumeIdentity() == scope else {
+                    throw GrowthHistoryLocalStore.ReadFailure.unavailable
+                }
+                return (scope, database)
+            }
+            activeHistoryRead = worker
+            let (scope, database) = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard current == generation, phase == .readingSaved else { return }
+            activeHistoryRead = nil
+            if Task.isCancelled { cancel(); return }
+            guard let database else { phase = .historyNoRecords; return }
+            historyStore = database
+            savedScope = scope
+            phase = .historyLoaded
+            await refresh()
+        } catch {
+            guard current == generation, phase == .readingSaved else { return }
+            activeHistoryRead = nil
+            if Task.isCancelled { cancel(); return }
+            phase = (error as? GrowthHistoryLocalStore.ReadFailure) == .permissionDenied
+                ? .historyPermissionDenied : .historyUnavailable
+        }
+    }
+
     func captureAndSave() async {
-        guard phase == .selected, let selection else { return }
+        guard canUseSelection, let selection else { return }
+        historyStore = nil
+        historySampler = nil
+        savedScope = nil
+        result = nil
         let current = generation
         self.selection = nil
         phase = .capturing
@@ -335,13 +409,25 @@ final class GrowthHistoryController {
     }
 
     func refresh() async {
-        guard phase == .saved, let savedScope, let store else { return }
+        guard phase == .saved || phase == .historyLoaded, let savedScope,
+              let store = phase == .historyLoaded ? historyStore : store else { return }
         let current = generation
+        let expectedPhase = phase
+        refreshGeneration &+= 1
+        let reading = refreshGeneration
         let requested = window
         result = nil
         do {
             let read = try await store.snapshotHistory(rootPath: savedScope.rootPath, windowSeconds: requested.timeInterval)
-            guard current == generation, requested == window, phase == .saved else { return }
+            guard current == generation, reading == refreshGeneration, requested == window,
+                  phase == expectedPhase, !Task.isCancelled else { return }
+            if expectedPhase == .historyLoaded {
+                guard historySampler?.historyVolumeIdentity() == savedScope else {
+                    phase = .historyUnavailable
+                    return
+                }
+                if case .currentUnavailable(.noScan) = read { phase = .historyNoRecords; return }
+            }
             switch read {
             case let .comparison(batch, _, _), let .baselineUnavailable(batch, _):
                 guard batch.coverage.rootIdentity == savedScope.rootIdentity,
@@ -355,8 +441,10 @@ final class GrowthHistoryController {
             }
             result = read
         } catch {
-            if current == generation, requested == window, phase == .saved {
-                result = .currentUnavailable(.noScan)
+            if current == generation, reading == refreshGeneration, requested == window,
+               phase == expectedPhase, !Task.isCancelled {
+                if expectedPhase == .historyLoaded { phase = .historyUnavailable }
+                else { result = .currentUnavailable(.noScan) }
             }
         }
     }
@@ -366,6 +454,7 @@ enum GrowthHistoryLocalStore {
     private static let directoryName = "SpaceGuard-GrowthHistory"
     private static let databaseName = "directory-history.sqlite3"
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    private static let accessGate = HistoryDatabaseAccessGate()
 
     static func open() throws -> StorageActor {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -383,6 +472,7 @@ enum GrowthHistoryLocalStore {
         guard let parentInfo = ownership(of: parent), parentInfo.st_mode & mode_t(0o022) == 0 else { throw unavailable() }
         var mount = statfs()
         guard fstatfs(parent, &mount) == 0, mount.f_flags & UInt32(MNT_LOCAL) != 0 else { throw unavailable() }
+        let lease = accessGate.writer(under: parentInfo)
         guard mkdirat(parent, directoryName, mode_t(0o700)) == 0 || errno == EEXIST else { throw unavailable() }
         let directory = openat(parent, directoryName, directoryFlags)
         guard directory >= 0 else { throw unavailable() }
@@ -394,9 +484,102 @@ enum GrowthHistoryLocalStore {
         for suffix in ["-wal", "-shm"] { try checkPrivateFile(databaseName + suffix, in: directory, mayBeAbsent: true) }
         let folder = support.appendingPathComponent(directoryName, isDirectory: true)
         guard matches(directory: selected, at: folder.path) else { throw unavailable() }
-        let storage = try StorageActor(databaseURL: folder.appendingPathComponent(databaseName))
+        let storage = try StorageActor(
+            databaseURL: folder.appendingPathComponent(databaseName), historyWriterLease: lease
+        )
         guard matches(directory: selected, at: folder.path) else { throw unavailable() }
         return storage
+    }
+
+    enum ReadFailure: Error { case permissionDenied, unavailable }
+
+    static func openReadOnly() throws -> StorageActor? {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw ReadFailure.unavailable
+        }
+        return try openReadOnly(in: support)
+    }
+
+    /// 仅打开已有本机私有库；不建目录、数据库或 SQLite sidecar。
+    static func openReadOnly(in support: URL) throws -> StorageActor? {
+        guard support.isFileURL, !support.path.utf8.contains(0) else { throw ReadFailure.unavailable }
+        let parent = Darwin.open(support.path, directoryFlags)
+        if parent < 0 { return try missingOrReadFailure(errno) }
+        defer { Darwin.close(parent) }
+        guard let parentInfo = ownership(of: parent), parentInfo.st_mode & mode_t(0o022) == 0 else {
+            throw ReadFailure.unavailable
+        }
+        var mount = statfs()
+        guard fstatfs(parent, &mount) == 0, mount.f_flags & UInt32(MNT_LOCAL) != 0 else {
+            throw ReadFailure.unavailable
+        }
+
+        guard let lease = accessGate.reader(under: parentInfo) else { throw ReadFailure.unavailable }
+        defer { withExtendedLifetime(lease) {} }
+
+        let folder = openat(parent, directoryName, directoryFlags)
+        if folder < 0 { return try missingOrReadFailure(errno) }
+        defer { Darwin.close(folder) }
+        guard let before = ownership(of: folder), before.st_dev == parentInfo.st_dev,
+              before.st_mode & mode_t(0o077) == 0 else { throw ReadFailure.unavailable }
+        let beforeLogs = try checkpointedLogs(in: folder)
+        let source = openat(folder, databaseName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if source < 0 { return try missingOrReadFailure(errno) }
+        defer { Darwin.close(source) }
+        var initial = stat()
+        guard fstat(source, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG,
+              initial.st_dev == before.st_dev, initial.st_uid == geteuid(),
+              initial.st_mode & mode_t(0o077) == 0, initial.st_nlink == 1 else {
+            throw ReadFailure.unavailable
+        }
+
+        let snapshot = try StorageActor(readOnlyHistoryFrom: source)
+        let afterLogs = try checkpointedLogs(in: folder)
+        guard beforeLogs.count == afterLogs.count, beforeLogs.allSatisfy({ name, before in
+            afterLogs[name].map { sameObservation(before, $0) } == true
+        }) else { throw ReadFailure.unavailable }
+        var named = stat()
+        var namedFolder = stat()
+        guard let after = ownership(of: folder), sameObservation(before, after),
+              fstatat(parent, directoryName, &namedFolder, AT_SYMLINK_NOFOLLOW) == 0,
+              sameObservation(before, namedFolder),
+              fstatat(folder, databaseName, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              sameObservation(initial, named) else { throw ReadFailure.unavailable }
+        return snapshot
+    }
+
+    private static func missingOrReadFailure(_ error: Int32) throws -> StorageActor? {
+        if error == ENOENT { return nil }
+        throw readFailure(error)
+    }
+
+    private static func readFailure(_ error: Int32) -> ReadFailure {
+        error == EACCES || error == EPERM ? .permissionDenied : .unavailable
+    }
+
+    private static func checkpointedLogs(in directory: Int32) throws -> [String: stat] {
+        var existing: [String: stat] = [:]
+        for suffix in ["-wal", "-shm", "-journal"] {
+            var info = stat()
+            if fstatat(directory, databaseName + suffix, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                let error = errno
+                guard error == ENOENT else { throw readFailure(error) }
+                continue
+            }
+            // Apple SQLite 关库可能保留已截断 WAL 和 SHM。仅稳定的零字节 WAL 可以证明没有待合并帧。
+            guard suffix != "-journal", info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_mode & mode_t(0o077) == 0, info.st_nlink == 1,
+                  suffix != "-wal" || info.st_size == 0 else { throw ReadFailure.unavailable }
+            existing[suffix] = info
+        }
+        return existing
+    }
+
+    private static func sameObservation(_ lhs: stat, _ rhs: stat) -> Bool {
+        lhs.st_ino == rhs.st_ino && lhs.st_dev == rhs.st_dev && lhs.st_uid == rhs.st_uid
+            && lhs.st_mode == rhs.st_mode && lhs.st_nlink == rhs.st_nlink && lhs.st_size == rhs.st_size
+            && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+            && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
     }
 
     private static func reservePrivateDatabase(in directory: Int32) throws {
@@ -433,5 +616,48 @@ enum GrowthHistoryLocalStore {
 
     private static func unavailable() -> SpaceGuardError {
         .storageError(reason: "private growth history store is unavailable")
+    }
+}
+
+
+// SQLite 的 POSIX 锁属于进程。持有同进程写连接时，禁止再由 POSIX 读取并关闭同一数据库描述符。
+private final class HistoryDatabaseAccessGate: @unchecked Sendable {
+    private struct Scope: Hashable { let device: dev_t; let inode: ino_t }
+    private struct Counts { var readers = 0; var writers = 0 }
+    private let condition = NSCondition()
+    private var counts: [Scope: Counts] = [:]
+
+    final class Lease: Sendable {
+        private let release: @Sendable () -> Void
+        init(release: @escaping @Sendable () -> Void) { self.release = release }
+        deinit { release() }
+    }
+
+    func writer(under parent: stat) -> Lease {
+        let scope = Scope(device: parent.st_dev, inode: parent.st_ino)
+        condition.lock()
+        while (counts[scope]?.readers ?? 0) > 0 { condition.wait() }
+        counts[scope, default: Counts()].writers += 1
+        condition.unlock()
+        return Lease { self.release(scope, writer: true) }
+    }
+
+    func reader(under parent: stat) -> Lease? {
+        let scope = Scope(device: parent.st_dev, inode: parent.st_ino)
+        condition.lock()
+        defer { condition.unlock() }
+        guard (counts[scope]?.writers ?? 0) == 0 else { return nil }
+        counts[scope, default: Counts()].readers += 1
+        return Lease { self.release(scope, writer: false) }
+    }
+
+    private func release(_ scope: Scope, writer: Bool) {
+        condition.lock()
+        defer { condition.unlock() }
+        if var count = counts[scope] {
+            if writer { count.writers -= 1 } else { count.readers -= 1 }
+            counts[scope] = count.readers == 0 && count.writers == 0 ? nil : count
+        }
+        condition.broadcast()
     }
 }

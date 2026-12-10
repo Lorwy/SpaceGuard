@@ -2186,3 +2186,176 @@ final class GrowthDiffTests: XCTestCase {
         }
     }
 }
+
+extension GrowthDiffTests {
+    @MainActor
+    func testReadOnlyGrowthViewRequiresExplicitIntentAndNeverCreatesMissingStore() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let controller = GrowthHistoryController(
+            openStore: { XCTFail("查看不能走保存入口"); throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) }
+        )
+        controller.select(f.root)
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: f.support.path).contains("SpaceGuard-GrowthHistory"))
+        controller.cancel()
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .cancelled)
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+    }
+
+    @MainActor
+    func testReadOnlyGrowthReopensCheckpointAndRefusesActiveWALAndOtherRoot() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: f.root)
+        let scope = try XCTUnwrap(sampler.historyVolumeIdentity())
+        let old = try GrowthHistoryLocalStore.open(in: f.support)
+        let older = Date().addingTimeInterval(-7200)
+        _ = try await old.saveSelectedHistory(
+            rootPath: scope.rootPath, startedAt: older, finishedAt: older,
+            coverage: .init(volumeUUID: scope.volumeUUID, rootIdentity: scope.rootIdentity,
+                            rootAllocatedBytes: 0, minimumAllocatedBytes: 0, directoryCount: 1),
+            directories: [.init(name: f.root.lastPathComponent, path: scope.rootPath, identity: scope.rootIdentity,
+                                fileType: .directory, size: .init(logicalBytes: 0, allocatedBytes: 0),
+                                timestamps: .init(firstSeenAt: older), lastSeenAt: older, permissionState: .accessible)],
+            snapshots: [.init(identity: scope.rootIdentity, path: scope.rootPath, capturedAt: older,
+                              allocatedBytes: 0, fileCount: 0)]
+        )
+        let folder = f.support.appendingPathComponent("SpaceGuard-GrowthHistory")
+        let db = folder.appendingPathComponent("directory-history.sqlite3")
+        let wal = folder.appendingPathComponent("directory-history.sqlite3-wal")
+        let activeWAL = try Data(contentsOf: wal)
+        XCTAssertFalse(activeWAL.isEmpty)
+        XCTAssertThrowsError(try GrowthHistoryLocalStore.openReadOnly(in: f.support))
+        XCTAssertEqual(try Data(contentsOf: wal), activeWAL)
+        // 被拒绝的只读请求不能破坏同进程写连接，之后仍要能提交和关库。
+        let prep = await (try SelectedDirectoryHistoryCapture(selectedDirectoryURL: f.root)).prepare()
+        guard case let .ready(latest) = prep else { return XCTFail("合成目录采集失败") }
+        _ = try await old.saveSelectedHistory(
+            rootPath: latest.scope.rootPath, startedAt: latest.startedAt, finishedAt: latest.finishedAt,
+            coverage: latest.coverage, directories: latest.directories, snapshots: latest.snapshots
+        )
+        try await old.close()
+
+        let before = try Data(contentsOf: db)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        if names.contains(wal.lastPathComponent) { XCTAssertTrue(try Data(contentsOf: wal).isEmpty) }
+        let controller = GrowthHistoryController(
+            openStore: { XCTFail("查看不能打开写入连接"); throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+            prepareCapture: { _ in XCTFail("查看不能扫描"); return .unavailable }
+        )
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        guard case let .comparison(captured, baseline, span) = controller.result else {
+            return XCTFail("重开后的只读查询应显示磁盘里的基线")
+        }
+        XCTAssertEqual(captured.coverage.rootIdentity, scope.rootIdentity)
+        XCTAssertEqual(try XCTUnwrap(baseline.scan.finishedAt).timeIntervalSince(older), 0, accuracy: 0.000_001)
+        XCTAssertGreaterThan(span, 3600)
+        controller.window = .twentyFourHours
+        await controller.refresh()
+        guard case .baselineUnavailable(_, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("窗口变化不能沿用短窗口的数据")
+        }
+        controller.select(other)
+        XCTAssertNil(controller.result)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertNil(controller.result)
+        XCTAssertEqual(try Data(contentsOf: db), before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names)
+    }
+
+    @MainActor
+    func testReadOnlyGrowthNeverShowsHistoryWithAnotherRootIdentity() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: f.root)
+        let scope = try XCTUnwrap(sampler.historyVolumeIdentity())
+        let oldIdentity = FileIdentity(
+            volumeID: scope.rootIdentity.volumeID, fileID: scope.rootIdentity.fileID == 1 ? 2 : 1
+        )
+        let time = Date()
+        let store = try GrowthHistoryLocalStore.open(in: f.support)
+        _ = try await store.saveSelectedHistory(
+            rootPath: scope.rootPath, startedAt: time, finishedAt: time,
+            coverage: .init(volumeUUID: scope.volumeUUID, rootIdentity: oldIdentity,
+                            rootAllocatedBytes: 0, minimumAllocatedBytes: 0, directoryCount: 1),
+            directories: [.init(name: f.root.lastPathComponent, path: scope.rootPath, identity: oldIdentity,
+                                fileType: .directory, size: .init(logicalBytes: 0, allocatedBytes: 0),
+                                timestamps: .init(firstSeenAt: time), lastSeenAt: time, permissionState: .accessible)],
+            snapshots: [.init(identity: oldIdentity, path: scope.rootPath, capturedAt: time,
+                              allocatedBytes: 0, fileCount: 0)]
+        )
+        try await store.close()
+        let controller = GrowthHistoryController(openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) })
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        guard case .currentUnavailable(.unverified) = controller.result else {
+            return XCTFail("同一路径，但不同目录身份不能显示为可对比历史")
+        }
+        let denied = GrowthHistoryController(openReadOnlyStore: { throw GrowthHistoryLocalStore.ReadFailure.permissionDenied })
+        denied.select(f.root)
+        await denied.viewSavedHistory()
+        XCTAssertEqual(denied.phase, .historyPermissionDenied)
+        XCTAssertNil(denied.result)
+    }
+
+
+    @MainActor
+    func testReadOnlyGrowthCancellationAndReplacementIgnoreLateResults() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("replacement", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let started = AsyncStream<Void>.makeStream()
+        let held = DispatchSemaphore(value: 0)
+        let controller = GrowthHistoryController(openReadOnlyStore: {
+            started.continuation.yield(())
+            _ = held.wait(timeout: .now() + .seconds(5))
+            return nil
+        })
+        controller.select(f.root)
+        let old = Task { await controller.viewSavedHistory() }
+        let didStart = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var iterator = started.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        guard didStart else {
+            started.continuation.finish()
+            held.signal()
+            await old.value
+            return XCTFail("只读查询未开始")
+        }
+        XCTAssertEqual(controller.phase, .readingSaved)
+        controller.cancel()
+        controller.select(other)
+        XCTAssertEqual(controller.phase, .selected)
+        held.signal()
+        await old.value
+        started.continuation.finish()
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertEqual(controller.selectedRootPath, other.path)
+        XCTAssertNil(controller.result)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+    }
+
+}
