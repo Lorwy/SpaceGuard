@@ -84,6 +84,7 @@ public struct OTASyncStatus: Sendable, Equatable {
 public actor OTASyncCoordinator {
     private let manager: OTAManagerActor
     private let clock: @Sendable () -> Date
+    private let afterSnapshotSuspendHook: (@Sendable () async -> Void)?
 
     private var policy: OTASyncPolicy
     private var isChecking = false
@@ -100,6 +101,19 @@ public actor OTASyncCoordinator {
         self.manager = manager
         self.policy = policy ?? OTASyncPolicy(uncheckedAutomatic: false, minimumCheckInterval: 3600)
         self.clock = clock
+        self.afterSnapshotSuspendHook = nil
+    }
+
+    internal init(
+        manager: OTAManagerActor,
+        policy: OTASyncPolicy? = nil,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        afterSnapshotSuspendHook: (@Sendable () async -> Void)?
+    ) {
+        self.manager = manager
+        self.policy = policy ?? OTASyncPolicy(uncheckedAutomatic: false, minimumCheckInterval: 3600)
+        self.clock = clock
+        self.afterSnapshotSuspendHook = afterSnapshotSuspendHook
     }
 
     /// 运行期更新调度策略（例如用户显式开启/关闭周期检查）。
@@ -108,33 +122,32 @@ public actor OTASyncCoordinator {
     }
 
     /// 按触发来源执行一次受控 OTA 检查。
+    /// 在首次异步挂起前即占位单飞互斥锁，并在挂起恢复后二次复核自动开关与冷却期；跳过项绝不更新 `lastCheckAttemptAt`。
     public func checkForUpdates(trigger: OTASyncTrigger) async throws -> OTASyncOutcome {
         guard !isChecking else {
             throw SpaceGuardError.invalidRulePack(reason: "OTA 更新检查正在进行中，拒绝并发重入")
         }
+        isChecking = true
+        defer { isChecking = false }
 
-        if trigger == .scheduled && !policy.isAutomaticCheckEnabled {
-            return .skippedDisabled
+        if let preflightSkip = evaluateScheduledGate(trigger: trigger, now: clock()) {
+            return preflightSkip
         }
 
         let snapshotBefore = await manager.currentStatusSnapshot()
+        if let afterSnapshotSuspendHook {
+            await afterSnapshotSuspendHook()
+        }
+
+        let postSuspendNow = clock()
+        if let postSuspendSkip = evaluateScheduledGate(trigger: trigger, now: postSuspendNow) {
+            return postSuspendSkip
+        }
         if snapshotBefore.isArchiveLocked {
             return .skippedLocked(reason: snapshotBefore.lockReason)
         }
 
-        let now = clock()
-        if trigger == .scheduled,
-           let lastAttempt = lastCheckAttemptAt,
-           policy.minimumCheckInterval > 0 {
-            let nextAllowedAt = lastAttempt.addingTimeInterval(policy.minimumCheckInterval)
-            if now < nextAllowedAt {
-                return .skippedCooldown(nextAllowedAt: nextAllowedAt)
-            }
-        }
-
-        isChecking = true
-        lastCheckAttemptAt = now
-        defer { isChecking = false }
+        lastCheckAttemptAt = postSuspendNow
 
         do {
             let applied = try await manager.applyUpdate()
@@ -145,6 +158,20 @@ public actor OTASyncCoordinator {
             lastErrorMessage = error.localizedDescription
             return .failed(reason: error.localizedDescription)
         }
+    }
+
+    private func evaluateScheduledGate(trigger: OTASyncTrigger, now: Date) -> OTASyncOutcome? {
+        guard trigger == .scheduled else { return nil }
+        if !policy.isAutomaticCheckEnabled {
+            return .skippedDisabled
+        }
+        if let lastAttempt = lastCheckAttemptAt, policy.minimumCheckInterval > 0 {
+            let nextAllowedAt = lastAttempt.addingTimeInterval(policy.minimumCheckInterval)
+            if now < nextAllowedAt {
+                return .skippedCooldown(nextAllowedAt: nextAllowedAt)
+            }
+        }
+        return nil
     }
 
     /// 转发一键回滚至上一有效版本（或基线）。

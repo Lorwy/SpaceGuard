@@ -72,7 +72,7 @@ public actor OTAManagerActor {
     private var isTransitioning: Bool = false
     private var isArchiveLocked: Bool
     private var archiveLockReason: String?
-    private var preservedLockedWatermark: Date?
+    private var observedSignedRecordWatermark: Date?
 
     /// 初始化 OTA 热更管理器，严格区分「首次启动档案不存在」与「档案读取失败/损坏/不一致」：
     /// - 仅当档案文件确实不存在时按空档案初始化；
@@ -103,14 +103,14 @@ public actor OTAManagerActor {
         var restoredExpiresAt: Date?
         var locked = false
         var lockReason: String?
-        var decodedWatermark: Date?
+        var verifiedRecordWatermark: Date?
 
         do {
             switch try store.load() {
             case .notFound:
                 restoredState = OTASignedArchiveState()
             case let .loaded(loadedState):
-                decodedWatermark = loadedState.highestPublishedAt
+                verifiedRecordWatermark = Self.maxSignedRecordPublishedAt(in: loadedState, verifier: sigVerifier)
                 try Self.validateArchiveConsistency(loadedState, verifier: sigVerifier)
                 restoredState = loadedState
 
@@ -147,7 +147,7 @@ public actor OTAManagerActor {
         self.activeExpiresAt = restoredExpiresAt
         self.isArchiveLocked = locked
         self.archiveLockReason = lockReason
-        self.preservedLockedWatermark = locked ? decodedWatermark : nil
+        self.observedSignedRecordWatermark = locked ? verifiedRecordWatermark : nil
     }
 
     /// 拉取并应用最新 OTA 规则包。
@@ -337,7 +337,7 @@ public actor OTAManagerActor {
         isArchiveLocked
     }
 
-    /// 返回当前 OTA 状态快照（自动处理运行期缓存过期失效）。
+    /// 返回当前 OTA 状态快照（自动处理运行期缓存过期失效；锁定态下档案水位视为未知并返回 `nil`）。
     public func currentStatusSnapshot() -> OTAStatusSnapshot {
         evictExpiredOTACacheIfNeeded()
         return OTAStatusSnapshot(
@@ -345,24 +345,24 @@ public actor OTAManagerActor {
             availableRollbackVersions: archiveState.rollbackStack,
             isArchiveLocked: isArchiveLocked,
             lockReason: archiveLockReason,
-            highestPublishedAt: preservedLockedWatermark ?? archiveState.highestPublishedAt
+            highestPublishedAt: isArchiveLocked ? nil : archiveState.highestPublishedAt
         )
     }
 
-    /// 受控恢复策略（基线模式）：仅当档案处于锁定状态时，备份原损坏档案并重建干净的 `local + builtin` 基线档案，
-    /// 严格保留或提升已知防版本倒退水位线，绝不降低水位线。
+    /// 受控恢复策略（基线模式）：仅当档案处于锁定状态且调用方提供可信防倒退水位下限时才允许执行；
+    /// 缺失可信下限时保持锁定并拒绝修改原档案。
     @discardableResult
-    public func recoverLockedArchiveToBaseline(minimumPublishedAtFloor: Date? = nil) throws -> OTARecoveryResult {
+    public func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) throws -> OTARecoveryResult {
         try ensureRecoveryAllowed()
         isTransitioning = true
         defer { isTransitioning = false }
 
+        let effectiveWatermark = try resolveTrustedRecoveryFloor(trustedMinimumPublishedAt)
         let baselineEngine = try validator.validateAndBuildEngine(
             builtinPack: builtinPack,
             localPack: localPack,
             otaPack: nil
         )
-        let effectiveWatermark = Self.maxDate(preservedLockedWatermark, minimumPublishedAtFloor)
         let cleanState = OTASignedArchiveState(
             schemaVersion: 1,
             activeVersion: nil,
@@ -381,7 +381,7 @@ public actor OTAManagerActor {
         activeExpiresAt = nil
         isArchiveLocked = false
         archiveLockReason = nil
-        preservedLockedWatermark = nil
+        observedSignedRecordWatermark = nil
 
         return OTARecoveryResult(
             activeVersion: nil,
@@ -390,22 +390,22 @@ public actor OTAManagerActor {
         )
     }
 
-    /// 受控恢复策略（已验签包模式）：仅当档案处于锁定状态时，先对新载荷执行完整 Ed25519 验签、水位线不倒退校验与 Denylist 冲突扫描，
-    /// 全部通过后才备份原损坏档案、原子写入新可信档案并解除锁定；任意校验失败则原损坏档案与锁定状态保持不变。
+    /// 受控恢复策略（已验签包模式）：仅当档案处于锁定状态且调用方提供可信防倒退水位下限时才允许执行；
+    /// 必须先通过水位下限、Ed25519 验签与 Denylist 冲突扫描后才备份并解除锁定，否则保持锁定且原损坏档案不动。
     @discardableResult
     public func recoverLockedArchive(
         with payload: OTAFetchPayload,
-        minimumPublishedAtFloor: Date? = nil
+        trustedMinimumPublishedAt: Date?
     ) throws -> OTARecoveryResult {
         try ensureRecoveryAllowed()
         isTransitioning = true
         defer { isTransitioning = false }
 
+        let effectiveWatermark = try resolveTrustedRecoveryFloor(trustedMinimumPublishedAt)
         let verified = try verifier.verify(payload: payload)
-        if let floor = Self.maxDate(preservedLockedWatermark, minimumPublishedAtFloor),
-           verified.manifest.publishedAt <= floor {
+        guard verified.manifest.publishedAt > effectiveWatermark else {
             throw SpaceGuardError.invalidRulePack(
-                reason: "用于可信恢复的 OTA 清单发布时间早于或等于已知防倒退水位线，拒绝降级恢复"
+                reason: "用于可信恢复的 OTA 清单发布时间早于或等于可信防倒退水位下限，拒绝降级恢复"
             )
         }
 
@@ -438,7 +438,7 @@ public actor OTAManagerActor {
         activeExpiresAt = verified.manifest.expiresAt
         isArchiveLocked = false
         archiveLockReason = nil
-        preservedLockedWatermark = nil
+        observedSignedRecordWatermark = nil
 
         return OTARecoveryResult(
             activeVersion: verified.pack.packVersion,
@@ -456,6 +456,35 @@ public actor OTAManagerActor {
         guard !isTransitioning else {
             throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发恢复")
         }
+    }
+
+    private func resolveTrustedRecoveryFloor(_ trustedMinimumPublishedAt: Date?) throws -> Date {
+        guard let externalFloor = trustedMinimumPublishedAt,
+              externalFloor.timeIntervalSince1970.isFinite else {
+            throw SpaceGuardError.invalidRulePack(
+                reason: "无法建立可信防版本倒退水位下限，保持档案锁定并拒绝恢复"
+            )
+        }
+        return Self.maxDate(externalFloor, observedSignedRecordWatermark) ?? externalFloor
+    }
+
+    private static func maxSignedRecordPublishedAt(
+        in state: OTASignedArchiveState,
+        verifier: OTASignatureVerifier
+    ) -> Date? {
+        var highest: Date?
+        for record in state.records.values {
+            let payload = OTAFetchPayload(
+                manifestData: record.manifestData,
+                rulesData: record.rulesData,
+                signatureData: record.signatureData
+            )
+            guard let verified = try? verifier.verify(payload: payload, enforceExpiration: false) else {
+                continue
+            }
+            highest = maxDate(highest, verified.manifest.publishedAt)
+        }
+        return highest
     }
 
     private static func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
