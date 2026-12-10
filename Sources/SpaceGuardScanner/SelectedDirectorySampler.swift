@@ -2,6 +2,18 @@ import Darwin
 import Foundation
 import SpaceGuardCore
 
+/// 历史采集的本地卷与目录对象观测；原始路径只是用户选择时的标签。
+package struct SelectedDirectoryVolumeIdentity: Sendable, Equatable {
+    package let rootPath: String
+    package let rootIdentity: FileIdentity
+    package let volumeUUID: UUID
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rootIdentity == rhs.rootIdentity && lhs.volumeUUID == rhs.volumeUUID
+            && lhs.rootPath.utf8.elementsEqual(rhs.rootPath.utf8)
+    }
+}
+
 /// 仅供用户明确选择目录后的只读扫描。持有选中目录对象，不以可变绝对路径重新打开。
 /// 选择、遍历与发布不是文件系统原子快照；未知边界一律报告缺口。
 public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Sendable {
@@ -56,6 +68,49 @@ public final class SelectedDirectorySampler: FileSystemSampling, @unchecked Send
     public func volumeUUID(for path: String) -> UUID? {
         // 正式地图不创建扫描账本或全盘基线，也不查询根以外的挂载信息。
         nil
+    }
+
+    /// 仅为显式请求的历史采集核对已选根句柄。未知时不重新打开路径，不猜测身份，不触发扫描或持久化。
+    package func historyVolumeIdentity() -> SelectedDirectoryVolumeIdentity? {
+        let observation: Result<SelectedDirectoryVolumeIdentity?, SpaceGuardError> = withReadPolicy(path: rootPath) {
+            try withExtendedLifetime(root) {
+                _ = try Self.checkedVolume(at: root.fd, identity: rootIdentity, path: rootPath)
+                var mount = statfs()
+                guard fstatfs(root.fd, &mount) == 0, mount.f_flags & UInt32(MNT_LOCAL) != 0,
+                      let uuid = Self.readHistoryVolumeUUID(at: root.fd) else { return nil }
+                _ = try Self.checkedVolume(at: root.fd, identity: rootIdentity, path: rootPath)
+                guard !Task.isCancelled else { return nil }
+                return SelectedDirectoryVolumeIdentity(rootPath: rootPath, rootIdentity: rootIdentity, volumeUUID: uuid)
+            }
+        }
+        return try? observation.get()
+    }
+
+    private static let volumeUUIDOffset = MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size
+    private static let volumeReplyByteCount = volumeUUIDOffset + MemoryLayout<uuid_t>.size
+
+    private static func readHistoryVolumeUUID(at fd: Int32) -> UUID? {
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+        attributes.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_UUID)
+        var reply = [UInt8](repeating: 0, count: volumeReplyByteCount)
+        let status = reply.withUnsafeMutableBytes { buffer in
+            fgetattrlist(fd, &attributes, buffer.baseAddress, buffer.count, 0)
+        }
+        guard status == 0 else { return nil }
+        return reply.withUnsafeBytes { decodeHistoryVolumeUUID($0) }
+    }
+
+    static func decodeHistoryVolumeUUID(_ bytes: UnsafeRawBufferPointer) -> UUID? {
+        // Darwin 的定长属性按四字节打包：返回长度、实际属性位图、卷 UUID。
+        guard bytes.count == volumeReplyByteCount,
+              bytes.loadUnaligned(as: UInt32.self) == UInt32(volumeReplyByteCount) else { return nil }
+        let returned = bytes.loadUnaligned(fromByteOffset: MemoryLayout<UInt32>.size, as: attribute_set_t.self)
+        guard returned.commonattr & UInt32(ATTR_CMN_RETURNED_ATTRS) != 0,
+              returned.volattr & UInt32(ATTR_VOL_UUID) != 0,
+              bytes[volumeUUIDOffset...].contains(where: { $0 != 0 }) else { return nil }
+        return UUID(uuid: bytes.loadUnaligned(fromByteOffset: volumeUUIDOffset, as: uuid_t.self))
     }
 
     public func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
