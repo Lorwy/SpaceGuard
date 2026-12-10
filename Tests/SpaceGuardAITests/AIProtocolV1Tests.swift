@@ -356,4 +356,421 @@ final class AIProtocolV1Tests: XCTestCase {
         )
         XCTAssertThrowsError(try LocalRuleDistiller.distillDraft(from: sshEval, denylist: denylist))
     }
+
+    func testConsentGateRejectsReplayExpiredTamperedPreviewAndGenerationDriftWithZeroTransportCalls() async throws {
+        final class MutableAITestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ date: Date) { self.current = date }
+            func now() -> Date { lock.withLock { current } }
+            func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+        }
+
+        let baseDate = Date(timeIntervalSince1970: 1_786_000_000)
+        let clock = MutableAITestClock(baseDate)
+        let keychain = InMemoryAIKeychainStore(initialSecrets: ["spaceguard-remote-key": "sk-offline-secret-123"])
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let remoteURL = try XCTUnwrap(URL(string: "https://ai.spaceguard.test/v1/chat/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: remoteURL,
+            modelName: "gpt-test",
+            keychainAccount: "spaceguard-remote-key",
+            timeoutSeconds: 15
+        )
+        let actor = AIInterpreterActor(
+            configuration: config,
+            keychain: keychain,
+            denylist: denylist
+        )
+
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/ExampleIDE",
+            isDirectory: true,
+            baselineClientRisk: .r3,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let preview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let responseJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "ExampleIDE",
+          "category": "cache",
+          "purpose": "缓存目录，可安全评估。",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R1",
+          "confidence": 0.92,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+
+        let transport = CountingMockAITransport(responseBody: responseJSON)
+        let gate = AIConsentGate(clock: { clock.now() })
+        let client = AIAuthorizedTransportClient(
+            consentGate: gate,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist
+        )
+
+        // 1. 配置代次漂移 -> consentRequired 且零传输调用
+        let token1 = try await gate.issueConsent(for: preview, ttl: 60)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: preview,
+                consent: token1,
+                configuration: config,
+                configurationGeneration: preview.configurationGeneration + 1,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("配置代次漂移应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterDrift = await transport.sendCount
+        XCTAssertEqual(callsAfterDrift, 0)
+
+        // 2. 篡改预览摘要 -> consentRequired 且零传输调用
+        let tamperedPreview = AIPreparedRequestPreview(
+            targetContext: preview.targetContext,
+            locale: preview.locale,
+            envelope: preview.envelope,
+            canonicalRequestData: Data("{\"tampered\":true}".utf8),
+            jsonPreview: "{\"tampered\":true}",
+            envelopeSHA256: "0000",
+            configurationGeneration: preview.configurationGeneration,
+            mode: preview.mode,
+            endpointURL: preview.endpointURL
+        )
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: tamperedPreview,
+                consent: token1,
+                configuration: config,
+                configurationGeneration: preview.configurationGeneration,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("篡改预览应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterTamper = await transport.sendCount
+        XCTAssertEqual(callsAfterTamper, 0)
+
+        // 3. 过期凭证 -> consentRequired 且零传输调用
+        clock.advance(by: 120)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: preview,
+                consent: token1,
+                configuration: config,
+                configurationGeneration: preview.configurationGeneration,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("过期凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterExpiry = await transport.sendCount
+        XCTAssertEqual(callsAfterExpiry, 0)
+
+        // 4. 签发新有效一次性凭证并成功执行：附带 Bearer 头、无个人路径泄露、风险只升不降（R1 -> R3）
+        let freshToken = try await gate.issueConsent(for: preview, ttl: 60)
+        let evaluation = try await client.executeAuthorizedExplanation(
+            preview: preview,
+            consent: freshToken,
+            configuration: config,
+            configurationGeneration: preview.configurationGeneration,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(evaluation.effectiveRisk, .r3)
+        let callsAfterSuccess = await transport.sendCount
+        XCTAssertEqual(callsAfterSuccess, 1)
+        let lastAuthHeader = await transport.lastAuthorizationHeader
+        XCTAssertEqual(lastAuthHeader, "Bearer sk-offline-secret-123")
+        let lastBody = await transport.lastRequestBody
+        let bodyString = String(data: lastBody ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertFalse(bodyString.contains("/Users/alice"))
+
+        // 5. 同一凭证二次重放 -> consentRequired 且不再触发传输
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: preview,
+                consent: freshToken,
+                configuration: config,
+                configurationGeneration: preview.configurationGeneration,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("重放同一凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterReplay = await transport.sendCount
+        XCTAssertEqual(callsAfterReplay, 1)
+    }
+
+    func testEndpointPolicyAndHardenedSessionRejectInsecureRemoteNonLoopbackLocalAndRedirects() async throws {
+        // 1. 端点安全策略：远端禁 HTTP/凭据/query，本地禁非回环
+        let insecureRemote = try XCTUnwrap(URL(string: "http://ai.spaceguard.test/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(insecureRemote, mode: .remote))
+        let credRemote = try XCTUnwrap(URL(string: "https://user:pass@ai.spaceguard.test/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(credRemote, mode: .remote))
+        let nonLoopbackLocal = try XCTUnwrap(URL(string: "http://192.168.1.20:11434/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(nonLoopbackLocal, mode: .local))
+        let validLoopback = try XCTUnwrap(URL(string: "http://127.0.0.1:11434/v1/chat/completions"))
+        XCTAssertEqual(try AIEndpointPolicy.validateEndpointURL(validLoopback, mode: .local), "127.0.0.1")
+
+        let hardened = URLSessionAIHTTPTransport.makeHardenedConfiguration(timeoutSeconds: 15)
+        XCTAssertEqual(hardened.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+        XCTAssertNil(hardened.urlCache)
+        XCTAssertFalse(hardened.httpShouldSetCookies)
+        XCTAssertNil(hardened.httpCookieStorage)
+        XCTAssertNil(hardened.urlCredentialStorage)
+        XCTAssertEqual(hardened.tlsMinimumSupportedProtocolVersion, .TLSv12)
+
+        // 2. 离线 URLProtocol 实测重定向拦截、分块超限熔断与端到端授权成功
+        let host = "ai-\(UUID().uuidString.lowercased()).spaceguard.test"
+        let redirectHost = "ai-redirect-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer {
+            StubAIURLProtocol.unregister(host: host)
+            StubAIURLProtocol.unregister(host: redirectHost)
+        }
+
+        let validJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "Tool",
+          "category": "cache",
+          "purpose": "离线协议响应。",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R2",
+          "confidence": 0.88,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+
+        StubAIURLProtocol.register(host: host) { req in
+            switch req.url?.lastPathComponent {
+            case "completions":
+                return .success(statusCode: 200, chunks: [validJSON])
+            case "redirect":
+                let target = URL(string: "https://\(redirectHost)/v1") ?? URL(fileURLWithPath: "/")
+                return .redirect(statusCode: 302, location: target)
+            default:
+                return .success(
+                    statusCode: 200,
+                    chunks: [Data(repeating: 0x41, count: 600), Data(repeating: 0x42, count: 600)]
+                )
+            }
+        }
+        StubAIURLProtocol.register(host: redirectHost) { _ in
+            .success(statusCode: 200, chunks: [validJSON])
+        }
+
+        let transport = URLSessionAIHTTPTransport(protocolClasses: [StubAIURLProtocol.self])
+        let redirectReq = URLRequest(url: try XCTUnwrap(URL(string: "https://\(host)/v1/redirect")))
+        do {
+            _ = try await transport.send(
+                redirectReq,
+                maxBytes: 2048,
+                timeoutSeconds: 10,
+                mode: .remote,
+                allowedHosts: [host, redirectHost]
+            )
+            XCTFail("302 重定向应当被拦截")
+        } catch let error as AIInterpreterError {
+            guard case .policyBlocked = error else {
+                XCTFail("期望 policyBlocked，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(StubAIURLProtocol.hitCount(forHost: redirectHost), 0)
+
+        let hugeReq = URLRequest(url: try XCTUnwrap(URL(string: "https://\(host)/v1/huge")))
+        do {
+            _ = try await transport.send(
+                hugeReq,
+                maxBytes: 1000,
+                timeoutSeconds: 10,
+                mode: .remote,
+                allowedHosts: [host]
+            )
+            XCTFail("超限响应应当熔断")
+        } catch let error as AIInterpreterError {
+            guard case .policyBlocked = error else {
+                XCTFail("期望 policyBlocked，实际为: \(error)")
+                return
+            }
+        }
+
+        let endpoint = try XCTUnwrap(URL(string: "https://\(host)/v1/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: endpoint,
+            modelName: "gpt-test",
+            keychainAccount: "acct",
+            timeoutSeconds: 10
+        )
+        let keychain = InMemoryAIKeychainStore(initialSecrets: ["acct": "secret-token"])
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let interpreter = AIInterpreterActor(configuration: config, keychain: keychain, denylist: denylist)
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/Tool",
+            isDirectory: true,
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let preview = try await interpreter.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let gate = AIConsentGate()
+        let token = try await gate.issueConsent(for: preview)
+        let client = AIAuthorizedTransportClient(
+            consentGate: gate,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist
+        )
+        let result = try await client.executeAuthorizedExplanation(
+            preview: preview,
+            consent: token,
+            configuration: config,
+            configurationGeneration: preview.configurationGeneration,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(result.effectiveRisk, .r2)
+    }
+
+    func testOneShotTransferStateGuaranteesOrderIndependentCancelReturn() async throws {
+        let state = AIOneShotTransferState()
+        XCTAssertNil(state.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))))
+
+        var shouldStart = true
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
+                let attachment = state.attach(continuation: continuation)
+                shouldStart = attachment.shouldStartTask
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
+            }
+            XCTFail("先取消后登记应当立即抛出错误")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(shouldStart)
+        XCTAssertNil(state.settle(.success(AIHTTPResponse(statusCode: 200, body: Data("late".utf8)))))
+    }
+}
+
+private actor CountingMockAITransport: AIHTTPTransporting {
+    private let responseBody: Data
+    private(set) var sendCount = 0
+    private(set) var lastAuthorizationHeader: String?
+    private(set) var lastRequestBody: Data?
+
+    init(responseBody: Data) {
+        self.responseBody = responseBody
+    }
+
+    func send(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>
+    ) async throws -> AIHTTPResponse {
+        sendCount += 1
+        lastAuthorizationHeader = request.value(forHTTPHeaderField: "Authorization")
+        lastRequestBody = request.httpBody
+        return AIHTTPResponse(statusCode: 200, body: responseBody, finalURL: request.url)
+    }
+}
+
+private final class StubAIURLProtocol: URLProtocol, @unchecked Sendable {
+    enum StubAction: Sendable {
+        case success(statusCode: Int, chunks: [Data])
+        case redirect(statusCode: Int, location: URL)
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var routes: [String: @Sendable (URLRequest) -> StubAction] = [:]
+    private nonisolated(unsafe) static var hitCounts: [String: Int] = [:]
+
+    static func register(host: String, handler: @escaping @Sendable (URLRequest) -> StubAction) {
+        lock.withLock {
+            routes[host.lowercased()] = handler
+            hitCounts[host.lowercased()] = 0
+        }
+    }
+
+    static func unregister(host: String) {
+        lock.withLock {
+            routes.removeValue(forKey: host.lowercased())
+            hitCounts.removeValue(forKey: host.lowercased())
+        }
+    }
+
+    static func hitCount(forHost host: String) -> Int {
+        lock.withLock { hitCounts[host.lowercased()] ?? 0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        return lock.withLock { routes[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private var isStopped = false
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host?.lowercased() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let handler: (@Sendable (URLRequest) -> StubAction)? = Self.lock.withLock {
+            Self.hitCounts[host, default: 0] += 1
+            return Self.routes[host]
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+
+        switch handler(request) {
+        case let .success(statusCode, chunks):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: [:]
+                  ) else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                if isStopped { return }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            if !isStopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        case let .redirect(statusCode, location):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: ["Location": location.absoluteString]
+                  ) else { return }
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: location), redirectResponse: response)
+        }
+    }
+
+    override func stopLoading() {
+        isStopped = true
+    }
 }
