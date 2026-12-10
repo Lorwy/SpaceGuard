@@ -54,6 +54,23 @@ package enum ScanSnapshotBatchRead: Sendable {
     case complete(ScanSnapshotBatch)
 }
 
+/// 历史不可比较的原因不同于有效比较得到的零增长。
+package enum ScanSnapshotBaselineUnavailable: Sendable, Equatable {
+    case noAttemptAtCutoff
+    case noVerifiedComparableScope
+    case retentionOrCoverageLost
+    case priorAttemptLimit
+    case proofAttemptLimit
+    case batchMemberLimit
+}
+
+/// 当前与历史端点来自同一数据库读快照，调用方不得自行拿旧完整扫描替代当前。
+package enum ScanSnapshotHistoryRead: Sendable {
+    case currentUnavailable(ScanSnapshotBatchRead)
+    case baselineUnavailable(current: ScanSnapshotBatch, reason: ScanSnapshotBaselineUnavailable)
+    case comparison(current: ScanSnapshotBatch, baseline: ScanSnapshotBatch, actualSpan: TimeInterval)
+}
+
 /// 本地磁盘索引的单连接所有者。SQLite 操作和事务在 actor 内连续执行，
 /// 不通过 await 交出未提交的事务，也不遍历、不修改被索引的文件。
 public actor StorageActor {
@@ -132,13 +149,7 @@ public actor StorageActor {
     package func latestSnapshotBatch(rootPath: String, limit: Int = 10_000) throws -> ScanSnapshotBatchRead {
         try Self.requirePath(rootPath)
         try Self.requireSnapshotLimit(limit)
-        return try readSnapshotTransaction {
-            guard let latest = try database.query(
-                Self.selectScan + " WHERE root_path = ? COLLATE BINARY ORDER BY id DESC LIMIT 1",
-                [.text(rootPath)], decode: Self.decodeScan
-            ).first else { return .noScan }
-            return try readSnapshotBatch(scan: latest, limit: limit)
-        }
+        return try readSnapshotTransaction { try readLatestSnapshotBatch(rootPath: rootPath, limit: limit) }
     }
 
     /// 读取指定批次，适合可信历史时间窗口的调用者；不凭邻近时间或全局快照补齐缺失。
@@ -147,6 +158,28 @@ public actor StorageActor {
         return try readSnapshotTransaction {
             guard let scan = try scan(id: scanID) else { return .noScan }
             return try readSnapshotBatch(scan: scan, limit: limit)
+        }
+    }
+
+    /// 按最新已认证扫描的完成时间，定位指定秒数之前最近的可比较、仍保留的历史批次。
+    /// 不查询/修改磁盘文件。若超出有界搜索，返回上限而不是猜测日期或报告无历史。
+    package func snapshotHistory(
+        rootPath: String, windowSeconds: TimeInterval, memberLimit: Int = 10_000,
+        priorAttemptLimit: Int = 4_096, proofAttemptLimit: Int = 4
+    ) throws -> ScanSnapshotHistoryRead {
+        try Self.requirePath(rootPath)
+        guard windowSeconds.isFinite, windowSeconds > 0, windowSeconds <= 30 * 86_400,
+              (1...20_000).contains(memberLimit), (1...16_384).contains(priorAttemptLimit),
+              (1...8).contains(proofAttemptLimit) else {
+            throw invalid("snapshot history window or read limit is out of range")
+        }
+        return try readSnapshotTransaction {
+            let latest = try readLatestSnapshotBatch(rootPath: rootPath, limit: memberLimit)
+            guard case let .complete(current) = latest else { return .currentUnavailable(latest) }
+            return try readSnapshotHistory(
+                current: current, windowSeconds: windowSeconds, memberLimit: memberLimit,
+                priorAttemptLimit: priorAttemptLimit, proofAttemptLimit: proofAttemptLimit
+            )
         }
     }
 
@@ -344,6 +377,89 @@ public actor StorageActor {
         return try result.get()
     }
 
+    private func readLatestSnapshotBatch(rootPath: String, limit: Int) throws -> ScanSnapshotBatchRead {
+        guard let latest = try database.query(
+            Self.selectScan + " WHERE root_path = ? COLLATE BINARY ORDER BY id DESC LIMIT 1",
+            [.text(rootPath)], decode: Self.decodeScan
+        ).first else { return .noScan }
+        return try readSnapshotBatch(scan: latest, limit: limit)
+    }
+
+    private struct HistoricalAttempt {
+        let scanID: Int64
+        let finishedAt: Date?
+        let scopeVerified: Bool
+    }
+
+    private func readSnapshotHistory(
+        current: ScanSnapshotBatch, windowSeconds: TimeInterval, memberLimit: Int,
+        priorAttemptLimit: Int, proofAttemptLimit: Int
+    ) throws -> ScanSnapshotHistoryRead {
+        guard let currentDate = current.scan.finishedAt else { return .currentUnavailable(.unverified(current.scan)) }
+        let cutoff = currentDate.addingTimeInterval(-windowSeconds)
+        let attempts = try historicalAttempts(before: current, limit: priorAttemptLimit + 1)
+        guard attempts.count <= priorAttemptLimit else {
+            // 扫描启动顺序不代表完成时间；未观察的更旧 ID 仍可能有更合适的时间。
+            return .baselineUnavailable(current: current, reason: .priorAttemptLimit)
+        }
+        let atCutoff = attempts.compactMap { attempt -> (scanID: Int64, date: Date, scopeVerified: Bool)? in
+            guard let date = attempt.finishedAt, date <= cutoff,
+                  currentDate.timeIntervalSince(date).isFinite,
+                  currentDate.timeIntervalSince(date) >= windowSeconds else { return nil }
+            return (attempt.scanID, date, attempt.scopeVerified)
+        }
+        guard !atCutoff.isEmpty else { return .baselineUnavailable(current: current, reason: .noAttemptAtCutoff) }
+        let candidates = atCutoff.filter(\.scopeVerified).sorted { lhs, rhs in
+            lhs.date == rhs.date ? lhs.scanID > rhs.scanID : lhs.date > rhs.date
+        }
+        guard !candidates.isEmpty else {
+            return .baselineUnavailable(current: current, reason: .noVerifiedComparableScope)
+        }
+        for candidate in candidates.prefix(proofAttemptLimit) {
+            guard let scan = try scan(id: candidate.scanID) else {
+                throw invalid("historical scan disappeared from the read snapshot")
+            }
+            switch try readSnapshotBatch(scan: scan, limit: memberLimit) {
+            case let .complete(baseline) where current.hasSameComparisonScope(as: baseline):
+                return .comparison(
+                    current: current, baseline: baseline, actualSpan: currentDate.timeIntervalSince(candidate.date)
+                )
+            case .overLimit:
+                // 该端点可能仍有效，只是读不全；不能静默跳到更旧端点并称其最近。
+                return .baselineUnavailable(current: current, reason: .batchMemberLimit)
+            default:
+                continue
+            }
+        }
+        let reason: ScanSnapshotBaselineUnavailable =
+            candidates.count > proofAttemptLimit ? .proofAttemptLimit : .retentionOrCoverageLost
+        return .baselineUnavailable(current: current, reason: reason)
+    }
+
+    private func historicalAttempts(before current: ScanSnapshotBatch, limit: Int) throws -> [HistoricalAttempt] {
+        // 先用 v5 的原路径/ID 索引有界读取，再检查头部。目录与快照不参与候选枚举。
+        try database.query(
+            """
+            WITH prior AS MATERIALIZED (
+                SELECT id, finished_at, volume_uuid, status, inaccessible_count
+                FROM Scan WHERE root_path = ? COLLATE BINARY AND id < ?
+                ORDER BY id DESC LIMIT ?
+            )
+            SELECT prior.id, prior.finished_at,
+                   CASE WHEN prior.status = 'completed' AND prior.inaccessible_count = 0 AND prior.volume_uuid = ?
+                     AND batch.root_volume_id = ? AND batch.root_file_id = ? AND batch.minimum_allocated_bytes = ?
+                     THEN 1 ELSE 0 END
+            FROM prior LEFT JOIN ScanSnapshotBatch AS batch ON batch.scan_id = prior.id
+            """,
+            [
+                .text(current.scan.rootPath), .integer(current.scan.id), .integer(Int64(limit)),
+                .text(current.coverage.volumeUUID.uuidString)
+            ] + Self.identityValues(current.coverage.rootIdentity) + [.integer(current.coverage.minimumAllocatedBytes)]
+        ) { row in
+            try HistoricalAttempt(scanID: row.integer(0), finishedAt: row.optionalDate(1), scopeVerified: row.integer(2) == 1)
+        }
+    }
+
     private func readSnapshotBatch(scan: Scan, limit: Int) throws -> ScanSnapshotBatchRead {
         guard scan.status == .completed, scan.inaccessibleCount == 0,
               let volume = scan.volumeUUID, let capturedAt = scan.finishedAt else { return .unverified(scan) }
@@ -365,11 +481,6 @@ public actor StorageActor {
         guard let (coverage, expectedSnapshotCount) = header else { return .unverified(scan) }
         guard max(coverage.directoryCount, expectedSnapshotCount) <= limit else { return .overLimit(scan) }
 
-        // 同一 SQLite 事务内观察两个集合以及其期望数；保留策略删掉快照后不得退化成部分证书。
-        guard try directoryRowsMatchCoverage(scan: scan, coverage: coverage),
-              try snapshotRowsMatchCoverage(id: scan.id, coverage: coverage, capturedAt: capturedAt) else {
-            return .incomplete(scan)
-        }
         let args: [SQLValue] = [.integer(scan.id), .integer(Int64(limit + 1))]
         let snapshots = try database.query(
             """
@@ -393,7 +504,12 @@ public actor StorageActor {
         ) { row in
             try ScanSnapshotDirectory(path: row.text(2), identity: row.fileIdentity(0))
         }
-        guard directories.count == coverage.directoryCount else { return .incomplete(scan) }
+        // 先核对有界行数，再运行结构验证，避免不可信旧计数触发无界整批验证。
+        guard directories.count == coverage.directoryCount,
+              try directoryRowsMatchCoverage(scan: scan, coverage: coverage),
+              try snapshotRowsMatchCoverage(id: scan.id, coverage: coverage, capturedAt: capturedAt) else {
+            return .incomplete(scan)
+        }
         return .complete(ScanSnapshotBatch(scan: scan, coverage: coverage, directories: directories, snapshots: snapshots))
     }
 
