@@ -140,6 +140,11 @@ struct GrowthExamplePage: View {
                     current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes
                 ))
             }
+            if let ranking = history.directoryRanking {
+                SelectedDirectoryGrowthRankingView(
+                    ranking: ranking, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+                )
+            }
         case let .baselineUnavailable(current, reason):
             captured(current)
             Text(text(reason == .noAttemptAtCutoff ? "firstBaseline" : "unknownBaseline"))
@@ -213,6 +218,11 @@ final class GrowthHistoryController {
         didSet {
             if oldValue != window { result = nil }
         }
+    }
+
+    /// 与现有已选目录/窗口的结果共用同一状态，不另存可能过期的排行。
+    var directoryRanking: SelectedDirectoryGrowthRanking? {
+        SelectedDirectoryGrowthRanking.from(result, window: window)
     }
 
     private let openStore: @Sendable () throws -> StorageActor
