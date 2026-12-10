@@ -125,23 +125,39 @@ public actor StorageActor {
         snapshots: [DirectorySnapshot], coverage: ScanSnapshotCoverage?
     ) throws {
         try database.transaction {
-            if status == .completed { try Task.checkCancellation() }
-            guard status == .completed || (snapshots.isEmpty && coverage == nil) else {
-                throw invalid("only completed scans can publish snapshots")
-            }
-            if let coverage {
-                guard inaccessibleCount == 0, let scan = try scan(id: id), scan.status == .running,
-                      scan.volumeUUID == coverage.volumeUUID else {
-                    throw invalid("snapshot coverage requires an active scan on the same verified volume")
-                }
-                try insertSnapshotCoverage(coverage, scan: scan, snapshotCount: snapshots.count)
-            }
-            try insertSnapshots(snapshots, scanID: coverage == nil ? nil : id)
-            if let coverage, try !snapshotRowsMatchCoverage(id: id, coverage: coverage, capturedAt: finishedAt) {
-                throw invalid("snapshots do not match the recorded scan and observed directories")
-            }
-            if status == .completed { try Task.checkCancellation() }
-            try finishScan(id: id, status: status, finishedAt: finishedAt, inaccessibleCount: inaccessibleCount)
+            try writeScanWithSnapshots(
+                id: id, status: status, finishedAt: finishedAt, inaccessibleCount: inaccessibleCount,
+                snapshots: snapshots, coverage: coverage
+            )
+        }
+    }
+
+    /// 显式目录采集已完成取证；事务只索引本次目录，不流式保存普通文件。
+    package func saveSelectedHistory(
+        rootPath: String, startedAt: Date, finishedAt: Date, coverage: ScanSnapshotCoverage,
+        directories: [FileNode], snapshots: [DirectorySnapshot]
+    ) throws -> Int64 {
+        guard !directories.isEmpty, directories.count <= 8_192, directories.count == coverage.directoryCount,
+              snapshots.count <= directories.count else { throw invalid("selected history directory budget is invalid") }
+        return try database.transaction {
+            try Task.checkCancellation()
+            let scanID = try beginScan(rootPath: rootPath, volumeUUID: coverage.volumeUUID, startedAt: startedAt)
+            try insertSelectedHistoryDirectories(directories, rootPath: rootPath, scanID: scanID)
+            try writeScanWithSnapshots(
+                id: scanID, status: .completed, finishedAt: finishedAt, inaccessibleCount: 0,
+                snapshots: snapshots, coverage: coverage
+            )
+            return scanID
+        }
+    }
+
+    /// 已明确保存、同根仍能核实，但扫描不可用：只写失败尝试，不伪装成功数据。
+    package func recordSelectedHistoryFailure(
+        rootPath: String, volumeUUID: UUID, startedAt: Date, finishedAt: Date
+    ) throws {
+        try database.transaction {
+            let scanID = try beginScan(rootPath: rootPath, volumeUUID: volumeUUID, startedAt: startedAt)
+            try finishScan(id: scanID, status: .failed, finishedAt: finishedAt, inaccessibleCount: 0)
         }
     }
 
@@ -270,6 +286,65 @@ public actor StorageActor {
         try database.run(
             "DELETE FROM DirectorySnapshot WHERE volume_id = ? AND file_id = ?", Self.identityValues(identity)
         )
+    }
+
+    private func writeScanWithSnapshots(
+        id: Int64, status: ScanStatus, finishedAt: Date, inaccessibleCount: Int64,
+        snapshots: [DirectorySnapshot], coverage: ScanSnapshotCoverage?
+    ) throws {
+        if status == .completed { try Task.checkCancellation() }
+        guard status == .completed || (snapshots.isEmpty && coverage == nil) else {
+            throw invalid("only completed scans can publish snapshots")
+        }
+        if let coverage {
+            guard inaccessibleCount == 0, let scan = try scan(id: id), scan.status == .running,
+                  scan.volumeUUID == coverage.volumeUUID else {
+                throw invalid("snapshot coverage requires an active scan on the same verified volume")
+            }
+            try insertSnapshotCoverage(coverage, scan: scan, snapshotCount: snapshots.count)
+        }
+        try insertSnapshots(snapshots, scanID: coverage == nil ? nil : id)
+        if let coverage, try !snapshotRowsMatchCoverage(id: id, coverage: coverage, capturedAt: finishedAt) {
+            throw invalid("snapshots do not match the recorded scan and observed directories")
+        }
+        try finishScan(id: id, status: status, finishedAt: finishedAt, inaccessibleCount: inaccessibleCount)
+        if status == .completed { try Task.checkCancellation() }
+    }
+
+    private func insertSelectedHistoryDirectories(_ directories: [FileNode], rootPath: String, scanID: Int64) throws {
+        // 按原始字节排序，父目录总在其子目录之前。以同一扫描内的精确父路径关联，不复用遗留行号。
+        let ordered = directories.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
+        _ = try database.batchInsert(
+            """
+            INSERT INTO FileNode (
+                scan_id, volume_id, file_id, parent_id, name, path, file_type, logical_size, allocated_size,
+                first_seen_at, last_seen_at, flags, permission_state
+            ) VALUES (
+                ?, ?, ?, (SELECT id FROM FileNode WHERE scan_id = ? AND path = ? COLLATE BINARY),
+                ?, ?, 'directory', ?, ?, ?, ?, ?, 'accessible'
+            )
+            """,
+            records: ordered
+        ) { node in
+            try Task.checkCancellation()
+            try Self.requirePath(node.path)
+            guard node.fileType == .directory, node.permissionState == .accessible, !node.name.utf8.contains(0) else {
+                throw invalid("selected history accepts only observed accessible directories")
+            }
+            let parent: SQLValue
+            if node.path.utf8.elementsEqual(rootPath.utf8) {
+                parent = .null
+            } else if let separator = node.path.utf8.lastIndex(of: UInt8(ascii: "/")) {
+                parent = .text(String(decoding: node.path.utf8[..<separator], as: UTF8.self))
+            } else {
+                throw invalid("selected history requires a literal directory parent")
+            }
+            return try [.integer(scanID)] + Self.identityValues(node.identity) + [
+                .integer(scanID), parent, .text(node.name), .text(node.path), .integer(node.size.logicalBytes),
+                .integer(node.size.allocatedBytes), .date(node.timestamps.firstSeenAt), .date(node.lastSeenAt),
+                .integer(Int64(bitPattern: node.flags))
+            ]
+        }
     }
 
     private func insertSnapshots(_ snapshots: [DirectorySnapshot], scanID: Int64?) throws {
