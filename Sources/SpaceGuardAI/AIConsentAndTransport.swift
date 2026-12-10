@@ -39,17 +39,23 @@ public struct AIPerRequestConsentToken: Sendable, Hashable {
     }
 }
 
-/// 逐次显式授权门禁：负责签发与一次性核销 `AIPerRequestConsentToken`，彻底防重放、防篡改、防过期与防配置漂移。
+/// 逐次显式授权门禁：在内部有界存储已签发凭证并原子核销，彻底拦截未签发伪造凭证、重放、过期、篡改与配置漂移。
 public actor AIConsentGate {
-    private var consumedTokenIDs: Set<UUID> = []
+    private var issuedTokens: [UUID: AIPerRequestConsentToken] = [:]
+    private var issuanceOrder: [UUID] = []
+    private let maxOutstandingConsents: Int
     private let clock: @Sendable () -> Date
 
-    /// 创建逐次授权门禁。
-    public init(clock: @escaping @Sendable () -> Date = { Date() }) {
+    /// 创建逐次授权门禁（默认最多保留 64 条未核销签发记录）。
+    public init(
+        maxOutstandingConsents: Int = 64,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.maxOutstandingConsents = max(1, maxOutstandingConsents)
         self.clock = clock
     }
 
-    /// 为已生成的脱敏请求预览签发一次性授权凭证（默认有效期 120 秒）。
+    /// 为已生成的脱敏请求预览签发一次性授权凭证（默认有效期 120 秒），并登记至内部可信签发表。
     public func issueConsent(
         for preview: AIPreparedRequestPreview,
         ttl: TimeInterval = 120
@@ -61,7 +67,9 @@ public actor AIConsentGate {
             throw AIInterpreterError.policyBlocked(reason: "逐次授权有效期必须在 1...600 秒范围内")
         }
         let now = clock()
-        return AIPerRequestConsentToken(
+        pruneExpiredAndEnforceCapacity(at: now)
+
+        let token = AIPerRequestConsentToken(
             tokenID: UUID(),
             envelopeSHA256: preview.envelopeSHA256,
             configurationGeneration: preview.configurationGeneration,
@@ -70,9 +78,12 @@ public actor AIConsentGate {
             issuedAt: now,
             expiresAt: now.addingTimeInterval(ttl)
         )
+        issuedTokens[token.tokenID] = token
+        issuanceOrder.append(token.tokenID)
+        return token
     }
 
-    /// 一次性校验并核销授权凭证；任何重放、过期、摘要不一致、端点或配置代次漂移均抛出 `AIInterpreterError.consentRequired`。
+    /// 原子校验并核销已由本门禁签发的授权凭证；任何未签发、重放、过期、摘要不一致、端点或配置代次漂移均抛出 `AIInterpreterError.consentRequired`。
     public func consumeConsent(
         _ token: AIPerRequestConsentToken,
         for preview: AIPreparedRequestPreview,
@@ -80,7 +91,13 @@ public actor AIConsentGate {
         currentConfiguration: AIProviderConfiguration,
         currentGeneration: UInt64
     ) throws {
-        guard !consumedTokenIDs.contains(token.tokenID) else {
+        // 先验证该 tokenID 确由本门禁签发并原子移除（同时防止重放）
+        guard let authoritativeToken = issuedTokens.removeValue(forKey: token.tokenID) else {
+            throw AIInterpreterError.consentRequired
+        }
+        issuanceOrder.removeAll { $0 == token.tokenID }
+
+        guard authoritativeToken == token else {
             throw AIInterpreterError.consentRequired
         }
         guard currentConfiguration.mode != .off,
@@ -88,21 +105,50 @@ public actor AIConsentGate {
               let previewEndpoint = preview.endpointURL else {
             throw AIInterpreterError.consentRequired
         }
-        guard currentGeneration == token.configurationGeneration,
-              preview.configurationGeneration == token.configurationGeneration,
-              currentConfiguration.mode == token.mode,
-              preview.mode == token.mode,
-              currentEndpoint == token.endpointURL,
-              previewEndpoint == token.endpointURL,
-              preview.envelopeSHA256 == token.envelopeSHA256,
-              recomputedEnvelopeSHA256 == token.envelopeSHA256 else {
+        guard currentGeneration == authoritativeToken.configurationGeneration,
+              preview.configurationGeneration == authoritativeToken.configurationGeneration,
+              currentConfiguration.mode == authoritativeToken.mode,
+              preview.mode == authoritativeToken.mode,
+              currentEndpoint == authoritativeToken.endpointURL,
+              previewEndpoint == authoritativeToken.endpointURL,
+              preview.envelopeSHA256 == authoritativeToken.envelopeSHA256,
+              recomputedEnvelopeSHA256 == authoritativeToken.envelopeSHA256 else {
             throw AIInterpreterError.consentRequired
         }
         let now = clock()
-        guard now >= token.issuedAt, now < token.expiresAt else {
+        guard now >= authoritativeToken.issuedAt, now < authoritativeToken.expiresAt else {
             throw AIInterpreterError.consentRequired
         }
-        consumedTokenIDs.insert(token.tokenID)
+    }
+
+    private func pruneExpiredAndEnforceCapacity(at now: Date) {
+        let expiredIDs = Set(issuedTokens.values.filter { $0.expiresAt <= now }.map(\.tokenID))
+        if !expiredIDs.isEmpty {
+            for id in expiredIDs {
+                issuedTokens.removeValue(forKey: id)
+            }
+            issuanceOrder.removeAll { expiredIDs.contains($0) }
+        }
+        while issuedTokens.count >= maxOutstandingConsents, let oldestID = issuanceOrder.first {
+            issuanceOrder.removeFirst()
+            issuedTokens.removeValue(forKey: oldestID)
+        }
+    }
+}
+
+/// 可信 AI 配置状态只读提供协议（用于外发前向权威状态源核对当前配置与代次，防止配置被关闭或替换后继续发送）。
+public protocol AIConfigurationProviding: Sendable {
+    /// 读取当前权威配置及其单调递增代次。
+    func currentConfigurationState() async -> (configuration: AIProviderConfiguration, generation: UInt64)
+}
+
+extension AIInterpreterActor: AIConfigurationProviding {}
+
+/// 默认关闭的可信配置状态源（未显式接入权威配置时处于 `.off`，确保 Fail-Closed 拒发）。
+public actor DisabledAIConfigurationProvider: AIConfigurationProviding {
+    public init() {}
+    public func currentConfigurationState() async -> (configuration: AIProviderConfiguration, generation: UInt64) {
+        (.disabled, 0)
     }
 }
 
@@ -524,48 +570,53 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
 }
 
 /// 受控授权的端内 AI 协议传输协调器：
-/// - 必须持有一次性 `AIPerRequestConsentToken` 才可触发外发传输；
-/// - 发送前重新核算脱敏请求摘要并校验配置代次、端点协议及 Keychain 凭证；
+/// - 必须持有由 `AIConsentGate` 实际签发的一次性 `AIPerRequestConsentToken` 才可触发外发传输；
+/// - 每次异步挂起后均向可信 `AIConfigurationProviding` 复核最新配置与代次，一旦被关闭或替换立即撤回拒发；
 /// - 响应强制经过 `ProtocolV1Codec` 解码与 `AIRiskPolicyGate` 风险只升不降门禁。
 public actor AIAuthorizedTransportClient {
     private let consentGate: AIConsentGate
+    private let configurationProvider: any AIConfigurationProviding
     private let keychain: any AIKeychainStoring
     private let transport: any AIHTTPTransporting
     private let denylist: HardcodedDenylist
     private let maxResponseBytes: Int
 
-    /// 创建受控授权的 AI 传输客户端。
+    /// 创建受控授权的 AI 传输客户端（未显式传入 `configurationProvider` 时默认采用 `.disabled` 状态源）。
     public init(
         consentGate: AIConsentGate,
+        configurationProvider: any AIConfigurationProviding = DisabledAIConfigurationProvider(),
         keychain: any AIKeychainStoring = InMemoryAIKeychainStore(),
         transport: (any AIHTTPTransporting)? = nil,
         denylist: HardcodedDenylist = HardcodedDenylist(),
         maxResponseBytes: Int = 262_144
     ) {
         self.consentGate = consentGate
+        self.configurationProvider = configurationProvider
         self.keychain = keychain
         self.transport = transport ?? URLSessionAIHTTPTransport()
         self.denylist = denylist
         self.maxResponseBytes = max(1024, maxResponseBytes)
     }
 
-    /// 校验并核销一次性授权后发送脱敏请求，最终返回经本地风险门禁收口后的评估结果。
+    /// 校验可信配置与一次性授权后发送脱敏请求，最终返回经本地风险门禁收口后的评估结果。
     public func executeAuthorizedExplanation(
         preview: AIPreparedRequestPreview,
         consent: AIPerRequestConsentToken,
-        configuration: AIProviderConfiguration,
-        configurationGeneration: UInt64,
         homeDirectory: String? = nil
     ) async throws -> AIRiskGateEvaluation {
-        guard configuration.mode != .off,
-              let endpointURL = configuration.endpointURL else {
+        let initialState = await configurationProvider.currentConfigurationState()
+        let initialConfig = initialState.configuration
+        let initialGeneration = initialState.generation
+
+        guard initialConfig.mode != .off,
+              let endpointURL = initialConfig.endpointURL else {
             throw AIInterpreterError.disabledOrUnconfigured(reason: "AI 未启用或未配置端点")
         }
-        guard !configuration.modelName.isEmpty else {
+        guard !initialConfig.modelName.isEmpty else {
             throw AIInterpreterError.disabledOrUnconfigured(reason: "未配置模型名称")
         }
 
-        let normalizedHost = try AIEndpointPolicy.validateEndpointURL(endpointURL, mode: configuration.mode)
+        let normalizedHost = try AIEndpointPolicy.validateEndpointURL(endpointURL, mode: initialConfig.mode)
 
         // 发送前重新生成脱敏信封与摘要，防止调用方伪造 canonicalRequestData 或 envelopeSHA256
         let resolvedHome = homeDirectory ?? denylist.homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
@@ -587,8 +638,8 @@ public actor AIAuthorizedTransportClient {
 
         // 远端模式必须先从 Keychain 获取非空凭证（仅在内存构造 Bearer 头，绝不记录或回显）
         var bearerToken: String?
-        if configuration.mode == .remote {
-            guard let account = configuration.keychainAccount, !account.isEmpty else {
+        if initialConfig.mode == .remote {
+            guard let account = initialConfig.keychainAccount, !account.isEmpty else {
                 throw AIInterpreterError.disabledOrUnconfigured(reason: "远端模式缺少 Keychain 账户引用")
             }
             let secret: String?
@@ -603,19 +654,29 @@ public actor AIAuthorizedTransportClient {
             bearerToken = secret
         }
 
-        // 原子核销一次性逐次授权；任何不匹配/过期/重放均在此拦截，绝不发起传输
+        // 异步读取密钥返回后、提交外发前再次向可信状态源核对当前配置与代次，防止配置被关闭或替换后继续发送
+        let latestState = await configurationProvider.currentConfigurationState()
+        let latestConfig = latestState.configuration
+        let latestGeneration = latestState.generation
+        guard latestConfig.mode != .off,
+              latestGeneration == initialGeneration,
+              latestConfig == initialConfig else {
+            throw AIInterpreterError.consentRequired
+        }
+
+        // 原子核销已由本门禁签发的一次性逐次授权；任何未签发/不匹配/过期/重放均在此拦截，绝不发起传输
         try await consentGate.consumeConsent(
             consent,
             for: preview,
             recomputedEnvelopeSHA256: recomputedSHA256,
-            currentConfiguration: configuration,
-            currentGeneration: configurationGeneration
+            currentConfiguration: latestConfig,
+            currentGeneration: latestGeneration
         )
 
         var request = URLRequest(
             url: endpointURL,
             cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-            timeoutInterval: configuration.timeoutSeconds
+            timeoutInterval: latestConfig.timeoutSeconds
         )
         request.httpMethod = "POST"
         request.httpShouldHandleCookies = false
@@ -630,8 +691,8 @@ public actor AIAuthorizedTransportClient {
         let response = try await transport.send(
             request,
             maxBytes: maxResponseBytes,
-            timeoutSeconds: configuration.timeoutSeconds,
-            mode: configuration.mode,
+            timeoutSeconds: latestConfig.timeoutSeconds,
+            mode: latestConfig.mode,
             allowedHosts: allowedHosts
         )
 
@@ -641,7 +702,7 @@ public actor AIAuthorizedTransportClient {
         guard let finalURL = response.finalURL else {
             throw AIInterpreterError.networkFailure(reason: "AI 响应缺少最终 URL 证据")
         }
-        _ = try AIEndpointPolicy.validateEndpointURL(finalURL, mode: configuration.mode, allowedHosts: allowedHosts)
+        _ = try AIEndpointPolicy.validateEndpointURL(finalURL, mode: latestConfig.mode, allowedHosts: allowedHosts)
         guard !response.body.isEmpty, response.body.count <= maxResponseBytes else {
             throw AIInterpreterError.policyBlocked(reason: "AI 响应载荷为空或超过字节上限")
         }

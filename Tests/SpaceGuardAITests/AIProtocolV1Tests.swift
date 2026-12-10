@@ -406,22 +406,79 @@ final class AIProtocolV1Tests: XCTestCase {
         """.utf8)
 
         let transport = CountingMockAITransport(responseBody: responseJSON)
-        let gate = AIConsentGate(clock: { clock.now() })
+        let gate = AIConsentGate(maxOutstandingConsents: 2, clock: { clock.now() })
         let client = AIAuthorizedTransportClient(
             consentGate: gate,
+            configurationProvider: actor,
             keychain: keychain,
             transport: transport,
             denylist: denylist
         )
 
-        // 1. 配置代次漂移 -> consentRequired 且零传输调用
+        // 0. 未接入可信配置状态源的默认客户端直接拒发且零传输调用
+        let unconfiguredClient = AIAuthorizedTransportClient(consentGate: gate, transport: transport, denylist: denylist)
+        let probeToken = try await gate.issueConsent(for: preview, ttl: 60)
+        do {
+            _ = try await unconfiguredClient.executeAuthorizedExplanation(
+                preview: preview,
+                consent: probeToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("未接入可信配置状态应当拒发")
+        } catch let error as AIInterpreterError {
+            guard case .disabledOrUnconfigured = error else {
+                XCTFail("期望 disabledOrUnconfigured，实际为: \(error)")
+                return
+            }
+        }
+        let callsAfterUnconfigured = await transport.sendCount
+        XCTAssertEqual(callsAfterUnconfigured, 0)
+
+        // 0.1 未由 AIConsentGate 签发的伪造凭证 -> consentRequired 且零传输调用
+        let forgedToken = AIPerRequestConsentToken(
+            tokenID: UUID(),
+            envelopeSHA256: preview.envelopeSHA256,
+            configurationGeneration: preview.configurationGeneration,
+            mode: preview.mode,
+            endpointURL: remoteURL,
+            issuedAt: clock.now(),
+            expiresAt: clock.now().addingTimeInterval(60)
+        )
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: preview,
+                consent: forgedToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("未由门禁签发的伪造凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterForged = await transport.sendCount
+        XCTAssertEqual(callsAfterForged, 0)
+
+        // 0.2 签发容量有界：超出 maxOutstandingConsents=2 时淘汰最早未消耗的 probeToken
+        let fillerA = try await gate.issueConsent(for: preview, ttl: 60)
+        _ = try await gate.issueConsent(for: preview, ttl: 60)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: preview,
+                consent: probeToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("被容量淘汰的旧凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        _ = fillerA
+
+        // 1. 配置代次漂移（更新为同配置新代次）-> consentRequired 且零传输调用
         let token1 = try await gate.issueConsent(for: preview, ttl: 60)
+        await actor.updateConfiguration(config)
         do {
             _ = try await client.executeAuthorizedExplanation(
                 preview: preview,
                 consent: token1,
-                configuration: config,
-                configurationGeneration: preview.configurationGeneration + 1,
                 homeDirectory: "/Users/alice"
             )
             XCTFail("配置代次漂移应当拒绝")
@@ -431,24 +488,26 @@ final class AIProtocolV1Tests: XCTestCase {
         let callsAfterDrift = await transport.sendCount
         XCTAssertEqual(callsAfterDrift, 0)
 
+        // 重新生成匹配新代次的预览与凭证
+        let currentPreview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let token2 = try await gate.issueConsent(for: currentPreview, ttl: 60)
+
         // 2. 篡改预览摘要 -> consentRequired 且零传输调用
         let tamperedPreview = AIPreparedRequestPreview(
-            targetContext: preview.targetContext,
-            locale: preview.locale,
-            envelope: preview.envelope,
+            targetContext: currentPreview.targetContext,
+            locale: currentPreview.locale,
+            envelope: currentPreview.envelope,
             canonicalRequestData: Data("{\"tampered\":true}".utf8),
             jsonPreview: "{\"tampered\":true}",
             envelopeSHA256: "0000",
-            configurationGeneration: preview.configurationGeneration,
-            mode: preview.mode,
-            endpointURL: preview.endpointURL
+            configurationGeneration: currentPreview.configurationGeneration,
+            mode: currentPreview.mode,
+            endpointURL: currentPreview.endpointURL
         )
         do {
             _ = try await client.executeAuthorizedExplanation(
                 preview: tamperedPreview,
-                consent: token1,
-                configuration: config,
-                configurationGeneration: preview.configurationGeneration,
+                consent: token2,
                 homeDirectory: "/Users/alice"
             )
             XCTFail("篡改预览应当拒绝")
@@ -462,10 +521,8 @@ final class AIProtocolV1Tests: XCTestCase {
         clock.advance(by: 120)
         do {
             _ = try await client.executeAuthorizedExplanation(
-                preview: preview,
-                consent: token1,
-                configuration: config,
-                configurationGeneration: preview.configurationGeneration,
+                preview: currentPreview,
+                consent: token2,
                 homeDirectory: "/Users/alice"
             )
             XCTFail("过期凭证应当拒绝")
@@ -475,13 +532,41 @@ final class AIProtocolV1Tests: XCTestCase {
         let callsAfterExpiry = await transport.sendCount
         XCTAssertEqual(callsAfterExpiry, 0)
 
+        // 3.1 异步读取 Keychain 挂起期间被关闭配置 -> 撤回拒发且零传输调用
+        let midFlightPreview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let midFlightToken = try await gate.issueConsent(for: midFlightPreview, ttl: 60)
+        let suspendingKeychain = SuspendingHookAIKeychainStore(secret: "sk-offline-secret-123") {
+            await actor.updateConfiguration(.disabled)
+        }
+        let midFlightClient = AIAuthorizedTransportClient(
+            consentGate: gate,
+            configurationProvider: actor,
+            keychain: suspendingKeychain,
+            transport: transport,
+            denylist: denylist
+        )
+        do {
+            _ = try await midFlightClient.executeAuthorizedExplanation(
+                preview: midFlightPreview,
+                consent: midFlightToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("挂起期间关闭配置应当撤回拒发")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let callsAfterMidFlightDisable = await transport.sendCount
+        XCTAssertEqual(callsAfterMidFlightDisable, 0)
+
+        // 恢复有效配置并重新签发预览与凭证
+        await actor.updateConfiguration(config)
+        let activePreview = try await actor.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+
         // 4. 签发新有效一次性凭证并成功执行：附带 Bearer 头、无个人路径泄露、风险只升不降（R1 -> R3）
-        let freshToken = try await gate.issueConsent(for: preview, ttl: 60)
+        let freshToken = try await gate.issueConsent(for: activePreview, ttl: 60)
         let evaluation = try await client.executeAuthorizedExplanation(
-            preview: preview,
+            preview: activePreview,
             consent: freshToken,
-            configuration: config,
-            configurationGeneration: preview.configurationGeneration,
             homeDirectory: "/Users/alice"
         )
         XCTAssertEqual(evaluation.effectiveRisk, .r3)
@@ -496,10 +581,8 @@ final class AIProtocolV1Tests: XCTestCase {
         // 5. 同一凭证二次重放 -> consentRequired 且不再触发传输
         do {
             _ = try await client.executeAuthorizedExplanation(
-                preview: preview,
+                preview: activePreview,
                 consent: freshToken,
-                configuration: config,
-                configurationGeneration: preview.configurationGeneration,
                 homeDirectory: "/Users/alice"
             )
             XCTFail("重放同一凭证应当拒绝")
@@ -627,6 +710,7 @@ final class AIProtocolV1Tests: XCTestCase {
         let token = try await gate.issueConsent(for: preview)
         let client = AIAuthorizedTransportClient(
             consentGate: gate,
+            configurationProvider: interpreter,
             keychain: keychain,
             transport: transport,
             denylist: denylist
@@ -634,8 +718,6 @@ final class AIProtocolV1Tests: XCTestCase {
         let result = try await client.executeAuthorizedExplanation(
             preview: preview,
             consent: token,
-            configuration: config,
-            configurationGeneration: preview.configurationGeneration,
             homeDirectory: "/Users/alice"
         )
         XCTAssertEqual(result.effectiveRisk, .r2)
@@ -664,6 +746,24 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertFalse(shouldStart)
         XCTAssertNil(state.settle(.success(AIHTTPResponse(statusCode: 200, body: Data("late".utf8)))))
     }
+}
+
+private actor SuspendingHookAIKeychainStore: AIKeychainStoring {
+    private let secret: String
+    private let onReadHook: @Sendable () async -> Void
+
+    init(secret: String, onReadHook: @escaping @Sendable () async -> Void) {
+        self.secret = secret
+        self.onReadHook = onReadHook
+    }
+
+    func readSecret(account: String) async throws -> String? {
+        await onReadHook()
+        return secret
+    }
+
+    func saveSecret(_ secret: String, account: String) async throws {}
+    func deleteSecret(account: String) async throws {}
 }
 
 private actor CountingMockAITransport: AIHTTPTransporting {
