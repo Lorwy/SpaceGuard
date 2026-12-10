@@ -1853,3 +1853,80 @@ extension RadarLayoutTests {
         XCTAssertNil(model.quickLookCoordinator)
     }
 }
+
+extension RadarLayoutTests {
+    @MainActor
+    func testSelectedDirectoryOutlineReturnDrillsDownWithoutWindowActivation() throws {
+        let model = RadarViewModel(rootNode: makeSyntheticTree())
+        let (window, outline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory, width: 620)
+        defer { window.close() }
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        XCTAssertNil(outline.onSpaceKeyPressed)
+
+        let folder = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "projects-dir" })
+        let file = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "cache-file" })
+        let originalRoot = model.currentRootNode?.id
+
+        outline.deselectAll(nil)
+        try pressOutlineReturn(outline)
+        XCTAssertEqual(model.currentRootNode?.id, originalRoot)
+        outline.selectRowIndexes(IndexSet(integer: file.row), byExtendingSelection: false)
+        try pressOutlineReturn(outline)
+        XCTAssertEqual(model.currentRootNode?.id, originalRoot)
+
+        outline.selectRowIndexes(IndexSet(integer: folder.row), byExtendingSelection: false)
+        try pressOutlineReturn(outline, modifiers: [.command])
+        XCTAssertEqual(model.currentRootNode?.id, originalRoot)
+        try pressOutlineReturn(outline)
+        XCTAssertEqual(model.currentRootNode?.id, "projects-dir")
+
+        pumpMainRunLoop(window: window)
+        let nested = try XCTUnwrap(findLoadedRow(in: outline) { $0.node.id == "build-dir" })
+        outline.selectRowIndexes(IndexSet(integer: nested.row), byExtendingSelection: false)
+        try pressOutlineReturn(outline, keyCode: 76, modifiers: .numericPad)
+        XCTAssertEqual(model.currentRootNode?.id, "build-dir")
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        XCTAssertNil(model.quickLookCoordinator)
+    }
+
+    @MainActor
+    func testOutlineKeyboardDrillDownSkipsPagingRowsAndPreservesExample() throws {
+        let model = RadarViewModel(rootNode: makeLargeSyntheticTree().root)
+        let (selectedWindow, selectedOutline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory)
+        defer { selectedWindow.close() }
+        let bulk = try XCTUnwrap(findLoadedRow(in: selectedOutline) { $0.node.id == "bulk-dir" })
+        selectedOutline.expandItem(bulk.item)
+        pumpMainRunLoop(window: selectedWindow)
+        let sentinel = try XCTUnwrap(findLoadedRow(in: selectedOutline) { $0.isTruncationNotice })
+        let coordinator = try XCTUnwrap(selectedOutline.delegate as? RadarOutlineViewRepresentable.Coordinator)
+        let previousRoot = model.currentRootNode?.id
+        let rowCount = selectedOutline.numberOfRows
+        // AppKit 选中提示行会先触发既有分页；直接核对真实已挂载提示行不会另触下钻。
+        XCTAssertFalse(coordinator.drillDownFromKeyboard(at: sentinel.row))
+        XCTAssertFalse(coordinator.drillDownFromKeyboard(at: rowCount))
+        XCTAssertEqual(selectedOutline.numberOfRows, rowCount)
+        XCTAssertEqual(model.currentRootNode?.id, previousRoot)
+
+        let example = RadarViewModel(rootNode: makeSyntheticTree())
+        let (exampleWindow, exampleOutline) = try mountRealRadarWindow(viewModel: example, mode: .example)
+        defer { exampleWindow.close() }
+        XCTAssertNil(exampleOutline.onReturnKeyPressed)
+        let folder = try XCTUnwrap(findLoadedRow(in: exampleOutline) { $0.node.id == "projects-dir" })
+        exampleOutline.selectRowIndexes(IndexSet(integer: folder.row), byExtendingSelection: false)
+        try pressOutlineReturn(exampleOutline)
+        XCTAssertEqual(example.currentRootNode?.id, "root")
+        XCTAssertFalse(selectedWindow.isVisible || exampleWindow.isVisible)
+    }
+
+    @MainActor
+    private func pressOutlineReturn(
+        _ outline: RadarSpaceOutlineView, keyCode: UInt16 = 36, modifiers: NSEvent.ModifierFlags = []
+    ) throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: keyCode
+        ))
+        // 仅在当前测试进程投递给已挂载的原生视图，不发送全局事件或抢占系统焦点。
+        outline.keyDown(with: event)
+    }
+}
