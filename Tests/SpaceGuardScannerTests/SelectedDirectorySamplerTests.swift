@@ -196,6 +196,95 @@ struct SelectedDirectorySamplerTests {
         #expect(a != b)
     }
 
+    @Test("真实所选目录扫描登记深层普通文件，只在受信同步处理期间借用只读同一对象")
+    func selectedContentBorrowReadsOnlyObservedOrdinaryFixture() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let folder = try fixture.directory("nested")
+        let file = try fixture.file("observed.bin", in: folder)
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root, enableContentObservation: true)
+        let scanner = ScannerActor(sampler: sampler)
+        let output = try await scanner.scan(rootURL: fixture.root, storage: nil)
+        let observed = try #require(output.entries.first { $0.node.path == file.path })
+        #expect(output.status == .completed)
+        #expect(output.scanID == nil)
+        let permit = try #require(sampler.contentReadPermit(for: observed))
+        let bytes = try sampler.withObservedRegularFileDescriptor(permit) { fd in
+            let flags = fcntl(fd, F_GETFL)
+            #expect(flags >= 0 && flags & O_ACCMODE == O_RDONLY)
+            let descriptorFlags = fcntl(fd, F_GETFD)
+            #expect(descriptorFlags >= 0 && descriptorFlags & FD_CLOEXEC != 0)
+            var data = [UInt8](repeating: 0, count: 64)
+            let amount = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, $0.count, 0) }
+            #expect(amount == 64)
+            return data
+        }
+        #expect(bytes == Array(repeating: 0x4A, count: 64))
+    }
+
+    @Test("无已观察事实、普通元数据默认模式及已结束会话均不签发读取凭据")
+    func selectedContentRequiresOptInAndCurrentObservations() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let file = try fixture.file("fixture.bin")
+        let defaultSampler = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)
+        let ordinary = try await ScannerActor(sampler: defaultSampler).scan(rootURL: fixture.root, storage: nil)
+        let entry = try #require(ordinary.entries.first { $0.node.path == file.path })
+        #expect(defaultSampler.contentReadPermit(for: entry) == nil)
+        let selected = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root, enableContentObservation: true)
+        #expect(selected.contentReadPermit(for: entry) == nil)
+        let scan = try await ScannerActor(sampler: selected).scan(rootURL: fixture.root, storage: nil)
+        let currentEntry = try #require(scan.entries.first { $0.node.path == file.path })
+        let rootEntry = try #require(scan.entries.first { $0.node.path == fixture.root.path })
+        #expect(selected.contentReadPermit(for: rootEntry) == nil)
+        let permit = try #require(selected.contentReadPermit(for: currentEntry))
+        selected.endContentObservation()
+        #expect(selected.contentReadPermit(for: currentEntry) == nil)
+        #expect(throws: SpaceGuardError.self) {
+            try selected.withObservedRegularFileDescriptor(permit) { _ in Issue.record("会话结束后不应调用处理") }
+        }
+    }
+
+    @Test("短期许可到期或任务已取消都不调用借用闭包")
+    func selectedContentTimeoutAndCancellationDoNotRead() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let file = try fixture.file("fixture.bin")
+        let localClock = ContentTestClock()
+        let sampler = try SelectedDirectorySampler(
+            selectedDirectoryURL: fixture.root, maximumEntries: 100,
+            enableContentObservation: true, contentNow: { localClock.instant() }
+        )
+        let scan = try await ScannerActor(sampler: sampler).scan(rootURL: fixture.root, storage: nil)
+        let entry = try #require(scan.entries.first { $0.node.path == file.path })
+        let expiring = try #require(sampler.contentReadPermit(for: entry))
+        localClock.advance(.seconds(60))
+        #expect(throws: SpaceGuardError.self) {
+            try sampler.withObservedRegularFileDescriptor(expiring) { _ in Issue.record("到期后不应调用处理") }
+        }
+
+        let current = try #require(sampler.contentReadPermit(for: entry))
+        let cancellation = await Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try sampler.withObservedRegularFileDescriptor(current) { _ in Issue.record("任务取消后不应调用处理") }
+                return false
+            } catch let error as SpaceGuardError {
+                if case let .systemCallFailed(_, _, code) = error { return code == ECANCELED }
+                return false
+            } catch { return false }
+        }.value
+        #expect(cancellation)
+    }
+
+    private final class ContentTestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = ContinuousClock.now
+
+        func instant() -> ContinuousClock.Instant { lock.withLock { now } }
+        func advance(_ duration: Duration) { lock.withLock { now = now.advanced(by: duration) } }
+    }
+
     private func volumeReply(uuid: uuid_t, mask: UInt32, reportedLength: UInt32? = nil) -> [UInt8] {
         let size = MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size + MemoryLayout<uuid_t>.size
         var length = reportedLength ?? UInt32(size)
