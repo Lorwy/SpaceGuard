@@ -163,7 +163,8 @@ public actor RadarLiveTracker {
         next.captureOpen = false
         next.loss = next.loss ?? terminalLoss
         try persist(next)
-        if next.loss != nil { window = RadarGrowthWindow(settings) }
+        // 即使正常停止，会话间也缺少连续测量证据；仅清空内存窗口，不改已提交的事实。
+        window = RadarGrowthWindow(settings)
     }
 
     /// 绑定显式测量作为本进程增长窗口的起点，不推进游标、不声明已有扫描覆盖。
