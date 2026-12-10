@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
-import SpaceGuardStorage
+@testable import SpaceGuardStorage
 import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
@@ -2358,4 +2358,147 @@ extension GrowthDiffTests {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
     }
 
+}
+
+extension GrowthDiffTests {
+    private struct RankingMeasurement {
+        let path: String
+        let identity: UInt64
+        let bytes: Int64?
+
+        init(_ path: String, _ identity: UInt64, _ bytes: Int64?) {
+            self.path = path
+            self.identity = identity
+            self.bytes = bytes
+        }
+    }
+
+    private func rankingBatch(
+        _ rows: [RankingMeasurement], id: Int64 = 1, root: String = "/fixture",
+        threshold: Int64 = 10, volume: UUID? = nil, missingAccess: Int64 = 0
+    ) -> ScanSnapshotBatch {
+        let date = Date(timeIntervalSince1970: 1_800_000_000 + Double(id) * 7200)
+        let chosenVolume = volume ?? volumeA
+        let rootIdentity = FileIdentity(volumeID: 42, fileID: 1)
+        let input = [RankingMeasurement(root, 1, 5_000 + id)] + rows
+        func identity(_ measurement: RankingMeasurement) -> FileIdentity {
+            FileIdentity(volumeID: 42, fileID: measurement.identity)
+        }
+        return ScanSnapshotBatch(
+            scan: Scan(id: id, rootPath: root, volumeUUID: chosenVolume, startedAt: date, finishedAt: date,
+                       inaccessibleCount: missingAccess, status: .completed),
+            coverage: .init(volumeUUID: chosenVolume, rootIdentity: rootIdentity, rootAllocatedBytes: 5_000 + id,
+                            minimumAllocatedBytes: threshold, directoryCount: input.count),
+            directories: input.map { .init(path: $0.path, identity: identity($0)) },
+            snapshots: input.compactMap { row in
+                row.bytes.map {
+                    .init(identity: identity(row), path: row.path, capturedAt: date, allocatedBytes: $0, fileCount: 1)
+                }
+            }
+        )
+    }
+
+    func testSelectedDirectoryRankingOrdersVerifiedGrowthAndDoesNotAddParentOrInventChanges() {
+        let baseline = rankingBatch([
+            .init("/fixture/a", 2, 40), .init("/fixture/a/child", 3, 20), .init("/fixture/b", 4, 50),
+            .init("/fixture/shrunk", 5, 80), .init("/fixture/replaced", 6, 40),
+            .init("/fixture/threshold", 7, nil), .init("/fixture/gone", 8, 70),
+            .init("/fixture/e\u{301}", 9, 20),
+        ])
+        let current = rankingBatch([
+            .init("/fixture/a", 2, 90), .init("/fixture/a/child", 3, 45), .init("/fixture/b", 4, 100),
+            .init("/fixture/shrunk", 5, 10), .init("/fixture/replaced", 12, 80),
+            .init("/fixture/threshold", 7, 100), .init("/fixture/new", 10, 70),
+            .init("/fixture/é", 9, 30),
+        ], id: 2)
+        let result: ScanSnapshotHistoryRead = .comparison(current: current, baseline: baseline, actualSpan: 7200)
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.from(result, window: .oneHour), .measured(rows: [
+            .init(path: "/fixture/a", deltaBytes: 50),
+            .init(path: "/fixture/b", deltaBytes: 50),
+            .init(path: "/fixture/a/child", deltaBytes: 25),
+        ], comparableCount: 4, unmeasuredCount: 6))
+    }
+
+    func testSelectedDirectoryRankingDistinguishesNoPositiveGrowthMissingEvidenceAndInvalidScope() {
+        let baseline = rankingBatch([.init("/fixture/a", 2, 10)])
+        let stable = rankingBatch([.init("/fixture/a", 2, 10)], id: 2)
+        let measured: ScanSnapshotHistoryRead = .comparison(current: stable, baseline: baseline, actualSpan: 7200)
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.from(measured, window: .oneHour),
+                       .measured(rows: [], comparableCount: 1, unmeasuredCount: 0))
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.from(measured, window: .twentyFourHours), .insufficientEvidence)
+        XCTAssertNil(SelectedDirectoryGrowthRanking.from(
+            .baselineUnavailable(current: stable, reason: .noAttemptAtCutoff), window: .oneHour
+        ))
+        let invalid = [
+            rankingBatch([.init("/fixture/a", 2, nil)], id: 2),
+            rankingBatch([.init("/fixture/a", 2, 5)], id: 2),
+            rankingBatch([.init("/fixture/a", 2, 90)], id: 2, threshold: 11),
+            rankingBatch([.init("/fixture/a", 2, 90)], id: 2, volume: volumeB),
+            rankingBatch([.init("/other/a", 2, 90)], id: 2, root: "/other"),
+            rankingBatch([.init("/fixture/a", 2, 90)], id: 2, missingAccess: 1),
+        ]
+        for current in invalid {
+            XCTAssertEqual(SelectedDirectoryGrowthRanking.from(
+                .comparison(current: current, baseline: baseline, actualSpan: 7200), window: .oneHour
+            ), .insufficientEvidence)
+        }
+    }
+
+    @MainActor
+    func testSelectedDirectoryRankingUsesBothCaptureAndReopenHistoryEntryPoints() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let child = f.root.appendingPathComponent("nested", isDirectory: true)
+        let other = f.home.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let scope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: f.root)).historyVolumeIdentity())
+        let childScope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: child)).historyVolumeIdentity())
+        let older = Date().addingTimeInterval(-7200)
+        let stored = try GrowthHistoryLocalStore.open(in: f.support)
+
+        let directoryScopes = [scope, childScope]
+        _ = try await stored.saveSelectedHistory(
+            rootPath: scope.rootPath, startedAt: older, finishedAt: older,
+            coverage: .init(volumeUUID: scope.volumeUUID, rootIdentity: scope.rootIdentity,
+                            rootAllocatedBytes: 0, minimumAllocatedBytes: 0, directoryCount: 2),
+            directories: directoryScopes.map {
+                .init(name: URL(fileURLWithPath: $0.rootPath).lastPathComponent, path: $0.rootPath,
+                      identity: $0.rootIdentity, fileType: .directory, size: .init(logicalBytes: 0, allocatedBytes: 0),
+                      timestamps: .init(firstSeenAt: older), lastSeenAt: older, permissionState: .accessible)
+            },
+            snapshots: directoryScopes.map {
+                .init(identity: $0.rootIdentity, path: $0.rootPath, capturedAt: older, allocatedBytes: 0, fileCount: 0)
+            }
+        )
+        try Data(repeating: 67, count: 65_536).write(to: child.appendingPathComponent("fixture.bin"))
+        let capturing = GrowthHistoryController(openStore: { stored })
+        capturing.select(f.root)
+        await capturing.captureAndSave()
+        guard case let .measured(rows, 1, 0) = capturing.directoryRanking else {
+            return XCTFail("正式采集后应为已选目录计算排行")
+        }
+        XCTAssertEqual(rows.map(\.path), [child.path])
+        XCTAssertGreaterThan(try XCTUnwrap(rows.first).deltaBytes, 0)
+        try await stored.close()
+
+        let viewer = GrowthHistoryController(
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+            prepareCapture: { _ in XCTFail("读取已有排行榜不能重新扫描"); return .unavailable }
+        )
+        viewer.select(f.root)
+        await viewer.viewSavedHistory()
+        XCTAssertEqual(viewer.directoryRanking, capturing.directoryRanking)
+        viewer.window = .twentyFourHours
+        XCTAssertNil(viewer.directoryRanking, "不能在新窗口保留旧排行")
+        await viewer.refresh()
+        XCTAssertNil(viewer.directoryRanking)
+        viewer.window = .oneHour
+        await viewer.refresh()
+        XCTAssertEqual(viewer.directoryRanking, capturing.directoryRanking)
+        viewer.select(other)
+        XCTAssertNil(viewer.directoryRanking)
+        await viewer.viewSavedHistory()
+        XCTAssertNil(viewer.directoryRanking)
+    }
 }
