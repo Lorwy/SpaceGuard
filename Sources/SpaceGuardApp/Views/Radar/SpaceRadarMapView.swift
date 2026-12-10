@@ -263,7 +263,7 @@ public final class RadarViewModel {
                     }) { return .permissionDenied }
                     guard result.status == .completed,
                           result.rootPath.utf8.elementsEqual(work.path.utf8),
-                          let tree = RadarTreeNode.buildTree(from: result) else { return .unavailable }
+                          let tree = RadarTreeNode.buildSelectedDirectoryTree(from: result) else { return .unavailable }
                     try Task.checkCancellation()
                     return .map(RadarScanCoverageSummary(scanResult: result), tree)
                 } catch is CancellationError {
@@ -493,7 +493,8 @@ public struct SpaceRadarMapView: View {
                 isEnglish: isEnglish,
                 onTriggerQuickLook: requestQuickLook,
                 onDrillDown: { viewModel.drillDown(to: $0) },
-                showsFileEvidence: mode.allowsFileActions
+                showsFileEvidence: mode.allowsFileActions,
+                lastTimestamp: lastTimestamp
             )
             .frame(minWidth: mode == .example ? 260 : 270, idealWidth: 300, maxWidth: 360)
         }
@@ -517,10 +518,15 @@ public struct SpaceRadarMapView: View {
                 onSelectNode: { viewModel.selectNode(id: $0) },
                 onDrillDown: { viewModel.drillDown(to: $0) },
                 onRequestQuickLook: requestQuickLook,
-                allowsQuickLook: mode.allowsFileActions
+                allowsQuickLook: mode.allowsFileActions,
+                lastTimestamp: lastTimestamp
             )
             .frame(minHeight: mode == .example ? 150 : 200)
         }
+    }
+
+    private var lastTimestamp: RadarLastTimestampPresentation {
+        mode == .selectedDirectory ? .currentObservation : .firstSeen
     }
 
     private var compactSelection: some View {

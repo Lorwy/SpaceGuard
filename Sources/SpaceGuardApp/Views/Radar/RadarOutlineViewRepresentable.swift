@@ -181,6 +181,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
     public let onDrillDown: (String) -> Void
     public let onRequestQuickLook: () -> Void
     private let allowsQuickLook: Bool
+    private let lastTimestamp: RadarLastTimestampPresentation
 
     private enum ColumnID: String, CaseIterable {
         case name = "radar.col.name"
@@ -191,7 +192,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         case accessedAt = "radar.col.accessed"
         case firstSeenAt = "radar.col.firstSeen"
 
-        func title(isEnglish: Bool) -> String {
+        func title(isEnglish: Bool, lastTimestamp: RadarLastTimestampPresentation) -> String {
             switch self {
             case .name: return isEnglish ? "Name" : "名称"
             case .allocated: return isEnglish ? "Allocated" : "物理占用"
@@ -199,7 +200,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             case .createdAt: return isEnglish ? "Created" : "创建时间"
             case .modifiedAt: return isEnglish ? "Modified" : "修改时间"
             case .accessedAt: return isEnglish ? "Accessed" : "访问时间"
-            case .firstSeenAt: return isEnglish ? "First Seen" : "首见时间"
+            case .firstSeenAt: return lastTimestamp.label(isEnglish: isEnglish)
             }
         }
 
@@ -232,7 +233,8 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         onSelectNode: @escaping (String?) -> Void,
         onDrillDown: @escaping (String) -> Void,
         onRequestQuickLook: @escaping () -> Void,
-        allowsQuickLook: Bool
+        allowsQuickLook: Bool,
+        lastTimestamp: RadarLastTimestampPresentation = .firstSeen
     ) {
         self.rootNode = rootNode
         self.selectedNodeID = selectedNodeID
@@ -241,6 +243,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         self.onDrillDown = onDrillDown
         self.onRequestQuickLook = onRequestQuickLook
         self.allowsQuickLook = allowsQuickLook
+        self.lastTimestamp = lastTimestamp
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -265,7 +268,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
 
         for columnDef in ColumnID.allCases {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(columnDef.rawValue))
-            column.title = columnDef.title(isEnglish: isEnglish)
+            column.title = columnDef.title(isEnglish: isEnglish, lastTimestamp: lastTimestamp)
             column.width = columnDef.defaultWidth
             column.minWidth = 72
             outlineView.addTableColumn(column)
@@ -304,6 +307,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         private var currentRootItem: RadarOutlineRowItem?
         private var lastRootNodeID: String?
         private var lastIsEnglish: Bool?
+        private var previousLastTimestamp: RadarLastTimestampPresentation?
         private var isSyncingSelection = false
 
         init(parent: RadarOutlineViewRepresentable) {
@@ -316,12 +320,14 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             isSyncingSelection = true
             defer { isSyncingSelection = false }
 
-            if lastIsEnglish != isEnglish {
+            let timestampPresentationChanged = previousLastTimestamp != parent.lastTimestamp
+            if lastIsEnglish != isEnglish || timestampPresentationChanged {
                 lastIsEnglish = isEnglish
+                previousLastTimestamp = parent.lastTimestamp
                 updateColumnTitles(isEnglish: isEnglish)
             }
 
-            if rootNode?.id != lastRootNodeID || currentRootItem?.node != rootNode {
+            if timestampPresentationChanged || rootNode?.id != lastRootNodeID || currentRootItem?.node != rootNode {
                 lastRootNodeID = rootNode?.id
                 currentRootItem = rootNode.map { RadarOutlineRowItem(node: $0) }
                 outlineView?.reloadData()
@@ -333,7 +339,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             guard let outlineView else { return }
             for column in outlineView.tableColumns {
                 if let colDef = ColumnID(rawValue: column.identifier.rawValue) {
-                    column.title = colDef.title(isEnglish: isEnglish)
+                    column.title = colDef.title(isEnglish: isEnglish, lastTimestamp: parent.lastTimestamp)
                 }
             }
         }
@@ -518,7 +524,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
             case .accessedAt:
                 return RadarFormatting.formatTimestamp(node.timestamps.accessedAt)
             case .firstSeenAt:
-                return RadarFormatting.formatTimestamp(node.timestamps.firstSeenAt)
+                return parent.lastTimestamp.text(for: node, isEnglish: parent.isEnglish)
             }
         }
     }

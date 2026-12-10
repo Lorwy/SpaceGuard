@@ -1550,6 +1550,71 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertFalse(window.isKeyWindow)
         XCTAssertEqual(outline.numberOfRows, 1)
         XCTAssertNil(model.quickLookCoordinator)
+
+        let observedColumn = try XCTUnwrap(outline.tableColumns.first { $0.identifier.rawValue == "radar.col.firstSeen" })
+        XCTAssertEqual(observedColumn.title, "本次观察")
+        let node = try XCTUnwrap(model.rootNode?.children.first)
+        let observed = try XCTUnwrap(node.observedInCurrentScanAt)
+        let item = try XCTUnwrap(outline.item(atRow: 0))
+        let cell = try XCTUnwrap(outline.delegate?.outlineView?(outline, viewFor: observedColumn, item: item) as? NSTableCellView)
+        XCTAssertEqual(cell.textField?.stringValue, RadarFormatting.formatTimestamp(observed))
+        let inspector = RadarEvidenceInspectorView(
+            selectedNode: node, quickLookDecision: nil, isEnglish: false, onTriggerQuickLook: {}, onDrillDown: { _ in },
+            showsFileEvidence: false, lastTimestamp: .currentObservation
+        )
+        XCTAssertEqual(inspector.timestampRows(for: node).last?.label, observedColumn.title)
+        XCTAssertEqual(inspector.timestampRows(for: node).last?.value, cell.textField?.stringValue)
+    }
+
+    @MainActor
+    func testSelectedDirectoryObservationNeverUsesHistoricalOrInvalidTimes() async throws {
+        let model = RadarViewModel()
+        let url = URL(fileURLWithPath: "/sg-fixture-timestamps")
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let observedAt = date.addingTimeInterval(5)
+        let historical = date.addingTimeInterval(-200)
+        let created = date.addingTimeInterval(-400)
+        func fixture(_ name: String, id: UInt64, lastSeenAt: Date, permission: PermissionState) -> ScannedEntry {
+            ScannedEntry(
+                node: FileNode(name: name, path: url.path + "/" + name,
+                               identity: .init(volumeID: 1, fileID: id), fileType: .regularFile, size: .zero,
+                               timestamps: .init(createdAt: created, firstSeenAt: historical),
+                               lastSeenAt: lastSeenAt, permissionState: permission),
+                linkCount: 1, isDuplicateHardLink: false, datalessState: .local, cloneStatus: .unknown
+            )
+        }
+        let result = selectedDirectoryResult(path: url.path, additional: [
+            fixture("observed", id: 5, lastSeenAt: observedAt, permission: .accessible),
+            fixture("outside-scan", id: 6, lastSeenAt: historical, permission: .accessible),
+            fixture("missing-identity", id: 0, lastSeenAt: observedAt, permission: .accessible),
+            fixture("permission-unverified", id: 7, lastSeenAt: observedAt, permission: .unknown),
+        ], duration: 10)
+        let work = try XCTUnwrap(model.acceptSelectedDirectory(url) { _ in { _ in result } })
+        await work.value
+
+        let root = try XCTUnwrap(model.rootNode)
+        let known = try XCTUnwrap(root.children.first { $0.name == "observed" })
+        let unknownNodes = root.children.filter { $0.id != known.id }
+        XCTAssertEqual(known.timestamps.firstSeenAt, historical)
+        XCTAssertEqual(known.observedInCurrentScanAt, observedAt)
+        XCTAssertTrue(unknownNodes.allSatisfy { $0.observedInCurrentScanAt == nil })
+        XCTAssertEqual(unknownNodes.count, 3)
+        let inspector = RadarEvidenceInspectorView(
+            selectedNode: known, quickLookDecision: nil, isEnglish: true, onTriggerQuickLook: {}, onDrillDown: { _ in },
+            showsFileEvidence: false, lastTimestamp: .currentObservation
+        )
+        let rows = inspector.timestampRows(for: known)
+        XCTAssertEqual(rows.map(\.label), ["Created", "Modified", "Accessed", "Observed This Scan"])
+        XCTAssertEqual(rows.first?.value, RadarFormatting.formatTimestamp(created))
+        XCTAssertEqual(rows.last?.value, RadarFormatting.formatTimestamp(observedAt))
+        for node in unknownNodes { XCTAssertEqual(inspector.timestampRows(for: node).last?.value, "Unknown") }
+
+        let legacy = RadarEvidenceInspectorView(
+            selectedNode: known, quickLookDecision: nil, isEnglish: true, onTriggerQuickLook: {}, onDrillDown: { _ in }
+        )
+        XCTAssertEqual(legacy.timestampRows(for: known).last?.label, "First Seen")
+        XCTAssertEqual(legacy.timestampRows(for: known).last?.value, RadarFormatting.formatTimestamp(historical))
+        XCTAssertNil(RadarTreeNode.buildTree(from: result)?.children.first { $0.name == "observed" }?.observedInCurrentScanAt)
     }
 
     @MainActor
@@ -1667,7 +1732,9 @@ final class RadarLayoutTests: XCTestCase {
         )
     }
 
-    private func selectedDirectoryResult(path: String, partial: Bool = false) -> ScanResult {
+    private func selectedDirectoryResult(
+        path: String, partial: Bool = false, additional: [ScannedEntry] = [], duration: TimeInterval = 0
+    ) -> ScanResult {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let root = ScannedEntry(
             node: FileNode(
@@ -1682,7 +1749,7 @@ final class RadarLayoutTests: XCTestCase {
             scanID: nil, rootPath: path, rootVolumeID: 1, status: .completed,
             coverageScope: partial ? .partialWithGaps : .complete,
             coverageReasons: partial ? [.hasInaccessiblePaths] : [],
-            startedAt: date, finishedAt: date, entries: [root], snapshots: [], gaps: [],
+            startedAt: date, finishedAt: date.addingTimeInterval(duration), entries: [root] + additional, snapshots: [], gaps: [],
             totalLogicalBytes: 0, deduplicatedAllocatedBytes: 0, estimatedReclaimableBytes: nil,
             knownReclaimableBytes: 0, hasUnknownReclaimableItems: partial,
             inaccessibleCount: partial ? 1 : 0, datalessFileCount: 0, datalessSkippedCount: 0,
