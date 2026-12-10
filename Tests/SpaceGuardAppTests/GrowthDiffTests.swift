@@ -2701,3 +2701,109 @@ extension GrowthDiffTests {
         XCTAssertEqual(result.rows.map(\.relativePath), ["visible.bin"])
     }
 }
+
+extension GrowthDiffTests {
+    func testSelectedDirectoryPresenceUsesBytePathsAndIndependentDirectoryEvidence() {
+        let baseline = rankingBatch([
+            .init("/fixture/disappeared", 2, nil), .init("/fixture/unchanged-below-threshold", 3, 10),
+            .init("/fixture/moved-before", 4, 10), .init("/fixture/same-path-new-identity", 5, 30),
+            .init("/fixture/e\u{301}", 6, 30), .init("/fixture/alias-original", 7, 10),
+        ])
+        let current = rankingBatch([
+            .init("/fixture/appeared", 8, nil), .init("/fixture/unchanged-below-threshold", 3, nil),
+            .init("/fixture/moved-after", 4, 10), .init("/fixture/same-path-new-identity", 9, 30),
+            .init("/fixture/é", 10, 30), .init("/fixture/alias-original", 7, 10),
+            .init("/fixture/alias-extra", 7, 10),
+        ], id: 2)
+        let comparison: ScanSnapshotHistoryRead = .comparison(current: current, baseline: baseline, actualSpan: 7200)
+        guard case let .compared(changes) = SelectedDirectoryPresenceChanges.from(comparison, window: .oneHour) else {
+            return XCTFail("完整的同范围目录集合应该可比较")
+        }
+        XCTAssertEqual(changes.appeared.map { Data($0.path.utf8) }, ["/fixture/appeared", "/fixture/é"].map { Data($0.utf8) })
+        XCTAssertEqual(changes.disappeared.map { Data($0.path.utf8) }, ["/fixture/disappeared", "/fixture/e\u{301}"].map { Data($0.utf8) })
+        XCTAssertEqual(changes.uncertainPathCount, 4)
+    }
+
+    func testSelectedDirectoryPresenceCapsDisplayAndRejectsUnverifiedScopes() {
+        let baseline = rankingBatch([])
+        let entries: [RankingMeasurement] = (2...71).reversed().map {
+            .init("/fixture/file-\($0)", UInt64($0), nil)
+        }
+        let current = rankingBatch(entries, id: 2)
+        let comparison: ScanSnapshotHistoryRead = .comparison(current: current, baseline: baseline, actualSpan: 7200)
+        guard case let .compared(changes) = SelectedDirectoryPresenceChanges.from(comparison, window: .oneHour) else {
+            return XCTFail("完整目录比较应产生有界列表")
+        }
+        XCTAssertEqual(changes.appearedCount, 70)
+        XCTAssertEqual(changes.appeared.count, 50)
+        XCTAssertEqual(changes.appeared.map(\.path), entries.map(\.path).sorted().prefix(50).map { $0 })
+        XCTAssertEqual(changes.disappearedCount, 0)
+        XCTAssertEqual(SelectedDirectoryPresenceChanges.from(comparison, window: .twentyFourHours), .insufficientEvidence)
+        XCTAssertEqual(SelectedDirectoryPresenceChanges.from(.currentUnavailable(.overLimit(current.scan)), window: .oneHour),
+                       .insufficientEvidence)
+        for unverified in [
+            rankingBatch(entries, id: 2, volume: volumeB),
+            rankingBatch(entries, id: 2, threshold: 11),
+            rankingBatch(entries, id: 2, missingAccess: 1),
+            rankingBatch([.init("/fixture/duplicate", 2, nil), .init("/fixture/duplicate", 3, nil)], id: 2),
+        ] {
+            XCTAssertEqual(SelectedDirectoryPresenceChanges.from(
+                .comparison(current: unverified, baseline: baseline, actualSpan: 7200), window: .oneHour
+            ), .insufficientEvidence)
+        }
+    }
+
+    @MainActor
+    func testSelectedDirectoryPresenceRunsFromCaptureAndReadOnlyHistory() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let new = fixture.root.appendingPathComponent("appeared", isDirectory: true)
+        let old = fixture.root.appendingPathComponent("disappeared", isDirectory: true)
+        try FileManager.default.createDirectory(at: new, withIntermediateDirectories: false)
+        let scope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)).historyVolumeIdentity())
+        let newScope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: new)).historyVolumeIdentity())
+        let previousIdentity = FileIdentity(volumeID: scope.rootIdentity.volumeID, fileID: 9_000_000_000)
+        XCTAssertNotEqual(previousIdentity, newScope.rootIdentity)
+        let older = Date().addingTimeInterval(-7200)
+        let stored = try GrowthHistoryLocalStore.open(in: fixture.support)
+        let paths = [(fixture.root.path, scope.rootIdentity), (old.path, previousIdentity)]
+        _ = try await stored.saveSelectedHistory(
+            rootPath: scope.rootPath, startedAt: older, finishedAt: older,
+            coverage: .init(volumeUUID: scope.volumeUUID, rootIdentity: scope.rootIdentity,
+                            rootAllocatedBytes: 0, minimumAllocatedBytes: 0, directoryCount: paths.count),
+            directories: paths.map { path, identity in
+                .init(name: URL(fileURLWithPath: path).lastPathComponent, path: path, identity: identity,
+                      fileType: .directory, size: .zero, timestamps: .init(firstSeenAt: older),
+                      lastSeenAt: older, permissionState: .accessible)
+            },
+            snapshots: paths.map {
+                .init(identity: $0.1, path: $0.0, capturedAt: older, allocatedBytes: 0, fileCount: 0)
+            }
+        )
+
+        let capture = GrowthHistoryController(openStore: { stored })
+        capture.select(fixture.root)
+        await capture.captureAndSave()
+        let expected: SelectedDirectoryPresenceChanges = .compared(.init(
+            appeared: [.init(path: new.path)], disappeared: [.init(path: old.path)],
+            appearedCount: 1, disappearedCount: 1, uncertainPathCount: 0
+        ))
+        XCTAssertEqual(capture.presenceChanges, expected)
+        try await stored.close()
+
+        let viewer = GrowthHistoryController(
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) },
+            prepareCapture: { _ in XCTFail("读取目录存在性变化不得重新扫描"); return .unavailable }
+        )
+        viewer.select(fixture.root)
+        await viewer.viewSavedHistory()
+        XCTAssertEqual(viewer.presenceChanges, expected)
+        viewer.window = .twentyFourHours
+        XCTAssertNil(viewer.presenceChanges)
+        await viewer.refresh()
+        XCTAssertEqual(viewer.presenceChanges, .insufficientEvidence)
+        viewer.window = .oneHour
+        await viewer.refresh()
+        XCTAssertEqual(viewer.presenceChanges, expected)
+    }
+}
