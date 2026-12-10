@@ -1317,313 +1317,113 @@ final class ExecutionTests: XCTestCase {
         XCTAssertEqual(moveCalls.count, 2)
     }
 
-    func testPosixScopedAdaptersEndToEndFileDirectoryAndSymlinkWithoutFollowingTarget() async throws {
-        let env = try makeRealDiskEnvironment()
-        let nestedDir = env.workDir.appendingPathComponent("nested", isDirectory: true)
-        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+    func testExecutionForwardsVerifiedManifestItemAndRefusedSourceIdentityNeverRecordsSuccess() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/unverified-source-exec.bin"
+        env.fs.putFile(path: filePath, fileID: 201, size: 2048, modifiedAt: Self.baseDate)
 
-        let fileURL = nestedDir.appendingPathComponent("keep-track.txt")
-        let fileData = Data("scoped-file-payload".utf8)
-        try fileData.write(to: fileURL)
-
-        let dirURL = env.workDir.appendingPathComponent("cache-dir", isDirectory: true)
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        let innerFileURL = dirURL.appendingPathComponent("inner.dat")
-        try Data("nested-inner".utf8).write(to: innerFileURL)
-
-        let outsideURL = env.workDir.deletingLastPathComponent().appendingPathComponent("outside-target.txt")
-        try Data("do-not-touch".utf8).write(to: outsideURL)
-        let symlinkURL = env.workDir.appendingPathComponent("link-to-outside")
-        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: outsideURL.path)
-
-        let targets = [fileURL.path, dirURL.path, symlinkURL.path]
-        let manifest = try buildManifestFromRealDisk(
-            paths: targets,
-            estimatedBytes: [Int64(fileData.count), 12, 16],
-            denylist: env.denylist
-        )
-
-        let scopedTrash = try PosixScopedTrashAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [2048])
+        let expectedItem = try XCTUnwrap(manifest.items.first)
         let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
-        let executor = try DeletionExecutorActor(
-            databaseURL: env.databaseURL,
-            authority: authority,
-            trashAdapter: scopedTrash,
-            capacityMeasurer: UnavailableCapacityMeasurer(),
-            denylist: env.denylist,
-            clock: { Self.baseDate }
-        )
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
 
-        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
+        let refusingTrash = RecordingRefusingTrashAdapter()
+        let executor = try makeExecutor(env: env, authority: authority, trashAdapter: refusingTrash)
+        await assertThrowsStorageError {
+            _ = try await executor.execute(manifest: manifest, authorization: auth)
+        }
         try await executor.close()
 
+        let recordedCalls = refusingTrash.calls
+        XCTAssertEqual(recordedCalls.count, 1)
+        XCTAssertEqual(recordedCalls.first?.item, expectedItem)
+        XCTAssertEqual(recordedCalls.first?.resolvedPath, filePath)
+
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let storedOperation = try await ledger.operation(id: manifest.id)
+        try await ledger.close()
+
+        XCTAssertEqual(storedOperation?.status, .pending)
+        let outcome = try XCTUnwrap(storedOperation?.outcomes.first(where: { $0.itemID == expectedItem.id }))
+        XCTAssertEqual(outcome.status, .pending)
+        XCTAssertNil(outcome.trashPath)
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pendingRecords = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pendingRecords.count, 1)
+        XCTAssertEqual(pendingRecords.first?.state, .unresolvedExecution)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+
+        XCTAssertThrowsError(try DisabledTrashAdapter().moveToTrash(verifiedItem: expectedItem, resolvedPath: filePath)) { error in
+            guard case let SpaceGuardError.systemCallFailed(operation, path, errnoCode) = error else {
+                XCTFail("期望 DisabledTrashAdapter.moveToTrash(verifiedItem:) 返回 systemCallFailed，实际为: \(error)")
+                return
+            }
+            XCTAssertEqual(operation, "trashItem(disabled)")
+            XCTAssertEqual(path, filePath)
+            XCTAssertEqual(errnoCode, ENOTSUP)
+        }
+    }
+
+    func testUndoForwardsVerifiedManifestItemAndRefusedSourceIdentityNeverRecordsRestored() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/unverified-source-undo.bin"
+        env.fs.putFile(path: filePath, fileID: 202, size: 4096, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [4096])
+        let expectedItem = try XCTUnwrap(manifest.items.first)
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
         XCTAssertEqual(execResult.operation.status, .completed)
-        XCTAssertEqual(execResult.operation.outcomes.count, 3)
-        XCTAssertTrue(execResult.pendingReconciliationRecords.isEmpty)
+        let trashPath = try XCTUnwrap(execResult.operation.outcomes.first(where: { $0.itemID == expectedItem.id })?.trashPath)
 
-        for path in targets {
-            var st = stat()
-            XCTAssertNotEqual(lstat(path, &st), 0)
-            XCTAssertEqual(errno, ENOENT)
-        }
-        XCTAssertEqual(try Data(contentsOf: outsideURL), Data("do-not-touch".utf8))
-
-        guard let cTrashRoot = realpath(env.trashDir.path, nil) else {
-            XCTFail("无法解析回收根目录真实路径")
-            return
-        }
-        let resolvedTrashRoot = String(cString: cTrashRoot)
-        free(cTrashRoot)
-        for item in manifest.items {
-            guard let outcome = execResult.operation.outcomes.first(where: { $0.itemID == item.id }),
-                  let movedPath = outcome.trashPath else {
-                XCTFail("缺少已搬移条目结果: \(item.id)")
-                continue
-            }
-            XCTAssertTrue(movedPath.hasPrefix(resolvedTrashRoot + "/"))
-            var movedStat = stat()
-            XCTAssertEqual(lstat(movedPath, &movedStat), 0)
-            XCTAssertEqual(UInt64(UInt32(bitPattern: movedStat.st_dev)), item.identity.volumeID)
-            XCTAssertEqual(UInt64(movedStat.st_ino), item.identity.fileID)
-            if item.fileType == .symbolicLink {
-                XCTAssertEqual((movedStat.st_mode & S_IFMT), S_IFLNK)
-                let linkDest = try FileManager.default.destinationOfSymbolicLink(atPath: movedPath)
-                XCTAssertEqual(linkDest, outsideURL.path)
-            }
-        }
-
+        let refusingUndo = RecordingRefusingUndoRestoreAdapter()
         let undoActor = try UndoExecutorActor(
             databaseURL: env.databaseURL,
-            restoreAdapter: scopedUndo,
-            destinationChecker: PosixUndoDestinationChecker(),
+            restoreAdapter: refusingUndo,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
             denylist: env.denylist,
             clock: { Self.baseDate }
         )
-        for item in manifest.items {
-            let restoredOutcome = try await undoActor.restore(operationID: manifest.id, itemID: item.id)
-            XCTAssertEqual(restoredOutcome.status, .restored)
+        await assertThrowsStorageError {
+            _ = try await undoActor.restore(operationID: manifest.id, itemID: expectedItem.id)
         }
         try await undoActor.close()
 
-        XCTAssertEqual(try Data(contentsOf: fileURL), fileData)
-        XCTAssertEqual(try Data(contentsOf: innerFileURL), Data("nested-inner".utf8))
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path), outsideURL.path)
-        XCTAssertEqual(try Data(contentsOf: outsideURL), Data("do-not-touch".utf8))
-    }
+        let recordedCalls = refusingUndo.calls
+        XCTAssertEqual(recordedCalls.count, 1)
+        XCTAssertEqual(recordedCalls.first?.item, expectedItem)
+        XCTAssertEqual(recordedCalls.first?.trashPath, trashPath)
+        XCTAssertEqual(recordedCalls.first?.originalPath, filePath)
 
-    func testPosixNoOverwriteUndoAdapterKernelRenameExclBlocksFileDirectoryAndDanglingSymlink() async throws {
-        let env = try makeRealDiskEnvironment()
-        let fileConflictURL = env.workDir.appendingPathComponent("conflict-file.txt")
-        let dirConflictURL = env.workDir.appendingPathComponent("conflict-dir.txt")
-        let symlinkConflictURL = env.workDir.appendingPathComponent("conflict-symlink.txt")
-        let raceConflictURL = env.workDir.appendingPathComponent("race-conflict.txt")
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let storedOperation = try await ledger.operation(id: manifest.id)
+        try await ledger.close()
 
-        let originalPayloads = [
-            fileConflictURL: Data("original-1".utf8),
-            dirConflictURL: Data("original-2".utf8),
-            symlinkConflictURL: Data("original-3".utf8),
-            raceConflictURL: Data("original-4".utf8),
-        ]
-        for (url, data) in originalPayloads {
-            try data.write(to: url)
-        }
+        let outcome = try XCTUnwrap(storedOperation?.outcomes.first(where: { $0.itemID == expectedItem.id }))
+        XCTAssertEqual(outcome.status, .completed)
+        XCTAssertEqual(outcome.trashPath, trashPath)
 
-        let orderedURLs = [fileConflictURL, dirConflictURL, symlinkConflictURL, raceConflictURL]
-        let manifest = try buildManifestFromRealDisk(
-            paths: orderedURLs.map(\.path),
-            estimatedBytes: orderedURLs.map { _ in Int64(10) },
-            denylist: env.denylist
-        )
-
-        let scopedTrash = try PosixScopedTrashAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
-        let executor = try DeletionExecutorActor(
-            databaseURL: env.databaseURL,
-            authority: authority,
-            trashAdapter: scopedTrash,
-            capacityMeasurer: UnavailableCapacityMeasurer(),
-            denylist: env.denylist,
-            clock: { Self.baseDate }
-        )
-        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
-        try await executor.close()
-        XCTAssertEqual(execResult.operation.status, .completed)
-
-        try Data("new-occupier".utf8).write(to: fileConflictURL)
-        try FileManager.default.createDirectory(at: dirConflictURL, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(
-            atPath: symlinkConflictURL.path,
-            withDestinationPath: env.workDir.appendingPathComponent("missing-target").path
-        )
-
-        for (idx, item) in manifest.items.prefix(3).enumerated() {
-            let targetURL = orderedURLs[idx]
-            guard let trashPath = execResult.operation.outcomes.first(where: { $0.itemID == item.id })?.trashPath else {
-                XCTFail("缺少 trashPath")
-                continue
-            }
-            XCTAssertThrowsError(
-                try scopedUndo.restoreItem(verifiedItem: item, from: trashPath, to: targetURL.path)
-            ) { error in
-                guard case SpaceGuardError.restoreConflict = error else {
-                    XCTFail("期望 RENAME_EXCL 返回 restoreConflict，实际为: \(error)")
-                    return
-                }
-            }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: trashPath))
-        }
-        XCTAssertEqual(try Data(contentsOf: fileConflictURL), Data("new-occupier".utf8))
-
-        try Data("raced-new-file".utf8).write(to: raceConflictURL)
-        let raceUndoActor = try UndoExecutorActor(
-            databaseURL: env.databaseURL,
-            restoreAdapter: scopedUndo,
-            destinationChecker: StubPassThroughDestinationChecker(),
-            denylist: env.denylist,
-            clock: { Self.baseDate }
-        )
-        let raceItem = manifest.items[3]
-        await assertThrowsStorageError {
-            _ = try await raceUndoActor.restore(operationID: manifest.id, itemID: raceItem.id)
-        }
-        try await raceUndoActor.close()
-
-        XCTAssertEqual(try Data(contentsOf: raceConflictURL), Data("raced-new-file".utf8))
         let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
-        let pending = try journal.records(forOperationID: manifest.id)
-        XCTAssertEqual(pending.first?.state, .unresolvedUndo)
-    }
+        let pendingRecords = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pendingRecords.count, 1)
+        XCTAssertEqual(pendingRecords.first?.state, .unresolvedUndo)
+        XCTAssertTrue(env.fs.exists(at: trashPath))
+        XCTAssertFalse(env.fs.exists(at: filePath))
 
-    func testPosixScopedAdaptersRejectPathOnlyNestedRootsSymlinkTraversalRootSwapAndIdentityDrift() throws {
-        let env = try makeRealDiskEnvironment()
-        let scopedTrash = try PosixScopedTrashAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
-            workingRootURL: env.workDir,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-
-        XCTAssertThrowsError(try scopedTrash.moveToTrash(at: env.workDir.appendingPathComponent("a.txt").path)) { error in
-            guard case SpaceGuardError.toctouMismatch = error else {
-                XCTFail("期望 toctouMismatch，实际为: \(error)")
+        XCTAssertThrowsError(try DisabledUndoRestoreAdapter().restoreItem(verifiedItem: expectedItem, from: trashPath, to: filePath)) { error in
+            guard case let SpaceGuardError.systemCallFailed(operation, path, errnoCode) = error else {
+                XCTFail("期望 DisabledUndoRestoreAdapter.restoreItem(verifiedItem:) 返回 systemCallFailed，实际为: \(error)")
                 return
             }
-        }
-        XCTAssertThrowsError(
-            try scopedUndo.restoreItem(
-                from: env.trashDir.appendingPathComponent("a.txt").path,
-                to: env.workDir.appendingPathComponent("a.txt").path
-            )
-        ) { error in
-            guard case SpaceGuardError.toctouMismatch = error else {
-                XCTFail("期望 toctouMismatch，实际为: \(error)")
-                return
-            }
-        }
-
-        XCTAssertThrowsError(try PosixScopedTrashAdapter(workingRootURL: env.workDir, trashRootURL: env.workDir, denylist: env.denylist))
-        let nestedTrash = env.workDir.appendingPathComponent("nested-trash", isDirectory: true)
-        try FileManager.default.createDirectory(at: nestedTrash, withIntermediateDirectories: true)
-        XCTAssertThrowsError(try PosixScopedTrashAdapter(workingRootURL: env.workDir, trashRootURL: nestedTrash, denylist: env.denylist))
-
-        let outsideDir = env.workDir.deletingLastPathComponent().appendingPathComponent("outside-dir", isDirectory: true)
-        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
-        let escapedFile = outsideDir.appendingPathComponent("secret.txt")
-        try Data("secret".utf8).write(to: escapedFile)
-
-        let symlinkDir = env.workDir.appendingPathComponent("escape-dir")
-        try FileManager.default.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: outsideDir.path)
-        let symlinkChildPath = symlinkDir.appendingPathComponent("secret.txt").path
-        let escapedManifestItem = try buildManifestFromRealDisk(
-            paths: [escapedFile.path],
-            estimatedBytes: [6],
-            denylist: env.denylist
-        ).items[0]
-
-        XCTAssertThrowsError(
-            try scopedTrash.moveToTrash(verifiedItem: escapedManifestItem, resolvedPath: symlinkChildPath)
-        ) { error in
-            guard case SpaceGuardError.toctouMismatch = error else {
-                XCTFail("中间符号链接目录必须被 O_NOFOLLOW 阻断，实际为: \(error)")
-                return
-            }
-        }
-        XCTAssertThrowsError(
-            try scopedTrash.moveToTrash(
-                verifiedItem: escapedManifestItem,
-                resolvedPath: env.workDir.appendingPathComponent("../outside-dir/secret.txt").path
-            )
-        )
-        XCTAssertEqual(try Data(contentsOf: escapedFile), Data("secret".utf8))
-
-        let driftURL = env.workDir.appendingPathComponent("drift.txt")
-        try Data("before".utf8).write(to: driftURL)
-        let driftItem = try buildManifestFromRealDisk(
-            paths: [driftURL.path],
-            estimatedBytes: [6],
-            denylist: env.denylist
-        ).items[0]
-        try Data("after-longer-payload".utf8).write(to: driftURL)
-
-        XCTAssertThrowsError(try scopedTrash.moveToTrash(verifiedItem: driftItem, resolvedPath: driftURL.path)) { error in
-            guard case SpaceGuardError.toctouMismatch = error else {
-                XCTFail("期望大小漂移返回 toctouMismatch，实际为: \(error)")
-                return
-            }
-        }
-        XCTAssertEqual(try Data(contentsOf: driftURL), Data("after-longer-payload".utf8))
-
-        let swapWorkRoot = env.workDir.deletingLastPathComponent().appendingPathComponent("swap-work", isDirectory: true)
-        try FileManager.default.createDirectory(at: swapWorkRoot, withIntermediateDirectories: true)
-        let swapTarget = swapWorkRoot.appendingPathComponent("target.txt")
-        try Data("stay".utf8).write(to: swapTarget)
-        let swapItem = try buildManifestFromRealDisk(
-            paths: [swapTarget.path],
-            estimatedBytes: [4],
-            denylist: env.denylist
-        ).items[0]
-        let swapTrashAdapter = try PosixScopedTrashAdapter(
-            workingRootURL: swapWorkRoot,
-            trashRootURL: env.trashDir,
-            denylist: env.denylist
-        )
-
-        let movedAsideRoot = env.workDir.deletingLastPathComponent().appendingPathComponent("swap-work-old", isDirectory: true)
-        try FileManager.default.moveItem(at: swapWorkRoot, to: movedAsideRoot)
-        try FileManager.default.createDirectory(at: swapWorkRoot, withIntermediateDirectories: true)
-        try Data("stay".utf8).write(to: swapTarget)
-
-        XCTAssertThrowsError(try swapTrashAdapter.moveToTrash(verifiedItem: swapItem, resolvedPath: swapTarget.path)) { error in
-            guard case SpaceGuardError.toctouMismatch = error else {
-                XCTFail("根目录被替换必须被锚定校验阻断，实际为: \(error)")
-                return
-            }
+            XCTAssertEqual(operation, "restoreItem(disabled)")
+            XCTAssertEqual(path, filePath)
+            XCTAssertEqual(errnoCode, ENOTSUP)
         }
     }
 
@@ -2309,7 +2109,56 @@ private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
     }
 }
 
-/// 始终放行的目的地校验替身：用于在测试中模拟检查通过后、内核重命名之前出现竞争文件的 TOCTOU 窗口。
-private struct StubPassThroughDestinationChecker: UndoDestinationChecking {
-    func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {}
+/// 记录收到的清单条目并安全拒绝搬移的注入替身（用于验证源身份未证明时绝不记为成功）。
+private final class RecordingRefusingTrashAdapter: TrashAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [(item: OperationManifestItem, resolvedPath: String)] = []
+
+    var calls: [(item: OperationManifestItem, resolvedPath: String)] {
+        lock.withLock { recorded }
+    }
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "moveToTrash(unverified-source-identity)",
+            path: verifiedPath,
+            errnoCode: ENOTSUP
+        )
+    }
+
+    func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
+        lock.withLock { recorded.append((verifiedItem, resolvedPath)) }
+        throw SpaceGuardError.systemCallFailed(
+            operation: "moveToTrash(unverified-source-identity)",
+            path: resolvedPath,
+            errnoCode: ENOTSUP
+        )
+    }
+}
+
+/// 记录收到的清单条目并安全拒绝还原的注入替身（用于验证源身份未证明时绝不记为已还原）。
+private final class RecordingRefusingUndoRestoreAdapter: UndoRestoreAdapting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [(item: OperationManifestItem, trashPath: String, originalPath: String)] = []
+
+    var calls: [(item: OperationManifestItem, trashPath: String, originalPath: String)] {
+        lock.withLock { recorded }
+    }
+
+    func restoreItem(from trashPath: String, to originalPath: String) throws {
+        throw SpaceGuardError.systemCallFailed(
+            operation: "restoreItem(unverified-source-identity)",
+            path: originalPath,
+            errnoCode: ENOTSUP
+        )
+    }
+
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws {
+        lock.withLock { recorded.append((verifiedItem, trashPath, originalPath)) }
+        throw SpaceGuardError.systemCallFailed(
+            operation: "restoreItem(unverified-source-identity)",
+            path: originalPath,
+            errnoCode: ENOTSUP
+        )
+    }
 }

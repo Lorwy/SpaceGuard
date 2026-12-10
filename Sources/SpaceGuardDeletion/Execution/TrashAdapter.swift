@@ -12,7 +12,10 @@ public protocol TrashAdapting: Sendable {
     /// - Returns: 移入废纸篓后的目标绝对路径。
     func moveToTrash(at verifiedPath: String) throws -> String
 
-    /// 基于不可变清单条目与已解析目标路径将目标移入废纸篓（支持句柄绑定与身份二次核验）。
+    /// 基于不可变清单条目与已解析目标路径将目标移入废纸篓。
+    ///
+    /// 该入口仅负责透传执行器核验后的 `OperationManifestItem` 与 `resolvedPath`；
+    /// 仅凭父目录句柄与末端名称重命名并不能证明源对象身份已原子绑定，调用前不得将其表述为已完成源对象身份绑定。
     /// - Parameters:
     ///   - verifiedItem: 经过执行前复核的不可变清单条目（携带 `FileIdentity`、类型、字节数与修改时间）。
     ///   - resolvedPath: 执行前核验解析得到的目标路径。
@@ -21,7 +24,7 @@ public protocol TrashAdapting: Sendable {
 }
 
 public extension TrashAdapting {
-    /// 默认向后兼容实现：未覆写身份绑定入口的适配器仍委托至 `moveToTrash(at:)`。
+    /// 默认向后兼容实现：未覆写清单条目透传入口的适配器仍委托至 `moveToTrash(at:)`。
     func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
         try moveToTrash(at: resolvedPath)
     }
@@ -29,7 +32,8 @@ public extension TrashAdapting {
 
 /// 阶段稿默认启用的显式停用废纸篓适配器。
 ///
-/// 真实系统废纸篓适配器与身份授权绑定留待后续 PR 另验；本阶段仅提供无副作用的停用接口与协议抽象。
+/// 在具备可验证的源身份原子保证或等价受控前提前，不可证明源身份的搬移操作保持默认停用拒绝，
+/// 绝不执行无原子源身份保证的磁盘移动，也不触碰真实 `~/.Trash`。
 public struct DisabledTrashAdapter: TrashAdapting, Sendable {
     /// 创建默认停用的废纸篓适配器。
     public init() {}
@@ -40,6 +44,10 @@ public struct DisabledTrashAdapter: TrashAdapting, Sendable {
             path: verifiedPath,
             errnoCode: ENOTSUP
         )
+    }
+
+    public func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
+        try moveToTrash(at: resolvedPath)
     }
 }
 
