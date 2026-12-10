@@ -11,6 +11,20 @@ public protocol TrashAdapting: Sendable {
     /// - Parameter verifiedPath: 经过执行前复核与 Denylist 校验的绝对路径。
     /// - Returns: 移入废纸篓后的目标绝对路径。
     func moveToTrash(at verifiedPath: String) throws -> String
+
+    /// 基于不可变清单条目与已解析目标路径将目标移入废纸篓（支持句柄绑定与身份二次核验）。
+    /// - Parameters:
+    ///   - verifiedItem: 经过执行前复核的不可变清单条目（携带 `FileIdentity`、类型、字节数与修改时间）。
+    ///   - resolvedPath: 执行前核验解析得到的目标路径。
+    /// - Returns: 移入废纸篓后的目标绝对路径。
+    func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String
+}
+
+public extension TrashAdapting {
+    /// 默认向后兼容实现：未覆写身份绑定入口的适配器仍委托至 `moveToTrash(at:)`。
+    func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
+        try moveToTrash(at: resolvedPath)
+    }
 }
 
 /// 阶段稿默认启用的显式停用废纸篓适配器。
@@ -86,7 +100,7 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
     public init() {}
 
     public func probe(item: OperationManifestItem) throws -> LiveTargetObservation? {
-        try withMaterializationDisabled {
+        try Self.withMaterializationDisabled {
             var statBuf = stat()
             errno = 0
             guard lstat(item.canonicalPath, &statBuf) == 0 else {
@@ -100,16 +114,15 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
                 throw SpaceGuardError.systemCallFailed(operation: "lstat", path: item.canonicalPath, errnoCode: err)
             }
 
-            let fileType = mapPosixFileType(statBuf.st_mode)
-            let volumeID = UInt64(UInt32(bitPattern: statBuf.st_dev))
-            let fileID = UInt64(statBuf.st_ino)
+            let fileType = Self.mapPosixFileType(statBuf.st_mode)
+            let identity = Self.fileIdentity(from: statBuf)
             let logicalBytes = Int64(statBuf.st_size)
-            let modifiedAt = dateFromTimespec(statBuf.st_mtimespec)
+            let modifiedAt = Self.dateFromTimespec(statBuf.st_mtimespec)
             let resolvedPath = realPathSync(item.canonicalPath)
 
             return LiveTargetObservation(
                 resolvedPath: resolvedPath,
-                observedIdentity: FileIdentity(volumeID: volumeID, fileID: fileID),
+                observedIdentity: identity,
                 observedFileType: fileType,
                 observedLogicalBytes: logicalBytes,
                 observedModifiedAt: modifiedAt
@@ -125,7 +138,14 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
         return String(cString: cResolved)
     }
 
-    private func mapPosixFileType(_ mode: mode_t) -> FileEntryType {
+    internal static func fileIdentity(from statBuf: stat) -> FileIdentity {
+        FileIdentity(
+            volumeID: UInt64(UInt32(bitPattern: statBuf.st_dev)),
+            fileID: UInt64(statBuf.st_ino)
+        )
+    }
+
+    internal static func mapPosixFileType(_ mode: mode_t) -> FileEntryType {
         switch mode & S_IFMT {
         case S_IFREG:
             return .regularFile
@@ -146,12 +166,12 @@ public struct PosixReadOnlyTargetProbe: ReadOnlyTargetProbing, Sendable {
         }
     }
 
-    private func dateFromTimespec(_ ts: timespec) -> Date {
+    internal static func dateFromTimespec(_ ts: timespec) -> Date {
         let interval = TimeInterval(ts.tv_sec) + TimeInterval(ts.tv_nsec) / 1_000_000_000.0
         return Date(timeIntervalSince1970: interval)
     }
 
-    private func withMaterializationDisabled<T>(_ body: () throws -> T) throws -> T {
+    internal static func withMaterializationDisabled<T>(_ body: () throws -> T) throws -> T {
         errno = 0
         let previousPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         if previousPolicy == -1 {

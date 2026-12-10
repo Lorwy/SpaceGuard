@@ -364,7 +364,7 @@ public actor DeletionExecutorActor {
         // 3. 调用废纸篓适配器；无论抛出异常或去向不明，均保留未决对账暂停状态（禁止清除或重试）
         let trashPath: String
         do {
-            trashPath = try trashAdapter.moveToTrash(at: verifiedPath)
+            trashPath = try trashAdapter.moveToTrash(verifiedItem: item, resolvedPath: verifiedPath)
         } catch {
             try reconciliationJournal.markPendingReconciliation(
                 operationID: manifest.id,

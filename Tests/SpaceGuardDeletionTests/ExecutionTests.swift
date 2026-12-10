@@ -1317,6 +1317,316 @@ final class ExecutionTests: XCTestCase {
         XCTAssertEqual(moveCalls.count, 2)
     }
 
+    func testPosixScopedAdaptersEndToEndFileDirectoryAndSymlinkWithoutFollowingTarget() async throws {
+        let env = try makeRealDiskEnvironment()
+        let nestedDir = env.workDir.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+
+        let fileURL = nestedDir.appendingPathComponent("keep-track.txt")
+        let fileData = Data("scoped-file-payload".utf8)
+        try fileData.write(to: fileURL)
+
+        let dirURL = env.workDir.appendingPathComponent("cache-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let innerFileURL = dirURL.appendingPathComponent("inner.dat")
+        try Data("nested-inner".utf8).write(to: innerFileURL)
+
+        let outsideURL = env.workDir.deletingLastPathComponent().appendingPathComponent("outside-target.txt")
+        try Data("do-not-touch".utf8).write(to: outsideURL)
+        let symlinkURL = env.workDir.appendingPathComponent("link-to-outside")
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: outsideURL.path)
+
+        let targets = [fileURL.path, dirURL.path, symlinkURL.path]
+        let manifest = try buildManifestFromRealDisk(
+            paths: targets,
+            estimatedBytes: [Int64(fileData.count), 12, 16],
+            denylist: env.denylist
+        )
+
+        let scopedTrash = try PosixScopedTrashAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            trashAdapter: scopedTrash,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(execResult.operation.status, .completed)
+        XCTAssertEqual(execResult.operation.outcomes.count, 3)
+        XCTAssertTrue(execResult.pendingReconciliationRecords.isEmpty)
+
+        for path in targets {
+            var st = stat()
+            XCTAssertNotEqual(lstat(path, &st), 0)
+            XCTAssertEqual(errno, ENOENT)
+        }
+        XCTAssertEqual(try Data(contentsOf: outsideURL), Data("do-not-touch".utf8))
+
+        guard let cTrashRoot = realpath(env.trashDir.path, nil) else {
+            XCTFail("无法解析回收根目录真实路径")
+            return
+        }
+        let resolvedTrashRoot = String(cString: cTrashRoot)
+        free(cTrashRoot)
+        for item in manifest.items {
+            guard let outcome = execResult.operation.outcomes.first(where: { $0.itemID == item.id }),
+                  let movedPath = outcome.trashPath else {
+                XCTFail("缺少已搬移条目结果: \(item.id)")
+                continue
+            }
+            XCTAssertTrue(movedPath.hasPrefix(resolvedTrashRoot + "/"))
+            var movedStat = stat()
+            XCTAssertEqual(lstat(movedPath, &movedStat), 0)
+            XCTAssertEqual(UInt64(UInt32(bitPattern: movedStat.st_dev)), item.identity.volumeID)
+            XCTAssertEqual(UInt64(movedStat.st_ino), item.identity.fileID)
+            if item.fileType == .symbolicLink {
+                XCTAssertEqual((movedStat.st_mode & S_IFMT), S_IFLNK)
+                let linkDest = try FileManager.default.destinationOfSymbolicLink(atPath: movedPath)
+                XCTAssertEqual(linkDest, outsideURL.path)
+            }
+        }
+
+        let undoActor = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: scopedUndo,
+            destinationChecker: PosixUndoDestinationChecker(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        for item in manifest.items {
+            let restoredOutcome = try await undoActor.restore(operationID: manifest.id, itemID: item.id)
+            XCTAssertEqual(restoredOutcome.status, .restored)
+        }
+        try await undoActor.close()
+
+        XCTAssertEqual(try Data(contentsOf: fileURL), fileData)
+        XCTAssertEqual(try Data(contentsOf: innerFileURL), Data("nested-inner".utf8))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path), outsideURL.path)
+        XCTAssertEqual(try Data(contentsOf: outsideURL), Data("do-not-touch".utf8))
+    }
+
+    func testPosixNoOverwriteUndoAdapterKernelRenameExclBlocksFileDirectoryAndDanglingSymlink() async throws {
+        let env = try makeRealDiskEnvironment()
+        let fileConflictURL = env.workDir.appendingPathComponent("conflict-file.txt")
+        let dirConflictURL = env.workDir.appendingPathComponent("conflict-dir.txt")
+        let symlinkConflictURL = env.workDir.appendingPathComponent("conflict-symlink.txt")
+        let raceConflictURL = env.workDir.appendingPathComponent("race-conflict.txt")
+
+        let originalPayloads = [
+            fileConflictURL: Data("original-1".utf8),
+            dirConflictURL: Data("original-2".utf8),
+            symlinkConflictURL: Data("original-3".utf8),
+            raceConflictURL: Data("original-4".utf8),
+        ]
+        for (url, data) in originalPayloads {
+            try data.write(to: url)
+        }
+
+        let orderedURLs = [fileConflictURL, dirConflictURL, symlinkConflictURL, raceConflictURL]
+        let manifest = try buildManifestFromRealDisk(
+            paths: orderedURLs.map(\.path),
+            estimatedBytes: orderedURLs.map { _ in Int64(10) },
+            denylist: env.denylist
+        )
+
+        let scopedTrash = try PosixScopedTrashAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            trashAdapter: scopedTrash,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let execResult = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+        XCTAssertEqual(execResult.operation.status, .completed)
+
+        try Data("new-occupier".utf8).write(to: fileConflictURL)
+        try FileManager.default.createDirectory(at: dirConflictURL, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkConflictURL.path,
+            withDestinationPath: env.workDir.appendingPathComponent("missing-target").path
+        )
+
+        for (idx, item) in manifest.items.prefix(3).enumerated() {
+            let targetURL = orderedURLs[idx]
+            guard let trashPath = execResult.operation.outcomes.first(where: { $0.itemID == item.id })?.trashPath else {
+                XCTFail("缺少 trashPath")
+                continue
+            }
+            XCTAssertThrowsError(
+                try scopedUndo.restoreItem(verifiedItem: item, from: trashPath, to: targetURL.path)
+            ) { error in
+                guard case SpaceGuardError.restoreConflict = error else {
+                    XCTFail("期望 RENAME_EXCL 返回 restoreConflict，实际为: \(error)")
+                    return
+                }
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: trashPath))
+        }
+        XCTAssertEqual(try Data(contentsOf: fileConflictURL), Data("new-occupier".utf8))
+
+        try Data("raced-new-file".utf8).write(to: raceConflictURL)
+        let raceUndoActor = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: scopedUndo,
+            destinationChecker: StubPassThroughDestinationChecker(),
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let raceItem = manifest.items[3]
+        await assertThrowsStorageError {
+            _ = try await raceUndoActor.restore(operationID: manifest.id, itemID: raceItem.id)
+        }
+        try await raceUndoActor.close()
+
+        XCTAssertEqual(try Data(contentsOf: raceConflictURL), Data("raced-new-file".utf8))
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let pending = try journal.records(forOperationID: manifest.id)
+        XCTAssertEqual(pending.first?.state, .unresolvedUndo)
+    }
+
+    func testPosixScopedAdaptersRejectPathOnlyNestedRootsSymlinkTraversalRootSwapAndIdentityDrift() throws {
+        let env = try makeRealDiskEnvironment()
+        let scopedTrash = try PosixScopedTrashAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+        let scopedUndo = try PosixNoOverwriteUndoRestoreAdapter(
+            workingRootURL: env.workDir,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+
+        XCTAssertThrowsError(try scopedTrash.moveToTrash(at: env.workDir.appendingPathComponent("a.txt").path)) { error in
+            guard case SpaceGuardError.toctouMismatch = error else {
+                XCTFail("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(
+            try scopedUndo.restoreItem(
+                from: env.trashDir.appendingPathComponent("a.txt").path,
+                to: env.workDir.appendingPathComponent("a.txt").path
+            )
+        ) { error in
+            guard case SpaceGuardError.toctouMismatch = error else {
+                XCTFail("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        XCTAssertThrowsError(try PosixScopedTrashAdapter(workingRootURL: env.workDir, trashRootURL: env.workDir, denylist: env.denylist))
+        let nestedTrash = env.workDir.appendingPathComponent("nested-trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedTrash, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try PosixScopedTrashAdapter(workingRootURL: env.workDir, trashRootURL: nestedTrash, denylist: env.denylist))
+
+        let outsideDir = env.workDir.deletingLastPathComponent().appendingPathComponent("outside-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let escapedFile = outsideDir.appendingPathComponent("secret.txt")
+        try Data("secret".utf8).write(to: escapedFile)
+
+        let symlinkDir = env.workDir.appendingPathComponent("escape-dir")
+        try FileManager.default.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: outsideDir.path)
+        let symlinkChildPath = symlinkDir.appendingPathComponent("secret.txt").path
+        let escapedManifestItem = try buildManifestFromRealDisk(
+            paths: [escapedFile.path],
+            estimatedBytes: [6],
+            denylist: env.denylist
+        ).items[0]
+
+        XCTAssertThrowsError(
+            try scopedTrash.moveToTrash(verifiedItem: escapedManifestItem, resolvedPath: symlinkChildPath)
+        ) { error in
+            guard case SpaceGuardError.toctouMismatch = error else {
+                XCTFail("中间符号链接目录必须被 O_NOFOLLOW 阻断，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(
+            try scopedTrash.moveToTrash(
+                verifiedItem: escapedManifestItem,
+                resolvedPath: env.workDir.appendingPathComponent("../outside-dir/secret.txt").path
+            )
+        )
+        XCTAssertEqual(try Data(contentsOf: escapedFile), Data("secret".utf8))
+
+        let driftURL = env.workDir.appendingPathComponent("drift.txt")
+        try Data("before".utf8).write(to: driftURL)
+        let driftItem = try buildManifestFromRealDisk(
+            paths: [driftURL.path],
+            estimatedBytes: [6],
+            denylist: env.denylist
+        ).items[0]
+        try Data("after-longer-payload".utf8).write(to: driftURL)
+
+        XCTAssertThrowsError(try scopedTrash.moveToTrash(verifiedItem: driftItem, resolvedPath: driftURL.path)) { error in
+            guard case SpaceGuardError.toctouMismatch = error else {
+                XCTFail("期望大小漂移返回 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: driftURL), Data("after-longer-payload".utf8))
+
+        let swapWorkRoot = env.workDir.deletingLastPathComponent().appendingPathComponent("swap-work", isDirectory: true)
+        try FileManager.default.createDirectory(at: swapWorkRoot, withIntermediateDirectories: true)
+        let swapTarget = swapWorkRoot.appendingPathComponent("target.txt")
+        try Data("stay".utf8).write(to: swapTarget)
+        let swapItem = try buildManifestFromRealDisk(
+            paths: [swapTarget.path],
+            estimatedBytes: [4],
+            denylist: env.denylist
+        ).items[0]
+        let swapTrashAdapter = try PosixScopedTrashAdapter(
+            workingRootURL: swapWorkRoot,
+            trashRootURL: env.trashDir,
+            denylist: env.denylist
+        )
+
+        let movedAsideRoot = env.workDir.deletingLastPathComponent().appendingPathComponent("swap-work-old", isDirectory: true)
+        try FileManager.default.moveItem(at: swapWorkRoot, to: movedAsideRoot)
+        try FileManager.default.createDirectory(at: swapWorkRoot, withIntermediateDirectories: true)
+        try Data("stay".utf8).write(to: swapTarget)
+
+        XCTAssertThrowsError(try swapTrashAdapter.moveToTrash(verifiedItem: swapItem, resolvedPath: swapTarget.path)) { error in
+            guard case SpaceGuardError.toctouMismatch = error else {
+                XCTFail("根目录被替换必须被锚定校验阻断，实际为: \(error)")
+                return
+            }
+        }
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -1997,4 +2307,9 @@ private struct IsolatedDirectoryUndoRestoreAdapter: UndoRestoreAdapting {
         }
         try moveHandler(trashPath, originalPath)
     }
+}
+
+/// 始终放行的目的地校验替身：用于在测试中模拟检查通过后、内核重命名之前出现竞争文件的 TOCTOU 窗口。
+private struct StubPassThroughDestinationChecker: UndoDestinationChecking {
+    func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {}
 }

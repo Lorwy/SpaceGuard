@@ -12,6 +12,20 @@ public protocol UndoRestoreAdapting: Sendable {
     ///   - trashPath: 废纸篓内的源路径。
     ///   - originalPath: 期望还原回的原绝对路径。
     func restoreItem(from trashPath: String, to originalPath: String) throws
+
+    /// 基于不可变清单条目执行不覆盖还原（支持句柄绑定与废纸篓对象身份二次核验）。
+    /// - Parameters:
+    ///   - verifiedItem: 原删除清单中的不可变条目（携带期望的 `FileIdentity`、类型与字节数）。
+    ///   - trashPath: 废纸篓内的源路径。
+    ///   - originalPath: 期望还原回的原绝对路径。
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws
+}
+
+public extension UndoRestoreAdapting {
+    /// 默认向后兼容实现：未覆写身份绑定入口的还原适配器仍委托至 `restoreItem(from:to:)`。
+    func restoreItem(verifiedItem: OperationManifestItem, from trashPath: String, to originalPath: String) throws {
+        try restoreItem(from: trashPath, to: originalPath)
+    }
 }
 
 /// 阶段稿默认启用的显式停用还原适配器。
@@ -226,7 +240,7 @@ public actor UndoExecutorActor {
         }
 
         do {
-            try restoreAdapter.restoreItem(from: trashPath, to: originalPath)
+            try restoreAdapter.restoreItem(verifiedItem: manifestItem, from: trashPath, to: originalPath)
         } catch {
             try reconciliationJournal.markPendingReconciliation(
                 operationID: operationID,
