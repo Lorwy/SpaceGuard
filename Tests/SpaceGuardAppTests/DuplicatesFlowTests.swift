@@ -15,7 +15,8 @@ final class DuplicatesFlowTests: XCTestCase {
         defer { window.close() }
 
         let model = DuplicatesViewModel(report: sampleReport(), homeDirectory: "/VirtualDedupeWindow68")
-        let hosted = NSHostingView(rootView: DuplicatesView(viewModel: model))
+        let component = DuplicatesView(viewModel: model)
+        let hosted = NSHostingView(rootView: component)
         window.contentView = hosted
         window.layoutIfNeeded()
         hosted.layoutSubtreeIfNeeded()
@@ -24,10 +25,37 @@ final class DuplicatesFlowTests: XCTestCase {
         XCTAssertGreaterThan(hosted.bounds.width, 0)
         XCTAssertGreaterThan(hosted.bounds.height, 0)
         XCTAssertEqual(model.duplicateGroupCount, 2)
+        XCTAssertEqual(component.legacyCoverageNotice, "旧报告未提供完整范围证据。")
+        XCTAssertTrue(component.showsFullReportControls)
         XCTAssertEqual(model.selectedRemovalClusterCount, 0)
         XCTAssertFalse(window.isVisible, "测试窗口不得出现在用户桌面")
         XCTAssertFalse(window.isKeyWindow)
         // 这里只验证真实视图落到进程内 AppKit 窗口，不把隐藏窗口的模型状态当作点击。
+    }
+
+    func testNonemptyLegacyReportDisclosesUnverifiedCoverageWithoutChangingRetention() throws {
+        let report = sampleReport()
+        let model = DuplicatesViewModel(report: report, homeDirectory: "/VirtualDedupeCoverage")
+        let chinese = DuplicatesView(viewModel: model, isEnglish: false)
+        let english = DuplicatesView(viewModel: model, isEnglish: true)
+        XCTAssertEqual(chinese.legacyCoverageNotice, "旧报告未提供完整范围证据。")
+        XCTAssertEqual(english.legacyCoverageNotice, "This legacy report does not establish complete coverage.")
+        XCTAssertTrue(chinese.showsFullReportControls)
+        XCTAssertEqual(model.groups, report.groups)
+        let group = try XCTUnwrap(model.groups.first)
+        let copy = try XCTUnwrap(group.clusters.last)
+        XCTAssertTrue(model.canSelectForRemoval(clusterID: copy.identity, in: group.id))
+        XCTAssertEqual(model.selectedRemovalClusterCount, 0)
+
+        model.applyBatchOutcome(.complete(report))
+        XCTAssertNil(chinese.legacyCoverageNotice)
+        XCTAssertNil(english.legacyCoverageNotice)
+        XCTAssertTrue(chinese.showsFullReportControls)
+        XCTAssertEqual(model.groups, report.groups)
+
+        model.applyBatchOutcome(.cancelled)
+        XCTAssertNil(english.legacyCoverageNotice)
+        XCTAssertFalse(english.showsFullReportControls)
     }
 
     func testViewModelMaintainsARetainedPhysicalItemInEachGroupAcrossStrategyChanges() async throws {
