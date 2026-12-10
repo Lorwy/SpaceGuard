@@ -1088,11 +1088,12 @@ final class RadarLayoutTests: XCTestCase {
     @MainActor
     private func mountRealRadarWindow(
         viewModel: RadarViewModel,
-        mode: RadarMapPresentation = .example
+        mode: RadarMapPresentation = .example,
+        width: CGFloat = 1120
     ) throws -> (window: NSWindow, outlineView: RadarSpaceOutlineView) {
         _ = NSApplication.shared
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: 760),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -1790,4 +1791,65 @@ final class RadarLayoutTests: XCTestCase {
         }
     }
 
+}
+
+extension RadarLayoutTests {
+    @MainActor
+    func testCompactEvidenceUsesSelectedDirectoryAndWideInspectorEvidence() throws {
+        let root = makeSyntheticTree()
+        let model = RadarViewModel(rootNode: root)
+        let selected = SpaceRadarMapView(viewModel: model, mode: .selectedDirectory)
+        let example = SpaceRadarMapView(viewModel: model, mode: .example)
+        let scan = SpaceRadarMapView(viewModel: model, mode: .scan)
+
+        XCTAssertFalse(RadarMapPresentation.selectedDirectory.allowsFileActions)
+        XCTAssertNil(example.compactEvidenceSelection(at: 729))
+        XCTAssertNil(scan.compactEvidenceSelection(at: 729))
+        XCTAssertNil(selected.compactEvidenceSelection(at: 730))
+        XCTAssertNil(selected.compactEvidenceSelection(at: .infinity))
+        let first = try XCTUnwrap(selected.compactEvidenceSelection(at: 729))
+        let inspector = selected.evidenceInspector(for: first)
+        XCTAssertEqual(inspector.selectedNode, first)
+        let timestamps = inspector.timestampRows(for: first)
+        XCTAssertEqual(timestamps.count, 4)
+        XCTAssertEqual(timestamps.last?.label, "本次观察")
+        XCTAssertEqual(timestamps.last?.value, "未知")
+
+        let differentSizes = makeFileNode(id: "compact-file", name: "file.bin", path: "/synthetic/file.bin",
+                                          allocatedBytes: 4_096, logicalBytes: 16_384)
+        let replacement = makeFileNode(id: "compact-root", name: "Synthetic", path: "/synthetic",
+                                       allocatedBytes: 4_096, entryType: .directory, children: [differentSizes])
+        model.loadTree(replacement)
+        let second = try XCTUnwrap(selected.compactEvidenceSelection(at: 620))
+        XCTAssertEqual(second, differentSizes)
+        XCTAssertEqual(selected.evidenceInspector(for: second).selectedNode?.size.logicalBytes, 16_384)
+        XCTAssertEqual(selected.evidenceInspector(for: second).selectedNode?.size.allocatedBytes, 4_096)
+        let oldIdentity = selected.compactEvidenceIdentity(root: replacement, selection: second)
+        model.loadTree(replacement)
+        XCTAssertNotEqual(oldIdentity, selected.compactEvidenceIdentity(root: replacement, selection: second))
+        model.selectNode(id: nil)
+        XCTAssertNil(selected.compactEvidenceSelection(at: 620))
+        XCTAssertNil(model.quickLookCoordinator)
+        model.loadTree(nil)
+        XCTAssertNil(selected.compactEvidenceSelection(at: 620))
+    }
+
+    @MainActor
+    func testCompactEvidenceRadarMountsNarrowAndWideWithoutActivation() throws {
+        let root = makeSyntheticTree()
+        let model = RadarViewModel(rootNode: root)
+        let (narrow, narrowOutline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory, width: 620)
+        defer { narrow.close() }
+        XCTAssertLessThan(narrow.contentView?.bounds.width ?? .infinity, 730)
+        XCTAssertFalse(narrow.isVisible || narrow.isKeyWindow)
+        XCTAssertGreaterThan(narrowOutline.numberOfRows, 0)
+
+        let (wide, wideOutline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory)
+        defer { wide.close() }
+        XCTAssertGreaterThanOrEqual(wide.contentView?.bounds.width ?? 0, 730)
+        XCTAssertFalse(wide.isVisible || wide.isKeyWindow)
+        let observed = try XCTUnwrap(wideOutline.tableColumns.first { $0.identifier.rawValue == "radar.col.firstSeen" })
+        XCTAssertEqual(observed.title, "本次观察")
+        XCTAssertNil(model.quickLookCoordinator)
+    }
 }

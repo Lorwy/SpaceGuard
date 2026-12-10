@@ -456,7 +456,7 @@ public struct SpaceRadarMapView: View {
                             VStack(spacing: 0) {
                                 mapAndOutline(currentRoot)
                                 Divider()
-                                compactSelection
+                                compactSelection(at: geometry.size.width, root: currentRoot)
                             }
                         }
                     }
@@ -487,17 +487,21 @@ public struct SpaceRadarMapView: View {
         HSplitView {
             mapAndOutline(root)
                 .frame(minWidth: mode == .example ? 440 : 480)
-            RadarEvidenceInspectorView(
-                selectedNode: viewModel.selectedNode,
-                quickLookDecision: viewModel.lastQuickLookDecision,
-                isEnglish: isEnglish,
-                onTriggerQuickLook: requestQuickLook,
-                onDrillDown: { viewModel.drillDown(to: $0) },
-                showsFileEvidence: mode.allowsFileActions,
-                lastTimestamp: lastTimestamp
-            )
+            evidenceInspector(for: viewModel.selectedNode)
             .frame(minWidth: mode == .example ? 260 : 270, idealWidth: 300, maxWidth: 360)
         }
+    }
+
+    func evidenceInspector(for node: RadarTreeNode?) -> RadarEvidenceInspectorView {
+        RadarEvidenceInspectorView(
+            selectedNode: node,
+            quickLookDecision: viewModel.lastQuickLookDecision,
+            isEnglish: isEnglish,
+            onTriggerQuickLook: requestQuickLook,
+            onDrillDown: { viewModel.drillDown(to: $0) },
+            showsFileEvidence: mode.allowsFileActions,
+            lastTimestamp: lastTimestamp
+        )
     }
 
     private func mapAndOutline(_ root: RadarTreeNode) -> some View {
@@ -529,7 +533,45 @@ public struct SpaceRadarMapView: View {
         mode == .selectedDirectory ? .currentObservation : .firstSeen
     }
 
-    private var compactSelection: some View {
+    /// 仅真实选定目录的窄版可展开只读证据；示例仍保留原有名称提示。
+    func compactEvidenceSelection(at width: CGFloat) -> RadarTreeNode? {
+        guard mode == .selectedDirectory, !mode.showsSideInspector(at: width), width.isFinite, width > 0,
+              let root = viewModel.currentRootNode, let selection = viewModel.selectedNodeID else { return nil }
+        return root.findNode(id: selection)
+    }
+
+    struct CompactEvidenceIdentity: Hashable {
+        let scanGeneration: UInt64
+        let currentRootID: String
+        let nodeID: String
+    }
+
+    func compactEvidenceIdentity(root: RadarTreeNode, selection: RadarTreeNode) -> CompactEvidenceIdentity {
+        .init(scanGeneration: viewModel.currentScanGeneration, currentRootID: root.id, nodeID: selection.id)
+    }
+
+    @ViewBuilder
+    private func compactSelection(at width: CGFloat, root: RadarTreeNode) -> some View {
+        if let node = compactEvidenceSelection(at: width) {
+            DisclosureGroup {
+                evidenceInspector(for: node)
+                    .frame(height: 200)
+            } label: {
+                Text(isEnglish ? "Selected item details: \(node.name)" : "选中项详情：\(node.name)")
+                    .font(.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            // 禁止把先前节点或扫描代次的展开状态带入替换的根或选区。
+            .id(compactEvidenceIdentity(root: root, selection: node))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        } else {
+            compactSelectionCaption
+        }
+    }
+
+    private var compactSelectionCaption: some View {
         let selected = viewModel.selectedNode?.name ?? (isEnglish ? "None" : "无")
         let caption = isEnglish ? "Selected: " : "已选择："
         return Text(caption + selected)
