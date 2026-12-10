@@ -31,12 +31,39 @@ public enum RetentionStrategyOption: String, Sendable, CaseIterable, Identifiabl
     }
 }
 
+/// 部分批次只传递可观察的路径，没有保留策略、容量或可释放指标。
+struct ObservedDuplicateGroup: Equatable, Identifiable {
+    let id: String
+    let paths: [String]
+
+    init(_ group: DuplicateGroup) {
+        id = group.id
+        paths = group.clusters.flatMap(\.paths)
+    }
+}
+
+enum DuplicatesBatchDisplay: Equatable {
+    case idle
+    case legacyReport
+    case complete
+    case partial(groups: [ObservedDuplicateGroup], reasons: Set<DedupeBatchCoverageGap>)
+    case budgetExceeded(DedupeBatchBudgetLimit)
+    case contentReaderUnavailable
+    case cancelled
+
+    var allowsRetentionControls: Bool {
+        self == .complete || self == .legacyReport
+    }
+}
+
 /// 精确重复文件只读分析与保留策略管理 ViewModel（默认不勾选任何待移除项，严禁直接触发任何文件删除）。
 @MainActor
 @Observable
 public final class DuplicatesViewModel {
     /// 最近一次四级流水线分析报告
     public private(set) var report: DedupePipelineReport?
+
+    private(set) var batchDisplay: DuplicatesBatchDisplay
 
     /// 当前选中的保留策略选项（仅更新建议保留项，绝不自动勾选待移除项）
     public var strategyOption: RetentionStrategyOption {
@@ -89,6 +116,7 @@ public final class DuplicatesViewModel {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) {
         self.report = report
+        self.batchDisplay = report == nil ? .idle : .legacyReport
         self.strategyOption = strategyOption
         self.priorityDirectories = priorityDirectories
         self.photoHarborHintThreshold = max(1, photoHarborHintThreshold)
@@ -107,7 +135,35 @@ public final class DuplicatesViewModel {
     /// 加载新的流水线分析报告并按当前策略生成保留建议（默认不勾选任何待移除项）。
     /// - Parameter report: 四级流水线分析报告。
     public func loadReport(_ report: DedupePipelineReport) {
+        applyReport(report, display: .legacyReport)
+    }
+
+    /// 组件尚未接生产入口；有界批次是纯展示输入，不会在这里启动分析。
+    func applyBatchOutcome(_ outcome: DedupeBatchOutcome) {
+        switch outcome {
+        case let .complete(report):
+            applyReport(report, display: .complete)
+        case let .partial(groups, reasons):
+            resetReport(display: .partial(groups: groups.map(ObservedDuplicateGroup.init), reasons: reasons))
+        case let .budgetExceeded(limit):
+            resetReport(display: .budgetExceeded(limit))
+        case .contentReaderUnavailable:
+            resetReport(display: .contentReaderUnavailable)
+        case .cancelled:
+            resetReport(display: .cancelled)
+        }
+    }
+
+    private func resetReport(display: DuplicatesBatchDisplay) {
+        report = nil
+        expandedGroupIDs = []
+        decisions = [:]
+        batchDisplay = display
+    }
+
+    private func applyReport(_ report: DedupePipelineReport, display: DuplicatesBatchDisplay) {
         self.report = report
+        batchDisplay = display
         self.expandedGroupIDs = Set(report.groups.prefix(5).map(\.id))
         self.decisions = RetentionPolicyEngine.apply(
             strategy: currentRetentionStrategy,
@@ -161,6 +217,7 @@ public final class DuplicatesViewModel {
 
     /// 用户当前勾选待移除副本的保守可释放字节；仅当全部勾选项均确认独占且无链外硬链接时返回确定值，否则为 `nil`（未知）。
     public var selectedEstimatedReclaimableBytes: Int64? {
+        guard batchDisplay.allowsRetentionControls else { return nil }
         var total: Int64 = 0
         for group in groups {
             guard let decision = decisions[group.id] else {
@@ -274,6 +331,7 @@ public final class DuplicatesViewModel {
 
     /// 切换组详情展开状态。
     public func toggleGroupExpanded(_ groupID: String) {
+        guard batchDisplay.allowsRetentionControls else { return }
         if expandedGroupIDs.contains(groupID) {
             expandedGroupIDs.remove(groupID)
         } else {

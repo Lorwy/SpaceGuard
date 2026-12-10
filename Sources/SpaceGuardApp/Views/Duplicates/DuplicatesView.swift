@@ -6,29 +6,96 @@ import SwiftUI
 /// 精确重复文件识别与保留策略界面（纯只读展示与策略勾选，默认不勾选任何待移除项，严禁直接执行任何文件删除）。
 public struct DuplicatesView: View {
     @Bindable private var viewModel: DuplicatesViewModel
+    private let isEnglish: Bool
 
     /// 创建精确重复文件界面。
     /// - Parameter viewModel: 精确重复文件视图模型。
     public init(viewModel: DuplicatesViewModel) {
+        self.init(viewModel: viewModel, isEnglish: false)
+    }
+
+    init(viewModel: DuplicatesViewModel, isEnglish: Bool) {
         self.viewModel = viewModel
+        self.isEnglish = isEnglish
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            headerSection
-
-            if viewModel.shouldShowPhotoHarborHint {
-                photoHarborStaticBanner
-            }
-
-            if viewModel.groups.isEmpty {
-                emptyStateView
+            if showsFullReportControls {
+                headerSection
+                if viewModel.shouldShowPhotoHarborHint { photoHarborStaticBanner }
+                if viewModel.groups.isEmpty { emptyStateView } else { groupsListView }
             } else {
-                groupsListView
+                coverageOnly
             }
         }
         .padding(16)
     }
+
+    var showsFullReportControls: Bool {
+        viewModel.batchDisplay == .complete || (viewModel.batchDisplay == .legacyReport && !viewModel.groups.isEmpty)
+    }
+
+    /// 同一个文本投影用于实际组件和离屏测试，不从组数量推断完成。
+    var coverageTitle: String? {
+        switch viewModel.batchDisplay {
+        case .idle: word("尚未分析", "Analysis has not started")
+        case .legacyReport:
+            viewModel.groups.isEmpty ? word("没有已报告的重复组", "No duplicate groups were reported") : nil
+        case .complete:
+            viewModel.groups.isEmpty ? word("本次完整批次没有重复文件组", "No duplicate groups in this completed batch") : nil
+        case .partial: word("仅部分覆盖，完整结果未知", "Coverage is partial; the complete result is unknown")
+        case .budgetExceeded(.candidateCount): word("候选数量超出本次预算", "Candidate count exceeds the batch budget")
+        case .budgetExceeded(.logicalBytes): word("文件大小合计超出本次预算", "Total candidate size exceeds the batch budget")
+        case .contentReaderUnavailable: word("没有可用的授权读取能力", "Authorized reading is unavailable")
+        case .cancelled: word("本次分析已取消", "Analysis cancelled")
+        }
+    }
+
+    private var coverageOnly: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let coverageTitle { Text(coverageTitle).font(.title3.bold()) }
+            switch viewModel.batchDisplay {
+            case .idle:
+                Text(word("还没有完成的结果。", "There is no completed result yet."))
+            case let .partial(groups, reasons):
+                Text(word("仅列已确认的组，不代表全部重复文件。", "Only confirmed groups are listed. This is not a complete result."))
+                if reasons.contains(.upstreamIncompleteOrUnverified) {
+                    Text(word("输入范围未完整验证。", "The input coverage was not verified as complete."))
+                }
+                if reasons.contains(.invalidCandidateFacts) || reasons.contains(.candidatesNotVerified) {
+                    Text(word("部分候选缺少可核验证据。", "Some candidates lack verified evidence."))
+                }
+                if !groups.isEmpty {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            ForEach(groups) { group in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(word("已确认的一组", "Confirmed group")).font(.subheadline.bold())
+                                    ForEach(Array(group.paths.enumerated()), id: \.offset) { _, path in
+                                        Text(path).font(.callout.monospaced()).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            case .budgetExceeded:
+                Text(word("本次没有读取或确认任何候选。", "No candidates were read or confirmed in this batch."))
+            case .contentReaderUnavailable:
+                Text(word("未读取文件内容，不能判断是否有重复。", "No file contents were read, so duplicates could not be determined."))
+            case .cancelled:
+                Text(word("没有保留未完成的结果。", "Incomplete results were discarded."))
+            case .legacyReport:
+                Text(word("旧报告未提供完整范围证据。", "This legacy report does not establish complete coverage."))
+            case .complete:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
 
     // MARK: - 顶部只读统计与保留策略栏
 
@@ -36,18 +103,18 @@ public struct DuplicatesView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("精确重复文件分析（只读模式）")
+                    Text(word("精确重复文件分析（只读模式）", "Exact duplicate analysis (read only)"))
                         .font(.title3.weight(.semibold))
-                    Text("已通过大小分桶、硬链接消重、首尾预哈希与完整 SHA-256 四级校验；默认不勾选任何待移除项，每组至少保留 1 份物理实体。")
+                    Text(word("默认不勾选待移除项，每组至少保留一个实体。", "Nothing is selected by default. Keep at least one physical copy per group."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Picker("建议保留策略", selection: $viewModel.strategyOption) {
+                Picker(word("建议保留策略", "Suggested retention policy"), selection: $viewModel.strategyOption) {
                     ForEach(RetentionStrategyOption.allCases) { option in
-                        Text(option.displayName).tag(option)
+                        Text(strategyLabel(option)).tag(option)
                     }
                 }
                 .pickerStyle(.menu)
@@ -56,26 +123,36 @@ public struct DuplicatesView: View {
 
             HStack(spacing: 16) {
                 metricCard(
-                    title: "精确重复组",
-                    value: "\(viewModel.duplicateGroupCount) 组",
-                    subtitle: "硬链接已自动消重"
+                    title: word("精确重复组", "Exact duplicate groups"),
+                    value: "\(viewModel.duplicateGroupCount)",
+                    subtitle: word("硬链接已自动消重", "Hard links counted once")
                 )
                 metricCard(
-                    title: "已观察冗余分配",
+                    title: word("已观察冗余分配", "Observed duplicate allocation"),
                     value: viewModel.formattedTotalObservedAllocatedBytes,
-                    subtitle: "已选副本分配 \(viewModel.formattedSelectedObservedAllocatedBytes)"
+                    subtitle: word("已选副本分配 ", "Selected allocation: ") + viewModel.formattedSelectedObservedAllocatedBytes
                 )
                 metricCard(
-                    title: "已选待移除副本",
-                    value: "\(viewModel.selectedRemovalClusterCount) 个物理实体",
-                    subtitle: "仅记录方案，默认不勾选"
+                    title: word("已选待移除副本", "Copies marked for removal"),
+                    value: "\(viewModel.selectedRemovalClusterCount)",
+                    subtitle: word("仅记录方案，默认不勾选", "Plan only; none selected by default")
                 )
                 metricCard(
-                    title: "保守预计可释放",
-                    value: viewModel.formattedSelectedReclaimableBytes,
-                    subtitle: "全组保守上限 \(viewModel.formattedTotalReclaimableBytes)"
+                    title: word("保守预计可释放", "Estimated reclaimable"),
+                    value: viewModel.selectedEstimatedReclaimableBytes == nil ? word("未知", "Unknown") : viewModel.formattedSelectedReclaimableBytes,
+                    subtitle: word("全组保守上限 ", "Conservative total: ") + (viewModel.totalEstimatedReclaimableBytes == nil ? word("未知", "Unknown") : viewModel.formattedTotalReclaimableBytes)
                 )
             }
+        }
+    }
+
+    private func strategyLabel(_ option: RetentionStrategyOption) -> String {
+        guard isEnglish else { return option.displayName }
+        return switch option {
+        case .directoryPriority: "Prefer priority folders"
+        case .newestModified: "Prefer most recently modified"
+        case .oldestModified: "Prefer earliest modified"
+        case .shortestPath: "Prefer shortest path"
         }
     }
 
@@ -102,7 +179,7 @@ public struct DuplicatesView: View {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.title3)
                 .foregroundStyle(.blue)
-            Text("发现大量相似/重复媒体？可前往 PhotoHarbor 进行视觉相似整理（只读提示，不直接删改）")
+            Text(word("可在 PhotoHarbor 整理相似媒体；此提示不会打开应用或删改文件。", "PhotoHarbor can organize similar media. This hint does not open the app or modify files."))
                 .font(.callout)
                 .foregroundStyle(.primary)
             Spacer()
@@ -122,9 +199,8 @@ public struct DuplicatesView: View {
             Image(systemName: "checkmark.seal")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
-            Text("暂无精确重复文件组")
-                .font(.headline)
-            Text("请先注入已授权读取器并运行四级去重流水线；同一物理文件的多个硬链接不会误报为重复。")
+            if let coverageTitle { Text(coverageTitle).font(.headline) }
+            Text(word("结论仅适用于这次核验范围，不代表整卷。", "This result applies only to the verified batch, not the entire volume."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -140,7 +216,7 @@ public struct DuplicatesView: View {
                 ForEach(viewModel.groups) { group in
                     DuplicateGroupCard(
                         group: group,
-                        viewModel: viewModel
+                        viewModel: viewModel, isEnglish: isEnglish
                     )
                 }
             }
@@ -152,6 +228,9 @@ public struct DuplicatesView: View {
 private struct DuplicateGroupCard: View {
     let group: DuplicateGroup
     let viewModel: DuplicatesViewModel
+    let isEnglish: Bool
+
+    private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
 
     private var isExpanded: Bool {
         viewModel.expandedGroupIDs.contains(group.id)
@@ -159,9 +238,9 @@ private struct DuplicateGroupCard: View {
 
     private var reclaimableLabel: String {
         guard let reclaimable = group.estimatedReclaimableBytes else {
-            return "可释放 未知"
+            return word("可释放 未知", "Reclaimable: Unknown")
         }
-        return "可释放 \(ByteCountFormatter.string(fromByteCount: reclaimable, countStyle: .file))"
+        return word("可释放 ", "Reclaimable: ") + ByteCountFormatter.string(fromByteCount: reclaimable, countStyle: .file)
     }
 
     var body: some View {
@@ -177,12 +256,15 @@ private struct DuplicateGroupCard: View {
                         Text(URL(fileURLWithPath: group.clusters.first?.primaryPath ?? "").lastPathComponent)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                        Text("SHA-256: \(String(group.sha256Hex.prefix(16)))… · 单文件 \(ByteCountFormatter.string(fromByteCount: group.logicalBytes, countStyle: .file)) · 已观察冗余 \(ByteCountFormatter.string(fromByteCount: group.observedDuplicateAllocatedBytes, countStyle: .file))")
+                        Text("SHA-256: \(String(group.sha256Hex.prefix(16)))… · "
+                             + word("单文件 ", "Per file: ") + ByteCountFormatter.string(fromByteCount: group.logicalBytes, countStyle: .file)
+                             + " · " + word("已观察冗余 ", "Observed duplicate allocation: ")
+                             + ByteCountFormatter.string(fromByteCount: group.observedDuplicateAllocatedBytes, countStyle: .file))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("\(group.clusters.count) 个物理实体")
+                    Text("\(group.clusters.count)" + word(" 个物理实体", " physical copies"))
                         .font(.caption)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -228,7 +310,9 @@ private struct DuplicateGroupCard: View {
             }
             .toggleStyle(.checkbox)
             .disabled(!canToggle)
-            .help(canToggle ? "标记为待移除候选（仅记录方案，不直接删除）" : "每组至少保留 1 个物理实体，不可全部勾选")
+            .help(canToggle
+                ? word("标记为待移除候选（仅记录方案，不直接删除）", "Mark as a removal candidate without deleting it")
+                : word("每组至少保留 1 个物理实体", "Keep at least one physical copy"))
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -238,7 +322,7 @@ private struct DuplicateGroupCard: View {
                         .truncationMode(.middle)
 
                     if isSuggestedRetained {
-                        Text("建议保留")
+                        Text(word("建议保留", "Suggested to keep"))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.green)
                             .padding(.horizontal, 6)
@@ -247,7 +331,7 @@ private struct DuplicateGroupCard: View {
                     }
 
                     if !cluster.isReclaimableKnown {
-                        Text("共享/链外未明")
+                        Text(word("共享/链外未明", "Sharing or other links unknown"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
@@ -256,7 +340,7 @@ private struct DuplicateGroupCard: View {
                     }
 
                     if cluster.paths.count > 1 {
-                        Text("\(cluster.paths.count) 个硬链接")
+                        Text("\(cluster.paths.count)" + word(" 个硬链接", " hard links"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
