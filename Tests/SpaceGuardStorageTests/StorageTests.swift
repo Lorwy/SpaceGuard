@@ -179,6 +179,255 @@ struct StorageTests {
         try await store.close()
     }
 
+    @Test func historyWindowsChooseClosestCompletionWithExactScopeAndTieBreaker() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let root = "/fixture/caf\u{00E9}"
+        let equivalentSpelling = "/fixture/cafe\u{0301}"
+        #expect(root == equivalentSpelling && !root.utf8.elementsEqual(equivalentSpelling.utf8))
+        let volume = UUID()
+        let now = instant.addingTimeInterval(45 * 86_400)
+        let windows: [TimeInterval] = [3_600, 86_400, 7 * 86_400, 30 * 86_400]
+        var expected: [TimeInterval: Int64] = [:]
+        for window in windows {
+            let cutoff = now.addingTimeInterval(-window)
+            _ = try await certifiedHistoryScan(store, root: root, volume: volume, finished: cutoff.addingTimeInterval(1))
+            _ = try await certifiedHistoryScan(store, root: root, volume: volume, finished: cutoff)
+            expected[window] = try await certifiedHistoryScan(store, root: root, volume: volume, finished: cutoff)
+            _ = try await certifiedHistoryScan(store, root: root, volume: UUID(), finished: cutoff)
+            _ = try await certifiedHistoryScan(
+                store, root: root, volume: volume, finished: cutoff,
+                rootID: FileIdentity(volumeID: identity.volumeID, fileID: 5)
+            )
+            _ = try await certifiedHistoryScan(store, root: root, volume: volume, finished: cutoff, minimum: 1)
+        }
+        let currentID = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+        _ = try await certifiedHistoryScan(store, root: equivalentSpelling, volume: volume, finished: now)
+        try await store.close()
+
+        let reopened = try StorageActor(databaseURL: f.databaseURL)
+        for window in windows {
+            let result = try await reopened.snapshotHistory(rootPath: root, windowSeconds: window)
+            guard case let .comparison(current, baseline, span) = result else {
+                Issue.record("应为该时间窗读取经验证的精确批次")
+                continue
+            }
+            #expect(current.scan.id == currentID)
+            #expect(baseline.scan.id == expected[window])
+            #expect(span == window)
+            #expect(current.hasSameComparisonScope(as: baseline))
+        }
+        try await reopened.close()
+    }
+
+    @Test func historyDoesNotSubstituteFailedRunningOrPrunedCurrent() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let root = "/fixture/current-attempt"
+        let volume = UUID()
+        let now = instant.addingTimeInterval(8_000)
+        let baseline = try await certifiedHistoryScan(store, root: root, volume: volume, finished: instant)
+        let current = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+        let writer = try f.database()
+        try writer.execute("BEGIN IMMEDIATE")
+        try writer.run(
+            "INSERT INTO Scan (root_path, volume_uuid, started_at, status) VALUES (?, ?, ?, 'running')",
+            try [.text(root), .text(volume.uuidString), .date(now.addingTimeInterval(-1))]
+        )
+        if case let .comparison(tip, base, span) = try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(tip.scan.id == current && base.scan.id == baseline && span == 8_000)
+        } else {
+            Issue.record("WAL 读应在写锁期间只看到一致的已提交端点")
+        }
+        try writer.execute("COMMIT")
+        let latest = try integer(writer, "SELECT MAX(id) FROM Scan")
+        try writer.close()
+        if case let .currentUnavailable(.unverified(scan)) =
+            try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(scan.id == latest && scan.status == .running)
+        } else {
+            Issue.record("新运行记录不能降级到旧完整当前")
+        }
+        try await store.finishScan(id: latest, status: .failed, finishedAt: now, inaccessibleCount: 1)
+        if case let .currentUnavailable(.unverified(scan)) =
+            try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(scan.id == latest && scan.status == .failed)
+        } else {
+            Issue.record("新失败记录不能降级到旧完整当前")
+        }
+        let ahead = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now.addingTimeInterval(2))
+        try removeSnapshotFromTempDatabase(f, scanID: ahead)
+        if case let .currentUnavailable(.incomplete(scan)) =
+            try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(scan.id == ahead)
+        } else {
+            Issue.record("当前批次缺少留存成员时不得回退")
+        }
+        try await store.close()
+    }
+
+    @Test func historyDistinguishesLegacyRetentionLossAndBoundedFallback() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let root = "/fixture/retained"
+        let volume = UUID()
+        let now = instant.addingTimeInterval(10_000)
+        let old = try await store.beginScan(rootPath: root, volumeUUID: volume, startedAt: instant)
+        try await store.appendSnapshots([DirectorySnapshot(
+            identity: identity, path: root, capturedAt: instant, allocatedBytes: 4096, fileCount: 1
+        )])
+        try await store.finishScan(id: old, status: .completed, finishedAt: instant, inaccessibleCount: 0)
+        let firstTip = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+        if case let .baselineUnavailable(current, reason) = try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(reason == .noVerifiedComparableScope && current.scan.id == firstTip)
+        } else {
+            Issue.record("兼容接口旧历史不能成为已认证端点")
+        }
+        if case let .baselineUnavailable(_, reason) = try await store.snapshotHistory(rootPath: root, windowSeconds: 86_400) {
+            #expect(reason == .noAttemptAtCutoff)
+        } else {
+            Issue.record("窗口外没有更早记录应区别于缺少证明")
+        }
+
+        let nearest = try await certifiedHistoryScan(store, root: root, volume: volume, finished: instant.addingTimeInterval(6_000))
+        let nextTip = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+        try removeSnapshotFromTempDatabase(f, scanID: nearest)
+        if case let .baselineUnavailable(current, reason) = try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(reason == .retentionOrCoverageLost && current.scan.id == nextTip)
+        } else {
+            Issue.record("只有已失去留存的历史不能冒充可比较")
+        }
+
+        let kept = try await certifiedHistoryScan(store, root: root, volume: volume, finished: instant.addingTimeInterval(1_000))
+        // 更早完成的有效观察可能后分配，不应用 ID 替代捕获时间排序。
+        _ = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+        if case let .baselineUnavailable(_, reason) = try await store.snapshotHistory(
+            rootPath: root, windowSeconds: 3_600, proofAttemptLimit: 1
+        ) {
+            #expect(reason == .proofAttemptLimit)
+        } else {
+            Issue.record("耗尽证明预算不能宣称历史不存在")
+        }
+        if case let .comparison(_, baseline, span) = try await store.snapshotHistory(rootPath: root, windowSeconds: 3_600) {
+            #expect(baseline.scan.id == kept && span == 9_000)
+        } else {
+            Issue.record("完整搜索可回退到较早保留基线，跨度必须按实际时间")
+        }
+        try await store.close()
+    }
+
+    @Test func historyCapsDoNotPromiseTheNearestOrParseUnboundedMembers() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        let root = "/fixture/bounded"
+        let volume = UUID()
+        let now = instant.addingTimeInterval(10_000)
+        let child = FileIdentity(volumeID: identity.volumeID, fileID: 2)
+        let larger = try await certifiedHistoryScan(
+            store, root: root, volume: volume, finished: instant.addingTimeInterval(6_000), child: child
+        )
+        _ = try await certifiedHistoryScan(store, root: root, volume: volume, finished: instant.addingTimeInterval(1_000))
+        let latest = try await certifiedHistoryScan(store, root: root, volume: volume, finished: now)
+
+        if case let .baselineUnavailable(current, reason) = try await store.snapshotHistory(
+            rootPath: root, windowSeconds: 3_600, priorAttemptLimit: 1
+        ) {
+            #expect(current.scan.id == latest && reason == .priorAttemptLimit)
+        } else {
+            Issue.record("没有扫描完整的有界历史不能猜测最近端点")
+        }
+        if case let .baselineUnavailable(_, reason) = try await store.snapshotHistory(
+            rootPath: root, windowSeconds: 3_600, memberLimit: 1
+        ) {
+            #expect(reason == .batchMemberLimit)
+        } else {
+            Issue.record("最近有效端点行数受限时不能默默退到尺寸较小的旧端点")
+        }
+        if case let .comparison(_, baseline, span) = try await store.snapshotHistory(
+            rootPath: root, windowSeconds: 3_600, memberLimit: 2, priorAttemptLimit: 2
+        ) {
+            #expect(baseline.scan.id == larger && baseline.directories.count == 2 && span == 4_000)
+        } else {
+            Issue.record("恰好到上限时仍可验证有界批次")
+        }
+        let latestLarger = try await certifiedHistoryScan(
+            store, root: root, volume: volume, finished: now.addingTimeInterval(1), child: child
+        )
+        if case let .currentUnavailable(.overLimit(scan)) = try await store.snapshotHistory(
+            rootPath: root, windowSeconds: 3_600, memberLimit: 1
+        ) {
+            #expect(scan.id == latestLarger)
+        } else {
+            Issue.record("超限当前不得回退至较小的旧批次")
+        }
+        try await store.close()
+    }
+
+    @Test func historyRejectsInvalidWindowsAndLimitsWithoutConsultingHistory() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let store = try StorageActor(databaseURL: f.databaseURL)
+        for invalid: TimeInterval in [0, -1, .nan, .infinity, 30 * 86_400 + 1] {
+            await #expect(throws: SpaceGuardError.self) {
+                _ = try await store.snapshotHistory(rootPath: "/fixture/empty", windowSeconds: invalid)
+            }
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await store.snapshotHistory(rootPath: "/fixture/empty", windowSeconds: 1, priorAttemptLimit: 16_385)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await store.snapshotHistory(rootPath: "/fixture/empty", windowSeconds: 1, proofAttemptLimit: 0)
+        }
+        await #expect(throws: SpaceGuardError.self) {
+            _ = try await store.snapshotHistory(rootPath: "/fixture/empty", windowSeconds: 1, memberLimit: 20_001)
+        }
+        if case .currentUnavailable(.noScan) = try await store.snapshotHistory(rootPath: "/fixture/empty", windowSeconds: 1) {
+            // 正常的空库状态与无效请求错误分开。
+        } else {
+            Issue.record("空库不得给出零增长或凭空产生端点")
+        }
+        try await store.close()
+    }
+
+    private func certifiedHistoryScan(
+        _ store: StorageActor, root: String, volume: UUID, finished: Date, rootID: FileIdentity = identity,
+        minimum: Int64 = 0, child: FileIdentity? = nil
+    ) async throws -> Int64 {
+        let scanID = try await store.beginScan(rootPath: root, volumeUUID: volume, startedAt: instant)
+        let rows = try await store.appendFileNodes([directory(root, identity: rootID)], scanID: scanID)
+        let parent = try #require(rows.first)
+        var snapshots = [DirectorySnapshot(
+            identity: rootID, path: root, capturedAt: finished, allocatedBytes: 4096, fileCount: 1
+        )]
+        if let child {
+            let path = root + "/child"
+            _ = try await store.appendFileNodes([directory(path, identity: child, parent: parent)], scanID: scanID)
+            snapshots.append(DirectorySnapshot(
+                identity: child, path: path, capturedAt: finished, allocatedBytes: 2048, fileCount: 1
+            ))
+        }
+        try await store.finishScanWithSnapshots(
+            id: scanID, status: .completed, finishedAt: finished, inaccessibleCount: 0, snapshots: snapshots,
+            coverage: ScanSnapshotCoverage(
+                volumeUUID: volume, rootIdentity: rootID, rootAllocatedBytes: 4096,
+                minimumAllocatedBytes: minimum, directoryCount: snapshots.count
+            )
+        )
+        return scanID
+    }
+
+    private func removeSnapshotFromTempDatabase(_ fixture: Fixture, scanID: Int64) throws {
+        // 仅删除临时数据库内部的夹具行，模拟留存裁剪，不操作文件系统中的被索引路径。
+        let raw = try fixture.database()
+        let removed = try raw.run("DELETE FROM DirectorySnapshot WHERE scan_id = ?", [.integer(scanID)])
+        #expect(removed == 1)
+        try raw.close()
+    }
+
     private func directory(_ path: String, identity: FileIdentity, parent: Int64? = nil) -> FileNode {
         FileNode(
             parentID: parent, name: (path as NSString).lastPathComponent, path: path, identity: identity,
