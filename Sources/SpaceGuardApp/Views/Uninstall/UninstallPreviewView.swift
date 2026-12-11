@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import Observation
+import UniformTypeIdentifiers
 import SpaceGuardUninstaller
 import SwiftUI
 
@@ -14,6 +17,7 @@ enum UninstallPreviewSnapshot: Equatable {
         let bundleID: String
         /// nil 是未观测；空数组也不能证明不存在残留。
         let candidates: [Candidate]?
+        var version: String? = nil
     }
 
     struct Candidate: Equatable {
@@ -156,6 +160,9 @@ struct UninstallPreviewView: View {
                     VStack(alignment: .leading) {
                         Text(verbatim: application.name)
                         Text(verbatim: application.bundleID).font(.caption).foregroundStyle(.secondary)
+                        if let version = application.version {
+                            Text(verbatim: word("版本：", "Version: ") + version).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -213,4 +220,139 @@ struct UninstallPreviewView: View {
     }
 
     private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
+}
+
+@MainActor @Observable
+final class SelectedLocalAppPreviewController {
+    enum Phase: Equatable {
+        case idle, awaitingConfirmation(URL), reading, loaded(UUID, SelectedLocalAppInfo), unavailable
+    }
+
+    private(set) var phase: Phase = .idle
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private let read: @Sendable (URL) async throws -> SelectedLocalAppInfo
+
+    init(read: @escaping @Sendable (URL) async throws -> SelectedLocalAppInfo = { url in
+        let operation = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try PosixScopedSignalRoot.readSelectedLocalAppInfo(at: url)
+        }
+        return try await withTaskCancellationHandler {
+            try await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+    }) {
+        self.read = read
+    }
+
+    var snapshot: UninstallPreviewSnapshot {
+        guard case let .loaded(id, info) = phase else { return .unavailable }
+        return .unverified([.init(id: id, name: info.name, bundleID: info.bundleID, candidates: nil, version: info.version)])
+    }
+
+    func choose(_ url: URL?) {
+        cancel()
+        guard let url else { return }
+        guard url.isFileURL, url.pathExtension.lowercased() == "app" else {
+            phase = .unavailable
+            return
+        }
+        phase = .awaitingConfirmation(url)
+    }
+
+    @discardableResult
+    func confirm() -> Task<Void, Never>? {
+        guard case let .awaitingConfirmation(url) = phase else { return nil }
+        let captured = generation
+        phase = .reading
+        let operation = Task { [weak self, read] in
+            guard !Task.isCancelled else { return }
+            do {
+                let info = try await read(url)
+                guard let self, self.generation == captured, !Task.isCancelled else { return }
+                self.phase = .loaded(captured, info)
+                self.worker = nil
+            } catch {
+                guard let self, self.generation == captured, !Task.isCancelled else { return }
+                self.phase = .unavailable
+                self.worker = nil
+            }
+        }
+        worker = operation
+        return operation
+    }
+
+    func cancel() {
+        generation = UUID()
+        worker?.cancel()
+        worker = nil
+        phase = .idle
+    }
+}
+
+struct SelectedLocalAppPreviewPage: View {
+    @Environment(\.locale) private var locale
+    @State private var controller = SelectedLocalAppPreviewController()
+    @State private var panel: NSOpenPanel?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Group {
+                HStack {
+                    Button(word("选择一个本机 App", "Choose one local app"), action: pickApp)
+                        .disabled(panel != nil)
+                    if case .reading = controller.phase { ProgressView().controlSize(.small) }
+                }
+                Text(word("仅在再次确认后读取这个包的应用名称、Bundle ID 和版本。不会核验签名、归属或执行卸载。",
+                          "After confirmation, read only this bundle’s name, Bundle ID and version. No signature or ownership verification and no uninstall."))
+                    .foregroundStyle(.secondary)
+                if case let .awaitingConfirmation(url) = controller.phase {
+                    Text(verbatim: url.lastPathComponent)
+                    HStack {
+                        Button(word("确认只读应用信息", "Confirm read-only app info")) { controller.confirm() }
+                        Button(word("取消", "Cancel"), action: controller.cancel)
+                    }
+                } else if case .reading = controller.phase {
+                    Button(word("取消读取", "Cancel reading"), action: controller.cancel)
+                } else if case .unavailable = controller.phase {
+                    Text(word("无法核实所选包的本地范围或读取必要信息。", "Could not verify the local bundle or read its required info."))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 16)
+            UninstallPreviewView(snapshot: controller.snapshot)
+        }
+        .padding(.top, 16)
+        .onDisappear {
+            let active = panel
+            panel = nil
+            active?.cancel(nil)
+            controller.cancel()
+        }
+    }
+
+    private func pickApp() {
+        guard panel == nil else { return }
+        controller.cancel()
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = false
+        picker.treatsFilePackagesAsDirectories = false
+        picker.resolvesAliases = false
+        picker.allowsMultipleSelection = false
+        picker.allowedContentTypes = [.applicationBundle]
+        picker.prompt = word("选择", "Select")
+        panel = picker
+        picker.begin { response in
+            guard panel === picker else { return }
+            panel = nil
+            controller.choose(response == .OK ? picker.url : nil)
+        }
+    }
+
+    private func word(_ chinese: String, _ english: String) -> String {
+        locale.language.languageCode?.identifier == "en" ? english : chinese
+    }
 }
