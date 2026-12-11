@@ -427,47 +427,44 @@ struct DedupePipelineTests {
         #expect(reader.fullHashReadPaths.isEmpty)
     }
 
-    private final class CancellableTaskHolder<T: Sendable>: @unchecked Sendable {
+    private final class SyncTaskCancelCounter: @unchecked Sendable {
         private let lock = NSLock()
-        private var task: Task<T, Never>?
-        private var cancelPending = false
+        private var cancelledCount = 0
 
-        func set(_ target: Task<T, Never>) {
-            let shouldCancel = lock.withLock { () -> Bool in
-                task = target
-                return cancelPending
-            }
-            if shouldCancel { target.cancel() }
+        var count: Int {
+            lock.withLock { cancelledCount }
         }
 
-        func cancel() {
-            let target = lock.withLock { () -> Task<T, Never>? in
-                cancelPending = true
-                return task
+        func cancelCurrentTask() {
+            let cancelled = withUnsafeCurrentTask { task -> Bool in
+                guard let task else { return false }
+                task.cancel()
+                return true
             }
-            target?.cancel()
+            if cancelled {
+                lock.withLock { cancelledCount += 1 }
+            }
         }
     }
 
     @Test("Stage 3 预哈希中途取消立即中止且不进入 Stage 4 或吐出残缺组")
     func cancellingMidStage3SkipsStage4AndEmitsNoPartialGroups() async {
         let fixture = makeThreeDuplicateEntries()
-        let holder = CancellableTaskHolder<DedupePipelineReport>()
+        let cancelCounter = SyncTaskCancelCounter()
         let reader = InMemoryContentReader(
             payloadsByPath: fixture.payloads,
             onPreHashRead: { count in
                 if count == 2 {
-                    holder.cancel()
+                    cancelCounter.cancelCurrentTask()
                 }
             }
         )
         let pipeline = DedupePipelineActor(contentReader: reader)
-        let task = Task {
+        let report = await Task {
             await pipeline.runPipeline(entries: fixture.entries)
-        }
-        holder.set(task)
+        }.value
 
-        let report = await task.value
+        #expect(cancelCounter.count == 1)
         #expect(reader.preHashReadPaths.count == 2)
         #expect(reader.fullHashReadPaths.isEmpty)
         #expect(report.groups.isEmpty)
@@ -479,24 +476,49 @@ struct DedupePipelineTests {
     @Test("Stage 4 全量哈希中途取消绝不吐出残缺重复组且有界批次返回 cancelled")
     func cancellingMidStage4EmitsNoPartialGroupsAndReturnsCancelledBatch() async {
         let fixture = makeThreeDuplicateEntries()
-        let holder = CancellableTaskHolder<DedupeBatchOutcome>()
-        let reader = InMemoryContentReader(
+
+        let pipelineCancelCounter = SyncTaskCancelCounter()
+        let pipelineReader = InMemoryContentReader(
             payloadsByPath: fixture.payloads,
             onFullHashRead: { count in
                 if count == 2 {
-                    holder.cancel()
+                    pipelineCancelCounter.cancelCurrentTask()
                 }
             }
         )
-        let pipeline = DedupePipelineActor(contentReader: reader)
-        let task = Task {
-            await pipeline.runBoundedBatch(entries: fixture.entries, coverage: .verifiedCompleteSelection)
-        }
-        holder.set(task)
+        let directPipeline = DedupePipelineActor(contentReader: pipelineReader)
+        let report = await Task {
+            await directPipeline.runPipeline(entries: fixture.entries)
+        }.value
 
-        let outcome = await task.value
+        #expect(pipelineCancelCounter.count == 1)
+        #expect(pipelineReader.preHashReadPaths.count == 3)
+        #expect(pipelineReader.fullHashReadPaths.count == 2)
+        #expect(report.groups.isEmpty)
+        #expect(report.stage4ConfirmedGroupCount == 0)
+        #expect(report.totalObservedDuplicateAllocatedBytes == 0)
+        #expect(report.totalEstimatedReclaimableBytes == nil)
+
+        let batchCancelCounter = SyncTaskCancelCounter()
+        let batchReader = InMemoryContentReader(
+            payloadsByPath: fixture.payloads,
+            onFullHashRead: { count in
+                if count == 2 {
+                    batchCancelCounter.cancelCurrentTask()
+                }
+            }
+        )
+        let batchPipeline = DedupePipelineActor(contentReader: batchReader)
+        let outcome = await Task {
+            await batchPipeline.runBoundedBatch(
+                entries: fixture.entries,
+                coverage: .verifiedCompleteSelection
+            )
+        }.value
+
+        #expect(batchCancelCounter.count == 1)
         #expect(outcome == .cancelled)
-        #expect(reader.preHashReadPaths.count == 3)
-        #expect(reader.fullHashReadPaths.count == 2)
+        #expect(batchReader.preHashReadPaths.count == 3)
+        #expect(batchReader.fullHashReadPaths.count == 2)
     }
 }
