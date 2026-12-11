@@ -87,6 +87,47 @@ private func change(_ scope: RadarVolumeScope, _ id: UInt64, _ leaf: String) -> 
 
 @Suite
 struct RadarLiveTests {
+    @Test func pathWindowCapacityKeepsNewerBaselinesWhenOtherPathsArriveLate() throws {
+        let settings = try RadarWindowConfiguration(thresholdBytes: 100, windowSeconds: 10, maximumPaths: 1)
+        var window = RadarGrowthWindow(settings)
+        let first = "/fixtures/a"
+        let second = "/fixtures/b"
+
+        #expect(window.add(sample(first, seconds: 10, bytes: 100), attribution: .unknown) == nil)
+        #expect(window.add(sample(second, seconds: 9, bytes: 100), attribution: .unknown) == nil)
+        let firstBurst = window.add(sample(first, seconds: 11, bytes: 250), attribution: .unknown)
+        #expect(firstBurst?.increaseBytes == 150)
+        #expect(firstBurst?.windowStartedAt == clock.addingTimeInterval(10))
+
+        #expect(window.add(sample(second, seconds: 13, bytes: 100), attribution: .unknown) == nil)
+        #expect(window.add(sample(first, seconds: 12, bytes: 600), attribution: .unknown) == nil)
+        let secondBurst = window.add(sample(second, seconds: 14, bytes: 260), attribution: .unknown)
+        #expect(secondBurst?.increaseBytes == 160)
+        #expect(secondBurst?.windowStartedAt == clock.addingTimeInterval(13))
+    }
+
+    @Test func pathWindowCapacityTieOrderIsStableAcrossArrivalAndDeviceKinds() throws {
+        let settings = try RadarWindowConfiguration(thresholdBytes: 100, windowSeconds: 10, maximumPaths: 1)
+        let first = "/fixtures/a"
+        let second = "/fixtures/b"
+        for order in [[first, second], [second, first]] {
+            var window = RadarGrowthWindow(settings)
+            for path in order {
+                #expect(window.add(sample(path, seconds: 10, bytes: 100), attribution: .unknown) == nil)
+            }
+            let burst = window.add(sample(second, seconds: 11, bytes: 250), attribution: .unknown)
+            #expect(burst?.increaseBytes == 150)
+        }
+        for order in [[nil, Int32(0)], [Int32(0), nil]] {
+            var window = RadarGrowthWindow(settings)
+            for device in order {
+                #expect(window.add(sample(first, seconds: 10, bytes: 100), attribution: .unknown, originalDevice: device) == nil)
+            }
+            let burst = window.add(sample(first, seconds: 11, bytes: 250), attribution: .unknown, originalDevice: 0)
+            #expect(burst?.increaseBytes == 150)
+        }
+    }
+
     @Test func sameIDFrontierResumesInclusivelyAndAckCannotRemoveNewerPendingObservation() async throws {
         let fixture = try RadarFixture()
         defer { fixture.cleanup() }
