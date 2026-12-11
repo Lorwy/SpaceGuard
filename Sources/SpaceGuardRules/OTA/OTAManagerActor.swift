@@ -240,7 +240,12 @@ public actor OTAManagerActor {
         isTransitioning = true
         defer { isTransitioning = false }
 
+        // 提交前检查 1：预取消任务绝不触发拉取或修改状态
+        try Task.checkCancellation()
+
         let payload = try await fetcher.fetchLatest()
+        // 提交前检查 2：非协作拉取器返回载荷后若已取消，在验签与落盘前中止
+        try Task.checkCancellation()
         let verified = try verifier.verify(payload: payload)
 
         if archiveState.seenVersions.contains(verified.pack.packVersion) {
@@ -287,6 +292,8 @@ public actor OTAManagerActor {
             nextState.highestPublishedAt = verified.manifest.publishedAt
         }
 
+        // 提交前检查 3：在任何不可逆落盘前拦截取消，落盘后绝不再响应取消以保证双写同步完整
+        try Task.checkCancellation()
         try archiveStore.save(nextState)
 
         if let ledger {

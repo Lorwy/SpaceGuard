@@ -3344,6 +3344,221 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(preCancelledGate.isCompleted)
     }
 
+    @Test("OTAManagerActor 预取消与非协作拉取器返回后取消均在落盘前中止且不污染状态")
+    func otaManagerAbortsOnPreCancelAndNonCooperativeFetchCancelBeforeCommit() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTACancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_300_000)
+        let builtinPack = try makeBuiltinPack()
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.cancel.v1", packVersion: "1.0.0", path: "~/Library/Caches/CancelV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let fetcher = CancelThenReturnPayloadOTAFetcher(payload: v1, cancelCurrentTaskOnFetch: true)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate }
+        )
+
+        // 1. 预取消子任务调用 applyUpdate：零拉取、不落盘
+        let preCancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await manager.applyUpdate()
+        }
+        do {
+            _ = try await preCancelledTask.value
+            Issue.record("预取消任务调用 applyUpdate 应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("预取消任务抛出了非 CancellationError: \(error)")
+        }
+        #expect(await fetcher.fetchCount == 0)
+        #expect(!FileManager.default.fileExists(atPath: archiveURL.path))
+        let preCancelSnapshot = await manager.currentStatusSnapshot()
+        #expect(preCancelSnapshot.activeVersion == nil)
+        #expect(preCancelSnapshot.availableRollbackVersions.isEmpty)
+        #expect(preCancelSnapshot.highestPublishedAt == nil)
+
+        // 2. 非协作拉取器在拉取时同步取消当前任务但仍返回有效载荷：必须在验签和落盘前中止
+        let midFetchTask = Task {
+            try await manager.applyUpdate()
+        }
+        do {
+            _ = try await midFetchTask.value
+            Issue.record("非协作拉取器返回载荷时若任务已取消应抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("非协作拉取取消抛出了非 CancellationError: \(error)")
+        }
+        #expect(await fetcher.fetchCount == 1)
+        #expect(await fetcher.didCancelCurrentTask)
+        #expect(!FileManager.default.fileExists(atPath: archiveURL.path))
+        let midCancelSnapshot = await manager.currentStatusSnapshot()
+        #expect(midCancelSnapshot.activeVersion == nil)
+        #expect(midCancelSnapshot.availableRollbackVersions.isEmpty)
+        #expect(midCancelSnapshot.highestPublishedAt == nil)
+
+        // 3. 关闭取消注入后再次调用应正常激活（证明 isTransitioning 与 seenVersions 未被污染）
+        await fetcher.setCancelCurrentTaskOnFetch(false)
+        let applied = try await manager.applyUpdate()
+        #expect(applied.packVersion == "1.0.0")
+        let finalSnapshot = await manager.currentStatusSnapshot()
+        #expect(finalSnapshot.activeVersion == "1.0.0")
+        #expect(finalSnapshot.highestPublishedAt == baseDate)
+    }
+
+    @Test("OTASyncCoordinator 取消原样传播 CancellationError、释放单飞锁且不污染冷却时间或错误信息")
+    func otaSyncCoordinatorPropagatesCancellationWithoutPollutingCooldownOrErrorState() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTASyncCancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_400_000)
+        let builtinPack = try makeBuiltinPack()
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.cancel.v1", packVersion: "1.0.0", path: "~/Library/Caches/SyncCancelV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let fetcher = CountingOTAFetcher(payload: v1)
+        let manager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate }
+        )
+
+        // 1. 预取消 + 2. afterSnapshotSuspendHook 内同步取消当前子任务
+        let hookCancelledFlag = ManagedAtomicFlag()
+        let coordinator = OTASyncCoordinator(
+            manager: manager,
+            policy: try OTASyncPolicy(isAutomaticCheckEnabled: true, minimumCheckInterval: 3600),
+            clock: { baseDate },
+            afterSnapshotSuspendHook: {
+                withUnsafeCurrentTask { task in
+                    if let task {
+                        task.cancel()
+                        hookCancelledFlag.mark()
+                    }
+                }
+            }
+        )
+
+        let preCancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await coordinator.checkForUpdates(trigger: .scheduled)
+        }
+        do {
+            _ = try await preCancelledTask.value
+            Issue.record("预取消 checkForUpdates 应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("预取消 checkForUpdates 抛出了非 CancellationError: \(error)")
+        }
+        #expect(await fetcher.fetchCount == 0)
+        let afterPreCancel = await coordinator.status()
+        #expect(!afterPreCancel.isChecking)
+        #expect(afterPreCancel.lastCheckAttemptAt == nil)
+        #expect(afterPreCancel.lastErrorMessage == nil)
+
+        // 2. 在挂起钩子期间取消
+        let hookCancelTask = Task {
+            try await coordinator.checkForUpdates(trigger: .scheduled)
+        }
+        do {
+            _ = try await hookCancelTask.value
+            Issue.record("挂起钩子中取消 checkForUpdates 应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("挂起钩子取消抛出了非 CancellationError: \(error)")
+        }
+        #expect(hookCancelledFlag.value)
+        #expect(await fetcher.fetchCount == 0)
+        let afterHookCancel = await coordinator.status()
+        #expect(!afterHookCancel.isChecking)
+        #expect(afterHookCancel.lastCheckAttemptAt == nil)
+        #expect(afterHookCancel.lastErrorMessage == nil)
+
+        // 3. 拉取中途取消：原样抛出 CancellationError、释放单飞锁、回滚 lastCheckAttemptAt 且不写入错误
+        let cleanCoordinator = OTASyncCoordinator(
+            manager: manager,
+            policy: try OTASyncPolicy(isAutomaticCheckEnabled: true, minimumCheckInterval: 3600),
+            clock: { baseDate }
+        )
+        let suspension = await fetcher.armNextFetchSuspension(label: "syncCoordinator.midCancel")
+        let midFetchTask = Task {
+            try await cleanCoordinator.checkForUpdates(trigger: .scheduled)
+        }
+        defer {
+            midFetchTask.cancel()
+            suspension.release()
+        }
+        try await suspension.waitUntilEntered()
+        midFetchTask.cancel()
+        do {
+            _ = try await midFetchTask.value
+            Issue.record("拉取中途取消应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("拉取中途取消抛出了非 CancellationError: \(error)")
+        }
+        let afterMidCancel = await cleanCoordinator.status()
+        #expect(!afterMidCancel.isChecking)
+        #expect(afterMidCancel.lastCheckAttemptAt == nil)
+        #expect(afterMidCancel.lastErrorMessage == nil)
+        #expect(afterMidCancel.managerSnapshot.activeVersion == nil)
+
+        // 不推进时钟立即再次触发 scheduled：因冷却期未受污染，应立即成功更新至 1.0.0
+        let retryOutcome = try await cleanCoordinator.checkForUpdates(trigger: .scheduled)
+        #expect(retryOutcome == .updated(packVersion: "1.0.0"))
+
+        // 4. 回滚预取消：原样抛出 CancellationError，且保留已激活版本 1.0.0 与清零错误状态
+        let rollbackPreCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await cleanCoordinator.rollbackToPrevious()
+        }
+        do {
+            _ = try await rollbackPreCancelled.value
+            Issue.record("回滚预取消应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("回滚预取消抛出了非 CancellationError: \(error)")
+        }
+        let afterRollbackCancel = await cleanCoordinator.status()
+        #expect(!afterRollbackCancel.isChecking)
+        #expect(afterRollbackCancel.lastErrorMessage == nil)
+        #expect(afterRollbackCancel.managerSnapshot.activeVersion == "1.0.0")
+    }
+
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
@@ -3388,5 +3603,37 @@ private final class AsyncGate: Sendable {
 
     func release() {
         releaseGate.finish(.success(()))
+    }
+}
+
+/// 模拟忽略协作取消、在拉取期间同步取消当前任务并仍返回有效载荷的测试拉取器。
+private actor CancelThenReturnPayloadOTAFetcher: OTAFetching {
+    private let payload: OTAFetchPayload
+    private var cancelCurrentTaskOnFetch: Bool
+    private(set) var fetchCount = 0
+    private(set) var didCancelCurrentTask = false
+
+    init(payload: OTAFetchPayload, cancelCurrentTaskOnFetch: Bool) {
+        self.payload = payload
+        self.cancelCurrentTaskOnFetch = cancelCurrentTaskOnFetch
+    }
+
+    func setCancelCurrentTaskOnFetch(_ enabled: Bool) {
+        cancelCurrentTaskOnFetch = enabled
+    }
+
+    func fetchLatest() async throws -> OTAFetchPayload {
+        fetchCount += 1
+        if cancelCurrentTaskOnFetch {
+            let cancelled = withUnsafeCurrentTask { task -> Bool in
+                guard let task else { return false }
+                task.cancel()
+                return true
+            }
+            if cancelled {
+                didCancelCurrentTask = true
+            }
+        }
+        return payload
     }
 }
