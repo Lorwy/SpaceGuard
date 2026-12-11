@@ -136,15 +136,26 @@ public final class OpsCenterViewModel {
         let errorSource: ErrorMessageSource
     }
 
+    private struct ActiveUndoTarget: Equatable {
+        let operationID: UUID
+        let itemID: UUID
+    }
+
     private let service: any CleanTransactionServicing
     private let clock: @Sendable () -> Date
     private var activePreviewRequestID: UUID?
     private var activeExecution: ActiveExecutionContext?
+    private var activeUndoTarget: ActiveUndoTarget?
     private var verifiedOperationIDs: Set<UUID> = []
     @ObservationIgnored private var historyLoadEpoch: UInt64 = 0
     @ObservationIgnored private var activeHistoryLoadID: UUID?
     @ObservationIgnored private var currentHistoryFailureID: UUID?
     @ObservationIgnored private var errorMessageSource: ErrorMessageSource?
+
+    /// 当前是否有安全撤销正在执行中（防止并发撤销以及与执行/历史刷新竞态）。
+    var isUndoing: Bool {
+        activeUndoTarget != nil
+    }
 
     public init(
         service: any CleanTransactionServicing,
@@ -156,7 +167,7 @@ public final class OpsCenterViewModel {
 
     /// 当前是否已满足确认并执行条件。
     public var canConfirmAndExecute: Bool {
-        guard activeExecution == nil, case let .previewing(manifest, _) = phase else {
+        guard activeExecution == nil, activeUndoTarget == nil, case let .previewing(manifest, _) = phase else {
             return false
         }
         return confirmationDraft.isSatisfied(for: manifest)
@@ -164,7 +175,7 @@ public final class OpsCenterViewModel {
 
     /// 从持久化账本与对账日志加载最近事务历史（跨重启只读恢复；日志损坏或读取失败时锁定撤销）。
     public func loadPersistedHistory(limit: Int = 50) async {
-        guard activeExecution == nil, !isLoadingHistory else {
+        guard activeExecution == nil, activeUndoTarget == nil, !isLoadingHistory else {
             return
         }
         historyLoadEpoch &+= 1
@@ -183,7 +194,8 @@ public final class OpsCenterViewModel {
             let loaded = try await service.loadRecentHistory(limit: limit)
             guard activeHistoryLoadID == loadID,
                   capturedEpoch == historyLoadEpoch,
-                  activeExecution == nil else {
+                  activeExecution == nil,
+                  activeUndoTarget == nil else {
                 return
             }
             let existingByID = Dictionary(uniqueKeysWithValues: history.map { ($0.id, $0) })
@@ -244,8 +256,11 @@ public final class OpsCenterViewModel {
     /// 每次预检分配独立 `requestID`，过时请求返回时一律丢弃。
     @discardableResult
     public func beginPreview(for manifest: OperationManifest) async -> Bool {
-        guard activeExecution == nil else {
-            setErrorMessage("当前已有事务正在执行，暂不能切换或启动新的清单预检", source: .operation)
+        guard activeExecution == nil, activeUndoTarget == nil else {
+            let message = activeUndoTarget != nil
+                ? "当前已有撤销操作正在进行中，暂不能切换或启动新的清单预检"
+                : "当前已有事务正在执行，暂不能切换或启动新的清单预检"
+            setErrorMessage(message, source: .operation)
             return false
         }
 
@@ -299,7 +314,14 @@ public final class OpsCenterViewModel {
     /// 在确认全部风险门禁后绑定独立执行上下文、签发授权并执行事务。
     @discardableResult
     public func confirmAndExecute() async -> OperationExecutionSummary? {
-        guard activeExecution == nil, case let .previewing(manifest, report) = phase else {
+        guard activeExecution == nil else {
+            return nil
+        }
+        guard activeUndoTarget == nil else {
+            setErrorMessage("当前已有撤销操作正在进行中，暂不能执行新事务", source: .operation)
+            return nil
+        }
+        guard case let .previewing(manifest, report) = phase else {
             return nil
         }
         guard confirmationDraft.isSatisfied(for: manifest) else {
@@ -397,6 +419,13 @@ public final class OpsCenterViewModel {
                 errorSource: .operation
             )
         }
+        guard activeUndoTarget == nil else {
+            return UndoRejection(
+                reason: "当前已有撤销操作正在进行中，请等待当前撤销完成",
+                bindToItem: false,
+                errorSource: .operation
+            )
+        }
         guard !isLoadingHistory else {
             return UndoRejection(
                 reason: "正在核验持久化历史与对账日志，核验完成前暂不能发起撤销",
@@ -448,16 +477,52 @@ public final class OpsCenterViewModel {
             setErrorMessage(rejection.reason, source: rejection.errorSource)
             return false
         }
+        invalidateInFlightHistoryLoad()
+        let undoTarget = ActiveUndoTarget(operationID: operationID, itemID: itemID)
+        activeUndoTarget = undoTarget
         clearErrorMessage()
+        defer {
+            if activeUndoTarget == undoTarget {
+                activeUndoTarget = nil
+            }
+        }
         do {
             let updatedOutcome = try await service.restore(operationID: operationID, itemID: itemID)
             invalidateInFlightHistoryLoad()
+            clearErrorMessage(onlyIf: .operation)
             applyUpdatedOutcome(updatedOutcome, forOperationID: operationID)
             return true
         } catch {
-            let reason = "撤销已拒绝（未覆盖任何文件）：\(error.localizedDescription)"
-            setUndoError(reason, forOperationID: operationID, itemID: itemID)
-            setErrorMessage(reason, source: .operation)
+            invalidateInFlightHistoryLoad()
+            if Self.isDefinitelyPreRestoreRejection(error) {
+                let reason = "撤销已拒绝（未覆盖任何文件）：\(error.localizedDescription)"
+                setUndoError(reason, forOperationID: operationID, itemID: itemID)
+                setErrorMessage(reason, source: .operation)
+            } else {
+                // 非白名单错误（含对账结算失败如 systemCallFailed/permissionDenied/storageError 或未知错误）无法确认底层结果，
+                // 必须失效全部本地核验并锁定所有后续撤销，直至重新加载核验账本与对账日志。
+                let reason = "撤销结果待确认（账本或对账状态可能已变更，已暂停全部撤销直至重新核验）：\(error.localizedDescription)"
+                let failureID = UUID()
+                verifiedOperationIDs.removeAll()
+                currentHistoryFailureID = failureID
+                historyVerificationState = .failed(reason)
+                setUndoError(reason, forOperationID: operationID, itemID: itemID)
+                setErrorMessage(reason, source: .historyVerificationFailure(failureID))
+            }
+            return false
+        }
+    }
+
+    /// 仅对明确发生在底层还原动作之前的安全拦截错误继续信任旧核验；
+    /// 任何可能发生在还原后或账本/对账阶段的错误一律视为结果待确认。
+    private static func isDefinitelyPreRestoreRejection(_ error: Error) -> Bool {
+        guard let spaceGuardError = error as? SpaceGuardError else {
+            return false
+        }
+        switch spaceGuardError {
+        case .restoreConflict, .denylistBlocked, .riskLevelBlocked, .toctouMismatch, .invalidPath:
+            return true
+        case .permissionDenied, .systemCallFailed, .storageError, .signatureVerificationFailed, .invalidRulePack, .aiProtocolError, .cancelled:
             return false
         }
     }

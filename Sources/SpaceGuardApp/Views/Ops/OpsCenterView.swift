@@ -180,7 +180,7 @@ public struct OpsCenterView: View {
                         await viewModel.loadPersistedHistory()
                     }
                 }
-                .disabled(viewModel.isLoadingHistory || viewModel.isExecuting)
+                .disabled(viewModel.isLoadingHistory || viewModel.isExecuting || viewModel.isUndoing)
             }
 
             if viewModel.isLoadingHistory && !viewModel.history.isEmpty {
@@ -188,6 +188,16 @@ public struct OpsCenterView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("正在重新核验持久化历史与对账日志，核验完成前已暂停撤销...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if viewModel.isUndoing {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在执行安全不覆盖撤销，完成前已暂停其他撤销、刷新与执行操作...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
