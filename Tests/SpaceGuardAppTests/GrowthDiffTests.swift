@@ -1230,7 +1230,10 @@ final class GrowthDiffTests: XCTestCase {
 
         shellState.navigate(to: .clean)
         pumpWindow(window, hostingView: hostingView)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains(shellState.localization.text("nav.clean.placeholder")))
+        let duplicateFilesHeading = shellState.localization.effectiveLocaleIdentifier == "en"
+            ? "Duplicate files (read only)"
+            : "重复文件（只读）"
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains(duplicateFilesHeading))
 
         window.setContentSize(NSSize(width: 840, height: 560))
         shellState.navigate(to: .growth)
