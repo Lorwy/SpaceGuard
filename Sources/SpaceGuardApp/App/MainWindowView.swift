@@ -32,6 +32,11 @@ struct MainWindowView: View {
                     )
                 case .uninstall:
                     SelectedLocalAppPreviewPage()
+                case .operations:
+                    OpsReadOnlyHostPage(
+                        fdaChecker: shellState.fdaChecker,
+                        localization: localization
+                    )
                 default:
                     detailContent(for: shellState.selectedDestination)
                 }

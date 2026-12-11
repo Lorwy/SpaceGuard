@@ -12,6 +12,16 @@ public actor FeatureLedger {
         database = connection
     }
 
+    /// 仅从已锚定的只读文件描述符反序列化内存只读账本，不创建任何 sidecar、锁或迁移写入。
+    package init(readOnlyLedgerFrom descriptor: Int32) throws {
+        let connection = try SQLiteDatabase(readOnlyHistoryFrom: descriptor)
+        let version = try connection.query("PRAGMA user_version", decode: { try $0.integer(0) }).first
+        guard version == StorageSchema.currentVersion else {
+            throw invalid("unsupported read-only feature ledger schema")
+        }
+        database = connection
+    }
+
     public func close() throws {
         try database.close()
     }
