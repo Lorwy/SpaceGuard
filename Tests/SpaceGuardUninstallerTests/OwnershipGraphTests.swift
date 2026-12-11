@@ -263,6 +263,118 @@ struct OwnershipGraphTests {
         }
     }
 
+    @Test func updatedOwnershipKeepsSharedDescendantProtectionOutsideCurrentFacts() throws {
+        let sharedID = "group.com.example.history"
+        let sharedRoot = "\(virtualHome)/Library/Group Containers/\(sharedID)"
+        let old = try observation("com.example.first", id: 71, version: "1", at: 0, group: sharedID, root: sharedRoot)
+        let current = try observation("com.example.first", id: 71, version: "2", at: 1)
+        let peer = try observation("com.example.peer", id: 72, version: "1", at: 1, group: sharedID)
+        let target = CandidateTargetInput(path: sharedRoot + "/Library/example.db", isDirectory: false)
+
+        var prior = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: .init(homeDirectory: virtualHome))
+        prior.addApps([old, peer])
+        #expect(prior.build().assess(target: target, at: fixedDate).conflictState == .sharedAppGroup)
+
+        for ordered in [[old, peer, current], [current, peer, old]] {
+            var builder = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: .init(homeDirectory: virtualHome))
+            builder.addApps(ordered)
+            let graph = builder.build()
+            #expect(graph.appsByKey[old.installationKey] == current)
+            #expect(graph.appGroupIndex[sharedID]?.map(\.installationKey) == [peer.installationKey])
+            #expect(graph.edges.allSatisfy { $0.targetPath != sharedRoot })
+            let result = graph.assess(target: target, at: fixedDate)
+            #expect(result.conflictState == .sharedAppGroup && result.isBlockedFromSelection)
+            #expect(result.hasEvidenceGap && !result.defaultSelected)
+            #expect(result.edges.isEmpty && result.referencingApps.isEmpty)
+        }
+    }
+
+    @Test func olderTeamAndReceiptSignalsBlockWithoutReappearingAsCurrentEvidence() throws {
+        let targetPath = "\(virtualHome)/Library/Caches/shared-data"
+        let prior = try observation("com.example.historical", id: 76, version: "1", at: 0, team: "EXAMPLETEAM", receiptPath: targetPath)
+        let current = try observation("com.example.historical", id: 76, version: "2", at: 1)
+        let peer = try observation("com.example.peer", id: 77, version: "1", at: 1, team: "EXAMPLETEAM", receiptPath: targetPath)
+        var builder = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: .init(homeDirectory: virtualHome))
+        builder.addApps([current, peer, prior])
+        let graph = builder.build()
+        #expect(graph.teamIndex["EXAMPLETEAM"]?.map(\.installationKey) == [peer.installationKey])
+        #expect(graph.edgesByTargetPath[targetPath]?.map(\.appInstallationKey) == [peer.installationKey])
+        let byPath = graph.assess(target: .init(path: targetPath), at: fixedDate)
+        let byTeam = graph.assess(target: .init(path: targetPath + "/other", associatedTeamID: "EXAMPLETEAM"), at: fixedDate)
+        for result in [byPath, byTeam] {
+            #expect(result.conflictState == .sharedComponent && result.isBlockedFromSelection)
+            #expect(result.referencingApps == [peer.installationKey])
+            #expect(result.edges.allSatisfy { $0.appInstallationKey == peer.installationKey })
+        }
+    }
+
+    @Test func tiedConflictingOwnershipHasNoCurrentWinnerAndKeepsRecordedGaps() throws {
+        let first = try observation("com.example.equal", id: 73, version: "1", at: 0)
+        let second = try observation("com.example.equal", id: 73, version: "2", at: 0)
+        let otherInstall = try observation("com.example.equal", id: 74, version: "1", at: 1)
+        let failure = SignalReadFailure(path: "/VirtualFixture/unavailable", kind: .sandboxContainer, reason: "覆盖未确认")
+        let unknownTarget = CandidateTargetInput(path: "\(virtualHome)/Library/Caches/unconfirmed")
+
+        var baselineResult: TargetOwnershipAssessment?
+        for ordered in [[first, second, otherInstall], [otherInstall, second, first]] {
+            var builder = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: .init(homeDirectory: virtualHome))
+            builder.addCollectionResult(.init(record: ordered[0], readFailures: [failure], unverifiedRoots: [failure.path]))
+            builder.addApps(Array(ordered.dropFirst()))
+            let graph = builder.build()
+            #expect(graph.appsByKey[first.installationKey] == nil)
+            #expect(graph.appsByKey[otherInstall.installationKey] == otherInstall)
+            #expect(graph.edges.allSatisfy { $0.appInstallationKey != first.installationKey })
+            #expect(graph.discoveryCoverage == .incomplete)
+            #expect(graph.readFailures.contains(failure) && graph.readFailures.count == 2)
+            #expect(graph.unverifiedRoots == [failure.path])
+
+            let result = graph.assess(target: unknownTarget, at: fixedDate)
+            #expect(result.ownershipClassification == .uncertainDueToCoverageGap && result.isBlockedFromSelection)
+            #expect(!result.defaultSelected)
+            if let baselineResult { #expect(baselineResult == result) } else { baselineResult = result }
+            let duplicate = graph.assess(target: .init(path: unknownTarget.path, associatedBundleID: "com.example.equal"))
+            #expect(duplicate.conflictState == .duplicateBundleCopy && duplicate.isBlockedFromSelection)
+            #expect(!duplicate.referencingApps.contains(first.installationKey))
+        }
+    }
+
+    @Test func identicalObservationsAreIdempotentAndLaterSuccessDoesNotEraseReadFailure() throws {
+        let first = try observation("com.example.idempotent", id: 75, version: "1", at: 0)
+        let newer = try observation("com.example.idempotent", id: 75, version: "2", at: 1)
+        let failure = SignalReadFailure(path: "/VirtualFixture/missing", kind: .packageReceipt, reason: "未确认")
+        var builder = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: .init(homeDirectory: virtualHome))
+        builder.addApps([first, first])
+        #expect(builder.build().appsByKey[first.installationKey] == first)
+        #expect(builder.build().edges.count == 1)
+        #expect(!builder.build().hasCoverageGap)
+        builder.addCollectionResult(.init(record: first, readFailures: [failure]))
+        builder.addApp(newer)
+        let graph = builder.build()
+        #expect(graph.appsByKey[first.installationKey] == newer)
+        #expect(graph.discoveryCoverage == .incomplete && graph.readFailures == [failure])
+    }
+
+    private func observation(
+        _ bundle: String, id: UInt64, version: String, at seconds: TimeInterval,
+        group: String? = nil, root: String? = nil, team: String? = nil, receiptPath: String? = nil
+    ) throws -> InstalledAppRecord {
+        let containers: [SandboxContainerSignal]
+        if let group, let root {
+            containers = [.init(metadataIdentifier: group, containerPath: root, isGroupContainer: true)]
+        } else {
+            containers = []
+        }
+        return try InstalledAppRecord(
+            installation: FileIdentity(volumeID: 1, fileID: id), bundlePath: "/VirtualApps/App-\(id).app",
+            bundleInfo: .init(bundleID: bundle, shortVersion: version),
+            codeSignature: .init(teamID: team, signatureState: group == nil && team == nil ? .unknown : .signed,
+                                 applicationGroups: group.map { [$0] } ?? []),
+            containers: containers,
+            packageReceipts: receiptPath.map { [.init(packageID: bundle, installPrefixPath: "/", ownedPaths: [$0])] } ?? [],
+            observedAt: fixedDate.addingTimeInterval(seconds)
+        )
+    }
+
     @Test func duplicateBundleCopyBlocksSharedServiceDirectories() throws {
         let copy1 = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 1001),
