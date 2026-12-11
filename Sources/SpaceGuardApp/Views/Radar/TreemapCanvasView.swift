@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// Treemap 顶部面包屑导航栏，支持点击任意上级目录一键回退。
@@ -86,6 +87,8 @@ public struct TreemapBreadcrumbBar: View {
 ///
 /// 支持单击选中节点、双击目录节点下钻进入子目录。
 public struct TreemapCanvasView: View {
+    @Environment(\.locale) private var locale
+
     /// 当前目录的子节点列表
     public let nodes: [RadarTreeNode]
 
@@ -136,6 +139,10 @@ public struct TreemapCanvasView: View {
                     Canvas { context, size in
                         drawTreemap(items: items, in: &context, canvasSize: size)
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: locale.language.languageCode?.identifier == "en"
+                                             ? "Space map" : "空间地图"))
+                    .accessibilityValue(Text(verbatim: Self.accessibleSummary(items: items, locale: locale)))
                     .contentShape(Rectangle())
                     .gesture(
                         SpatialTapGesture(count: 2)
@@ -161,6 +168,46 @@ public struct TreemapCanvasView: View {
         }
     }
 
+    /// 只报告 Canvas 实际绘制的同层条目，不外推到目录总量、整卷或可释放字节。
+    static func accessibleSummary(items: [TreemapRectItem], locale: Locale) -> String {
+        let isEnglish = locale.language.languageCode?.identifier == "en"
+        let navigation = isEnglish
+            ? "Use the directory tree below to select items or open a folder."
+            : "请使用下方目录树选择条目或下钻。"
+        var total = 0.0
+        var top: [TreemapRectItem] = []
+        for item in items where item.allocatedBytes > 0 && Self.drawnRect(item) != nil {
+            total += Double(item.allocatedBytes)
+            let index = top.firstIndex {
+                item.allocatedBytes > $0.allocatedBytes
+                    || (item.allocatedBytes == $0.allocatedBytes && item.nodeID.utf8.lexicographicallyPrecedes($0.nodeID.utf8))
+            } ?? top.endIndex
+            if index < 3 {
+                top.insert(item, at: index)
+                if top.count > 3 { top.removeLast() }
+            }
+        }
+        guard total > 0 else {
+            return (isEnglish ? "No visible items in this map. " : "当前地图没有绘制条目。") + navigation
+        }
+        let entries = top.map { item in
+            let share = Double(item.allocatedBytes) / total
+            // 小于显示精度时避免把正占用朗读为零。
+            let percent = share < 0.001
+                ? (isEnglish ? "less than 0.1%" : "小于 0.1%")
+                : share.formatted(.percent.precision(.fractionLength(0...1)).locale(locale))
+            return "\(item.label): \(percent)"
+        }.joined(separator: isEnglish ? "; " : "；")
+        return isEnglish
+            ? "Largest shares of the allocated space shown in this map: \(entries). \(navigation)"
+            : "当前地图所绘制条目的主要物理占用比例：\(entries)。\(navigation)"
+    }
+
+    private static func drawnRect(_ item: TreemapRectItem) -> CGRect? {
+        let inset = item.rect.insetBy(dx: 1.5, dy: 1.5)
+        return inset.width > 1 && inset.height > 1 ? inset : nil
+    }
+
     private func drawTreemap(
         items: [TreemapRectItem],
         in context: inout GraphicsContext,
@@ -168,10 +215,7 @@ public struct TreemapCanvasView: View {
     ) {
         let _ = canvasSize
         for (index, item) in items.enumerated() {
-            let insetRect = item.rect.insetBy(dx: 1.5, dy: 1.5)
-            guard insetRect.width > 1, insetRect.height > 1 else {
-                continue
-            }
+            guard let insetRect = Self.drawnRect(item) else { continue }
 
             let isSelected = (item.nodeID == selectedNodeID)
             let path = RoundedRectangle(cornerRadius: 4).path(in: insetRect)
