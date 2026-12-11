@@ -3,6 +3,7 @@ import Foundation
 import SpaceGuardCore
 @testable import SpaceGuardRules
 import SpaceGuardStorage
+import SQLite3
 import Testing
 
 private let otaFixtureHome = "/Users/OTAFixture"
@@ -2279,6 +2280,565 @@ struct OTARecoveryAndSyncCoordinatorTests {
         let status = await coordinator.status()
         #expect(status.lastCheckAttemptAt == nil)
         #expect(!status.isChecking)
+    }
+
+    @Test("OTAManagerActor 与 FeatureLedger 全生命周期双写同步及跨重启一致性核验")
+    func otaManagerAndFeatureLedgerLifecycleSyncAcrossRestarts() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerSync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTASyncV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v2", packVersion: "2.0.0", path: "~/Library/Caches/OTASyncV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let ledger1 = try FeatureLedger(databaseURL: dbURL)
+        let fetcher = MockOTAFetcher(payload: v1)
+        let manager1 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger1,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(180) }
+        )
+        #expect(await !manager1.isArchivePausedForRecovery())
+
+        _ = try await manager1.applyUpdate()
+        await fetcher.setPayload(v2)
+        _ = try await manager1.applyUpdate()
+
+        #expect(try await ledger1.activeRulePack(source: .ota)?.version == "2.0.0")
+        #expect(try await ledger1.cleanupRules(source: .ota, version: "2.0.0").map(\.id) == ["ota.sync.v2"])
+        try await ledger1.close()
+
+        // 重启后用新 Ledger 实例打开并审计一致性
+        let ledger2 = try FeatureLedger(databaseURL: dbURL)
+        let manager2 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger2,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(240) }
+        )
+        let snap2 = await manager2.currentStatusSnapshot()
+        #expect(!snap2.isArchiveLocked)
+        #expect(snap2.activeVersion == "2.0.0")
+
+        // 回滚至 v1，再回滚至无 OTA 基线，均同步更新账本并在重启后通过一致性审计
+        let rolledToV1 = try await manager2.rollbackToPrevious()
+        #expect(rolledToV1 == "1.0.0")
+        #expect(try await ledger2.activeRulePack(source: .ota)?.version == "1.0.0")
+
+        let rolledToBaseline = try await manager2.rollbackToPrevious()
+        #expect(rolledToBaseline == nil)
+        #expect(try await ledger2.activeRulePack(source: .ota) == nil)
+        try await ledger2.close()
+
+        let ledger3 = try FeatureLedger(databaseURL: dbURL)
+        let manager3 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger3,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+        let snap3 = await manager3.currentStatusSnapshot()
+        #expect(!snap3.isArchiveLocked)
+        #expect(snap3.activeVersion == nil)
+        try await ledger3.close()
+    }
+
+    @Test("启动发现 OTA 档案与 FeatureLedger 漂移时立即 fail-closed 锁定并降级基线")
+    func otaManagerLocksFailClosedWhenStartupLedgerDivergesFromArchive() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerDiverge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.diverge.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTADivergeV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        // 先仅用无 ledger 管理器写入档案 v1，此时账本内没有任何记录 -> 启动审计必须锁定
+        let fetcher = MockOTAFetcher(payload: v1)
+        let archiveOnlyManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await archiveOnlyManager.applyUpdate()
+
+        let emptyLedger = try FeatureLedger(databaseURL: dbURL)
+        let lockedManager = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: emptyLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(120) }
+        )
+        let snap = await lockedManager.currentStatusSnapshot()
+        #expect(snap.isArchiveLocked)
+        #expect(snap.activeVersion == nil)
+        #expect(snap.lockReason != nil)
+        try await emptyLedger.close()
+    }
+
+    @Test("OTA 双写账本中途失败时立即 fail-closed 锁定并在可信恢复后对齐解锁")
+    func otaManagerDualWriteFailureLocksAndSupportsTrustedRecoveryAlignment() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerFail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dual.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTADualV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dual.v2", packVersion: "2.0.0", path: "~/Library/Caches/OTADualV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(180),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let failNextSync = ManagedAtomicFlag()
+        failNextSync.mark()
+
+        let ledger1 = try FeatureLedger(databaseURL: dbURL)
+        let fetcher = MockOTAFetcher(payload: v1)
+        let manager1 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger1,
+            beforeLedgerSyncHook: {
+                if failNextSync.value {
+                    throw SpaceGuardError.storageError(reason: "模拟 FeatureLedger 双写中断")
+                }
+            },
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+
+        do {
+            _ = try await manager1.applyUpdate()
+            Issue.record("双写中断应抛出 SpaceGuardError")
+        } catch is SpaceGuardError {}
+        let lockedSnap = await manager1.currentStatusSnapshot()
+        #expect(lockedSnap.isArchiveLocked)
+        #expect(lockedSnap.activeVersion == nil)
+        #expect(try await ledger1.activeRulePack(source: .ota) == nil)
+
+        // 账本同步钩子仍失败时，recoverLockedArchiveToBaseline 必须拒绝解锁且不动档案
+        do {
+            _ = try await manager1.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: baseDate)
+            Issue.record("账本同步失败时应拒绝恢复并抛出 SpaceGuardError")
+        } catch is SpaceGuardError {}
+        #expect(await manager1.isArchivePausedForRecovery())
+        try await ledger1.close()
+
+        // 取消故障注入并用新 Ledger 实例启动：启动审计仍保持锁定；执行可信恢复后对齐解锁
+        let ledger2 = try FeatureLedger(databaseURL: dbURL)
+        let manager2 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger2,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(240) }
+        )
+        #expect(await manager2.isArchivePausedForRecovery())
+
+        let recoveryResult = try await manager2.recoverLockedArchive(
+            with: v2,
+            trustedMinimumPublishedAt: baseDate
+        )
+        #expect(recoveryResult.activeVersion == "2.0.0")
+        #expect(await !manager2.isArchivePausedForRecovery())
+        #expect(try await ledger2.activeRulePack(source: .ota)?.version == "2.0.0")
+        try await ledger2.close()
+
+        // 再次重启以正常账本核验完全一致
+        let ledger3 = try FeatureLedger(databaseURL: dbURL)
+        let manager3 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger3,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+        let snap3 = await manager3.currentStatusSnapshot()
+        #expect(!snap3.isArchiveLocked)
+        #expect(snap3.activeVersion == "2.0.0")
+        try await ledger3.close()
+    }
+
+    @Test("账本等价 JSON 定义可通过核验恢复；规则正文或启用状态篡改在启动和回滚前均被锁定拒绝")
+    func otaManagerVerifiesFullRuleContentAndEnabledFlagOnStartupAndBeforeRollback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTAContentVerify-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.content.v1", packVersion: "1.0.0", path: "~/Library/Caches/ContentV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.content.v2", packVersion: "2.0.0", path: "~/Library/Caches/ContentV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        // 1. 同 ID/同定义（不同空白/键序的等价 JSON）正常合成记录写入档案与账本 -> 启动核验通过并恢复激活
+        let validArchiveURL = tempDir.appendingPathComponent("valid-archive.json")
+        let validDBURL = tempDir.appendingPathComponent("valid-ledger.sqlite")
+        let fetcher = MockOTAFetcher(payload: v1)
+        let seedManager = try OTAManagerActor(
+            archiveURL: validArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await seedManager.applyUpdate()
+
+        let equivLedger = try FeatureLedger(databaseURL: validDBURL)
+        let v1RulesObj = try #require(try JSONSerialization.jsonObject(with: v1.rulesData) as? [String: Any])
+        let v1RuleDict = try #require((v1RulesObj["rules"] as? [[String: Any]])?.first)
+        let prettyRuleData = try JSONSerialization.data(withJSONObject: v1RuleDict, options: [.prettyPrinted])
+        let prettyRuleJSON = String(decoding: prettyRuleData, as: UTF8.self)
+        try await equivLedger.storeRulePack(
+            RulePackVersion(
+                version: "1.0.0",
+                source: .ota,
+                signatureEd25519: v1.signatureData,
+                installedAt: baseDate.addingTimeInterval(60),
+                isActive: true,
+                rollbackEligible: true
+            ),
+            rules: [CleanupRule(id: "ota.content.v1", definitionJSON: prettyRuleJSON, enabled: true)]
+        )
+        let restoredManager = try await OTAManagerActor.openWithLedger(
+            archiveURL: validArchiveURL,
+            ledger: equivLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(90) }
+        )
+        #expect(await restoredManager.activeOTAVersion() == "1.0.0")
+        #expect(await !restoredManager.isArchivePausedForRecovery())
+        try await equivLedger.close()
+
+        // 2. 同 ID、同数量、同签名，但账本规则正文被篡改或 enabled=false -> 启动核验必须锁定
+        for (idx, tamperedEnabled, tamperedPath) in [(0, false, "~/Library/Caches/ContentV1"), (1, true, "~/Library/Caches/TamperedPath")] {
+            let badDBURL = tempDir.appendingPathComponent("bad-ledger-\(idx).sqlite")
+            let badLedger = try FeatureLedger(databaseURL: badDBURL)
+            var badDict = v1RuleDict
+            var matchDict = (badDict["match"] as? [String: Any]) ?? [:]
+            matchDict["path"] = tamperedPath
+            badDict["match"] = matchDict
+            let badJSON = String(decoding: try JSONSerialization.data(withJSONObject: badDict, options: [.sortedKeys]), as: UTF8.self)
+            try await badLedger.storeRulePack(
+                RulePackVersion(
+                    version: "1.0.0",
+                    source: .ota,
+                    signatureEd25519: v1.signatureData,
+                    installedAt: baseDate.addingTimeInterval(60),
+                    isActive: true,
+                    rollbackEligible: true
+                ),
+                rules: [CleanupRule(id: "ota.content.v1", definitionJSON: badJSON, enabled: tamperedEnabled)]
+            )
+            let lockedManager = try await OTAManagerActor.openWithLedger(
+                archiveURL: validArchiveURL,
+                ledger: badLedger,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(90) }
+            )
+            #expect(await lockedManager.isArchivePausedForRecovery())
+            #expect(await lockedManager.activeOTAVersion() == nil)
+            try await badLedger.close()
+        }
+
+        // 3. 运行期回滚前目标账本规则内容被篡改（v2 活跃、回滚栈含 v1，但账本 v1 规则被改）：
+        //    回滚前必须拒绝激活 v1 并立即进入锁定，保持档案不切向 v1
+        let rbArchiveURL = tempDir.appendingPathComponent("rb-archive.json")
+        let rbDBURL = tempDir.appendingPathComponent("rb-ledger.sqlite")
+        let rbSeedManager = try OTAManagerActor(
+            archiveURL: rbArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await rbSeedManager.applyUpdate()
+        await fetcher.setPayload(v2)
+        _ = try await rbSeedManager.applyUpdate()
+
+        // 构造一个 v2 一致、但 v1 规则正文被篡改的账本（通过无 ledger 打开？不，用 openWithLedger 前先写入，
+        // 这里先用正常一致账本打开后再在同库另建不一致？直接构造先开后：为了测回滚前拦住，
+        // 我们使用 v1 正确入库 + applyUpdate v2 后，再在同 SQLite 用 SQL UPDATE 仅改 v1 definition_json？
+        // 没有直接 SQL 入口就用两条记录分别 store：v1 篡改版 + v2 正常版，先验证启动审计锁住它；
+        // 更进一步验证运行时直接对回滚目标做校验：当 v1 与 v2 在账本中且 v1 规则被改时，
+        // rollback(to: "1.0.0") 在调用时会先于 recordRulePackRollback 校验并锁定）
+        let rbLedger = try FeatureLedger(databaseURL: rbDBURL)
+        var tamperedV1Dict = v1RuleDict
+        var tamperedV1Match = (tamperedV1Dict["match"] as? [String: Any]) ?? [:]
+        tamperedV1Match["path"] = "~/Library/Caches/TamperedRollbackTarget"
+        tamperedV1Dict["match"] = tamperedV1Match
+        let tamperedV1JSON = String(decoding: try JSONSerialization.data(withJSONObject: tamperedV1Dict, options: [.sortedKeys]), as: UTF8.self)
+        try await rbLedger.storeRulePack(
+            RulePackVersion(
+                version: "1.0.0",
+                source: .ota,
+                signatureEd25519: v1.signatureData,
+                installedAt: baseDate.addingTimeInterval(60),
+                isActive: false,
+                rollbackEligible: true
+            ),
+            rules: [CleanupRule(id: "ota.content.v1", definitionJSON: tamperedV1JSON, enabled: true)]
+        )
+        let v2RulesObj = try #require(try JSONSerialization.jsonObject(with: v2.rulesData) as? [String: Any])
+        let v2RuleDict = try #require((v2RulesObj["rules"] as? [[String: Any]])?.first)
+        let v2RuleJSON = String(decoding: try JSONSerialization.data(withJSONObject: v2RuleDict, options: [.sortedKeys]), as: UTF8.self)
+        try await rbLedger.storeRulePack(
+            RulePackVersion(
+                version: "2.0.0",
+                source: .ota,
+                signatureEd25519: v2.signatureData,
+                installedAt: baseDate.addingTimeInterval(150),
+                isActive: true,
+                rollbackEligible: true
+            ),
+            rules: [CleanupRule(id: "ota.content.v2", definitionJSON: v2RuleJSON, enabled: true)]
+        )
+
+        let rbLockedOnStartup = try await OTAManagerActor.openWithLedger(
+            archiveURL: rbArchiveURL,
+            ledger: rbLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(200) }
+        )
+        #expect(await rbLockedOnStartup.isArchivePausedForRecovery())
+        #expect(await rbLockedOnStartup.activeOTAVersion() == nil)
+        do {
+            try await rbLockedOnStartup.rollback(to: "1.0.0")
+            Issue.record("目标回滚版本账本规则内容不一致时必须保持锁定并拒绝回滚")
+        } catch is SpaceGuardError {}
+        #expect(try await rbLedger.activeRulePack(source: .ota)?.version == "2.0.0")
+        try await rbLedger.close()
+
+        // 3b. 已解锁运行期回滚前拦截：正常启动并连续热更 v1 -> v2 后，在运行期篡改账本 v1 规则 enabled=0 或正文，
+        //     分别验证 rollbackToPrevious() 与 rollback(to: "1.0.0") 均在修改档案/账本前锁定并拒绝激活
+        for (idx, sqlUpdate) in [
+            "UPDATE CleanupRule SET enabled = 0 WHERE source = 'ota' AND pack_version = '1.0.0';",
+            "UPDATE CleanupRule SET definition_json = '{\"id\":\"ota.content.v1\",\"tampered\":true}' WHERE source = 'ota' AND pack_version = '1.0.0';"
+        ].enumerated() {
+            let liveArchiveURL = tempDir.appendingPathComponent("live-rb-archive-\(idx).json")
+            let liveDBURL = tempDir.appendingPathComponent("live-rb-ledger-\(idx).sqlite")
+            let liveFetcher = MockOTAFetcher(payload: v1)
+            let liveLedger = try FeatureLedger(databaseURL: liveDBURL)
+            let liveManager = try await OTAManagerActor.openWithLedger(
+                archiveURL: liveArchiveURL,
+                ledger: liveLedger,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: liveFetcher,
+                clock: { baseDate.addingTimeInterval(60) }
+            )
+            _ = try await liveManager.applyUpdate()
+            await liveFetcher.setPayload(v2)
+            _ = try await liveManager.applyUpdate()
+            #expect(await !liveManager.isArchivePausedForRecovery())
+            #expect(await liveManager.activeOTAVersion() == "2.0.0")
+
+            try executeRawSQL(sqlUpdate, databaseURL: liveDBURL)
+
+            do {
+                if idx == 0 {
+                    _ = try await liveManager.rollbackToPrevious()
+                } else {
+                    try await liveManager.rollback(to: "1.0.0")
+                }
+                Issue.record("已解锁运行期回滚目标规则内容或启用状态被篡改时必须锁定并拒绝")
+            } catch is SpaceGuardError {}
+
+            #expect(await liveManager.isArchivePausedForRecovery())
+            #expect(await liveManager.activeOTAVersion() == nil)
+            #expect(try await liveLedger.activeRulePack(source: .ota)?.version == "2.0.0")
+            try await liveLedger.close()
+        }
+
+        // 4. SQLite 字节不同但 Swift Unicode 规范等价的重复 rule.id（NFC vs NFD）不得触发 Dictionary(uniqueKeysWithValues:) 崩溃，
+        //    必须可失败查重并进入锁定降级基线
+        let unicodeArchiveURL = tempDir.appendingPathComponent("unicode-dup-archive.json")
+        let unicodeDBURL = tempDir.appendingPathComponent("unicode-dup-ledger.sqlite")
+        let nfcID = "ota.dup.\u{00E9}"
+        let nfdID = "ota.dup.e\u{0301}"
+        let dupArchivePayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dup.first", packVersion: "1.0.0", path: "~/Library/Caches/DupFirst", defaultSelected: false),
+                makeRuleEntry(id: "ota.dup.second", packVersion: "1.0.0", path: "~/Library/Caches/DupSecond", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let dupSeedManager = try OTAManagerActor(
+            archiveURL: unicodeArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: MockOTAFetcher(payload: dupArchivePayload),
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await dupSeedManager.applyUpdate()
+
+        let dupLedger = try FeatureLedger(databaseURL: unicodeDBURL)
+        let dupRuleJSON1 = String(
+            decoding: try JSONSerialization.data(
+                withJSONObject: makeRuleEntry(id: nfcID, packVersion: "1.0.0", path: "~/Library/Caches/DupNFC", defaultSelected: false),
+                options: [.sortedKeys]
+            ),
+            as: UTF8.self
+        )
+        let dupRuleJSON2 = String(
+            decoding: try JSONSerialization.data(
+                withJSONObject: makeRuleEntry(id: nfdID, packVersion: "1.0.0", path: "~/Library/Caches/DupNFD", defaultSelected: false),
+                options: [.sortedKeys]
+            ),
+            as: UTF8.self
+        )
+        try await dupLedger.storeRulePack(
+            RulePackVersion(
+                version: "1.0.0",
+                source: .ota,
+                signatureEd25519: dupArchivePayload.signatureData,
+                installedAt: baseDate.addingTimeInterval(60),
+                isActive: true,
+                rollbackEligible: true
+            ),
+            rules: [
+                CleanupRule(id: nfcID, definitionJSON: dupRuleJSON1, enabled: true),
+                CleanupRule(id: nfdID, definitionJSON: dupRuleJSON2, enabled: true)
+            ]
+        )
+
+        let dupLockedManager = try await OTAManagerActor.openWithLedger(
+            archiveURL: unicodeArchiveURL,
+            ledger: dupLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: MockOTAFetcher(payload: dupArchivePayload),
+            clock: { baseDate.addingTimeInterval(90) }
+        )
+        #expect(await dupLockedManager.isArchivePausedForRecovery())
+        #expect(await dupLockedManager.activeOTAVersion() == nil)
+        try await dupLedger.close()
+    }
+
+    private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let openedDB = db else {
+            if let db { sqlite3_close(db) }
+            throw SpaceGuardError.storageError(reason: "无法打开临时 SQLite 执行篡改测试")
+        }
+        defer { sqlite3_close(openedDB) }
+        sqlite3_busy_timeout(openedDB, 3000)
+        guard sqlite3_exec(openedDB, sql, nil, nil, nil) == SQLITE_OK else {
+            throw SpaceGuardError.storageError(reason: "临时 SQLite 执行更新失败")
+        }
     }
 }
 
