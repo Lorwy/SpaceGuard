@@ -14,10 +14,16 @@ public final class AIInterpreterViewModel {
         let client: AIAuthorizedTransportClient
     }
 
+    private struct PendingAuthorizedApproval {
+        let preview: AIPreparedRequestPreview
+        let token: AIPerRequestConsentToken
+    }
+
     /// 当前运行模式（默认 `.off`）
     public var mode: AIProviderMode = .off {
         didSet {
             if oldValue != mode {
+                draftMutationEpoch &+= 1
                 invalidateConsentAndPreview()
                 if mode == .off {
                     cancelInFlightTaskOnly()
@@ -28,20 +34,42 @@ public final class AIInterpreterViewModel {
     }
     /// 服务端点 URL 字符串
     public var endpointURLString: String = "" {
-        didSet { if oldValue != endpointURLString { invalidateConsentAndPreview() } }
+        didSet {
+            if oldValue != endpointURLString {
+                draftMutationEpoch &+= 1
+                invalidateConsentAndPreview()
+            }
+        }
     }
     /// 模型名称
     public var modelName: String = "" {
-        didSet { if oldValue != modelName { invalidateConsentAndPreview() } }
+        didSet {
+            if oldValue != modelName {
+                draftMutationEpoch &+= 1
+                invalidateConsentAndPreview()
+            }
+        }
     }
     /// Keychain 账户引用名（仅在 `.remote` 模式使用，绝不存储明文密钥）
     public var keychainAccount: String = "" {
-        didSet { if oldValue != keychainAccount { invalidateConsentAndPreview() } }
+        didSet {
+            if oldValue != keychainAccount {
+                draftMutationEpoch &+= 1
+                invalidateConsentAndPreview()
+            }
+        }
     }
     /// 当前界面语言
     public var locale: AILocale = .zhHans {
-        didSet { if oldValue != locale { invalidateConsentAndPreview() } }
+        didSet {
+            if oldValue != locale {
+                draftMutationEpoch &+= 1
+                invalidateConsentAndPreview()
+            }
+        }
     }
+    /// 当前视图绑定的目标安全上下文（目标变更时立即作废既有预览与单次许可）
+    public private(set) var boundTargetContext: AITargetSafetyContext?
     /// 是否正在执行离线模拟诊断、受控传输或解释
     public private(set) var isBusy: Bool = false
     /// 离线模拟连通性诊断状态
@@ -61,7 +89,8 @@ public final class AIInterpreterViewModel {
     private let authorizedSession: AuthorizedSession?
     private let denylist: HardcodedDenylist
     private let homeDirectory: String
-    @ObservationIgnored private var pendingAuthorizedApproval: (preview: AIPreparedRequestPreview, token: AIPerRequestConsentToken)?
+    @ObservationIgnored private var draftMutationEpoch: UInt64 = 0
+    private var pendingAuthorizedApproval: PendingAuthorizedApproval?
     @ObservationIgnored private var activeAuthorizedTask: Task<AIRiskGateEvaluation, Error>?
     @ObservationIgnored private var activeAuthorizedTaskID: UUID?
 
@@ -91,6 +120,20 @@ public final class AIInterpreterViewModel {
             return false
         }
         return preparedPreview == approval.preview
+    }
+
+    /// 针对指定目标检查是否允许授予一次性发送许可
+    public func canApproveOneShotConsent(for target: AITargetSafetyContext) -> Bool {
+        canApproveOneShotConsent
+            && boundTargetContext == target
+            && preparedPreview?.targetContext == target
+    }
+
+    /// 针对指定目标检查是否允许执行已授权的受控解释传输
+    public func canExecuteAuthorizedExplanation(for target: AITargetSafetyContext) -> Bool {
+        canExecuteAuthorizedExplanation
+            && boundTargetContext == target
+            && pendingAuthorizedApproval?.preview.targetContext == target
     }
 
     /// 预览中的脱敏路径类别
@@ -153,6 +196,9 @@ public final class AIInterpreterViewModel {
     }
 
     private func currentDraftConfiguration() -> AIProviderConfiguration {
+        guard mode != .off else {
+            return .disabled
+        }
         let trimmedURL = endpointURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedURL = trimmedURL.isEmpty ? nil : URL(string: trimmedURL)
         let trimmedAccount = keychainAccount.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,13 +211,27 @@ public final class AIInterpreterViewModel {
         )
     }
 
+    /// 同步当前视图目标上下文：若目标发生变化，立即作废旧预览、旧单次许可与旧配置任务代次。
+    public func syncTargetContext(_ target: AITargetSafetyContext) {
+        if boundTargetContext != target {
+            draftMutationEpoch &+= 1
+            boundTargetContext = target
+            invalidateConsentAndPreview()
+        }
+    }
+
     /// 同步界面配置到权威边界与离线解释器，并返回当前配置代次。
+    /// 若异步跨越期间发生草稿修改、目标切换或撤回，绝不将旧草稿写回权威配置。
     @discardableResult
     public func applyConfiguration() async -> UInt64 {
+        let capturedEpoch = draftMutationEpoch
         let config = currentDraftConfiguration()
         let actorGeneration = await interpreter.updateConfiguration(config)
         guard let session = authorizedSession else {
             return actorGeneration
+        }
+        guard capturedEpoch == draftMutationEpoch else {
+            return session.authority.currentConfigurationState().generation
         }
         let state = session.authority.currentConfigurationState()
         if state.configuration != config {
@@ -182,42 +242,66 @@ public final class AIInterpreterViewModel {
 
     /// 纯本地离线模拟连通性诊断（强制绑定当前配置代次）。
     public func testConnectivityOfflineSimulation() async {
+        let capturedEpoch = draftMutationEpoch
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
         let generation = await applyConfiguration()
-        connectivityDiagnostic = await interpreter.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
+        let diagnostic = await interpreter.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
+        if capturedEpoch == draftMutationEpoch {
+            connectivityDiagnostic = diagnostic
+        }
     }
 
-    /// 在解释前生成脱敏请求预览快照（受控模式由权威边界直接派生，零代次漂移）。
+    /// 在解释前生成脱敏请求预览快照（受控模式由权威边界直接派生，零代次漂移；旧任务不得覆盖撤回或新目标）。
     public func prepareEnvelopePreview(for target: AITargetSafetyContext) async {
+        syncTargetContext(target)
+        draftMutationEpoch &+= 1
+        let capturedEpoch = draftMutationEpoch
         pendingAuthorizedApproval = nil
         errorMessage = nil
         do {
+            let preview: AIPreparedRequestPreview
             if let session = authorizedSession {
                 _ = await applyConfiguration()
-                preparedPreview = try session.authority.prepareRequestPreview(
+                guard capturedEpoch == draftMutationEpoch,
+                      boundTargetContext == target else {
+                    return
+                }
+                preview = try session.authority.prepareRequestPreview(
                     for: target,
                     locale: locale,
                     homeDirectory: homeDirectory
                 )
             } else {
-                preparedPreview = try await interpreter.previewRequestEnvelope(
+                preview = try await interpreter.previewRequestEnvelope(
                     for: target,
                     locale: locale,
                     homeDirectory: homeDirectory
                 )
             }
+            guard capturedEpoch == draftMutationEpoch,
+                  boundTargetContext == target else {
+                return
+            }
+            preparedPreview = preview
         } catch {
+            guard capturedEpoch == draftMutationEpoch,
+                  boundTargetContext == target else {
+                return
+            }
             preparedPreview = nil
             errorMessage = error.localizedDescription
         }
     }
 
-    /// 为当前脱敏预览签发逐次一次性发送许可（强绑定当前草稿配置与权威代次）。
+    /// 为当前脱敏预览签发逐次一次性发送许可（强绑定当前目标、草稿配置与权威代次）。
     @discardableResult
-    public func approveOneShotConsentForCurrentPreview(ttl: TimeInterval = 120) -> Bool {
+    public func approveOneShotConsentForCurrentPreview(
+        for target: AITargetSafetyContext? = nil,
+        ttl: TimeInterval = 120
+    ) -> Bool {
         pendingAuthorizedApproval = nil
         guard let session = authorizedSession else {
             errorMessage = AIInterpreterError.disabledOrUnconfigured(reason: "当前未启用受控传输客户端").localizedDescription
@@ -227,7 +311,11 @@ public final class AIInterpreterViewModel {
             errorMessage = AIInterpreterError.policyBlocked(reason: "当前有正在进行的 AI 请求，请等待完成或取消").localizedDescription
             return false
         }
-        guard let preview = preparedPreview else {
+        let effectiveTarget = target ?? boundTargetContext
+        guard let effectiveTarget,
+              boundTargetContext == effectiveTarget,
+              let preview = preparedPreview,
+              preview.targetContext == effectiveTarget else {
             errorMessage = AIInterpreterError.consentRequired.localizedDescription
             return false
         }
@@ -238,7 +326,7 @@ public final class AIInterpreterViewModel {
         }
         do {
             let token = try session.authority.issueConsent(for: preview, ttl: ttl)
-            pendingAuthorizedApproval = (preview: preview, token: token)
+            pendingAuthorizedApproval = PendingAuthorizedApproval(preview: preview, token: token)
             errorMessage = nil
             return true
         } catch {
@@ -248,8 +336,8 @@ public final class AIInterpreterViewModel {
         }
     }
 
-    /// 校验并一次性消费已授予的逐次许可，发起受控 AI 解释传输（绝不接收外部 token/preview 绕过）。
-    public func executeAuthorizedExplanation() async {
+    /// 校验并一次性消费已授予的逐次许可，发起受控 AI 解释传输（强绑定传入目标，绝不接收外部 token/preview 绕过）。
+    public func executeAuthorizedExplanation(for target: AITargetSafetyContext? = nil) async {
         guard !isBusy else {
             errorMessage = AIInterpreterError.policyBlocked(reason: "当前有正在进行的 AI 请求，请等待完成或取消").localizedDescription
             return
@@ -261,11 +349,12 @@ public final class AIInterpreterViewModel {
             errorMessage = AIInterpreterError.disabledOrUnconfigured(reason: "当前未启用受控传输客户端").localizedDescription
             return
         }
-        guard let consumedApproval else {
-            errorMessage = AIInterpreterError.consentRequired.localizedDescription
-            return
-        }
-        guard preparedPreview == consumedApproval.preview else {
+        let effectiveTarget = target ?? boundTargetContext
+        guard let effectiveTarget,
+              boundTargetContext == effectiveTarget,
+              let consumedApproval,
+              preparedPreview == consumedApproval.preview,
+              consumedApproval.preview.targetContext == effectiveTarget else {
             errorMessage = AIInterpreterError.consentRequired.localizedDescription
             return
         }
@@ -314,16 +403,18 @@ public final class AIInterpreterViewModel {
         }
     }
 
-    /// 取消在途受控解释请求并作废待消费单次许可。
+    /// 取消在途受控解释请求并作废待消费单次许可与旧异步任务代次。
     public func cancelInFlightAuthorizedRequest() {
+        draftMutationEpoch &+= 1
         pendingAuthorizedApproval = nil
         cancelInFlightTaskOnly()
         isBusy = false
         errorMessage = AIInterpreterError.networkFailure(reason: "请求已取消").localizedDescription
     }
 
-    /// 立即取消在途请求、清空预览与许可、撤回权威层全部授权并切回 `.off`。
+    /// 立即取消在途请求、作废旧配置/预览任务、清空预览与许可、撤回权威层全部授权并切回 `.off`。
     public func revokeAllAuthorizedAccess() {
+        draftMutationEpoch &+= 1
         pendingAuthorizedApproval = nil
         preparedPreview = nil
         evaluation = nil

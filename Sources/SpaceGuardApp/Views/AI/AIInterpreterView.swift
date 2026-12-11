@@ -34,8 +34,11 @@ public struct AIInterpreterView: View {
             }
             .padding(20)
         }
-        .task {
+        .task(id: targetContext) {
             await viewModel.prepareEnvelopePreview(for: targetContext)
+        }
+        .onChange(of: targetContext) { _, newTarget in
+            viewModel.syncTargetContext(newTarget)
         }
     }
 
@@ -146,17 +149,17 @@ public struct AIInterpreterView: View {
                     .disabled(viewModel.isBusy)
 
                     Button("批准本次单次发送") {
-                        viewModel.approveOneShotConsentForCurrentPreview()
+                        viewModel.approveOneShotConsentForCurrentPreview(for: targetContext)
                     }
-                    .disabled(!viewModel.canApproveOneShotConsent)
+                    .disabled(!viewModel.canApproveOneShotConsent(for: targetContext))
 
                     Button("发送已授权解释请求") {
                         Task {
-                            await viewModel.executeAuthorizedExplanation()
+                            await viewModel.executeAuthorizedExplanation(for: targetContext)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!viewModel.canExecuteAuthorizedExplanation)
+                    .disabled(!viewModel.canExecuteAuthorizedExplanation(for: targetContext))
 
                     if viewModel.isBusy {
                         Button("取消请求") {

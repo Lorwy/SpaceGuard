@@ -271,4 +271,85 @@ final class AIInterpreterFlowTests: XCTestCase {
         XCTAssertNotNil(vm.errorMessage)
         XCTAssertNil(vm.evaluation)
     }
+
+    @MainActor
+    func testStaleConfigOrPreviewTaskCannotOverwriteRevokedMode() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let transport = StubAIHTTPTransport()
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            homeDirectory: Self.testHome
+        )
+        let target = makeSSHKeyTarget()
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+
+        // 启动旧配置/预览任务（让其先抓取 .local 草稿并挂起在 actor 边界），随后立即撤回全部授权
+        let staleConfigTask = Task {
+            await vm.applyConfiguration()
+        }
+        let stalePreviewTask = Task {
+            await vm.prepareEnvelopePreview(for: target)
+        }
+        await Task.yield()
+        vm.revokeAllAuthorizedAccess()
+
+        _ = await staleConfigTask.value
+        await stalePreviewTask.value
+
+        XCTAssertEqual(vm.mode, .off)
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .off)
+        XCTAssertNil(authority.currentConfigurationState().configuration.endpointURL)
+        XCTAssertNil(vm.preparedPreview)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+    }
+
+    @MainActor
+    func testReusedViewTargetChangeInvalidatesConsentAndRejectsExecutionForNewTarget() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let responseBody = try makeResponseJSON(suggestedRisk: .r1)
+        let transport = StubAIHTTPTransport(result: .success(AIHTTPResponse(statusCode: 200, body: responseBody)))
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let targetA = makeSSHKeyTarget()
+        let targetB = AITargetSafetyContext(
+            rawPath: "\(Self.testHome)/Library/Caches/com.example.other",
+            nodeType: .directory,
+            allocatedBytes: 4096,
+            logicalBytes: 2048,
+            fileCount: 2
+        )
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+        await vm.prepareEnvelopePreview(for: targetA)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview(for: targetA))
+        XCTAssertTrue(vm.hasPendingOneShotConsent)
+
+        // 1. 即使尚未调用 syncTargetContext，直接以新目标 targetB 调用执行入口也必须拒绝且零传输
+        await vm.executeAuthorizedExplanation(for: targetB)
+        XCTAssertEqual(transport.callCount, 0)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+
+        // 2. 重新为 targetA 批准后，视图复用到 targetB 调用 syncTargetContext(targetB) 立即作废旧预览与旧许可
+        await vm.prepareEnvelopePreview(for: targetA)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview(for: targetA))
+        vm.syncTargetContext(targetB)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+        XCTAssertNil(vm.preparedPreview)
+
+        await vm.executeAuthorizedExplanation(for: targetB)
+        XCTAssertEqual(transport.callCount, 0)
+    }
 }
