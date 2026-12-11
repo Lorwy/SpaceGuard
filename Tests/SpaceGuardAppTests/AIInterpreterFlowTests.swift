@@ -61,6 +61,8 @@ private final class StubAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable
 private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable {
     private let lock = NSLock()
     private var pendingCompletion: (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?
+    private var lastRequestURL: URL?
+    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var startCount: Int = 0
     private(set) var cancellationCount: Int = 0
 
@@ -72,15 +74,19 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
         allowedHosts: Set<String>,
         completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
     ) -> @Sendable () -> Void {
-        _ = request
         _ = maxBytes
         _ = timeoutSeconds
         _ = mode
         _ = allowedHosts
-        lock.withLock {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             startCount += 1
+            lastRequestURL = request.url
             pendingCompletion = completion
+            let currentWaiters = startedWaiters
+            startedWaiters.removeAll()
+            return currentWaiters
         }
+        waiters.forEach { $0.resume() }
         return { [weak self] in
             guard let self else { return }
             let callback = self.lock.withLock { () -> (@Sendable (Result<AIHTTPResponse, Error>) -> Void)? in
@@ -90,6 +96,41 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
                 return current
             }
             callback?(.failure(AIInterpreterError.networkFailure(reason: "已取消")))
+        }
+    }
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { cont in
+            let shouldResume = lock.withLock { () -> Bool in
+                if startCount > 0 {
+                    return true
+                }
+                startedWaiters.append(cont)
+                return false
+            }
+            if shouldResume {
+                cont.resume()
+            }
+        }
+    }
+
+    func resume(with result: Result<AIHTTPResponse, Error>) {
+        let (callback, requestURL) = lock.withLock { () -> ((@Sendable (Result<AIHTTPResponse, Error>) -> Void)?, URL?) in
+            let current = pendingCompletion
+            pendingCompletion = nil
+            return (current, lastRequestURL)
+        }
+        switch result {
+        case .success(let response):
+            let resolved = AIHTTPResponse(
+                statusCode: response.statusCode,
+                body: response.body,
+                finalURL: response.finalURL ?? requestURL,
+                expectedContentLength: response.expectedContentLength
+            )
+            callback?(.success(resolved))
+        case .failure:
+            callback?(result)
         }
     }
 }
@@ -531,6 +572,182 @@ final class AIInterpreterFlowTests: XCTestCase {
         XCTAssertFalse(vm.isBusy)
         XCTAssertEqual(vm.boundTargetContext, targetB)
         XCTAssertEqual(vm.evaluation?.effectiveRisk, .r1)
+        XCTAssertNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testConnectivityAndSameTargetPreviewAreBlockedDuringInFlightAuthorizedRequest() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let transport = CancellableSuspendingAIHTTPTransport()
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let target = makeSSHKeyTarget()
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+        await vm.prepareEnvelopePreview(for: target)
+        let originalPreview = try XCTUnwrap(vm.preparedPreview)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview(for: target))
+
+        let inFlightTask = Task {
+            await vm.executeAuthorizedExplanation(for: target)
+        }
+        await transport.waitUntilStarted()
+        XCTAssertTrue(vm.isBusy)
+
+        // 1. 在途受控传输期间触发连通性诊断 -> 必须被单飞互斥拒绝，不得冲掉 isBusy 或发布诊断
+        await vm.testConnectivityOfflineSimulation()
+        XCTAssertTrue(vm.isBusy)
+        XCTAssertNil(vm.connectivityDiagnostic)
+
+        // 2. 在途受控传输期间触发同目标预览 -> 必须被单飞互斥拒绝，不得递增代次丢弃在途结果
+        await vm.prepareEnvelopePreview(for: target)
+        XCTAssertTrue(vm.isBusy)
+        XCTAssertEqual(vm.preparedPreview, originalPreview)
+
+        // 3. 放行在途传输 -> 正常发布评估结果并清除临时拦截提示
+        let responseBody = try makeResponseJSON(suggestedRisk: .r1)
+        transport.resume(with: .success(AIHTTPResponse(statusCode: 200, body: responseBody)))
+        await inFlightTask.value
+
+        XCTAssertFalse(vm.isBusy)
+        XCTAssertNotNil(vm.evaluation)
+        XCTAssertNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testCancelledConnectivityCheckCannotClobberNewerOperationBusyStateOrDiagnostic() async throws {
+        final class SuspendingConnectivityAndExplainSimulator: AIOfflineSimulationProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private var connectivityContinuation: CheckedContinuation<Void, Error>?
+            private var connectivityEntered = false
+            private var connectivityWaiters: [CheckedContinuation<Void, Never>] = []
+
+            private var explainContinuation: CheckedContinuation<Data, Error>?
+            private var explainEntered = false
+            private var explainWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
+                _ = configuration
+                try await withCheckedThrowingContinuation { cont in
+                    let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                        connectivityContinuation = cont
+                        connectivityEntered = true
+                        let pending = connectivityWaiters
+                        connectivityWaiters.removeAll()
+                        return pending
+                    }
+                    waiters.forEach { $0.resume() }
+                }
+            }
+
+            func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
+                _ = requestData
+                _ = configuration
+                return try await withCheckedThrowingContinuation { cont in
+                    let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                        explainContinuation = cont
+                        explainEntered = true
+                        let pending = explainWaiters
+                        explainWaiters.removeAll()
+                        return pending
+                    }
+                    waiters.forEach { $0.resume() }
+                }
+            }
+
+            func waitUntilConnectivityEntered() async {
+                await withCheckedContinuation { cont in
+                    let shouldResume = lock.withLock { () -> Bool in
+                        if connectivityEntered { return true }
+                        connectivityWaiters.append(cont)
+                        return false
+                    }
+                    if shouldResume { cont.resume() }
+                }
+            }
+
+            func waitUntilExplainEntered() async {
+                await withCheckedContinuation { cont in
+                    let shouldResume = lock.withLock { () -> Bool in
+                        if explainEntered { return true }
+                        explainWaiters.append(cont)
+                        return false
+                    }
+                    if shouldResume { cont.resume() }
+                }
+            }
+
+            func resumeConnectivity() {
+                let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    let c = connectivityContinuation
+                    connectivityContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func resumeExplain(with result: Result<Data, Error>) {
+                let cont = lock.withLock { () -> CheckedContinuation<Data, Error>? in
+                    let c = explainContinuation
+                    explainContinuation = nil
+                    return c
+                }
+                cont?.resume(with: result)
+            }
+        }
+
+        let simulator = SuspendingConnectivityAndExplainSimulator()
+        let actor = AIInterpreterActor(
+            offlineSimulator: simulator,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome)
+        )
+        let vm = AIInterpreterViewModel(
+            interpreter: actor,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let target = makeSSHKeyTarget()
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+
+        // 1. 启动连通性诊断并确定性等待其挂起
+        let task1 = Task {
+            await vm.testConnectivityOfflineSimulation()
+        }
+        await simulator.waitUntilConnectivityEntered()
+        XCTAssertTrue(vm.isBusy)
+
+        // 2. 取消当前请求后，立即启动较新的离线解释任务并等待其挂起
+        vm.cancelInFlightAuthorizedRequest()
+        XCTAssertFalse(vm.isBusy)
+
+        let task2 = Task {
+            await vm.explainTargetOfflineSimulation(target)
+        }
+        await simulator.waitUntilExplainEntered()
+        XCTAssertTrue(vm.isBusy)
+
+        // 3. 放行已取消的旧连通性诊断 -> 绝不能冲掉 task2 的 isBusy 或发布过期诊断
+        simulator.resumeConnectivity()
+        await task1.value
+        XCTAssertTrue(vm.isBusy)
+        XCTAssertNil(vm.connectivityDiagnostic)
+
+        // 4. 放行 task2 -> 正常发布评估结果并结束 isBusy
+        let responseBody = try makeResponseJSON(suggestedRisk: .r1)
+        simulator.resumeExplain(with: .success(responseBody))
+        await task2.value
+        XCTAssertFalse(vm.isBusy)
+        XCTAssertNotNil(vm.evaluation)
         XCTAssertNil(vm.errorMessage)
     }
 }

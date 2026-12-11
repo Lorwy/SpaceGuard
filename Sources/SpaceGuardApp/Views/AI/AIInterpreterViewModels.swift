@@ -258,23 +258,45 @@ public final class AIInterpreterViewModel {
         return state.generation
     }
 
-    /// 纯本地离线模拟连通性诊断（强制绑定当前配置代次）。
+    /// 纯本地离线模拟连通性诊断（强制绑定当前配置代次与单飞操作身份，绝不冲掉在途请求）。
     public func testConnectivityOfflineSimulation() async {
+        guard !isBusy else {
+            errorMessage = AIInterpreterError.policyBlocked(reason: "当前有正在进行的 AI 请求，请等待完成或取消").localizedDescription
+            return
+        }
+        let operationID = UUID()
         let capturedEpoch = draftMutationEpoch
+        activeOfflineOperationID = operationID
         isBusy = true
         errorMessage = nil
-        defer { isBusy = false }
+        defer {
+            if activeOfflineOperationID == operationID {
+                activeOfflineOperationID = nil
+                isBusy = false
+            }
+        }
 
         let generation = await applyConfiguration()
-        let diagnostic = await interpreter.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
-        if capturedEpoch == draftMutationEpoch {
-            connectivityDiagnostic = diagnostic
+        guard activeOfflineOperationID == operationID,
+              capturedEpoch == draftMutationEpoch else {
+            return
         }
+        let diagnostic = await interpreter.diagnoseConnectivityOfflineSimulation(expectedGeneration: generation)
+        guard activeOfflineOperationID == operationID,
+              capturedEpoch == draftMutationEpoch else {
+            return
+        }
+        connectivityDiagnostic = diagnostic
+        errorMessage = nil
     }
 
     /// 在解释前生成脱敏请求预览快照（受控模式由权威边界直接派生，零代次漂移；旧任务不得覆盖撤回或新目标）。
     public func prepareEnvelopePreview(for target: AITargetSafetyContext) async {
         syncTargetContext(target)
+        guard !isBusy else {
+            errorMessage = AIInterpreterError.policyBlocked(reason: "当前有正在进行的 AI 请求，请等待完成或取消").localizedDescription
+            return
+        }
         draftMutationEpoch &+= 1
         let capturedEpoch = draftMutationEpoch
         pendingAuthorizedApproval = nil
@@ -413,6 +435,7 @@ public final class AIInterpreterViewModel {
                capturedEpoch == draftMutationEpoch,
                boundTargetContext == effectiveTarget {
                 evaluation = result
+                errorMessage = nil
             }
         } catch {
             if activeAuthorizedTaskID == taskID,
@@ -496,6 +519,7 @@ public final class AIInterpreterViewModel {
                 return
             }
             evaluation = result
+            errorMessage = nil
         } catch {
             if isCurrentOfflineOperation(operationID, epoch: capturedEpoch, target: target) {
                 errorMessage = error.localizedDescription
