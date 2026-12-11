@@ -57,7 +57,7 @@ public struct OpsCenterView: View {
         case let .executing(manifestID, executionID):
             HStack(spacing: 12) {
                 ProgressView()
-                Text("正在执行事务 \(manifestID.uuidString)...")
+                Text(viewModel.isCancellingExecution ? "正在中止事务 \(manifestID.uuidString)..." : "正在执行事务 \(manifestID.uuidString)...")
                     .font(.subheadline)
                 Spacer()
                 Button("中止执行", role: .destructive) {
@@ -65,6 +65,7 @@ public struct OpsCenterView: View {
                         await viewModel.cancelActiveExecution(executionID: executionID)
                     }
                 }
+                .disabled(viewModel.isCancellingExecution)
             }
             .padding(14)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
