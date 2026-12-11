@@ -180,33 +180,190 @@ private actor MockOTAFetcher: OTAFetching {
     }
 }
 
+private struct DeterministicWaitTimeoutError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// 共享受锁单终态等待门：保证无论“信号 / 超时 / 取消”与“continuation 登记”谁先发生，
+/// 均恰好以单一终态完成一次 `CheckedContinuation`，绝不遗漏唤醒或二次恢复。
+private final class BoundedWaiterGate: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Void, Error>)
+        case completed(Result<Void, Error>)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    func register(_ continuation: CheckedContinuation<Void, Error>) {
+        let immediate: Result<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return nil
+            case .completed(let result):
+                return result
+            }
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func complete(with result: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return nil
+            case .waiting(let cont):
+                state = .completed(result)
+                return cont
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
+}
+
+private func awaitWaiterWithTimeout(
+    description: String,
+    timeoutSeconds: TimeInterval = 2.0,
+    enqueue: @escaping @Sendable (_ waiterID: UUID, _ gate: BoundedWaiterGate) -> Bool,
+    removeWaiter: @escaping @Sendable (_ waiterID: UUID) -> BoundedWaiterGate?
+) async throws {
+    let waiterID = UUID()
+    let gate = BoundedWaiterGate()
+    if enqueue(waiterID, gate) {
+        return
+    }
+    try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { cont in
+                    gate.register(cont)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                let error = DeterministicWaitTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
+                if let pendingGate = removeWaiter(waiterID) {
+                    pendingGate.complete(with: .failure(error))
+                } else {
+                    gate.complete(with: .failure(error))
+                }
+                throw error
+            }
+            _ = try await group.next()
+            group.cancelAll()
+        }
+    } onCancel: {
+        if let pendingGate = removeWaiter(waiterID) {
+            pendingGate.complete(with: .failure(CancellationError()))
+        } else {
+            gate.complete(with: .failure(CancellationError()))
+        }
+    }
+}
+
+/// 同步受锁按 Key 管理的有界等待门闩，彻底消除异步队列调度竞态并严格锁外唤醒。
+private final class ScopedWaiterLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signaledKeys: Set<String> = []
+    private var waiters: [String: [(id: UUID, gate: BoundedWaiterGate)]] = [:]
+
+    func reset(key: String) {
+        lock.withLock {
+            _ = signaledKeys.remove(key)
+        }
+    }
+
+    func signal(key: String) {
+        let ready: [BoundedWaiterGate] = lock.withLock {
+            signaledKeys.insert(key)
+            let pending = waiters.removeValue(forKey: key) ?? []
+            return pending.map(\.gate)
+        }
+        ready.forEach { $0.complete(with: .success(())) }
+    }
+
+    func wait(key: String, description: String, timeoutSeconds: TimeInterval = 2.0) async throws {
+        try await awaitWaiterWithTimeout(
+            description: description,
+            timeoutSeconds: timeoutSeconds,
+            enqueue: { [self] waiterID, gate in
+                lock.withLock {
+                    if signaledKeys.contains(key) {
+                        return true
+                    }
+                    waiters[key, default: []].append((id: waiterID, gate: gate))
+                    return false
+                }
+            },
+            removeWaiter: { [self] waiterID in
+                lock.withLock {
+                    guard var list = waiters[key],
+                          let idx = list.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    let removed = list.remove(at: idx)
+                    if list.isEmpty {
+                        waiters.removeValue(forKey: key)
+                    } else {
+                        waiters[key] = list
+                    }
+                    return removed.gate
+                }
+            }
+        )
+    }
+
+    func cancelAllWaiters() {
+        let pending: [BoundedWaiterGate] = lock.withLock {
+            signaledKeys.removeAll()
+            let all = waiters.values.flatMap { $0 }.map(\.gate)
+            waiters.removeAll()
+            return all
+        }
+        pending.forEach { $0.complete(with: .failure(CancellationError())) }
+    }
+}
+
 private actor ControlledTransactionService: CleanTransactionServicing {
     private var heldPreflightManifestIDs: Set<UUID> = []
     private var preflightContinuations: [UUID: CheckedContinuation<StaticPreflightReport, Error>] = [:]
-    private var preflightWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var preflightCounts: [UUID: Int] = [:]
 
     private var shouldHoldAuthorization = false
     private var authContinuation: CheckedContinuation<DeletionAuthorization, Error>?
-    private var authStartedWaiter: CheckedContinuation<Void, Never>?
     private var fixedAuthorization: DeletionAuthorization?
     private var revokedIDs: [UUID] = []
 
     private var shouldHoldExecution = false
     private var execContinuation: CheckedContinuation<DeletionExecutionResult, Error>?
-    private var execStartedWaiter: CheckedContinuation<Void, Never>?
     private var latestCancellationCheck: (@Sendable () -> Bool)?
     private var execCount = 0
 
+    private let waiterLatch = ScopedWaiterLatch()
+
+    private static func preflightKey(for manifestID: UUID) -> String {
+        "preflight:\(manifestID.uuidString)"
+    }
+
     func holdNextPreflight(for manifestID: UUID) {
+        waiterLatch.reset(key: Self.preflightKey(for: manifestID))
         heldPreflightManifestIDs.insert(manifestID)
     }
 
-    func waitUntilPreflightStarted(for manifestID: UUID) async {
-        if preflightContinuations[manifestID] != nil { return }
-        await withCheckedContinuation { continuation in
-            preflightWaiters[manifestID] = continuation
-        }
+    nonisolated func waitUntilPreflightStarted(for manifestID: UUID, timeoutSeconds: TimeInterval = 2.0) async throws {
+        try await waiterLatch.wait(
+            key: Self.preflightKey(for: manifestID),
+            description: "等待预检任务进入挂起（\(manifestID.uuidString)）",
+            timeoutSeconds: timeoutSeconds
+        )
     }
 
     func resumeHeldPreflight(for manifestID: UUID, result: Result<StaticPreflightReport, Error>) {
@@ -223,14 +380,16 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     }
 
     func holdNextAuthorization() {
+        waiterLatch.reset(key: "auth")
         shouldHoldAuthorization = true
     }
 
-    func waitUntilAuthorizationStarted() async {
-        if authContinuation != nil { return }
-        await withCheckedContinuation { continuation in
-            authStartedWaiter = continuation
-        }
+    nonisolated func waitUntilAuthorizationStarted(timeoutSeconds: TimeInterval = 2.0) async throws {
+        try await waiterLatch.wait(
+            key: "auth",
+            description: "等待授权请求进入挂起",
+            timeoutSeconds: timeoutSeconds
+        )
     }
 
     func resumeHeldAuthorization(with result: Result<DeletionAuthorization, Error>) {
@@ -240,20 +399,43 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     }
 
     func holdNextExecution() {
+        waiterLatch.reset(key: "exec")
         shouldHoldExecution = true
     }
 
-    func waitUntilExecutionStarted() async {
-        if execContinuation != nil { return }
-        await withCheckedContinuation { continuation in
-            execStartedWaiter = continuation
-        }
+    nonisolated func waitUntilExecutionStarted(timeoutSeconds: TimeInterval = 2.0) async throws {
+        try await waiterLatch.wait(
+            key: "exec",
+            description: "等待执行请求进入挂起",
+            timeoutSeconds: timeoutSeconds
+        )
     }
 
     func resumeHeldExecution(with result: Result<DeletionExecutionResult, Error>) {
         guard let continuation = execContinuation else { return }
         execContinuation = nil
         continuation.resume(with: result)
+    }
+
+    func cancelPending() {
+        heldPreflightManifestIDs.removeAll()
+        shouldHoldAuthorization = false
+        shouldHoldExecution = false
+        waiterLatch.cancelAllWaiters()
+
+        let pConts = preflightContinuations.values
+        preflightContinuations.removeAll()
+        pConts.forEach { $0.resume(throwing: CancellationError()) }
+
+        if let aCont = authContinuation {
+            authContinuation = nil
+            aCont.resume(throwing: CancellationError())
+        }
+
+        if let eCont = execContinuation {
+            execContinuation = nil
+            eCont.resume(throwing: CancellationError())
+        }
     }
 
     func evaluateLatestCancellationCheck() -> Bool? {
@@ -271,9 +453,10 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
         preflightCounts[manifest.id, default: 0] += 1
         if heldPreflightManifestIDs.remove(manifest.id) != nil {
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 preflightContinuations[manifest.id] = continuation
-                preflightWaiters.removeValue(forKey: manifest.id)?.resume()
+                waiterLatch.signal(key: Self.preflightKey(for: manifest.id))
             }
         }
         return StaticPreflightReport(
@@ -287,10 +470,10 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
         if shouldHoldAuthorization {
             shouldHoldAuthorization = false
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 authContinuation = continuation
-                authStartedWaiter?.resume()
-                authStartedWaiter = nil
+                waiterLatch.signal(key: "auth")
             }
         }
         if let fixedAuthorization {
@@ -319,10 +502,10 @@ private actor ControlledTransactionService: CleanTransactionServicing {
         latestCancellationCheck = cancellationCheck
         if shouldHoldExecution {
             shouldHoldExecution = false
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 execContinuation = continuation
-                execStartedWaiter?.resume()
-                execStartedWaiter = nil
+                waiterLatch.signal(key: "exec")
             }
         }
         throw SpaceGuardError.cancelled
@@ -999,7 +1182,11 @@ final class CleanFlowTests: XCTestCase {
 
         await controller.holdNextPreflight(for: manifestA.id)
         let taskA = Task { await opsVM.beginPreview(for: manifestA) }
-        await controller.waitUntilPreflightStarted(for: manifestA.id)
+        defer {
+            taskA.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilPreflightStarted(for: manifestA.id)
 
         guard case let .preparingPreview(preparingID, _) = opsVM.phase else {
             XCTFail("挂起期间应处于 .preparingPreview 状态")
@@ -1038,7 +1225,11 @@ final class CleanFlowTests: XCTestCase {
 
         await controller.holdNextPreflight(for: manifestA.id)
         let taskA = Task { await opsVM.beginPreview(for: manifestA) }
-        await controller.waitUntilPreflightStarted(for: manifestA.id)
+        defer {
+            taskA.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilPreflightStarted(for: manifestA.id)
 
         await opsVM.cancelPreview()
         XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
@@ -1076,7 +1267,11 @@ final class CleanFlowTests: XCTestCase {
         await controller.holdNextExecution()
 
         let execTask = Task { await opsVM.confirmAndExecute() }
-        await controller.waitUntilExecutionStarted()
+        defer {
+            execTask.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilExecutionStarted()
 
         guard case let .executing(executingManifestID, executionID) = opsVM.phase else {
             XCTFail("执行期间应处于 .executing 状态")
@@ -1132,7 +1327,11 @@ final class CleanFlowTests: XCTestCase {
         await controller.holdNextAuthorization()
 
         let execTask = Task { await opsVM.confirmAndExecute() }
-        await controller.waitUntilAuthorizationStarted()
+        defer {
+            execTask.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilAuthorizationStarted()
 
         await opsVM.cancelActiveExecution()
         await controller.resumeHeldAuthorization(with: .success(authA))
@@ -1166,7 +1365,11 @@ final class CleanFlowTests: XCTestCase {
         await controller.holdNextAuthorization()
 
         let execTaskA = Task { await opsVM.confirmAndExecute() }
-        await controller.waitUntilAuthorizationStarted()
+        defer {
+            execTaskA.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilAuthorizationStarted()
 
         guard case let .executing(executingManifestID, activeExecutionID) = opsVM.phase else {
             XCTFail("应处于 .executing 阶段，实际为：\(opsVM.phase)")
@@ -1205,7 +1408,11 @@ final class CleanFlowTests: XCTestCase {
         await controller.holdNextAuthorization()
 
         let execTaskB = Task { await opsVM.confirmAndExecute() }
-        await controller.waitUntilAuthorizationStarted()
+        defer {
+            execTaskB.cancel()
+            Task { await controller.cancelPending() }
+        }
+        try await controller.waitUntilAuthorizationStarted()
         XCTAssertFalse(opsVM.isCancellingExecution)
         await controller.resumeHeldAuthorization(with: .success(authB))
         let summaryB = await execTaskB.value
@@ -1997,8 +2204,9 @@ final class CleanFlowTests: XCTestCase {
         await controller.holdNextAuthorization()
 
         // 真实点击「确认并移入废纸篓」触发授权挂起
+        defer { Task { await controller.cancelPending() } }
         try clickControl(confirmButton, in: opsWindow)
-        await controller.waitUntilAuthorizationStarted()
+        try await controller.waitUntilAuthorizationStarted()
         pumpCleanWindow(opsWindow)
 
         guard case .executing = opsVM.phase else {
@@ -2323,9 +2531,10 @@ final class CleanFlowTests: XCTestCase {
 
         final class SuspendingOTAController: OTARulePackControlling, @unchecked Sendable {
             private let lock = NSLock()
-            private var pendingContinuation: CheckedContinuation<Void, Never>?
+            private var pendingContinuation: CheckedContinuation<Void, Error>?
             private var entered = false
-            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var isCancelled = false
+            private var enteredWaiters: [(id: UUID, gate: BoundedWaiterGate)] = []
             private var rawSyncCallCount = 0
 
             var syncCallCount: Int {
@@ -2345,53 +2554,88 @@ final class CleanFlowTests: XCTestCase {
             }
 
             func checkForUpdatesManually() async throws -> CleanOTAStatusSnapshot {
-                await withCheckedContinuation { continuation in
-                    let waitersToResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                try Task.checkCancellation()
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let outcome: (waiters: [BoundedWaiterGate], cancelled: Bool) = lock.withLock {
+                        if isCancelled {
+                            let waiters = enteredWaiters.map(\.gate)
+                            enteredWaiters.removeAll()
+                            return (waiters, true)
+                        }
                         rawSyncCallCount += 1
                         pendingContinuation = continuation
                         entered = true
-                        let waiters = enteredWaiters
+                        let waiters = enteredWaiters.map(\.gate)
                         enteredWaiters.removeAll()
-                        return waiters
+                        return (waiters, false)
                     }
-                    waitersToResume.forEach { $0.resume() }
+                    if outcome.cancelled {
+                        outcome.waiters.forEach { $0.complete(with: .failure(CancellationError())) }
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    outcome.waiters.forEach { $0.complete(with: .success(())) }
                 }
                 return CleanOTAStatusSnapshot(activeVersion: "1.0.1", supportsManualSync: true)
             }
 
-            func waitUntilEntered() async {
-                await withCheckedContinuation { continuation in
-                    let shouldResumeImmediately = lock.withLock { () -> Bool in
-                        if entered {
-                            return true
+            func waitUntilEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+                try await awaitWaiterWithTimeout(
+                    description: "等待 OTA 控制器进入挂起",
+                    timeoutSeconds: timeoutSeconds,
+                    enqueue: { [self] waiterID, gate in
+                        lock.withLock {
+                            if isCancelled {
+                                gate.complete(with: .failure(CancellationError()))
+                                return false
+                            }
+                            if entered { return true }
+                            enteredWaiters.append((id: waiterID, gate: gate))
+                            return false
                         }
-                        enteredWaiters.append(continuation)
-                        return false
+                    },
+                    removeWaiter: { [self] waiterID in
+                        lock.withLock {
+                            guard let idx = enteredWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                            return enteredWaiters.remove(at: idx).gate
+                        }
                     }
-                    if shouldResumeImmediately {
-                        continuation.resume()
-                    }
-                }
+                )
             }
 
             func resume() {
-                let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
                     let current = pendingContinuation
                     pendingContinuation = nil
                     return current
                 }
                 continuation?.resume()
             }
+
+            func cancelPending() {
+                let pending = lock.withLock { () -> (CheckedContinuation<Void, Error>?, [BoundedWaiterGate]) in
+                    isCancelled = true
+                    let cont = pendingContinuation
+                    pendingContinuation = nil
+                    let waiters = enteredWaiters.map(\.gate)
+                    enteredWaiters.removeAll()
+                    return (cont, waiters)
+                }
+                pending.0?.resume(throwing: CancellationError())
+                pending.1.forEach { $0.complete(with: .failure(CancellationError())) }
+            }
         }
 
         let suspendingController = SuspendingOTAController()
+        defer { suspendingController.cancelPending() }
         let concurrentVM = CleanViewModel(otaController: suspendingController)
         await concurrentVM.refreshOTAStatus()
 
         let firstTask = Task {
             await concurrentVM.checkForOTAUpdatesManually()
         }
-        await suspendingController.waitUntilEntered()
+        defer { firstTask.cancel() }
+        try await suspendingController.waitUntilEntered()
         XCTAssertTrue(concurrentVM.isPerformingOTAOperation)
 
         // 进行中触发第二次变更必须被单飞互斥拒绝，不重入控制器
@@ -2404,6 +2648,35 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertFalse(concurrentVM.isPerformingOTAOperation)
         XCTAssertEqual(concurrentVM.otaStatus.activeVersion, "1.0.1")
         XCTAssertNil(concurrentVM.lastErrorMessage)
+
+        // 清理先于晚到请求进入：cancelPending 后晚到的 checkForUpdatesManually 绝不建立新挂起（通过有界门验证并超时显式释放）
+        suspendingController.cancelPending()
+        let lateOTALatch = ScopedWaiterLatch()
+        let lateOTATask = Task { () -> Bool in
+            defer { lateOTALatch.signal(key: "late-ota") }
+            do {
+                _ = try await suspendingController.checkForUpdatesManually()
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        do {
+            try await lateOTALatch.wait(
+                key: "late-ota",
+                description: "等待已清理 OTA 替身晚到请求结束",
+                timeoutSeconds: 1.0
+            )
+            let rejected = await lateOTATask.value
+            XCTAssertTrue(rejected, "已清理的 OTA 替身不应挂起或成功返回")
+        } catch {
+            suspendingController.cancelPending()
+            lateOTATask.cancel()
+            _ = await lateOTATask.value
+            throw error
+        }
     }
 
     @MainActor
@@ -2730,97 +3003,6 @@ final class CleanFlowTests: XCTestCase {
         try await emptyEnv.close()
     }
 
-    private struct DeterministicWaitTimeoutError: Error, LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
-    }
-
-    /// 共享受锁单终态等待门：保证无论“信号 / 超时 / 取消”与“continuation 登记”谁先发生，
-    /// 均恰好以单一终态完成一次 `CheckedContinuation`，绝不遗漏唤醒或二次恢复。
-    private final class BoundedWaiterGate: @unchecked Sendable {
-        private enum State {
-            case pending
-            case waiting(CheckedContinuation<Void, Error>)
-            case completed(Result<Void, Error>)
-        }
-
-        private let lock = NSLock()
-        private var state: State = .pending
-
-        func register(_ continuation: CheckedContinuation<Void, Error>) {
-            let immediate: Result<Void, Error>? = lock.withLock {
-                switch state {
-                case .pending:
-                    state = .waiting(continuation)
-                    return nil
-                case .waiting:
-                    return nil
-                case .completed(let result):
-                    return result
-                }
-            }
-            if let immediate {
-                continuation.resume(with: immediate)
-            }
-        }
-
-        func complete(with result: Result<Void, Error>) {
-            let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
-                switch state {
-                case .pending:
-                    state = .completed(result)
-                    return nil
-                case .waiting(let cont):
-                    state = .completed(result)
-                    return cont
-                case .completed:
-                    return nil
-                }
-            }
-            continuation?.resume(with: result)
-        }
-    }
-
-    private static func awaitWaiterWithTimeout(
-        description: String,
-        timeoutSeconds: TimeInterval = 2.0,
-        enqueue: @escaping @Sendable (_ waiterID: UUID, _ gate: BoundedWaiterGate) -> Bool,
-        removeWaiter: @escaping @Sendable (_ waiterID: UUID) -> BoundedWaiterGate?
-    ) async throws {
-        let waiterID = UUID()
-        let gate = BoundedWaiterGate()
-        if enqueue(waiterID, gate) {
-            return
-        }
-        try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    try await withCheckedThrowingContinuation { cont in
-                        gate.register(cont)
-                    }
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    let error = DeterministicWaitTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
-                    if let pendingGate = removeWaiter(waiterID) {
-                        pendingGate.complete(with: .failure(error))
-                    } else {
-                        gate.complete(with: .failure(error))
-                    }
-                    throw error
-                }
-                _ = try await group.next()
-                group.cancelAll()
-            }
-        } onCancel: {
-            if let pendingGate = removeWaiter(waiterID) {
-                pendingGate.complete(with: .failure(CancellationError()))
-            } else {
-                gate.complete(with: .failure(CancellationError()))
-            }
-        }
-    }
-
     private final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
         private let lock = NSLock()
         private var continuations: [CheckedContinuation<[OperationExecutionSummary], Error>] = []
@@ -2885,7 +3067,7 @@ final class CleanFlowTests: XCTestCase {
         }
 
         func waitUntilHistoryLoadCount(atLeast targetCount: Int, timeoutSeconds: TimeInterval = 2.0) async throws {
-            try await CleanFlowTests.awaitWaiterWithTimeout(
+            try await awaitWaiterWithTimeout(
                 description: "等待历史加载进入次数 >= \(targetCount)",
                 timeoutSeconds: timeoutSeconds,
                 enqueue: { [self] waiterID, gate in
@@ -3591,5 +3773,58 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(opsVM.history.first(where: { $0.id == executed1.id })?.outcomes.first?.status, .restored)
 
         try await env.close()
+    }
+
+    @MainActor
+    func testControlledTransactionServiceWaitersFailFastOnTimeoutAndCleanUp() async throws {
+        let controller = ControlledTransactionService()
+        do {
+            try await controller.waitUntilAuthorizationStarted(timeoutSeconds: 0.05)
+            XCTFail("未触发授权挂起时应当按时抛出 DeterministicWaitTimeoutError")
+        } catch is DeterministicWaitTimeoutError {}
+
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifest = try makeSampleManifest(fileName: "timeout-cleanup.bin", fileID: 9901)
+        let preflightOK = await opsVM.beginPreview(for: manifest)
+        XCTAssertTrue(preflightOK)
+        opsVM.confirmationDraft.isR1Confirmed = true
+
+        await controller.holdNextAuthorization()
+        let execTask = Task { await opsVM.confirmAndExecute() }
+        defer { execTask.cancel() }
+        try await controller.waitUntilAuthorizationStarted(timeoutSeconds: 1.0)
+        await controller.cancelPending()
+        let outcome = await execTask.value
+        XCTAssertNil(outcome)
+
+        // 清理先于晚到请求进入：预置 hold 后先调用 cancelPending，随后进入的预检/授权/执行绝不消费旧 hold 或挂起（通过有界门验证并超时显式释放）
+        await controller.holdNextPreflight(for: manifest.id)
+        await controller.holdNextAuthorization()
+        await controller.holdNextExecution()
+        await controller.cancelPending()
+
+        let lateTxLatch = ScopedWaiterLatch()
+        let lateTxTask = Task { @MainActor () -> (Bool, OperationExecutionSummary?) in
+            defer { lateTxLatch.signal(key: "late-tx") }
+            let latePreflightOK = await opsVM.beginPreview(for: manifest)
+            opsVM.confirmationDraft.isR1Confirmed = true
+            let lateExecResult = await opsVM.confirmAndExecute()
+            return (latePreflightOK, lateExecResult)
+        }
+        do {
+            try await lateTxLatch.wait(
+                key: "late-tx",
+                description: "等待已清理事务替身晚到请求结束",
+                timeoutSeconds: 1.0
+            )
+            let (latePreflightOK, lateExecResult) = await lateTxTask.value
+            XCTAssertTrue(latePreflightOK)
+            XCTAssertNil(lateExecResult)
+        } catch {
+            await controller.cancelPending()
+            lateTxTask.cancel()
+            _ = await lateTxTask.value
+            throw error
+        }
     }
 }
