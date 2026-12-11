@@ -157,28 +157,25 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
-    func testStaleAsyncLoadNeverOverwritesNewerSnapshotOrClearState() async {
+    func testStaleAsyncLoadNeverOverwritesNewerSnapshotOrClearState() async throws {
         let viewModel = LeftoversReadOnlyHostViewModel()
 
-        let slowProvider = InjectedLeftoversReadOnlySnapshotProvider(sourceLabel: "slow-source") {
-            try await Task.sleep(for: .milliseconds(120))
-            return LeftoversReadOnlySnapshot(
-                sourceKind: .injectedUnverified,
-                sourceLabel: "slow-source",
-                entries: [
-                    LeftoversReadOnlyEntry(
-                        id: UUID(uuidString: "00000000-0000-0000-0000-000000002001") ?? UUID(),
-                        displayName: "Slow Entry",
-                        path: "/Synthetic/Slow",
-                        targetKind: .caches,
-                        decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
-                        estimatedBytes: 1024,
-                        isExampleSample: false,
-                        evidenceSummary: "slow"
-                    )
-                ]
-            )
-        }
+        let slowSnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .injectedUnverified,
+            sourceLabel: "slow-source",
+            entries: [
+                LeftoversReadOnlyEntry(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000002001") ?? UUID(),
+                    displayName: "Slow Entry",
+                    path: "/Synthetic/Slow",
+                    targetKind: .caches,
+                    decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
+                    estimatedBytes: 1024,
+                    isExampleSample: false,
+                    evidenceSummary: "slow"
+                )
+            ]
+        )
 
         let fastProvider = InjectedLeftoversReadOnlySnapshotProvider(
             snapshot: LeftoversReadOnlySnapshot(
@@ -199,12 +196,15 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             )
         )
 
+        // 1. 确定性等待旧加载进入挂起，随后发起新源加载：旧加载必须立即收到协同取消且不覆盖新结果
+        let slowProvider1 = SuspendingLeftoversSnapshotProvider(sourceLabel: "slow-source", snapshot: slowSnapshot)
         let slowTask = Task { @MainActor in
-            await viewModel.load(from: slowProvider)
+            await viewModel.load(from: slowProvider1)
         }
-        try? await Task.sleep(for: .milliseconds(20))
+        try await slowProvider1.waitUntilLoadEntered()
         await viewModel.load(from: fastProvider)
         await slowTask.value
+        XCTAssertEqual(slowProvider1.cancellationCount, 1)
 
         guard case let .verified(current) = viewModel.loadState else {
             return XCTFail("快速新源结果不应被迟到旧请求覆盖")
@@ -212,14 +212,107 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertEqual(current.sourceLabel, "fast-source")
         XCTAssertEqual(current.entries.map(\.displayName), ["Fast Entry"])
 
-        // 再测试并发加载期间 clearSelection() 也能丢弃在途异步结果
+        // 2. 并发加载挂起期间调用 clearSelection()：同样协同取消旧任务并保持 .unselected
+        let slowProvider2 = SuspendingLeftoversSnapshotProvider(sourceLabel: "slow-source", snapshot: slowSnapshot)
         let clearRaceTask = Task { @MainActor in
-            await viewModel.load(from: slowProvider)
+            await viewModel.load(from: slowProvider2)
         }
-        try? await Task.sleep(for: .milliseconds(20))
+        try await slowProvider2.waitUntilLoadEntered()
         viewModel.clearSelection()
         await clearRaceTask.value
+        XCTAssertEqual(slowProvider2.cancellationCount, 1)
         XCTAssertEqual(viewModel.loadState, .unselected)
+
+        // 3. 仅取消当前最新代次的外层任务（不发起新加载也不调 clearSelection）：
+        // 必须收到协同取消并退出 .loading 回到 .unselected，且后续新加载仍能正常完成
+        let slowProvider3 = SuspendingLeftoversSnapshotProvider(sourceLabel: "slow-source", snapshot: slowSnapshot)
+        let cancelledOuterTask = Task { @MainActor in
+            await viewModel.load(from: slowProvider3)
+        }
+        try await slowProvider3.waitUntilLoadEntered()
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "slow-source"))
+        cancelledOuterTask.cancel()
+        await cancelledOuterTask.value
+        XCTAssertEqual(slowProvider3.cancellationCount, 1)
+        XCTAssertEqual(viewModel.loadState, .unselected)
+
+        // 4. 已取消的新调用（进入 MainActor 前已被取消）绝不能抢占仍有效的在途加载
+        let activeSnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .injectedUnverified,
+            sourceLabel: "active-source",
+            entries: slowSnapshot.entries
+        )
+        let activeProvider = SuspendingLeftoversSnapshotProvider(sourceLabel: "active-source", snapshot: activeSnapshot)
+        let activeTask = Task { @MainActor in
+            await viewModel.load(from: activeProvider)
+        }
+        try await activeProvider.waitUntilLoadEntered()
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "active-source"))
+
+        let preCancelledPreemptAttempt = Task { @MainActor in
+            await viewModel.load(from: fastProvider)
+        }
+        preCancelledPreemptAttempt.cancel()
+        await preCancelledPreemptAttempt.value
+
+        // 原加载必须继续保持 .loading 且零取消，放行后正常发布结果
+        XCTAssertEqual(activeProvider.cancellationCount, 0)
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "active-source"))
+        activeProvider.resumeLoad()
+        await activeTask.value
+
+        guard case let .verified(publishedActive) = viewModel.loadState else {
+            return XCTFail("未被已取消调用抢占的原有有效加载应正常发布 .verified 状态")
+        }
+        XCTAssertEqual(publishedActive.sourceLabel, "active-source")
+
+        // 5. 对已取消的外层任务直接调用 load(from:)（即使已有 .verified 结果）也必须无副作用保持原状态
+        let preCancelledTask = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await viewModel.load(from: fastProvider)
+        }
+        await preCancelledTask.value
+        guard case let .verified(stillPublished) = viewModel.loadState else {
+            return XCTFail("已取消的调用绝不能清空已有已核验状态")
+        }
+        XCTAssertEqual(stillPublished.sourceLabel, "active-source")
+
+        // 正常发起新加载 -> 切换到 fast-source
+        await viewModel.load(from: fastProvider)
+        guard case let .verified(recovered) = viewModel.loadState else {
+            return XCTFail("正常加载应进入 .verified 状态")
+        }
+        XCTAssertEqual(recovered.sourceLabel, "fast-source")
+    }
+
+    @MainActor
+    func testBoundedLeftoversProviderAndGateCleanUpOnTimeoutCancelAndPreCompletedRegistration() async throws {
+        let sample = LeftoversReadOnlySnapshot(sourceKind: .example, sourceLabel: "timeout-sample", entries: [])
+        let timedOutProvider = SuspendingLeftoversSnapshotProvider(
+            sourceLabel: "timeout-sample",
+            snapshot: sample,
+            loadTimeoutSeconds: 0.05
+        )
+        do {
+            _ = try await timedOutProvider.loadReadOnlySnapshot()
+            XCTFail("未获 resume 时挂起加载必须在有限超时后抛出错误")
+        } catch is LeftoversWaitTimeoutError {
+            // 期望快速超时退出
+        }
+        timedOutProvider.resumeLoad()
+
+        // 取消先于登记的纯替身确定性回归：晚到 register 必须立即得到终态错误且后续信号不二次恢复
+        let preCancelledGate = BoundedLeftoversGate<Void>()
+        preCancelledGate.complete(with: .failure(CancellationError()))
+        do {
+            try await withCheckedThrowingContinuation { cont in
+                preCancelledGate.register(cont)
+            }
+            XCTFail("取消先于登记时晚到 register 必须立即抛出 CancellationError")
+        } catch is CancellationError {
+            // 期望立即返回终态
+        }
+        preCancelledGate.complete(with: .success(()))
     }
 
     @MainActor
@@ -424,5 +517,171 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             XCTAssertTrue(mainView.window === mainWindow)
             XCTAssertFalse(mainWindow.isVisible || mainWindow.isKeyWindow)
         }
+    }
+}
+
+private struct LeftoversWaitTimeoutError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private final class BoundedLeftoversGate<Value: Sendable>: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    func register(_ continuation: CheckedContinuation<Value, Error>) {
+        let immediate: Result<Value, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return nil
+            case .completed(let result):
+                return result
+            }
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func complete(with result: Result<Value, Error>) {
+        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return nil
+            case .waiting(let cont):
+                state = .completed(result)
+                return cont
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
+}
+
+private func awaitBoundedLeftoversGate<Value: Sendable>(
+    gate: BoundedLeftoversGate<Value>,
+    timeoutMessage: String,
+    timeoutSeconds: TimeInterval,
+    onTerminate: @escaping @Sendable () -> BoundedLeftoversGate<Value>?
+) async throws -> Value {
+    try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { cont in
+                    gate.register(cont)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                let error = LeftoversWaitTimeoutError(message: "\(timeoutMessage)（\(timeoutSeconds)s）")
+                let target = onTerminate() ?? gate
+                target.complete(with: .failure(error))
+                throw error
+            }
+            guard let first = try await group.next() else {
+                throw LeftoversWaitTimeoutError(message: timeoutMessage)
+            }
+            group.cancelAll()
+            return first
+        }
+    } onCancel: {
+        let target = onTerminate() ?? gate
+        target.complete(with: .failure(CancellationError()))
+    }
+}
+
+private final class SuspendingLeftoversSnapshotProvider: LeftoversReadOnlySnapshotProviding, @unchecked Sendable {
+    let sourceLabel: String
+    private let snapshot: LeftoversReadOnlySnapshot
+    private let loadTimeoutSeconds: TimeInterval
+    private let lock = NSLock()
+    private var hasEnteredLoad = false
+    private var rawCancellationCount = 0
+    private var loadGate: (id: UUID, gate: BoundedLeftoversGate<LeftoversReadOnlySnapshot>)?
+    private var enteredWaiters: [(id: UUID, gate: BoundedLeftoversGate<Void>)] = []
+
+    init(sourceLabel: String, snapshot: LeftoversReadOnlySnapshot, loadTimeoutSeconds: TimeInterval = 2.0) {
+        self.sourceLabel = sourceLabel
+        self.snapshot = snapshot
+        self.loadTimeoutSeconds = loadTimeoutSeconds
+    }
+
+    var cancellationCount: Int {
+        lock.withLock { rawCancellationCount }
+    }
+
+    func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot {
+        let gateID = UUID()
+        let gate = BoundedLeftoversGate<LeftoversReadOnlySnapshot>()
+        let waiters = lock.withLock { () -> [BoundedLeftoversGate<Void>] in
+            hasEnteredLoad = true
+            loadGate = (id: gateID, gate: gate)
+            let ready = enteredWaiters.map(\.gate)
+            enteredWaiters.removeAll()
+            return ready
+        }
+        waiters.forEach { $0.complete(with: .success(())) }
+
+        do {
+            return try await awaitBoundedLeftoversGate(
+                gate: gate,
+                timeoutMessage: "等待 Leftovers 挂起加载恢复超时",
+                timeoutSeconds: loadTimeoutSeconds,
+                onTerminate: { [self] in
+                    lock.withLock {
+                        guard loadGate?.id == gateID else { return nil }
+                        let current = loadGate?.gate
+                        loadGate = nil
+                        return current
+                    }
+                }
+            )
+        } catch is CancellationError {
+            lock.withLock { rawCancellationCount += 1 }
+            throw CancellationError()
+        }
+    }
+
+    func waitUntilLoadEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+        let waiterID = UUID()
+        let gate = BoundedLeftoversGate<Void>()
+        let alreadyEntered = lock.withLock { () -> Bool in
+            if hasEnteredLoad { return true }
+            enteredWaiters.append((id: waiterID, gate: gate))
+            return false
+        }
+        if alreadyEntered { return }
+
+        try await awaitBoundedLeftoversGate(
+            gate: gate,
+            timeoutMessage: "等待 Leftovers 加载进入超时",
+            timeoutSeconds: timeoutSeconds,
+            onTerminate: { [self] in
+                lock.withLock {
+                    guard let idx = enteredWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    return enteredWaiters.remove(at: idx).gate
+                }
+            }
+        )
+    }
+
+    func resumeLoad() {
+        let gate = lock.withLock { () -> BoundedLeftoversGate<LeftoversReadOnlySnapshot>? in
+            let current = loadGate?.gate
+            loadGate = nil
+            return current
+        }
+        gate?.complete(with: .success(snapshot))
     }
 }
