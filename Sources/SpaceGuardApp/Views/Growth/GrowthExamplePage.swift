@@ -149,11 +149,11 @@ struct GrowthExamplePage: View {
                     ranking: ranking, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
                 )
             }
-        case let .baselineUnavailable(current, reason):
+        case let .baselineUnavailable(current, _):
             captured(current)
-            Text(text(reason == .noAttemptAtCutoff ? "firstBaseline" : "unknownBaseline"))
+            unavailableNotice
         case .currentUnavailable:
-            Text(text(history.phase == .historyLoaded ? "historyUnavailable" : "unknownCurrent"))
+            unavailableNotice
         case nil:
             Text(text("reading"))
         }
@@ -162,6 +162,12 @@ struct GrowthExamplePage: View {
                 changes: changes, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
             )
         }
+    }
+
+    private var unavailableNotice: some View {
+        GrowthHistoryUnavailableNotice(
+            result: history.result, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+        )
     }
 
     private func captured(_ batch: ScanSnapshotBatch) -> some View {
@@ -211,6 +217,57 @@ struct GrowthExamplePage: View {
     }
 
     private func text(_ key: String) -> String { localization.text("growth.history." + key) }
+}
+
+/// 历史已读出的结构化证据，不等于账本打不开。这里只解释比较状态，不修改读取流程。
+struct GrowthHistoryUnavailableNotice: View {
+    let result: ScanSnapshotHistoryRead?
+    let isEnglish: Bool
+
+    var body: some View {
+        if let message { Text(message).foregroundStyle(.secondary) }
+    }
+
+    var message: String? {
+        switch result {
+        case .currentUnavailable(let current):
+            switch current {
+            case .noScan:
+                word("没有可用的当前快照，无法比较。若还未采集，可先采集一次。",
+                     "No current snapshot is available to compare. If none has been captured, capture one first.")
+            case .unverified:
+                word("最新快照的目录、卷或覆盖证据无法核验；未回退到旧快照。可重新选择当前本机目录，再采集。",
+                     "The latest snapshot's folder, volume or coverage could not be verified; no older snapshot was substituted. You can reselect the local folder and capture again.")
+            case .incomplete:
+                word("最新快照的覆盖不完整；未回退到旧快照。可选覆盖范围更小的本机目录，采集能完整覆盖的快照。",
+                     "The latest snapshot has incomplete coverage; no older snapshot was substituted. Try a smaller local folder you can capture completely.")
+            case .overLimit:
+                word("最新快照超过读取上限，无法完整比较；未回退到旧快照。可选较小的本机目录重新建立基线。",
+                     "The latest snapshot exceeds the read limit; no older snapshot was substituted. Start a new baseline with a smaller local folder.")
+            case .complete:
+                word("当前快照没有可用的比较结果。", "No comparison result is available for the current snapshot.")
+            }
+        case .baselineUnavailable(_, let reason):
+            switch reason {
+            case .noAttemptAtCutoff:
+                word("尚无早于所选窗口的有效快照。可缩短窗口，或经过所选时长后再采集。",
+                     "No snapshot is old enough for this window. Choose a shorter window, or capture again after the selected interval.")
+            case .noVerifiedComparableScope:
+                word("历史快照的目录、卷或测量范围与当前无法核验为一致。请对同一目录和卷建立新的比较基线。",
+                     "Historical snapshots could not be verified against the current folder, volume or scope. Start a new baseline for the same folder and volume.")
+            case .retentionOrCoverageLost:
+                word("旧快照的记录或覆盖证据不完整。当前占用仍可信，但需新的完整快照才能做之后的比较。",
+                     "The older snapshot lacks records or complete coverage. Current usage is verified, but a new complete snapshot is needed for a future comparison.")
+            case .priorAttemptLimit, .proofAttemptLimit, .batchMemberLimit:
+                word("历史记录超过本次可核验的读取上限。当前占用仍可信；可切换比较窗口，或为较小目录建立新基线。",
+                     "The historical records exceed this comparison's verification limit. Current usage is verified. Try another window or start a baseline for a smaller folder.")
+            }
+        case .comparison, nil:
+            nil
+        }
+    }
+
+    private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
 }
 
 @MainActor @Observable
