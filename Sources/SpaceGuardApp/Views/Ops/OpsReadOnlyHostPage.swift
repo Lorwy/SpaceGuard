@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import Observation
 import SpaceGuardCore
@@ -135,42 +134,30 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
 }
 
 /// 纯只读对账快照读取协议：
-/// - 绝不创建目录、锁文件或写入磁盘；
+/// - 本阶段仅接受显式注入的已核验内存对账快照或不可用状态（不自行按路径打开磁盘文件或创建 `.lock` 锁文件）；
 /// - 单次刷新只加载一次有界未决对账快照；无法核实或超出预算时必须抛出错误，绝不把未知当空。
 protocol OpsReadOnlyReconciliationSnapshotProviding: Sendable {
     func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord]
 }
 
-/// 纯内存对账快照提供器（用于确定性测试或已验证内存快照注入）。
-struct InMemoryOpsReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnapshotProviding, Sendable {
-    private let records: [ReconciliationRecord]
-
-    init(records: [ReconciliationRecord]) {
-        self.records = records
-    }
-
-    func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord] {
-        try Task.checkCancellation()
-        guard (1...2_000).contains(maxRecords) else {
-            throw SpaceGuardError.storageError(reason: "对账快照加载上限超出安全范围 (1...2000)")
-        }
-        guard records.count <= maxRecords else {
-            throw SpaceGuardError.storageError(reason: "未决对账记录数超出单次只读加载上限 (\(maxRecords))，状态不可用")
-        }
-        return records
-    }
+/// 纯内存对账快照提供器（仅接受调用方显式提供的已核验记录或明确不可用态）。
+enum OpsReconciliationSnapshotSource: Sendable, Equatable {
+    /// 经上游同源核验有效的未决对账记录快照（允许明确为空数组 `[]`）
+    case verified([ReconciliationRecord])
+    /// 对账来源缺失、损坏或尚未核验（绝不可伪装为空对账，必须 fail-closed 报错）
+    case unavailable(reason: String)
 }
 
-/// 基于对账文件 URL 的纯只读读取器（绝不创建父目录或 `.lock` 锁文件，只做有界字节只读解析）。
-struct ReadOnlyFileReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnapshotProviding, Sendable {
-    private static let maximumJournalBytes = 1_048_576
+/// 基于显式已核验内存快照的对账记录提供器（零磁盘 I/O、零锁文件）。
+struct InMemoryOpsReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnapshotProviding, Sendable {
+    private let source: OpsReconciliationSnapshotSource
 
-    private let journalURL: URL
-    private let allowMissingFileAsEmpty: Bool
+    init(source: OpsReconciliationSnapshotSource) {
+        self.source = source
+    }
 
-    init(journalURL: URL, allowMissingFileAsEmpty: Bool = false) {
-        self.journalURL = journalURL
-        self.allowMissingFileAsEmpty = allowMissingFileAsEmpty
+    init(records: [ReconciliationRecord]) {
+        self.source = .verified(records)
     }
 
     func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord] {
@@ -178,42 +165,15 @@ struct ReadOnlyFileReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnap
         guard (1...2_000).contains(maxRecords) else {
             throw SpaceGuardError.storageError(reason: "对账快照加载上限超出安全范围 (1...2000)")
         }
-
-        errno = 0
-        let fd = open(journalURL.path, O_RDONLY | O_NOFOLLOW)
-        if fd < 0 {
-            if allowMissingFileAsEmpty, errno == ENOENT {
-                return []
+        switch source {
+        case let .verified(records):
+            guard records.count <= maxRecords else {
+                throw SpaceGuardError.storageError(reason: "未决对账记录数超出单次只读加载上限 (\(maxRecords))，状态不可用")
             }
-            throw SpaceGuardError.storageError(reason: "只读对账文件不可访问或不可核实，绝不按空对账处理")
+            return records
+        case let .unavailable(reason):
+            throw SpaceGuardError.storageError(reason: reason)
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-
-        let data: Data
-        do {
-            data = try handle.read(upToCount: Self.maximumJournalBytes + 1) ?? Data()
-        } catch {
-            throw SpaceGuardError.storageError(reason: "读取只读对账文件失败: \(error.localizedDescription)")
-        }
-        guard data.count <= Self.maximumJournalBytes else {
-            throw SpaceGuardError.storageError(reason: "对账文件体积超出单次只读上限，状态不可用")
-        }
-        if data.isEmpty {
-            throw SpaceGuardError.storageError(reason: "对账文件为空字节流，无法核实 JSON 完整性")
-        }
-
-        let decoder = JSONDecoder()
-        let decoded: [ReconciliationRecord]
-        do {
-            decoded = try decoder.decode([ReconciliationRecord].self, from: data)
-        } catch {
-            throw SpaceGuardError.storageError(reason: "对账文件 JSON 损坏，已 fail-closed 拦截")
-        }
-
-        guard decoded.count <= maxRecords else {
-            throw SpaceGuardError.storageError(reason: "未决对账记录数超出单次只读加载上限 (\(maxRecords))，状态不可用")
-        }
-        return decoded
     }
 }
 

@@ -7,58 +7,48 @@ import SpaceGuardStorage
 import SwiftUI
 import XCTest
 
-/// 主窗口 `.operations` 持久化 `FeatureLedger` 只读历史与对账适配器临时库集成验收测试。
+/// 主窗口 `.operations` 持久化 `FeatureLedger` 只读历史与内存对账快照适配器临时库集成验收测试。
 final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
     @MainActor
-    func testEmptyLedgerDoesNotCreateLockFilesOrDirectoriesAndRequiresExplicitEmptyPolicy() async throws {
+    func testEmptyLedgerDistinguishesUnavailableReconciliationFromVerifiedEmptyWithoutCreatingFiles() async throws {
         let context = try TempOpsLedgerContext()
         defer { context.cleanup() }
 
         let ledger = try FeatureLedger(databaseURL: context.dbURL)
         defer { Task { try? await ledger.close() } }
 
-        // 对账文件所在子目录尚未创建时，只读读取绝不可创建该目录或 .lock 文件，且默认（allowMissingFileAsEmpty == false）必须报不可用
-        let missingSubdirJournalURL = context.directoryURL
-            .appendingPathComponent("missing-subdir", isDirectory: true)
-            .appendingPathComponent("ledger.sqlite.reconciliation.json", isDirectory: false)
-        let strictVM = OpsReadOnlyHostViewModel(
+        // 1. 对账来源不可核实时绝不可报成「已核实为空」，必须进入 .failed(...)
+        let unavailableVM = OpsReadOnlyHostViewModel(
             provider: FeatureLedgerOpsReadOnlyHistoryProvider(
-                sourceLabel: "缺失对账文件测试",
+                sourceLabel: "未核实对账来源测试",
                 ledger: ledger,
-                reconciliationProvider: ReadOnlyFileReconciliationSnapshotProvider(
-                    journalURL: missingSubdirJournalURL,
-                    allowMissingFileAsEmpty: false
+                reconciliationProvider: InMemoryOpsReconciliationSnapshotProvider(
+                    source: .unavailable(reason: "对账快照尚未核验，绝不伪装为空")
                 )
             )
         )
-        await strictVM.reload()
-        guard case .failed = strictVM.state else {
-            XCTFail("未证实无对账文件时绝不可把未知当空，实际：\(strictVM.state)")
+        await unavailableVM.reload()
+        guard case .failed = unavailableVM.state else {
+            XCTFail("未核实对账来源必须 fail-closed 进入 .failed，实际：\(unavailableVM.state)")
             return
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingSubdirJournalURL.deletingLastPathComponent().path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: context.lockURL.path))
 
-        // 显式允许无对账文件空态时加载返回 .verified([])，且仍绝不创建 .lock 文件
+        // 2. 显式注入已核验空白对账快照时返回 .verified([])，且读取前后目录无任何额外锁文件生成
         let dirSnapshotBefore = try context.directoryContents()
         let emptyVM = OpsReadOnlyHostViewModel(
             provider: FeatureLedgerOpsReadOnlyHistoryProvider(
                 sourceLabel: "临时只读测试账本",
                 ledger: ledger,
-                reconciliationProvider: ReadOnlyFileReconciliationSnapshotProvider(
-                    journalURL: context.journalURL,
-                    allowMissingFileAsEmpty: true
-                )
+                reconciliationProvider: InMemoryOpsReconciliationSnapshotProvider(records: [])
             )
         )
         await emptyVM.reload()
         XCTAssertEqual(emptyVM.state, .verified([]))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: context.lockURL.path))
         XCTAssertEqual(try context.directoryContents(), dirSnapshotBefore)
     }
 
     @MainActor
-    func testCrossRestartPersistedOperationsLoadOncePerRefreshWithoutCreatingLockFile() async throws {
+    func testCrossRestartPersistedOperationsLoadOncePerRefreshWithInjectedReconciliationSnapshot() async throws {
         let context = try TempOpsLedgerContext()
         defer { context.cleanup() }
 
@@ -69,7 +59,7 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         let item2aID = UUID(uuidString: "00000000-0000-0000-0000-000000000421") ?? UUID()
         let item2bID = UUID(uuidString: "00000000-0000-0000-0000-000000000422") ?? UUID()
 
-        // 独立写入会话持久化两条事务与一条未决对账记录，随后清理写锁文件模拟干净只读重启现场
+        // 独立写入会话持久化两条事务并关闭连接
         do {
             let writerLedger = try FeatureLedger(databaseURL: context.dbURL)
             let manifest1 = OperationManifest(
@@ -153,27 +143,25 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
                 finalStatus: .partiallyCompleted,
                 measuredFreedBytes: nil
             )
-
-            let writerJournal = ReconciliationJournal(journalURL: context.journalURL)
-            try writerJournal.markPendingReconciliation(
-                operationID: op2ID,
-                itemID: item2bID,
-                originalPath: "/Synthetic/Users/preview/Library/Logs/com.example.op2/c.log",
-                state: .unresolvedDestination,
-                trashPath: nil,
-                errorReason: "模拟跨重启未决对账记录",
-                at: fixedDate.addingTimeInterval(61)
-            )
             try await writerLedger.close()
-            try? FileManager.default.removeItem(at: context.lockURL)
         }
 
-        // 重开只读加载并记录读取前目录内容：只读读取绝不重新生成 .lock 文件
+        // 重开全新 FeatureLedger 并注入已验证内存对账快照执行只读加载
         let readerLedger = try FeatureLedger(databaseURL: context.dbURL)
         defer { Task { try? await readerLedger.close() } }
-        let fileProvider = ReadOnlyFileReconciliationSnapshotProvider(journalURL: context.journalURL)
-        let countingSpy = CountingReconciliationProvider(wrapping: fileProvider)
 
+        let injectedPendingRecord = ReconciliationRecord(
+            operationID: op2ID,
+            itemID: item2bID,
+            originalPath: "/Synthetic/Users/preview/Library/Logs/com.example.op2/c.log",
+            trashPath: nil,
+            state: .unresolvedDestination,
+            errorReason: "模拟跨重启已核验内存未决对账记录",
+            updatedAt: fixedDate.addingTimeInterval(61)
+        )
+        let countingSpy = CountingReconciliationProvider(
+            wrapping: InMemoryOpsReconciliationSnapshotProvider(records: [injectedPendingRecord])
+        )
         let provider = FeatureLedgerOpsReadOnlyHistoryProvider(
             sourceLabel: "临时只读账本（跨重启重开）",
             ledger: readerLedger,
@@ -183,10 +171,9 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         let vm = OpsReadOnlyHostViewModel()
         await vm.load(provider: provider)
 
-        // 关键核验：即使存在多条事务，一次刷新仅加载解析一次对账快照，且绝未生成 .lock 文件
+        // 即使存在多条事务，单次刷新仅读取一次有界对账快照
         let readCalls = await countingSpy.loadCallCount
         XCTAssertEqual(readCalls, 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: context.lockURL.path))
 
         guard case let .verified(entries) = vm.state else {
             XCTFail("跨重启加载应进入 verified，实际：\(vm.state)")
@@ -210,29 +197,12 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
     }
 
     @MainActor
-    func testCorruptedJournalOverBudgetSnapshotOutOfBoundsLimitAndClosedLedgerFailClosed() async throws {
+    func testOverBudgetSnapshotOutOfBoundsLimitAndClosedLedgerFailClosed() async throws {
         let context = try TempOpsLedgerContext()
         defer { context.cleanup() }
 
         let ledger = try FeatureLedger(databaseURL: context.dbURL)
 
-        // 1. 对账日志损坏时，即使账本为空也必须进入 .failed(...)
-        try Data("{not-valid-json".utf8).write(to: context.journalURL)
-        let corruptedVM = OpsReadOnlyHostViewModel(
-            provider: FeatureLedgerOpsReadOnlyHistoryProvider(
-                sourceLabel: "损坏对账日志测试",
-                ledger: ledger,
-                reconciliationProvider: ReadOnlyFileReconciliationSnapshotProvider(journalURL: context.journalURL)
-            )
-        )
-        await corruptedVM.reload()
-        guard case .failed = corruptedVM.state else {
-            XCTFail("损坏对账日志必须 fail-closed 进入 .failed，实际：\(corruptedVM.state)")
-            return
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: context.lockURL.path))
-
-        // 2. 内存/文件对账快照条数超出单次加载上限时，必须明确报不可用（绝不截断伪装完整）
         let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
         let twoRecords = [
             ReconciliationRecord(
@@ -268,7 +238,6 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             return
         }
 
-        // 3. 越界 operationLimit 与关库后行为
         for badLimit in [0, -1, 501] {
             let badLimitVM = OpsReadOnlyHostViewModel(
                 provider: FeatureLedgerOpsReadOnlyHistoryProvider(
@@ -365,8 +334,6 @@ private actor CountingReconciliationProvider: OpsReadOnlyReconciliationSnapshotP
 private struct TempOpsLedgerContext {
     let directoryURL: URL
     let dbURL: URL
-    let journalURL: URL
-    let lockURL: URL
 
     init() throws {
         let dir = FileManager.default.temporaryDirectory
@@ -374,9 +341,6 @@ private struct TempOpsLedgerContext {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.directoryURL = dir
         self.dbURL = dir.appendingPathComponent("ledger.sqlite", isDirectory: false)
-        let journal = ReconciliationJournal.defaultURL(forDatabaseURL: self.dbURL)
-        self.journalURL = journal
-        self.lockURL = journal.appendingPathExtension("lock")
     }
 
     func directoryContents() throws -> [String] {
