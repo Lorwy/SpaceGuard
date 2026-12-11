@@ -322,18 +322,18 @@ public final class OpsReadOnlyHostViewModel {
 
 /// 主窗口 `.operations` 目的地的纯只读事务中心宿主页（不开放任意本地 SQLite 文件选择，绝不渲染撤销/删除按钮）。
 struct OpsReadOnlyHostPage: View {
-    let fdaChecker: FDAChecker
     let localization: LocalizationController
+    private let hasSuppliedHistorySource: Bool
 
     @State private var viewModel: OpsReadOnlyHostViewModel
 
     init(
-        fdaChecker: FDAChecker,
+        fdaChecker _: FDAChecker, // 保留原路由构造兼容；此页不请求权限。
         localization: LocalizationController,
         provider: (any OpsReadOnlyHistoryProviding)? = nil
     ) {
-        self.fdaChecker = fdaChecker
         self.localization = localization
+        self.hasSuppliedHistorySource = provider != nil
         self._viewModel = State(
             initialValue: OpsReadOnlyHostViewModel(provider: provider)
         )
@@ -348,10 +348,6 @@ struct OpsReadOnlyHostPage: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
 
-                if MainWindowView.shouldShowFDAGuide(for: .operations, fdaChecker: fdaChecker) {
-                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
-                }
-
                 contentSection
             }
             .padding(20)
@@ -361,6 +357,17 @@ struct OpsReadOnlyHostPage: View {
                 await viewModel.reload()
             }
         }
+    }
+
+    var historySourceDisclosure: String {
+        if hasSuppliedHistorySource {
+            return isEnglish
+                ? "Only the supplied read-only snapshot is shown. It may not contain all operation records."
+                : "仅显示提供的只读快照，不代表全部事务记录。"
+        }
+        return isEnglish
+            ? "The local operation ledger is not connected. The offline sample does not require Full Disk Access."
+            : "当前未接入本机事务账本。离线示例无需开启「完全磁盘访问权限」。"
     }
 
     private var headerSection: some View {
@@ -398,6 +405,10 @@ struct OpsReadOnlyHostPage: View {
                 }
             }
 
+            Text(verbatim: historySourceDisclosure)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             if let sourceLabel = viewModel.activeSourceLabel {
                 Text((isEnglish ? "Data source: " : "当前只读数据源：") + sourceLabel)
                     .font(.caption.monospaced())
@@ -414,8 +425,8 @@ struct OpsReadOnlyHostPage: View {
         case .unselected:
             Text(
                 isEnglish
-                ? "No persisted operation ledger is connected in the read-only main window. You may load the synthetic read-only sample snapshot to inspect the reconciliation and history layout."
-                : "主窗口尚未接入持久化事务账本（未读取本地操作记录）。可点击右上角「加载只读示例快照」预览事务历史与未决对账状态展示。"
+                ? "No snapshot loaded. Load the offline sample to preview transaction history and pending reconciliation."
+                : "尚未加载快照。可加载离线示例，预览事务历史与未决对账。"
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)
