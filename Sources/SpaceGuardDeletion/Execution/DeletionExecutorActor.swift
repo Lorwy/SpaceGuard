@@ -44,6 +44,7 @@ public actor DeletionExecutorActor {
     private let clock: @Sendable () -> Date
     private var activeOperations: Set<UUID> = []
     private let beforeLedgerCommitHook: (@Sendable (OperationItemOutcome) throws -> Void)?
+    private let afterClaimBeforeReloadHook: (@Sendable () async throws -> Void)?
 
     /// 创建删除执行引擎实例。
     /// - Parameters:
@@ -78,6 +79,7 @@ public actor DeletionExecutorActor {
         self.denylist = denylist
         self.clock = clock
         self.beforeLedgerCommitHook = nil
+        self.afterClaimBeforeReloadHook = nil
     }
 
     init(
@@ -89,7 +91,8 @@ public actor DeletionExecutorActor {
         reconciliationJournal: ReconciliationJournal,
         denylist: HardcodedDenylist,
         clock: @escaping @Sendable () -> Date,
-        beforeLedgerCommitHook: (@Sendable (OperationItemOutcome) throws -> Void)?
+        beforeLedgerCommitHook: (@Sendable (OperationItemOutcome) throws -> Void)? = nil,
+        afterClaimBeforeReloadHook: (@Sendable () async throws -> Void)? = nil
     ) throws {
         self.ledger = try FeatureLedger(databaseURL: databaseURL)
         self.authority = authority
@@ -101,6 +104,7 @@ public actor DeletionExecutorActor {
         self.denylist = denylist
         self.clock = clock
         self.beforeLedgerCommitHook = beforeLedgerCommitHook
+        self.afterClaimBeforeReloadHook = afterClaimBeforeReloadHook
     }
 
     /// 关闭底层账本数据库连接。
@@ -322,8 +326,18 @@ public actor DeletionExecutorActor {
             at: clock()
         )
 
-        // 2.1 取得独占领取后必须重新读取权威账本；若已被其他实例记账，立即释放领取并幂等返回
-        let authoritativeOp = try await reloadOperation(id: manifest.id, ledger: ledger)
+        // 2.1 取得独占领取后必须重新读取权威账本；若尚未调用适配器前发生任何异常或取消，必须安全结清领取，防止遗留幽灵 inFlight
+        let authoritativeOp = try await {
+            do {
+                if let afterClaimBeforeReloadHook {
+                    try await afterClaimBeforeReloadHook()
+                }
+                return try await reloadOperation(id: manifest.id, ledger: ledger)
+            } catch {
+                try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)
+                throw error
+            }
+        }()
         let authoritativeOutcome = authoritativeOp.outcomes.first(where: { $0.itemID == item.id })
         if authoritativeOp.status != .pending || authoritativeOutcome?.status != .pending {
             try reconciliationJournal.settle(operationID: manifest.id, itemID: item.id)

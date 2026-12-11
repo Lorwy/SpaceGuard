@@ -1805,6 +1805,118 @@ final class ExecutionTests: XCTestCase {
         try await postAdapterCancelUndo.close()
     }
 
+    func testExecutionClaimAfterReloadCancellationAndErrorSettleClaimWithoutCallingTrashAndAllowRetry() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/exec-claim-reload-cancel.bin"
+        env.fs.putFile(path: filePath, fileID: 970, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+
+        // 场景 A：claimInFlight 独占领取后重读权威账本抛出 CancellationError -> 安全结清领取，绝不遗留幽灵 inFlight
+        let cancelReloadExecutor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            afterClaimBeforeReloadHook: {
+                throw CancellationError()
+            }
+        )
+        let cancelTask = Task {
+            try await cancelReloadExecutor.execute(manifest: manifest, authorization: auth)
+        }
+        do {
+            _ = try await cancelTask.value
+            XCTFail("领取后重读期间取消应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        try await cancelReloadExecutor.close()
+        XCTAssertTrue(env.trashAdapter.movedPaths.isEmpty)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+
+        // 场景 B：claimInFlight 独占领取后重读权威账本抛出存储异常 -> 安全结清领取，绝不遗留幽灵 inFlight
+        let errorReloadExecutor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            afterClaimBeforeReloadHook: {
+                throw SpaceGuardError.storageError(reason: "模拟执行前重读权威账本失败")
+            }
+        )
+        await assertThrowsStorageError {
+            _ = try await errorReloadExecutor.execute(manifest: manifest, authorization: auth)
+        }
+        try await errorReloadExecutor.close()
+        XCTAssertTrue(env.trashAdapter.movedPaths.isEmpty)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+
+        // 场景 C：立即用正常执行器重试 -> 顺利移入废纸篓并结清对账日志
+        let retryExecutor = try makeExecutor(env: env, authority: authority)
+        let result = try await retryExecutor.execute(manifest: manifest, authorization: auth)
+        try await retryExecutor.close()
+        XCTAssertEqual(result.operation.status, .completed)
+        XCTAssertEqual(env.trashAdapter.movedPaths, [filePath])
+        XCTAssertFalse(env.fs.exists(at: filePath))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+    }
+
+    func testExecutionCancellationAfterTrashAdapterRetainsMovedPendingLedgerFailClosed() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/exec-post-trash-cancel.bin"
+        env.fs.putFile(path: filePath, fileID: 971, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+
+        let postTrashCancelExecutor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            beforeLedgerCommitHook: { outcome in
+                if outcome.status == .completed {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw SpaceGuardError.storageError(reason: "模拟移入废纸篓后取消伴随账本失败")
+                }
+            }
+        )
+
+        let task = Task {
+            try await postTrashCancelExecutor.execute(manifest: manifest, authorization: auth)
+        }
+        await assertThrowsStorageError {
+            _ = try await task.value
+        }
+
+        XCTAssertEqual(env.trashAdapter.movedPaths, [filePath])
+        XCTAssertEqual(try journal.records(forOperationID: manifest.id).first?.state, .movedPendingLedger)
+        await assertThrowsStorageError {
+            _ = try await postTrashCancelExecutor.execute(manifest: manifest, authorization: auth)
+        }
+        try await postTrashCancelExecutor.close()
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
