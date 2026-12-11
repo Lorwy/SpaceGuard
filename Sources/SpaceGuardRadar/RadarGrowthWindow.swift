@@ -13,7 +13,11 @@ struct RadarGrowthWindow {
 
         func precedes(_ other: Key) -> Bool {
             if path != other.path { return path.lexicographicallyPrecedes(other.path) }
-            return (originalDevice ?? 0) < (other.originalDevice ?? 0)
+            switch (originalDevice, other.originalDevice) {
+            case (.none, .some): return true
+            case let (.some(left), .some(right)): return left < right
+            default: return false
+            }
         }
     }
 
@@ -34,8 +38,11 @@ struct RadarGrowthWindow {
                let left = lhs.value.samples.last?.time ?? .distantPast
                let right = rhs.value.samples.last?.time ?? .distantPast
                return left == right ? lhs.key.precedes(rhs.key) : left < right
-           })?.key {
-            entries.removeValue(forKey: oldest)
+           }), let oldestTime = oldest.value.samples.last?.time {
+            // 满载时把新候选也纳入比较，迟到的更旧观测不能挤掉较新的基线。
+            // 同一时刻按字节路径、来源设备排序，保留排序较后的条目。
+            guard sample.time > oldestTime || (sample.time == oldestTime && oldest.key.precedes(key)) else { return nil }
+            entries.removeValue(forKey: oldest.key)
         }
         var entry = entries[key, default: Entry()]
         if let previous = entry.samples.last, sample.time <= previous.time { return nil }
