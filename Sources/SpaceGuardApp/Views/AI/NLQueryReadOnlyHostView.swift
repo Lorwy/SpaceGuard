@@ -85,6 +85,7 @@ enum NLQuerySyntheticDataset: String, CaseIterable, Identifiable, Sendable {
 actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
     private var dataset: NLQuerySyntheticDataset
     private let evaluatedAt: Date
+    private var loadDelayNanoseconds: UInt64 = 0
 
     init(
         dataset: NLQuerySyntheticDataset = .completeSample,
@@ -98,7 +99,15 @@ actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
         dataset = newDataset
     }
 
+    func setLoadDelayNanoseconds(_ delay: UInt64) {
+        loadDelayNanoseconds = delay
+    }
+
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
+        if loadDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: loadDelayNanoseconds)
+        }
+        try Task.checkCancellation()
         let snapshot = dataset.snapshot(evaluatedAt: evaluatedAt)
         guard snapshot.records.count <= maxRecords else {
             return NLQueryIndexSnapshot(
@@ -125,13 +134,19 @@ final class NLQueryReadOnlyHostViewModel {
             }
         }
     }
-    var queryText: String = "查找缓存 且 至少占用1 GiB 且 按占用从大到小 且 最多10条"
+    var queryText: String = "查找缓存 且 至少占用1 GiB 且 按占用从大到小 且 最多10条" {
+        didSet {
+            if oldValue != queryText {
+                invalidateInFlightAndResetPagination()
+            }
+        }
+    }
     private(set) var currentOffset: Int = 0
     private(set) var isRunning: Bool = false
     private(set) var outcome: NLQueryExecutionOutcome?
     private(set) var errorMessage: String?
 
-    @ObservationIgnored private let store: SyntheticNLQueryIndexStore
+    @ObservationIgnored let store: SyntheticNLQueryIndexStore
     @ObservationIgnored private let executor: NLQueryReadOnlyExecutor
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?

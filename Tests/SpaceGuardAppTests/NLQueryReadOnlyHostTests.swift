@@ -85,6 +85,55 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
     }
 
     @MainActor
+    func testEditingQueryTextClearsResultsResetsOffsetAndDiscardsInFlightQuery() async {
+        let vm = NLQueryReadOnlyHostViewModel()
+        await vm.setEnabled(true)
+
+        // 1. 先执行多页查询并翻至第二页
+        await vm.runQuery(locale: .zhHans)
+        guard case let .matched(page1) = vm.outcome else {
+            return XCTFail("首页应命中")
+        }
+        XCTAssertTrue(page1.hasMoreWithinLimit)
+
+        await vm.goToNextPage(locale: .zhHans)
+        XCTAssertEqual(vm.currentOffset, NLQueryReadOnlyHostViewModel.defaultPageSize)
+        XCTAssertNotNil(vm.outcome)
+
+        // 2. 编辑查询文本：立即清空旧结果与错误，并将分页偏移归零，防止下一页复用旧偏移
+        vm.queryText = "列出开发构建产物 且 最多10条"
+        XCTAssertNil(vm.outcome)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOffset, 0)
+
+        await vm.goToNextPage(locale: .zhHans)
+        XCTAssertNil(vm.outcome, "清空旧结果后直接点下一页不得触发陈旧分页")
+
+        await vm.runQuery(locale: .zhHans)
+        guard case let .matched(newResult) = vm.outcome else {
+            return XCTFail("重新执行新查询应从 offset 0 返回结果")
+        }
+        XCTAssertEqual(newResult.offset, 0)
+        XCTAssertEqual(newResult.totalMatchedInSnapshot, 1)
+
+        // 3. 在途异步查询期间编辑查询文本：立即取消并丢弃迟到结果
+        await vm.store.setLoadDelayNanoseconds(120_000_000)
+        let inFlightTask = Task { @MainActor in
+            await vm.runQuery(locale: .zhHans)
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(vm.isRunning)
+
+        vm.queryText = "list logs"
+        XCTAssertFalse(vm.isRunning)
+        XCTAssertNil(vm.outcome)
+        await inFlightTask.value
+
+        XCTAssertNil(vm.outcome, "在途编辑后旧查询迟到返回不得展示在新文本下")
+        XCTAssertFalse(vm.isRunning)
+    }
+
+    @MainActor
     func testAIInterpreterSettingsHostNLQuerySubSectionMountsOffscreenInBothLanguages() async {
         _ = NSApplication.shared
 
