@@ -45,6 +45,7 @@ public actor BulkScannerActor {
     }
 
     private let policyObserver: DatalessPolicyGuard.PolicyObserver?
+    private let onPauseWaiterRegistered: (@Sendable () -> Void)?
 
     /// 当前运行状态
     public private(set) var state: ScannerRunState = .idle
@@ -59,6 +60,15 @@ public actor BulkScannerActor {
     /// - Parameter policyObserver: 可选 TN3150 策略观测回调，用于测试验证同步区间策略切换。
     public init(policyObserver: DatalessPolicyGuard.PolicyObserver? = nil) {
         self.policyObserver = policyObserver
+        self.onPauseWaiterRegistered = nil
+    }
+
+    internal init(
+        policyObserver: DatalessPolicyGuard.PolicyObserver? = nil,
+        onPauseWaiterRegistered: (@Sendable () -> Void)?
+    ) {
+        self.policyObserver = policyObserver
+        self.onPauseWaiterRegistered = onPauseWaiterRegistered
     }
 
     /// 暂停正在进行的扫描（在下一个调度检查点生效）。
@@ -549,6 +559,7 @@ public actor BulkScannerActor {
             return
         }
         resumeContinuations[id] = (generation: generation, continuation: continuation)
+        onPauseWaiterRegistered?()
     }
 
     private func cancelPauseWaiter(id: UUID, generation: UInt64) {
