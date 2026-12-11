@@ -40,35 +40,20 @@ private final class BoundedOTAGate<Value: Sendable>: @unchecked Sendable {
 
     @discardableResult
     func finish(_ result: Result<Value, Error>) -> Bool {
-        let waiterToResume: CheckedContinuation<Value, Error>? = lock.withLock {
+        let outcome: (didFinish: Bool, waiterToResume: CheckedContinuation<Value, Error>?) = lock.withLock {
             switch state {
             case .pending:
                 state = .completed(result)
-                return nil
+                return (true, nil)
             case let .waiting(continuation):
                 state = .completed(result)
-                return continuation
+                return (true, continuation)
             case .completed:
-                return nil
+                return (false, nil)
             }
         }
-        waiterToResume?.resume(with: result)
-        return waiterToResume != nil || isCompletedAfterFinishAttempt(result)
-    }
-
-    /// 辅助判断本次调用是否完成了从未完成到已完成的迁移（避免在持锁期间外部观察）。
-    private func isCompletedAfterFinishAttempt(_ expectedResult: Result<Value, Error>) -> Bool {
-        lock.withLock {
-            guard case let .completed(stored) = state else { return false }
-            switch (stored, expectedResult) {
-            case (.success, .success):
-                return true
-            case let (.failure(lhs), .failure(rhs)):
-                return String(reflecting: lhs) == String(reflecting: rhs)
-            default:
-                return false
-            }
-        }
+        outcome.waiterToResume?.resume(with: result)
+        return outcome.didFinish
     }
 
     func register(_ continuation: CheckedContinuation<Value, Error>) -> Result<Value, Error>? {
@@ -3291,8 +3276,9 @@ struct OTARecoveryAndSyncCoordinatorTests {
         }
         #expect(timedOutGate.isCompleted)
         #expect(!timedOutGate.finish(.success(())))
+        #expect(!timedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.timeout"))))
 
-        // 2. 挂起中取消自动收敛为 CancellationError，且后续 finish 被忽略
+        // 2. 挂起中取消自动收敛为 CancellationError，且后续无论同类还是异类 finish 均返回 false
         let cancelledGate = BoundedOTAGate<Void>(label: "selfTest.cancelInFlight")
         let startedGate = BoundedOTAGate<Void>(label: "selfTest.cancelStarted")
         let waitingTask = Task {
@@ -3310,16 +3296,30 @@ struct OTARecoveryAndSyncCoordinatorTests {
         }
         #expect(cancelledGate.isCompleted)
         #expect(!cancelledGate.finish(.success(())))
+        #expect(!cancelledGate.finish(.failure(CancellationError())))
 
-        // 3. 先终结后登记：立即可得终态不挂起
+        // 3. 先终结后登记：立即可得终态不挂起，且仅有首次迁移返回 true
         let preTimedOutGate = BoundedOTAGate<Void>(label: "selfTest.preTimeout")
         #expect(preTimedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.preTimeout"))))
+        #expect(!preTimedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.preTimeout"))))
         do {
             try await preTimedOutGate.wait(timeoutSeconds: 2.0)
             Issue.record("先超时后登记应当立即抛出 OTATestGateError.timedOut")
         } catch let error as OTATestGateError {
             #expect(error == .timedOut("selfTest.preTimeout"))
         }
+
+        // 3b. 同类重复信号（先 .success(1) 再 .success(2)、以及两次 CancellationError）均仅首次返回 true
+        let valueRaceGate = BoundedOTAGate<Int>(label: "selfTest.valueRace")
+        #expect(valueRaceGate.finish(.success(1)))
+        #expect(!valueRaceGate.finish(.success(2)))
+        #expect(!valueRaceGate.finish(.failure(CancellationError())))
+        #expect(try await valueRaceGate.wait(timeoutSeconds: 2.0) == 1)
+
+        let cancelRaceGate = BoundedOTAGate<Void>(label: "selfTest.cancelRace")
+        #expect(cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.success(())))
 
         // 4. 提前已取消的 Task 调用 wait 立即抛出 CancellationError 并收敛
         let preCancelledGate = BoundedOTAGate<Void>(label: "selfTest.preCancelled")
