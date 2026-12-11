@@ -2590,12 +2590,34 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(concurrentVM.otaStatus.activeVersion, "1.0.1")
         XCTAssertNil(concurrentVM.lastErrorMessage)
 
-        // 清理先于晚到请求进入：cancelPending 后晚到的 checkForUpdatesManually 绝不建立新挂起
+        // 清理先于晚到请求进入：cancelPending 后晚到的 checkForUpdatesManually 绝不建立新挂起（通过有界门验证并超时显式释放）
         suspendingController.cancelPending()
+        let lateOTALatch = ScopedWaiterLatch()
+        let lateOTATask = Task { () -> Bool in
+            defer { lateOTALatch.signal(key: "late-ota") }
+            do {
+                _ = try await suspendingController.checkForUpdatesManually()
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
         do {
-            _ = try await suspendingController.checkForUpdatesManually()
-            XCTFail("已清理的 OTA 替身不应挂起或成功返回")
-        } catch is CancellationError {}
+            try await lateOTALatch.wait(
+                key: "late-ota",
+                description: "等待已清理 OTA 替身晚到请求结束",
+                timeoutSeconds: 1.0
+            )
+            let rejected = await lateOTATask.value
+            XCTAssertTrue(rejected, "已清理的 OTA 替身不应挂起或成功返回")
+        } catch {
+            suspendingController.cancelPending()
+            lateOTATask.cancel()
+            _ = await lateOTATask.value
+            throw error
+        }
     }
 
     @MainActor
@@ -3716,16 +3738,34 @@ final class CleanFlowTests: XCTestCase {
         let outcome = await execTask.value
         XCTAssertNil(outcome)
 
-        // 清理先于晚到请求进入：预置 hold 后先调用 cancelPending，随后进入的预检/授权/执行绝不消费旧 hold 或挂起
+        // 清理先于晚到请求进入：预置 hold 后先调用 cancelPending，随后进入的预检/授权/执行绝不消费旧 hold 或挂起（通过有界门验证并超时显式释放）
         await controller.holdNextPreflight(for: manifest.id)
         await controller.holdNextAuthorization()
         await controller.holdNextExecution()
         await controller.cancelPending()
 
-        let latePreflightOK = await opsVM.beginPreview(for: manifest)
-        XCTAssertTrue(latePreflightOK)
-        opsVM.confirmationDraft.isR1Confirmed = true
-        let lateExecResult = await opsVM.confirmAndExecute()
-        XCTAssertNil(lateExecResult)
+        let lateTxLatch = ScopedWaiterLatch()
+        let lateTxTask = Task { @MainActor () -> (Bool, OperationExecutionSummary?) in
+            defer { lateTxLatch.signal(key: "late-tx") }
+            let latePreflightOK = await opsVM.beginPreview(for: manifest)
+            opsVM.confirmationDraft.isR1Confirmed = true
+            let lateExecResult = await opsVM.confirmAndExecute()
+            return (latePreflightOK, lateExecResult)
+        }
+        do {
+            try await lateTxLatch.wait(
+                key: "late-tx",
+                description: "等待已清理事务替身晚到请求结束",
+                timeoutSeconds: 1.0
+            )
+            let (latePreflightOK, lateExecResult) = await lateTxTask.value
+            XCTAssertTrue(latePreflightOK)
+            XCTAssertNil(lateExecResult)
+        } catch {
+            await controller.cancelPending()
+            lateTxTask.cancel()
+            _ = await lateTxTask.value
+            throw error
+        }
     }
 }
