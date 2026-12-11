@@ -12,6 +12,8 @@ enum CleanHostSection: String, CaseIterable, Identifiable, Sendable {
     case ruleRiskPreview
     /// 纯内存 AI/Dev 专项工程发现与脏 Git Worktree 保护离线演示
     case devDiscoveryPreview
+    /// 纯内存不可变事务预览、分层确认与干跑授权撤销离线演练
+    case transactionPreviewDrill
 
     var id: String { rawValue }
 }
@@ -368,19 +370,22 @@ struct CleanReadOnlyHostPage: View {
     @State private var selectedSection: CleanHostSection
     @State private var rulePreviewViewModel: CleanRuleRiskPreviewViewModel
     @State private var devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel
+    @State private var transactionPreviewViewModel: TransactionPreviewDrillViewModel
 
     init(
         fdaChecker: FDAChecker,
         localization: LocalizationController,
         initialSection: CleanHostSection = .selectedDirectoryDedupe,
         rulePreviewViewModel: CleanRuleRiskPreviewViewModel = CleanRuleRiskPreviewViewModel(),
-        devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel = DevDiscoveryReadOnlyPreviewViewModel()
+        devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel = DevDiscoveryReadOnlyPreviewViewModel(),
+        transactionPreviewViewModel: TransactionPreviewDrillViewModel = TransactionPreviewDrillViewModel()
     ) {
         self.fdaChecker = fdaChecker
         self.localization = localization
         self._selectedSection = State(initialValue: initialSection)
         self._rulePreviewViewModel = State(initialValue: rulePreviewViewModel)
         self._devDiscoveryViewModel = State(initialValue: devDiscoveryViewModel)
+        self._transactionPreviewViewModel = State(initialValue: transactionPreviewViewModel)
     }
 
     private var isEnglish: Bool {
@@ -400,6 +405,7 @@ struct CleanReadOnlyHostPage: View {
                     Text(isEnglish ? "Selected Folder Dedupe" : "选定目录查重").tag(CleanHostSection.selectedDirectoryDedupe)
                     Text(isEnglish ? "Rule Risk Tiers (Offline Sample)" : "规则风险分级（离线样例）").tag(CleanHostSection.ruleRiskPreview)
                     Text(isEnglish ? "Dev Builds & Git Guard (Sample)" : "开发构建与 Git 保护（样例）").tag(CleanHostSection.devDiscoveryPreview)
+                    Text(isEnglish ? "Tx Preview & Tiered Confirm (Dry-Run)" : "事务预览与分层确认（干跑）").tag(CleanHostSection.transactionPreviewDrill)
                 }
                 .pickerStyle(.segmented)
 
@@ -421,6 +427,15 @@ struct CleanReadOnlyHostPage: View {
                         localization: localization,
                         viewModel: devDiscoveryViewModel
                     )
+
+                case .transactionPreviewDrill:
+                    VStack(alignment: .leading, spacing: 12) {
+                        TransactionPreviewDrillView(
+                            isEnglish: isEnglish,
+                            viewModel: transactionPreviewViewModel
+                        )
+                        readOnlyFooter(text: localization.text("app.readonly.notice"))
+                    }
                 }
             }
             .padding(24)
