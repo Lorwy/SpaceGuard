@@ -41,11 +41,19 @@ public struct AIInterpreterView: View {
 
     private var headerBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("端内实时 AI 解释器（Protocol v1 · 离线模拟与只读脱敏）")
-                .font(.title2.bold())
-            Text("主路径由内置规则与 OTA 规则覆盖；当前为纯本地离线模拟阶段，绝不读取文件内容、绝不外发网络请求、绝不拥有删除权限。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            Text(
+                viewModel.isAuthorizedTransportEnabled
+                    ? "端内实时 AI 解释器（Protocol v1 · 逐次一次性授权）"
+                    : "端内实时 AI 解释器（Protocol v1 · 离线模拟与只读脱敏）"
+            )
+            .font(.title2.bold())
+            Text(
+                viewModel.isAuthorizedTransportEnabled
+                    ? "主路径由内置规则与 OTA 规则覆盖；每次发送前必须核对脱敏信封并显式授予单次许可，绝不读取文件内容、绝不拥有删除权限。"
+                    : "主路径由内置规则与 OTA 规则覆盖；当前为纯本地离线模拟阶段，绝不读取文件内容、绝不外发网络请求、绝不拥有删除权限。"
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -118,14 +126,61 @@ public struct AIInterpreterView: View {
     }
 
     private var actionSection: some View {
-        HStack(spacing: 12) {
-            Button("运行离线模拟解释") {
-                Task {
-                    await viewModel.explainTargetOfflineSimulation(targetContext)
+        VStack(alignment: .leading, spacing: 10) {
+            if viewModel.isAuthorizedTransportEnabled {
+                HStack(spacing: 10) {
+                    Text(viewModel.hasPendingOneShotConsent ? "已授予单次发送许可" : "未授权（需先核对脱敏信封）")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (viewModel.hasPendingOneShotConsent ? Color.green : Color.secondary).opacity(0.15),
+                            in: Capsule()
+                        )
+
+                    Button("刷新脱敏预览") {
+                        Task {
+                            await viewModel.prepareEnvelopePreview(for: targetContext)
+                        }
+                    }
+                    .disabled(viewModel.isBusy)
+
+                    Button("批准本次单次发送") {
+                        viewModel.approveOneShotConsentForCurrentPreview()
+                    }
+                    .disabled(!viewModel.canApproveOneShotConsent)
+
+                    Button("发送已授权解释请求") {
+                        Task {
+                            await viewModel.executeAuthorizedExplanation()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!viewModel.canExecuteAuthorizedExplanation)
+
+                    if viewModel.isBusy {
+                        Button("取消请求") {
+                            viewModel.cancelInFlightAuthorizedRequest()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Button("撤回全部授权并关闭", role: .destructive) {
+                        viewModel.revokeAllAuthorizedAccess()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Button("运行离线模拟解释") {
+                        Task {
+                            await viewModel.explainTargetOfflineSimulation(targetContext)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isBusy || viewModel.mode == .off)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(viewModel.isBusy || viewModel.mode == .off)
 
             if viewModel.evaluation != nil {
                 Button("生成只读规则草稿预览（不可加载）") {

@@ -97,6 +97,43 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
         updateConfiguration(.disabled)
     }
 
+    /// 基于当前权威配置与代次构建强绑定的脱敏请求预览快照（零代次漂移）。
+    public func prepareRequestPreview(
+        for target: AITargetSafetyContext,
+        locale: AILocale,
+        homeDirectory: String? = nil
+    ) throws -> AIPreparedRequestPreview {
+        let (snapshotConfig, snapshotGeneration) = currentConfigurationState()
+        let resolvedHome = homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let envelope = try ProtocolV1Codec.buildRequestEnvelope(
+            rawPath: target.rawPath,
+            homeDirectory: resolvedHome,
+            locale: locale,
+            nodeType: target.nodeType,
+            allocatedBytes: target.allocatedBytes,
+            logicalBytes: target.logicalBytes,
+            fileCount: target.fileCount,
+            extensionHistogram: target.extensionHistogram,
+            sampleEntries: target.sampleEntries,
+            timestamps: target.timestamps,
+            gitStatusSummary: target.gitStatusSummary
+        )
+        let canonicalData = try ProtocolV1Codec.encodeRequestEnvelope(envelope, prettyPrinted: true)
+        let previewString = String(data: canonicalData, encoding: .utf8) ?? "{}"
+        let digest = SHA256.hash(data: canonicalData).map { String(format: "%02x", $0) }.joined()
+        return AIPreparedRequestPreview(
+            targetContext: target,
+            locale: locale,
+            envelope: envelope,
+            canonicalRequestData: canonicalData,
+            jsonPreview: previewString,
+            envelopeSHA256: digest,
+            configurationGeneration: snapshotGeneration,
+            mode: snapshotConfig.mode,
+            endpointURL: snapshotConfig.endpointURL
+        )
+    }
+
     /// 为脱敏请求预览签发一次性授权凭证（强绑定当前权威配置与代次）。
     public func issueConsent(
         for preview: AIPreparedRequestPreview,

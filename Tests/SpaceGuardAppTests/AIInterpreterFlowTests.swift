@@ -1,0 +1,274 @@
+import Foundation
+import SpaceGuardAI
+import SpaceGuardCore
+import SwiftUI
+import XCTest
+@testable import SpaceGuardApp
+
+// MARK: - 纯内存受控传输替身（零真实公网、零系统 Keychain、零磁盘删除）
+
+private final class StubAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextResult: Result<AIHTTPResponse, AIInterpreterError>
+    private(set) var callCount: Int = 0
+    private(set) var lastAuthorizationHeader: String?
+
+    init(
+        result: Result<AIHTTPResponse, AIInterpreterError> = .success(
+            AIHTTPResponse(statusCode: 200, body: Data("{}".utf8))
+        )
+    ) {
+        self.nextResult = result
+    }
+
+    func setResult(_ result: Result<AIHTTPResponse, AIInterpreterError>) {
+        lock.withLock { nextResult = result }
+    }
+
+    func start(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void {
+        _ = maxBytes
+        _ = timeoutSeconds
+        _ = mode
+        _ = allowedHosts
+        let result = lock.withLock { () -> Result<AIHTTPResponse, AIInterpreterError> in
+            callCount += 1
+            lastAuthorizationHeader = request.value(forHTTPHeaderField: "Authorization")
+            return nextResult
+        }
+        switch result {
+        case .success(let response):
+            let resolvedResponse = AIHTTPResponse(
+                statusCode: response.statusCode,
+                body: response.body,
+                finalURL: response.finalURL ?? request.url,
+                expectedContentLength: response.expectedContentLength
+            )
+            completion(.success(resolvedResponse))
+        case .failure(let error):
+            completion(.failure(error))
+        }
+        return {}
+    }
+}
+
+private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingCompletion: (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?
+    private(set) var startCount: Int = 0
+    private(set) var cancellationCount: Int = 0
+
+    func start(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void {
+        _ = request
+        _ = maxBytes
+        _ = timeoutSeconds
+        _ = mode
+        _ = allowedHosts
+        lock.withLock {
+            startCount += 1
+            pendingCompletion = completion
+        }
+        return { [weak self] in
+            guard let self else { return }
+            let callback = self.lock.withLock { () -> (@Sendable (Result<AIHTTPResponse, Error>) -> Void)? in
+                self.cancellationCount += 1
+                let current = self.pendingCompletion
+                self.pendingCompletion = nil
+                return current
+            }
+            callback?(.failure(AIInterpreterError.networkFailure(reason: "已取消")))
+        }
+    }
+}
+
+final class AIInterpreterFlowTests: XCTestCase {
+    private static let testHome = "/Users/alice"
+
+    private func makeSSHKeyTarget() -> AITargetSafetyContext {
+        let observed = Date(timeIntervalSince1970: 1_700_000_000)
+        return AITargetSafetyContext(
+            rawPath: "\(Self.testHome)/.ssh/id_ed25519",
+            isDirectory: false,
+            nodeType: .regularFile,
+            allocatedBytes: 4096,
+            logicalBytes: 2048,
+            fileCount: 1,
+            extensionHistogram: ["key": 1],
+            sampleEntries: ["id_ed25519"],
+            timestamps: TimestampSet(modifiedAt: observed, firstSeenAt: observed),
+            gitStatusSummary: nil,
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+    }
+
+    private func makeResponseJSON(suggestedRisk: RiskLevel = .r0) throws -> Data {
+        let payload: [String: Any] = [
+            "schemaVersion": "1.0",
+            "ownerApp": "OpenSSH",
+            "category": "user_data",
+            "purpose": "SSH 私钥凭证",
+            "deleteConsequence": "将永久丢失远程登录凭证",
+            "suggestedRisk": suggestedRisk.rawValue,
+            "confidence": 0.92,
+            "recommendedAction": "trash_candidate"
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    @MainActor
+    func testAuthorizedExplanationRequiresExplicitOneShotConsentAndEnforcesRiskOnlyUpward() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let responseBody = try makeResponseJSON(suggestedRisk: .r0)
+        let transport = StubAIHTTPTransport(result: .success(AIHTTPResponse(statusCode: 200, body: responseBody)))
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let target = makeSSHKeyTarget()
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5-coder"
+        await vm.prepareEnvelopePreview(for: target)
+        XCTAssertNotNil(vm.preparedPreview)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+
+        // 1. 未批准单次许可时直接执行：必须被拦截且传输 0 次调用
+        await vm.executeAuthorizedExplanation()
+        XCTAssertEqual(transport.callCount, 0)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertNil(vm.evaluation)
+
+        // 2. 批准单次许可并执行：触发 1 次传输，且 R0 被客户端门禁强制升为 R4
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview())
+        XCTAssertTrue(vm.hasPendingOneShotConsent)
+        XCTAssertTrue(vm.canExecuteAuthorizedExplanation)
+
+        await vm.executeAuthorizedExplanation()
+        XCTAssertEqual(transport.callCount, 1)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+        let eval = try XCTUnwrap(vm.evaluation)
+        XCTAssertEqual(eval.suggestedRisk, .r0)
+        XCTAssertEqual(eval.effectiveRisk, .r4)
+        XCTAssertTrue(eval.wasElevatedByClient)
+
+        // 3. 未重新批准再次执行：一次性消费拦截，传输仍为 1 次
+        await vm.executeAuthorizedExplanation()
+        XCTAssertEqual(transport.callCount, 1)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testEditingDraftOrChangingTargetInvalidatesConsentWithZeroTransportCalls() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let transport = StubAIHTTPTransport()
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let targetA = makeSSHKeyTarget()
+        let targetB = AITargetSafetyContext(
+            rawPath: "\(Self.testHome)/Library/Caches/com.example.demo",
+            nodeType: .directory,
+            allocatedBytes: 8192,
+            logicalBytes: 4096,
+            fileCount: 3
+        )
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "llama3"
+        await vm.prepareEnvelopePreview(for: targetA)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview())
+        XCTAssertTrue(vm.hasPendingOneShotConsent)
+
+        // 修改草稿字段立即作废许可与预览
+        vm.modelName = "qwen2.5"
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+        XCTAssertNil(vm.preparedPreview)
+        await vm.executeAuthorizedExplanation()
+        XCTAssertEqual(transport.callCount, 0)
+
+        // 重新预览目标 A 并批准，随后切换目标 B 再次预览 -> 原许可作废
+        await vm.prepareEnvelopePreview(for: targetA)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview())
+        await vm.prepareEnvelopePreview(for: targetB)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+        await vm.executeAuthorizedExplanation()
+        XCTAssertEqual(transport.callCount, 0)
+    }
+
+    @MainActor
+    func testRevokeAllAndCancelInFlightImmediatelyCancelsTransportAndDisablesMode() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let transport = CancellableSuspendingAIHTTPTransport()
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: transport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let target = makeSSHKeyTarget()
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+        await vm.prepareEnvelopePreview(for: target)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview())
+
+        let execTask = Task {
+            await vm.executeAuthorizedExplanation()
+        }
+        for _ in 0..<20 where transport.startCount == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(transport.startCount, 1)
+
+        // 在途一键撤回全部授权并关闭
+        vm.revokeAllAuthorizedAccess()
+        await execTask.value
+
+        XCTAssertEqual(transport.cancellationCount, 1)
+        XCTAssertEqual(vm.mode, .off)
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .off)
+        XCTAssertFalse(vm.isBusy)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+        XCTAssertNil(vm.preparedPreview)
+        XCTAssertNil(vm.evaluation)
+    }
+
+    @MainActor
+    func testOfflineDefaultViewModelRemainsDisabledForAuthorizedTransport() async throws {
+        let vm = AIInterpreterViewModel()
+        XCTAssertFalse(vm.isAuthorizedTransportEnabled)
+        XCTAssertFalse(vm.canApproveOneShotConsent)
+        XCTAssertFalse(vm.canExecuteAuthorizedExplanation)
+
+        await vm.executeAuthorizedExplanation()
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertNil(vm.evaluation)
+    }
+}
