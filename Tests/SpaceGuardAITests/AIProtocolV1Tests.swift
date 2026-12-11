@@ -840,6 +840,55 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertEqual(countingTransport.sendCount, 0)
         XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
 
+        // 验证提交前取消未消费 preCancelToken：同一令牌仍可由后续未取消调用正常核销使用
+        let validResponseJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "Tool",
+          "category": "cache",
+          "purpose": "验证未消耗令牌",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R1",
+          "confidence": 0.9,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+        let verifyUnconsumedTransport = CountingMockAITransport(responseBody: validResponseJSON)
+        let verifyUnconsumedClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            transport: verifyUnconsumedTransport,
+            denylist: denylist
+        )
+        let unconsumedEval = try await verifyUnconsumedClient.executeAuthorizedExplanation(
+            preview: preview,
+            consent: preCancelToken,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(unconsumedEval.effectiveRisk, .r1)
+        XCTAssertEqual(verifyUnconsumedTransport.sendCount, 1)
+
+        // 1.1 纯内存验证 AICallDispatchGate「取消 vs 提交」原子决策
+        let cancelFirstGate = AICallDispatchGate()
+        XCTAssertNil(cancelFirstGate.requestCancel())
+        XCTAssertFalse(cancelFirstGate.beginCommitDecision())
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            var count: Int { lock.withLock { n } }
+            func inc() { lock.withLock { n += 1 } }
+        }
+        let midCancelCounter = CounterBox()
+        let commitFirstGate = AICallDispatchGate()
+        XCTAssertTrue(commitFirstGate.beginCommitDecision())
+        XCTAssertNil(commitFirstGate.requestCancel())
+        let deferredCancel = commitFirstGate.finishCommitDecision { midCancelCounter.inc() }
+        XCTAssertNotNil(deferredCancel)
+        deferredCancel?()
+        XCTAssertNil(commitFirstGate.requestCancel())
+        XCTAssertEqual(midCancelCounter.count, 1)
+
         // 2. 在途时调用任务取消：仅取消调用方 Task（不撤回全局配置），单次触发取消句柄并保证只结束一次
         let inFlightToken = try authority.issueConsent(for: preview)
         let hangingTransport = HangingMockAITransport()

@@ -133,20 +133,20 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
         }
     }
 
-    /// 在同一授权锁内原子校验配置、核销一次性凭证并同步启动传输；若撤回为先或当前任务已取消则直接拒绝且绝不启动传输。
+    /// 在同一授权锁内先完成全部校验，再由 `callCancellation` 原子决定是否提交，最后才消费令牌并启动传输。
     internal func commitAndStartDispatch(
         preview: AIPreparedRequestPreview,
         consent: AIPerRequestConsentToken,
         recomputedEnvelopeSHA256: String,
         expectedInitialGeneration: UInt64,
         expectedInitialConfiguration: AIProviderConfiguration,
+        callCancellation: AICallDispatchGate,
         startTransport: (_ committedConfiguration: AIProviderConfiguration, _ onFinish: @escaping @Sendable () -> Void) -> @Sendable () -> Void
-    ) throws -> (dispatchID: UUID, cancelHandle: @Sendable () -> Void) {
+    ) throws -> (dispatchID: UUID, postCommitCancel: (@Sendable () -> Void)?) {
         let dispatchID = UUID()
-        let singleCancelHandle: @Sendable () -> Void = try lock.withLock {
-            guard !Task.isCancelled else {
-                throw AIInterpreterError.networkFailure(reason: "请求已取消")
-            }
+        var pendingCancelAfterUnlock: (@Sendable () -> Void)?
+
+        try lock.withLock {
             guard configuration.mode != .off,
                   let currentEndpoint = configuration.endpointURL,
                   configurationGeneration == expectedInitialGeneration,
@@ -154,10 +154,9 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
                 throw AIInterpreterError.consentRequired
             }
 
-            guard let authoritativeToken = issuedTokens.removeValue(forKey: consent.tokenID) else {
+            guard let authoritativeToken = issuedTokens[consent.tokenID] else {
                 throw AIInterpreterError.consentRequired
             }
-            issuanceOrder.removeAll { $0 == consent.tokenID }
 
             guard authoritativeToken == consent,
                   let previewEndpoint = preview.endpointURL,
@@ -177,6 +176,14 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
                 throw AIInterpreterError.consentRequired
             }
 
+            // 全部校验通过后，原子决定「提交」还是「已被调用方取消」；取消先决定则绝不消费令牌、绝不启动传输
+            guard callCancellation.beginCommitDecision() else {
+                throw AIInterpreterError.networkFailure(reason: "请求已取消")
+            }
+
+            _ = issuedTokens.removeValue(forKey: consent.tokenID)
+            issuanceOrder.removeAll { $0 == consent.tokenID }
+
             let finishRelay = FinishRelay()
             let rawCancel = startTransport(configuration) {
                 finishRelay.markFinished()
@@ -187,9 +194,12 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
             }) {
                 inFlightCancellers[dispatchID] = onceCancel
             }
-            return onceCancel
+
+            // 若在 beginCommitDecision 与 finishCommitDecision 之间发生并发取消，带出到解锁后单次执行
+            pendingCancelAfterUnlock = callCancellation.finishCommitDecision(cancelHandle: onceCancel)
         }
-        return (dispatchID, singleCancelHandle)
+
+        return (dispatchID, pendingCancelAfterUnlock)
     }
 
     private static func makeOnceCancel(_ raw: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
@@ -445,6 +455,71 @@ public final class URLSessionAIHTTPTransport: AIHTTPTransporting, @unchecked Sen
             cancelBox.cancel()
             if let pending = state.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))) {
                 pending.continuation.resume(with: pending.result)
+            }
+        }
+    }
+}
+
+/// 单次调用的「取消 vs 提交」原子决策门：确保取消先决定时不消费令牌且零启动，提交先决定时解锁后至多触发一次底层取消。
+internal final class AICallDispatchGate: @unchecked Sendable {
+    private enum Phase {
+        case pending
+        case cancelled
+        case committing(cancelRequested: Bool)
+        case committed(handle: @Sendable () -> Void, cancelInvoked: Bool)
+    }
+
+    private let lock = NSLock()
+    private var phase: Phase = .pending
+
+    /// 原子决定是否进入提交阶段；若已被调用方取消则立即返回 `false`。
+    func beginCommitDecision() -> Bool {
+        lock.withLock {
+            switch phase {
+            case .pending:
+                phase = .committing(cancelRequested: false)
+                return true
+            case .cancelled, .committing, .committed:
+                return false
+            }
+        }
+    }
+
+    /// 绑定在途取消句柄；若提交期间并发收到了取消请求，则返回该句柄供调用方在释放外层锁后单次执行。
+    func finishCommitDecision(cancelHandle: @escaping @Sendable () -> Void) -> (@Sendable () -> Void)? {
+        lock.withLock {
+            switch phase {
+            case let .committing(cancelRequested):
+                if cancelRequested {
+                    phase = .committed(handle: cancelHandle, cancelInvoked: true)
+                    return cancelHandle
+                }
+                phase = .committed(handle: cancelHandle, cancelInvoked: false)
+                return nil
+            case .pending, .cancelled, .committed:
+                return nil
+            }
+        }
+    }
+
+    /// 请求取消本次调用：若尚未提交则原子锁定为 `.cancelled`；若已提交且未取消过则返回在途取消句柄供锁外单次执行。
+    func requestCancel() -> (@Sendable () -> Void)? {
+        lock.withLock {
+            switch phase {
+            case .pending:
+                phase = .cancelled
+                return nil
+            case .cancelled:
+                return nil
+            case let .committing(cancelRequested):
+                if !cancelRequested {
+                    phase = .committing(cancelRequested: true)
+                }
+                return nil
+            case let .committed(handle, cancelInvoked):
+                guard !cancelInvoked else { return nil }
+                phase = .committed(handle: handle, cancelInvoked: true)
+                return handle
             }
         }
     }
@@ -818,20 +893,23 @@ public actor AIAuthorizedTransportClient {
 
         let allowedHosts: Set<String> = [normalizedHost]
         let transferState = AIOneShotTransferState()
-        let cancelBox = TransportCancelBox()
+        let callGate = AICallDispatchGate()
 
         let response = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
                 if Task.isCancelled {
+                    _ = callGate.requestCancel()
                     _ = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
                 } else {
+                    var postCommitCancel: (@Sendable () -> Void)?
                     do {
                         let committed = try authority.commitAndStartDispatch(
                             preview: preview,
                             consent: consent,
                             recomputedEnvelopeSHA256: recomputedSHA256,
                             expectedInitialGeneration: initialGeneration,
-                            expectedInitialConfiguration: initialConfig
+                            expectedInitialConfiguration: initialConfig,
+                            callCancellation: callGate
                         ) { committedConfig, onFinish in
                             var request = URLRequest(
                                 url: endpointURL,
@@ -860,10 +938,11 @@ public actor AIAuthorizedTransportClient {
                                 }
                             }
                         }
-                        cancelBox.set(committed.cancelHandle)
+                        postCommitCancel = committed.postCommitCancel
                     } catch {
                         _ = transferState.settle(.failure(error))
                     }
+                    postCommitCancel?()
                 }
 
                 let attachment = transferState.attach(continuation: continuation)
@@ -872,7 +951,8 @@ public actor AIAuthorizedTransportClient {
                 }
             }
         } onCancel: {
-            cancelBox.cancel()
+            let inFlightCancel = callGate.requestCancel()
+            inFlightCancel?()
             if let pending = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))) {
                 pending.continuation.resume(with: pending.result)
             }
