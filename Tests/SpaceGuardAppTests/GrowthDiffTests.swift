@@ -216,9 +216,12 @@ final class GrowthDiffTests: XCTestCase {
         let summary = try XCTUnwrap(controller.summary)
         XCTAssertEqual(summary.allocatedBytes, 8192)
         XCTAssertEqual(summary.capturedAt, current)
-        guard case let .measured(rows, 0) = summary.comparison else {
+        guard case let .measured(rows, 0, period) = summary.comparison else {
             return XCTFail("已保存快照应提供可比较排行")
         }
+        XCTAssertEqual(period.baselineAt, current.addingTimeInterval(-7200))
+        XCTAssertEqual(period.actualSpan, 7200)
+        XCTAssertTrue(period.isOlderThanWindow)
         XCTAssertEqual(rows.map(\.deltaBytes), [600, 500, 400, 300, 200])
         XCTAssertEqual(rows.map { URL(fileURLWithPath: $0.path).lastPathComponent },
                        ["fixture-6", "fixture-5", "fixture-4", "fixture-3", "fixture-2"])
@@ -243,6 +246,43 @@ final class GrowthDiffTests: XCTestCase {
     }
 
     @MainActor
+    func testSelectedDirectoryOverviewUsesExactWindowAndDropsPendingComparisonOnDismiss() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let root = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)).historyVolumeIdentity())
+        let child = fixture.root.appendingPathComponent("child", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let childScope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: child)).historyVolumeIdentity())
+        let current = Date(timeIntervalSince1970: 1_800_000_000)
+        try await Self.seedOverviewHistory(
+            support: fixture.support, root: root, children: [childScope], capturedAt: current, baselineSpan: 3600
+        )
+        let controller = SelectedDirectoryOverviewController { .init(
+            openStore: { throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) }
+        ) }
+        controller.select(fixture.root)
+        let read = try XCTUnwrap(controller.readSaved())
+        await read.value
+        guard case let .measured(rows, 0, period) = controller.summary?.comparison else {
+            return XCTFail("应有可比较的精确窗口")
+        }
+        XCTAssertEqual(rows.map(\.deltaBytes), [100])
+        XCTAssertEqual(period.baselineAt, current.addingTimeInterval(-3600))
+        XCTAssertEqual(period.actualSpan, 3600)
+        XCTAssertFalse(period.isOlderThanWindow)
+        XCTAssertNotEqual(period.durationText(isEnglish: true), "Unknown")
+        XCTAssertNotEqual(period.durationText(isEnglish: false), "未知")
+
+        let pending = try XCTUnwrap(controller.changeWindow(.sevenDays))
+        XCTAssertNil(controller.summary)
+        controller.dismiss()
+        await pending.value
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertNil(controller.summary)
+    }
+
+    @MainActor
     func testSelectedDirectoryOverviewDoesNotCreateMissingHistory() async throws {
         let fixture = try makeGrowthHistoryFixture()
         defer { try? FileManager.default.removeItem(at: fixture.home) }
@@ -260,12 +300,13 @@ final class GrowthDiffTests: XCTestCase {
     }
 
     private static func seedOverviewHistory(
-        support: URL, root: SelectedDirectoryVolumeIdentity, children: [SelectedDirectoryVolumeIdentity], capturedAt: Date
+        support: URL, root: SelectedDirectoryVolumeIdentity, children: [SelectedDirectoryVolumeIdentity],
+        capturedAt: Date, baselineSpan: TimeInterval = 7200
     ) async throws {
         let store = try GrowthHistoryLocalStore.open(in: support)
         let scopes = [root] + children
         for baseline in [true, false] {
-            let time = baseline ? capturedAt.addingTimeInterval(-7200) : capturedAt
+            let time = baseline ? capturedAt.addingTimeInterval(-baselineSpan) : capturedAt
             let amounts: [Int64] = baseline ? [4096] + Array(repeating: 0, count: children.count)
                 : [8192] + children.indices.map { Int64($0 + 1) * 100 }
             _ = try await store.saveSelectedHistory(
