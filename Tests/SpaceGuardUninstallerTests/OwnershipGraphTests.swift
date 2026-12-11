@@ -7,8 +7,17 @@ import SpaceGuardStorage
 
 // MARK: - 纯内存注入读取器（绝不触碰本地磁盘 .app 或 /var/db/receipts）
 
-private struct StubBundleInfoReader: BundleInfoReading {
+private struct StubBundleInfoReader: InstallationBoundBundleInfoReading {
     let entries: [String: Result<AppBundleInfoSignal, SpaceGuardError>]
+    let identities: [String: FileIdentity]
+
+    func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity) throws -> AppBundleInfoSignal {
+        let key = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
+        guard identities[key] == expectedIdentity else {
+            throw SpaceGuardError.toctouMismatch(path: key, reason: "内存夹具的安装身份不匹配")
+        }
+        return try readBundleInfo(atAppURL: appURL)
+    }
 
     func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
         let key = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
@@ -58,6 +67,46 @@ private struct StubPackageReceiptReader: PackageReceiptReading {
     }
 }
 
+/// 不具备核验能力；若触发任何读取就让用例失败。
+private struct UnexpectedOwnershipReads: BundleInfoReading, CodeSignatureReading, SandboxContainerReading, PackageReceiptReading {
+    var withBinding: any InstallationBoundBundleInfoReading { Bound() }
+
+    private struct Bound: InstallationBoundBundleInfoReading {
+        func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
+            try UnexpectedOwnershipReads().readBundleInfo(atAppURL: appURL)
+        }
+
+        func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity) throws -> AppBundleInfoSignal {
+            try UnexpectedOwnershipReads().readBundleInfo(atAppURL: appURL)
+        }
+    }
+
+    func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
+        Issue.record("拒绝前不应读取 Bundle Info")
+        throw SpaceGuardError.invalidPath(path: appURL.path, reason: "非预期测试读取")
+    }
+
+    func readCodeSignature(atAppURL appURL: URL) -> AppCodeSignatureSignal {
+        Issue.record("拒绝前不应读取签名信号")
+        return AppCodeSignatureSignal(signatureState: .unknown)
+    }
+
+    func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal {
+        Issue.record("拒绝前不应读取容器")
+        throw SpaceGuardError.invalidPath(path: containerURL.path, reason: "非预期测试读取")
+    }
+
+    func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal {
+        Issue.record("拒绝前不应读取收据")
+        throw SpaceGuardError.invalidPath(path: receiptURL.path, reason: "非预期测试读取")
+    }
+
+    func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
+        Issue.record("拒绝前不应读取收据目录")
+        throw SpaceGuardError.invalidPath(path: directoryURL.path, reason: "非预期测试读取")
+    }
+}
+
 struct OwnershipGraphTests {
     private let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
     private let virtualHome = "/VirtualUsers/tester"
@@ -78,7 +127,7 @@ struct OwnershipGraphTests {
                         privilegedExecutables: ["com.example.alpha.helper": "anchor apple generic"]
                     )
                 )
-            ]),
+            ], identities: [appPath: .init(volumeID: 1, fileID: 101)]),
             codeSignatureReader: StubCodeSignatureReader(entries: [
                 appPath: AppCodeSignatureSignal(
                     teamID: "TEAMALPHA1",
@@ -155,6 +204,62 @@ struct OwnershipGraphTests {
                 installation: FileIdentity(volumeID: 1, fileID: 0),
                 atAppURL: URL(fileURLWithPath: appPath)
             )
+        }
+    }
+
+    @Test func collectorDoesNotReadSignalsWithoutInstallationBinding() throws {
+        let readers = UnexpectedOwnershipReads()
+        let url = URL(fileURLWithPath: "/VirtualFixture/Offline.app")
+        let collector = AppIdentitySignalCollector(
+            bundleInfoReader: readers, codeSignatureReader: readers, containerReader: readers, receiptReader: readers
+        )
+        let identity = FileIdentity(volumeID: 1, fileID: 10)
+        #expect(throws: SpaceGuardError.toctouMismatch(path: url.path, reason: "Bundle Info 读取器无法核验上游安装身份")) {
+            _ = try collector.collectAppRecord(installation: identity, atAppURL: url, candidateContainerURLs: [url])
+        }
+
+        let bound = AppIdentitySignalCollector(
+            bundleInfoReader: readers.withBinding, codeSignatureReader: readers, containerReader: readers, receiptReader: readers
+        )
+        #expect(throws: SpaceGuardError.toctouMismatch(path: url.path, reason: "拒绝零值上游安装身份")) {
+            _ = try bound.collectAppRecord(installation: .init(volumeID: 0, fileID: 10), atAppURL: url)
+        }
+        #expect(throws: SpaceGuardError.toctouMismatch(path: url.path, reason: "拒绝零值上游安装身份")) {
+            _ = try bound.collectAppRecord(installation: .init(volumeID: 1, fileID: 0), atAppURL: url)
+        }
+    }
+
+    @Test func collectorPreservesPlainFixtureBindingAndUnknownSignature() throws {
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+        let appURL = try sandbox.createMockApp(
+            relativePath: "Apps/Plain.app", bundleID: "com.example.plain", displayName: "Plain"
+        )
+        let identity = try sandbox.root.inspectDirectoryIdentity(at: appURL).identity
+        let collector = sandbox.makeFixtureCollector()
+        let collection = try collector.collectAppRecord(installation: identity, atAppURL: appURL, observedAt: fixedDate)
+
+        #expect(collection.record.installationKey == AppInstallationKey(installation: identity, bundleID: "com.example.plain"))
+        #expect(collection.record.identity.bundleID == "com.example.plain")
+        #expect(collection.record.identity.teamID == nil)
+        #expect(collection.record.containers.isEmpty)
+        #expect(collection.readFailures.isEmpty && collection.unverifiedRoots.isEmpty)
+    }
+
+    @Test func memoryReaderChecksSameInstallationBeforeCollectingOtherSignals() throws {
+        let readers = UnexpectedOwnershipReads()
+        let url = URL(fileURLWithPath: "/VirtualFixture/Ordinary.app")
+        let identity = FileIdentity(volumeID: 1, fileID: 10)
+        let collector = AppIdentitySignalCollector(
+            bundleInfoReader: StubBundleInfoReader(
+                entries: [url.path: .success(AppBundleInfoSignal(bundleID: "com.example.ordinary"))],
+                identities: [url.path: identity]
+            ),
+            codeSignatureReader: readers, containerReader: readers, receiptReader: readers
+        )
+
+        #expect(throws: SpaceGuardError.toctouMismatch(path: url.path, reason: "内存夹具的安装身份不匹配")) {
+            _ = try collector.collectAppRecord(installation: .init(volumeID: 1, fileID: 11), atAppURL: url)
         }
     }
 
@@ -491,8 +596,12 @@ struct OwnershipGraphTests {
             applicationGroups: [signedGroup]
         )
 
+        var identities = Dictionary(uniqueKeysWithValues: states.map { _, bundleID, fileID in
+            ("/VirtualApps/\(bundleID).app", FileIdentity(volumeID: 1, fileID: fileID))
+        })
+        identities[signedAppPath] = FileIdentity(volumeID: 1, fileID: 6004)
         let collector = AppIdentitySignalCollector(
-            bundleInfoReader: StubBundleInfoReader(entries: bundleEntries),
+            bundleInfoReader: StubBundleInfoReader(entries: bundleEntries, identities: identities),
             codeSignatureReader: StubCodeSignatureReader(entries: sigEntries),
             containerReader: StubSandboxContainerReader(entries: containerEntries),
             receiptReader: StubPackageReceiptReader(receiptsByPath: [:], batchesByDirectory: [:])

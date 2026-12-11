@@ -416,7 +416,7 @@ public struct PosixScopedBundleInfoReader: BundleInfoReading, Sendable {
         self.scope = scope
     }
 
-    /// 离线/作用域内按路径只读入口（不校验上游 `FileIdentity`；生产归属接线须走身份绑定入口，将在后续子卡接入 `AppIdentitySignalCollector`）。
+    /// 离线/作用域内按路径只读入口；不校验上游 `FileIdentity`，不能建立可信归属。
     public func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
         try readBundleInfoInternal(atAppURL: appURL, expectedIdentity: nil)
     }
@@ -459,6 +459,8 @@ public struct PosixScopedBundleInfoReader: BundleInfoReading, Sendable {
         }
     }
 }
+
+extension PosixScopedBundleInfoReader: InstallationBoundBundleInfoReading {}
 
 /// 句柄绑定只读沙盒容器 `.com.apple.containermanagerd.metadata.plist` 读取器（全程保留同一容器目录句柄相对读取）。
 public struct PosixScopedSandboxContainerReader: SandboxContainerReading, Sendable {

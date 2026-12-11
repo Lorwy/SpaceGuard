@@ -10,6 +10,12 @@ public protocol BundleInfoReading: Sendable {
     func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal
 }
 
+/// 包内可信归属读取能力：在同一个已核验的应用目录句柄中校验非零安装身份并读取。
+/// 故意没有默认实现；普通按路径读取器不能用于生成归属记录。
+protocol InstallationBoundBundleInfoReading: BundleInfoReading {
+    func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity) throws -> AppBundleInfoSignal
+}
+
 /// 信号 2 读取器协议：查询 `.app` 静态代码签名与 Entitlements。
 public protocol CodeSignatureReading: Sendable {
     /// 只读查询指定 `.app` 的静态代码签名信息（绝不执行应用）。
@@ -88,7 +94,8 @@ public struct AppIdentitySignalCollector: Sendable {
         self.receiptReader = receiptReader
     }
 
-    /// 通过注入读取器收集单个应用的完整身份记录，保留部分容器读取失败与未验证根信息。
+    /// 通过具备安装身份核验能力的注入读取器收集记录，保留部分容器失败与未验证根信息。
+    /// 普通按路径读取器可直接用于离线读取，但这里必须在读取其他信号前拒绝。
     /// - Parameters:
     ///   - installation: 已由上游可信扫描器观测到的底层 `(volumeID, fileID)`（拒绝零身份）。
     ///   - appURL: 应用捆绑包路径。
@@ -102,8 +109,14 @@ public struct AppIdentitySignalCollector: Sendable {
         receipts: [PackageReceiptSignal] = [],
         observedAt: Date = Date()
     ) throws -> AppRecordCollectionResult {
+        guard installation.volumeID != 0, installation.fileID != 0 else {
+            throw SpaceGuardError.toctouMismatch(path: appURL.path, reason: "拒绝零值上游安装身份")
+        }
+        guard let boundReader = bundleInfoReader as? any InstallationBoundBundleInfoReading else {
+            throw SpaceGuardError.toctouMismatch(path: appURL.path, reason: "Bundle Info 读取器无法核验上游安装身份")
+        }
         let normalizedAppPath = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
-        let bundleInfo = try bundleInfoReader.readBundleInfo(atAppURL: appURL)
+        let bundleInfo = try boundReader.readBundleInfo(atAppURL: appURL, expectedIdentity: installation)
         let codeSignature = codeSignatureReader.readCodeSignature(atAppURL: appURL)
 
         var matchedContainers: [SandboxContainerSignal] = []
