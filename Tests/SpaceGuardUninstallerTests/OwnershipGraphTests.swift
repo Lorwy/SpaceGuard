@@ -1025,6 +1025,33 @@ struct OwnershipGraphTests {
                 return
             }
         }
+
+        // 6. 上游身份 expectedIdentity 不一致时拒绝读取；readdir 枚举失败必须作为覆盖缺口暴露
+        let freshScope = try PosixScopedSignalRoot(rootURL: scopedRootURL)
+        let freshBundleReader = PosixScopedBundleInfoReader(scope: freshScope)
+        let wrongIdentity = FileIdentity(volumeID: 999_999, fileID: 888_888)
+        do {
+            _ = try freshBundleReader.readBundleInfo(atAppURL: validAppURL, expectedIdentity: wrongIdentity)
+            Issue.record("Bundle 上游身份不匹配必须抛 toctouMismatch")
+        } catch let error as SpaceGuardError {
+            guard case .toctouMismatch = error else {
+                Issue.record("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        let freshReceiptReader = PosixScopedPackageReceiptReader(scope: freshScope)
+        let listing = try freshScope.openAndListDirectory(at: scopedRootURL)
+        defer { _ = Darwin.close(listing.dirFD) }
+        let errorBatch = freshReceiptReader.processReceiptListing(
+            dirFD: listing.dirFD,
+            names: [],
+            canonicalPath: listing.canonicalPath,
+            wasTruncated: false,
+            enumerationError: EIO
+        )
+        #expect(errorBatch.receipts.isEmpty)
+        #expect(errorBatch.readFailures.count == 1)
     }
 }
 

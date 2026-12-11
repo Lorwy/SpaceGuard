@@ -108,11 +108,30 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         return normalized
     }
 
-    /// 逐段无跟随打开作用域内目录句柄并返回其规范化路径与 `(volumeID, fileID)`。
+    /// 在 TN3150 防实体化区间内打开作用域内目录句柄并交由闭包从同一 FD 相对读取，绝不关闭重开。
+    func withVerifiedDirectoryFD<T>(
+        at directoryURL: URL,
+        expectedIdentity: FileIdentity? = nil,
+        _ body: (_ dirFD: Int32, _ identity: FileIdentity, _ canonicalPath: String) throws -> T
+    ) throws -> T {
+        try Self.withMaterializationDisabled {
+            let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
+            defer { _ = Darwin.close(opened.fd) }
+            if let expectedIdentity, opened.identity != expectedIdentity {
+                throw SpaceGuardError.toctouMismatch(
+                    path: opened.canonicalPath,
+                    reason: "目录身份与上游观测不一致，拒绝复用"
+                )
+            }
+            return try body(opened.fd, opened.identity, opened.canonicalPath)
+        }
+    }
+
+    /// 逐段无跟随打开作用域内目录句柄并返回其规范化路径与 `(volumeID, fileID)`（全程在防实体化区间内）。
     func inspectDirectoryIdentity(at directoryURL: URL) throws -> (identity: FileIdentity, canonicalPath: String) {
-        let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
-        _ = Darwin.close(opened.fd)
-        return (opened.identity, opened.canonicalPath)
+        try withVerifiedDirectoryFD(at: directoryURL) { _, identity, canonicalPath in
+            (identity, canonicalPath)
+        }
     }
 
     /// 按作用域逐段无跟随打开 plist 文件句柄并在 `maxPlistBytes` 上限内流式读取解析为字典。
@@ -169,39 +188,50 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         }
     }
 
-    /// 打开作用域内目录句柄并直接从该同一 FD 枚举子项名称（返回排序后的名称、规范化路径与是否触及上限截断）。
+    /// 在 TN3150 防实体化区间内打开作用域内目录句柄并直接从该同一 FD 枚举子项名称（区分正常末尾与 `readdir` 错误）。
     func openAndListDirectory(
         at directoryURL: URL
-    ) throws -> (dirFD: Int32, names: [String], canonicalPath: String, wasTruncated: Bool) {
-        let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
-        let dupFD = Darwin.dup(opened.fd)
-        guard dupFD >= 0 else {
-            let code = errno
-            _ = Darwin.close(opened.fd)
-            throw Self.mapPosixError(code, operation: "dup", path: opened.canonicalPath)
-        }
-        guard let dirPtr = Darwin.fdopendir(dupFD) else {
-            let code = errno
-            _ = Darwin.close(dupFD)
-            _ = Darwin.close(opened.fd)
-            throw Self.mapPosixError(code, operation: "fdopendir", path: opened.canonicalPath)
-        }
-        defer { _ = Darwin.closedir(dirPtr) }
+    ) throws -> (dirFD: Int32, names: [String], canonicalPath: String, wasTruncated: Bool, enumerationError: Int32?) {
+        try Self.withMaterializationDisabled {
+            let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
+            let dupFD = Darwin.dup(opened.fd)
+            guard dupFD >= 0 else {
+                let code = errno
+                _ = Darwin.close(opened.fd)
+                throw Self.mapPosixError(code, operation: "dup", path: opened.canonicalPath)
+            }
+            guard let dirPtr = Darwin.fdopendir(dupFD) else {
+                let code = errno
+                _ = Darwin.close(dupFD)
+                _ = Darwin.close(opened.fd)
+                throw Self.mapPosixError(code, operation: "fdopendir", path: opened.canonicalPath)
+            }
+            defer { _ = Darwin.closedir(dirPtr) }
 
-        var names: [String] = []
-        var wasTruncated = false
-        while let entry = Darwin.readdir(dirPtr) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            var names: [String] = []
+            var wasTruncated = false
+            var enumerationError: Int32?
+            while true {
+                errno = 0
+                guard let entry = Darwin.readdir(dirPtr) else {
+                    let readErr = errno
+                    if readErr != 0 {
+                        enumerationError = readErr
+                    }
+                    break
+                }
+                let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+                }
+                if name == "." || name == ".." { continue }
+                if names.count >= maxDirectoryEntries {
+                    wasTruncated = true
+                    break
+                }
+                names.append(name)
             }
-            if name == "." || name == ".." { continue }
-            if names.count >= maxDirectoryEntries {
-                wasTruncated = true
-                break
-            }
-            names.append(name)
+            return (opened.fd, names.sorted(), opened.canonicalPath, wasTruncated, enumerationError)
         }
-        return (opened.fd, names.sorted(), opened.canonicalPath, wasTruncated)
     }
 
     private func openAnchoredDescriptor(
@@ -377,7 +407,7 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
     }
 }
 
-/// 句柄绑定只读 `.app/Contents/Info.plist` 信号读取器（全程在锚定作用域内通过 `openat(..., O_NOFOLLOW)` 与 FD 有界读取）。
+/// 句柄绑定只读 `.app/Contents/Info.plist` 信号读取器（全程保留同一 `.app` 目录句柄相对读取，绝不关闭重开）。
 public struct PosixScopedBundleInfoReader: BundleInfoReading, Sendable {
     private let scope: PosixScopedSignalRoot
 
@@ -387,27 +417,39 @@ public struct PosixScopedBundleInfoReader: BundleInfoReading, Sendable {
     }
 
     public func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
-        let openedApp = try scope.inspectDirectoryIdentity(at: appURL)
-        _ = openedApp
-        let infoURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-        let parsed = try scope.readPlistDictionary(at: infoURL)
-        guard let bundleID = parsed.dictionary["CFBundleIdentifier"] as? String, !bundleID.isEmpty else {
-            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: "缺少 CFBundleIdentifier")
+        try readBundleInfo(atAppURL: appURL, expectedIdentity: nil)
+    }
+
+    /// 绑定可选上游身份，在同一 `.app` 目录句柄内相对读取 `Contents/Info.plist`。
+    public func readBundleInfo(
+        atAppURL appURL: URL,
+        expectedIdentity: FileIdentity?
+    ) throws -> AppBundleInfoSignal {
+        try scope.withVerifiedDirectoryFD(at: appURL, expectedIdentity: expectedIdentity) { appFD, _, canonicalAppPath in
+            let dict = try scope.readPlistDictionary(
+                fromDirectoryFD: appFD,
+                relativePathComponents: ["Contents", "Info.plist"],
+                displayPath: canonicalAppPath
+            )
+            let infoPath = canonicalAppPath + "/Contents/Info.plist"
+            guard let bundleID = dict["CFBundleIdentifier"] as? String, !bundleID.isEmpty else {
+                throw SpaceGuardError.invalidPath(path: infoPath, reason: "缺少 CFBundleIdentifier")
+            }
+            let privileged = (dict["SMPrivilegedExecutables"] as? [String: String]) ?? [:]
+            return AppBundleInfoSignal(
+                bundleID: bundleID,
+                displayName: dict["CFBundleDisplayName"] as? String,
+                bundleName: dict["CFBundleName"] as? String,
+                shortVersion: dict["CFBundleShortVersionString"] as? String,
+                bundleVersion: dict["CFBundleVersion"] as? String,
+                executableName: dict["CFBundleExecutable"] as? String,
+                privilegedExecutables: privileged
+            )
         }
-        let privileged = (parsed.dictionary["SMPrivilegedExecutables"] as? [String: String]) ?? [:]
-        return AppBundleInfoSignal(
-            bundleID: bundleID,
-            displayName: parsed.dictionary["CFBundleDisplayName"] as? String,
-            bundleName: parsed.dictionary["CFBundleName"] as? String,
-            shortVersion: parsed.dictionary["CFBundleShortVersionString"] as? String,
-            bundleVersion: parsed.dictionary["CFBundleVersion"] as? String,
-            executableName: parsed.dictionary["CFBundleExecutable"] as? String,
-            privilegedExecutables: privileged
-        )
     }
 }
 
-/// 句柄绑定只读沙盒容器 `.com.apple.containermanagerd.metadata.plist` 读取器。
+/// 句柄绑定只读沙盒容器 `.com.apple.containermanagerd.metadata.plist` 读取器（全程保留同一容器目录句柄相对读取）。
 public struct PosixScopedSandboxContainerReader: SandboxContainerReading, Sendable {
     private let scope: PosixScopedSignalRoot
 
@@ -417,20 +459,37 @@ public struct PosixScopedSandboxContainerReader: SandboxContainerReading, Sendab
     }
 
     public func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal {
-        let inspected = try scope.inspectDirectoryIdentity(at: containerURL)
-        let metaURL = containerURL.appendingPathComponent(".com.apple.containermanagerd.metadata.plist", isDirectory: false)
-        let parsed = try scope.readPlistDictionary(at: metaURL)
-        guard let metadataID = parsed.dictionary["MCMMetadataIdentifier"] as? String, !metadataID.isEmpty else {
-            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: "缺少 MCMMetadataIdentifier")
+        try readContainerMetadata(atContainerURL: containerURL, expectedIdentity: nil)
+    }
+
+    /// 绑定可选上游身份，在同一容器目录句柄内相对读取 `.com.apple.containermanagerd.metadata.plist`。
+    public func readContainerMetadata(
+        atContainerURL containerURL: URL,
+        expectedIdentity: FileIdentity?
+    ) throws -> SandboxContainerSignal {
+        try scope.withVerifiedDirectoryFD(
+            at: containerURL,
+            expectedIdentity: expectedIdentity
+        ) { containerFD, _, canonicalContainer in
+            let metaName = ".com.apple.containermanagerd.metadata.plist"
+            let dict = try scope.readPlistDictionary(
+                fromDirectoryFD: containerFD,
+                relativePathComponents: [metaName],
+                displayPath: canonicalContainer
+            )
+            let metaPath = canonicalContainer + "/" + metaName
+            guard let metadataID = dict["MCMMetadataIdentifier"] as? String, !metadataID.isEmpty else {
+                throw SpaceGuardError.invalidPath(path: metaPath, reason: "缺少 MCMMetadataIdentifier")
+            }
+            let contentClass = (dict["MCMMetadataContentClass"] as? NSNumber)?.intValue
+            let isGroup = (contentClass == 7)
+                || URL(fileURLWithPath: canonicalContainer).deletingLastPathComponent().lastPathComponent == "Group Containers"
+            return SandboxContainerSignal(
+                metadataIdentifier: metadataID,
+                containerPath: canonicalContainer,
+                isGroupContainer: isGroup
+            )
         }
-        let contentClass = (parsed.dictionary["MCMMetadataContentClass"] as? NSNumber)?.intValue
-        let isGroup = (contentClass == 7)
-            || URL(fileURLWithPath: inspected.canonicalPath).deletingLastPathComponent().lastPathComponent == "Group Containers"
-        return SandboxContainerSignal(
-            metadataIdentifier: metadataID,
-            containerPath: inspected.canonicalPath,
-            isGroupContainer: isGroup
-        )
     }
 }
 
@@ -451,26 +510,50 @@ public struct PosixScopedPackageReceiptReader: PackageReceiptReading, Sendable {
     public func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
         let listing = try scope.openAndListDirectory(at: directoryURL)
         defer { _ = Darwin.close(listing.dirFD) }
+        return processReceiptListing(
+            dirFD: listing.dirFD,
+            names: listing.names,
+            canonicalPath: listing.canonicalPath,
+            wasTruncated: listing.wasTruncated,
+            enumerationError: listing.enumerationError
+        )
+    }
 
+    internal func processReceiptListing(
+        dirFD: Int32,
+        names: [String],
+        canonicalPath: String,
+        wasTruncated: Bool,
+        enumerationError: Int32?
+    ) -> PackageReceiptBatchResult {
         var receipts: [PackageReceiptSignal] = []
         var failures: [SignalReadFailure] = []
-        if listing.wasTruncated {
+        if let enumErr = enumerationError {
             failures.append(
                 SignalReadFailure(
-                    path: listing.canonicalPath,
+                    path: canonicalPath,
+                    kind: .packageReceipt,
+                    reason: "收据目录 readdir 枚举失败（errno=\(enumErr)），存在覆盖缺口"
+                )
+            )
+        }
+        if wasTruncated {
+            failures.append(
+                SignalReadFailure(
+                    path: canonicalPath,
                     kind: .packageReceipt,
                     reason: "收据目录条目超过上限 \(scope.maxDirectoryEntries)，已截断剩余条目"
                 )
             )
         }
 
-        for name in listing.names where name.hasSuffix(".plist") {
-            let entryPath = listing.canonicalPath + "/" + name
+        for name in names where name.hasSuffix(".plist") {
+            let entryPath = canonicalPath + "/" + name
             do {
                 let dict = try scope.readPlistDictionary(
-                    fromDirectoryFD: listing.dirFD,
+                    fromDirectoryFD: dirFD,
                     relativePathComponents: [name],
-                    displayPath: listing.canonicalPath
+                    displayPath: canonicalPath
                 )
                 receipts.append(try buildReceiptSignal(from: dict, canonicalPath: entryPath))
             } catch {
