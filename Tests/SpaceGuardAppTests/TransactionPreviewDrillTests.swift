@@ -9,7 +9,7 @@ import XCTest
 /// 主窗口清理页不可变事务预览、分层风险确认与干跑授权撤销单元测试。
 final class TransactionPreviewDrillTests: XCTestCase {
     @MainActor
-    func testInitialStateAllUnselectedDenylistLockedAndNoConfirmations() {
+    func testInitialStateAllUnselectedDenylistLockedAndConfirmationsBlockedWithoutManifest() {
         let vm = TransactionPreviewDrillViewModel()
         XCTAssertEqual(vm.candidates.count, 4)
         XCTAssertEqual(vm.selectedCount, 0)
@@ -23,6 +23,11 @@ final class TransactionPreviewDrillTests: XCTestCase {
         XCTAssertFalse(vm.isR2ExplicitlyConfirmed)
         XCTAssertFalse(vm.isR3ExtraConfirmed)
         XCTAssertEqual(vm.r3ConfirmationReason, "")
+
+        // 没有清单时尝试设置确认状态必须被自动复位且拦截
+        vm.isR1Confirmed = true
+        XCTAssertFalse(vm.isR1Confirmed)
+        XCTAssertNotNil(vm.lastErrorMessage)
     }
 
     @MainActor
@@ -44,7 +49,7 @@ final class TransactionPreviewDrillTests: XCTestCase {
     }
 
     @MainActor
-    func testR1FlowIssueValidateExpiryAndRevokeAgainstAuthority() async {
+    func testR1FlowSingleActiveTokenPolicyRebuildClearsConfirmationsAndRevokesOldToken() async {
         let vm = TransactionPreviewDrillViewModel()
         guard let r1 = vm.candidates.first(where: { $0.riskLevel == .r1 }) else {
             XCTFail("缺少合成 R1 候选")
@@ -70,35 +75,57 @@ final class TransactionPreviewDrillTests: XCTestCase {
         // 显式确认后签发成功，且仅在有效期内通过权威校验
         vm.isR1Confirmed = true
         await vm.issueDryRunAuthorization()
-        guard let token = vm.issuedAuthorization else {
+        guard let firstToken = vm.issuedAuthorization else {
             XCTFail("显式确认 R1 后应签发干跑令牌")
             return
         }
         XCTAssertNil(vm.lastErrorMessage)
 
         let validNow = await vm.validateTokenAgainstAuthority(
-            token,
+            firstToken,
             manifest: manifest,
             at: TransactionPreviewDrillViewModel.fixedClockDate.addingTimeInterval(60)
         )
         XCTAssertTrue(validNow)
 
         let expiredNow = await vm.validateTokenAgainstAuthority(
-            token,
+            firstToken,
             manifest: manifest,
             at: TransactionPreviewDrillViewModel.fixedClockDate.addingTimeInterval(301)
         )
         XCTAssertFalse(expiredNow)
 
-        // 显式撤销后，共享权威容器标记已撤销且校验立即失败
+        // 已存在有效令牌时禁止重复签发，且绝不覆盖原令牌
+        await vm.issueDryRunAuthorization()
+        XCTAssertEqual(vm.issuedAuthorization?.id, firstToken.id)
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        // 重建清单必须清空已勾选确认并作废旧令牌
+        vm.buildManifestPreview()
+        XCTAssertNotNil(vm.builtManifest)
+        XCTAssertFalse(vm.isR1Confirmed)
+        XCTAssertNil(vm.issuedAuthorization)
+        await vm.flushPendingRevocations()
+        let firstRevoked = await vm.authorityIsRevoked(firstToken.id)
+        XCTAssertTrue(firstRevoked)
+
+        // 重新确认新清单后再次签发并显式撤销
+        vm.isR1Confirmed = true
+        await vm.issueDryRunAuthorization()
+        guard let secondToken = vm.issuedAuthorization, let rebuiltManifest = vm.builtManifest else {
+            XCTFail("重建清单并重新确认后应成功签发新令牌")
+            return
+        }
+        XCTAssertNotEqual(secondToken.id, firstToken.id)
+
         await vm.revokeDryRunAuthorization()
         XCTAssertNil(vm.issuedAuthorization)
-        let isRevoked = await vm.authorityIsRevoked(token.id)
-        XCTAssertTrue(isRevoked)
+        let secondRevoked = await vm.authorityIsRevoked(secondToken.id)
+        XCTAssertTrue(secondRevoked)
 
         let validAfterRevoke = await vm.validateTokenAgainstAuthority(
-            token,
-            manifest: manifest,
+            secondToken,
+            manifest: rebuiltManifest,
             at: TransactionPreviewDrillViewModel.fixedClockDate.addingTimeInterval(10)
         )
         XCTAssertFalse(validAfterRevoke)
@@ -142,13 +169,13 @@ final class TransactionPreviewDrillTests: XCTestCase {
         // 取消勾选 R2 确认后，旧授权立即清空并在权威容器撤销
         vm.isR2ExplicitlyConfirmed = false
         XCTAssertNil(vm.issuedAuthorization)
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        await vm.flushPendingRevocations()
         let revoked = await vm.authorityIsRevoked(token.id)
         XCTAssertTrue(revoked)
     }
 
     @MainActor
-    func testR3ExtraConfirmationAndSelectionChangeResetsAllConfirmations() async {
+    func testR3ExtraConfirmationResetDrillAndSelectionChangeRevokesIssuedToken() async {
         let vm = TransactionPreviewDrillViewModel()
         guard let r1 = vm.candidates.first(where: { $0.riskLevel == .r1 }),
               let r3 = vm.candidates.first(where: { $0.riskLevel == .r3 }) else {
@@ -191,12 +218,28 @@ final class TransactionPreviewDrillTests: XCTestCase {
         XCTAssertFalse(vm.isR3ExtraConfirmed)
         XCTAssertEqual(vm.r3ConfirmationReason, "")
 
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        await vm.flushPendingRevocations()
         let revoked = await vm.authorityIsRevoked(token.id)
         XCTAssertTrue(revoked)
 
+        // 变更勾选后只保留 R1+R3 混合清单，需补齐全部对应确认后签发，再验证 resetDrill() 生命周期
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        vm.isR2ExplicitlyConfirmed = true
+        vm.isR3ExtraConfirmed = true
+        vm.r3ConfirmationReason = "重置前演练确认"
+        await vm.issueDryRunAuthorization()
+        guard let resetToken = vm.issuedAuthorization else {
+            XCTFail("重置前应成功签发令牌")
+            return
+        }
         vm.resetDrill()
         XCTAssertEqual(vm.selectedCount, 0)
+        XCTAssertNil(vm.builtManifest)
+        XCTAssertNil(vm.issuedAuthorization)
+        await vm.flushPendingRevocations()
+        let resetRevoked = await vm.authorityIsRevoked(resetToken.id)
+        XCTAssertTrue(resetRevoked)
     }
 
     @MainActor

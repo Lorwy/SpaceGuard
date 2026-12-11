@@ -52,6 +52,11 @@ final class TransactionPreviewDrillViewModel {
     var isR1Confirmed: Bool = false {
         didSet {
             guard !isApplyingProgrammaticReset, oldValue != isR1Confirmed else { return }
+            if builtManifest == nil {
+                resetConfirmationFlags()
+                lastErrorMessage = "尚无已生成清单，确认状态未绑定，已保持未确认。"
+                return
+            }
             invalidateIssuedAuthorizationOnly(reason: "确认状态已变更，已自动撤销旧授权")
         }
     }
@@ -59,6 +64,11 @@ final class TransactionPreviewDrillViewModel {
     var isR2ExplicitlyConfirmed: Bool = false {
         didSet {
             guard !isApplyingProgrammaticReset, oldValue != isR2ExplicitlyConfirmed else { return }
+            if builtManifest == nil {
+                resetConfirmationFlags()
+                lastErrorMessage = "尚无已生成清单，R2 确认未绑定，已保持未确认。"
+                return
+            }
             invalidateIssuedAuthorizationOnly(reason: "R2 确认状态已变更，已自动撤销旧授权")
         }
     }
@@ -66,6 +76,11 @@ final class TransactionPreviewDrillViewModel {
     var isR3ExtraConfirmed: Bool = false {
         didSet {
             guard !isApplyingProgrammaticReset, oldValue != isR3ExtraConfirmed else { return }
+            if builtManifest == nil {
+                resetConfirmationFlags()
+                lastErrorMessage = "尚无已生成清单，R3 确认未绑定，已保持未确认。"
+                return
+            }
             invalidateIssuedAuthorizationOnly(reason: "R3 二次确认状态已变更，已自动撤销旧授权")
         }
     }
@@ -73,6 +88,11 @@ final class TransactionPreviewDrillViewModel {
     var r3ConfirmationReason: String = "" {
         didSet {
             guard !isApplyingProgrammaticReset, oldValue != r3ConfirmationReason else { return }
+            if builtManifest == nil {
+                resetConfirmationFlags()
+                lastErrorMessage = "尚无已生成清单，R3 原因未绑定，已保持清空。"
+                return
+            }
             invalidateIssuedAuthorizationOnly(reason: "R3 确认原因已编辑，已自动撤销旧授权")
         }
     }
@@ -81,6 +101,7 @@ final class TransactionPreviewDrillViewModel {
     @ObservationIgnored private let authority: AuthorizationAuthority
     @ObservationIgnored private var mutationEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingRevokeTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var isApplyingProgrammaticReset: Bool = false
 
     init(authority: AuthorizationAuthority = AuthorizationAuthority()) {
@@ -112,7 +133,7 @@ final class TransactionPreviewDrillViewModel {
         builtManifest?.items.filter { $0.riskLevel == .r3 }.count ?? 0
     }
 
-    /// 切换指定候选的勾选状态；受保护 R4 项绝不可被选中，任何选中变化都会使旧清单与旧授权立即失效。
+    /// 切换指定候选的勾选状态；受保护 R4 项绝不可被选中，任何选中变化都会使旧清单、确认与旧授权立即失效。
     func toggleSelection(id: UUID) {
         guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
         guard candidates[index].isSelectable else {
@@ -123,9 +144,9 @@ final class TransactionPreviewDrillViewModel {
         invalidateManifestAndResetConfirmations(reason: "候选勾选已变更，请重新构建不可变事务清单")
     }
 
-    /// 调用真实 `ManifestBuilder.build` 生成只读不可变事务清单预览（不生成删除授权）。
+    /// 调用真实 `ManifestBuilder.build` 生成只读不可变事务清单预览；任何重建都会清空旧确认并作废旧令牌。
     func buildManifestPreview() {
-        invalidateIssuedAuthorizationOnly(reason: "重建清单前已作废旧授权")
+        invalidateManifestAndResetConfirmations(reason: "重建清单已清空旧确认并作废旧授权")
         lastErrorMessage = nil
 
         guard selectedCount > 0 else {
@@ -159,16 +180,16 @@ final class TransactionPreviewDrillViewModel {
                 createdAt: Self.fixedClockDate
             )
             builtManifest = manifest
-            statusMessage = "已通过 ManifestBuilder 生成不可变清单（\(manifest.items.count) 项），请完成分层确认后执行干跑验证。"
+            statusMessage = "已通过 ManifestBuilder 生成不可变清单（\(manifest.items.count) 项），请针对当前清单完成分层确认。"
         } catch {
             builtManifest = nil
             lastErrorMessage = "清单构建被拦截：\(error.localizedDescription)"
         }
     }
 
-    /// 按钮入口：异步触发干跑授权签发与校验。
+    /// 按钮入口：异步触发干跑授权签发与校验（同一时刻仅允许一个在途签发与一个有效令牌）。
     func triggerIssueDryRun() {
-        activeTask?.cancel()
+        guard !isPerformingAuthorityCall, issuedAuthorization == nil else { return }
         activeTask = Task { [weak self] in
             await self?.issueDryRunAuthorization()
         }
@@ -176,15 +197,23 @@ final class TransactionPreviewDrillViewModel {
 
     /// 按钮入口：异步触发授权权威撤销。
     func triggerRevokeDryRun() {
-        activeTask?.cancel()
+        guard !isPerformingAuthorityCall, issuedAuthorization != nil else { return }
         activeTask = Task { [weak self] in
             await self?.revokeDryRunAuthorization()
         }
     }
 
-    /// 调用真实 `AuthorizationAuthority` 签发并逐条核验干跑授权令牌（零真实删除或废纸篓操作）。
+    /// 调用真实 `AuthorizationAuthority` 签发并逐条核验干跑授权令牌（同一时刻仅允许一个在途签发与一个有效令牌）。
     func issueDryRunAuthorization() async {
         lastErrorMessage = nil
+        guard !isPerformingAuthorityCall else {
+            lastErrorMessage = "已有在途授权校验请求，请等待其完成后再试。"
+            return
+        }
+        guard issuedAuthorization == nil else {
+            lastErrorMessage = "当前已有生效中的干跑令牌，请先撤销该令牌后再重新签发。"
+            return
+        }
         guard let manifest = builtManifest else {
             lastErrorMessage = "请先勾选允许的候选并生成不可变事务清单。"
             return
@@ -206,6 +235,7 @@ final class TransactionPreviewDrillViewModel {
             confirmedAt: Self.fixedClockDate
         )
 
+        var candidateToken: DeletionAuthorization?
         do {
             let token = try await authority.issue(
                 manifest: manifest,
@@ -214,14 +244,10 @@ final class TransactionPreviewDrillViewModel {
                 ttl: Self.defaultAuthorizationTTL,
                 denylist: denylist
             )
+            candidateToken = token
 
-            // 挂起恢复后校验代次与取消态：若途中用户改了勾选/确认状态，立即撤销新令牌并丢弃。
             guard capturedEpoch == mutationEpoch, !Task.isCancelled else {
-                await authority.revoke(
-                    authorizationID: token.id,
-                    at: Self.fixedClockDate,
-                    reason: "演练状态已变更，丢弃过时令牌"
-                )
+                await revokeOnAuthority(token, reason: "演练状态已变更，统一收尾过时令牌")
                 return
             }
 
@@ -235,17 +261,17 @@ final class TransactionPreviewDrillViewModel {
             }
 
             guard capturedEpoch == mutationEpoch, !Task.isCancelled else {
-                await authority.revoke(
-                    authorizationID: token.id,
-                    at: Self.fixedClockDate,
-                    reason: "演练状态已变更，丢弃过时令牌"
-                )
+                await revokeOnAuthority(token, reason: "演练状态已变更，统一收尾过时令牌")
                 return
             }
 
             issuedAuthorization = token
             statusMessage = "干跑授权签发并核验通过（Dry-Run Only，未执行任何删除或废纸篓操作）。"
         } catch {
+            // 若令牌已在权威容器签发但未成功发布，必须先完整撤销收尾再报错。
+            if let unpublishedToken = candidateToken {
+                await revokeOnAuthority(unpublishedToken, reason: "已签发但未成功发布的令牌统一撤销收尾")
+            }
             guard capturedEpoch == mutationEpoch else { return }
             issuedAuthorization = nil
             lastErrorMessage = "分层确认或授权验证未通过：\(error.localizedDescription)"
@@ -259,23 +285,19 @@ final class TransactionPreviewDrillViewModel {
         isPerformingAuthorityCall = true
         defer { isPerformingAuthorityCall = false }
 
-        await authority.revoke(
-            authorizationID: token.id,
-            at: Self.fixedClockDate,
-            reason: "用户在干跑演练中撤销授权"
-        )
+        await revokeOnAuthority(token, reason: "用户在干跑演练中撤销授权")
         guard capturedEpoch == mutationEpoch else { return }
         issuedAuthorization = nil
         lastErrorMessage = nil
         statusMessage = "已在 AuthorizationAuthority 中撤销干跑令牌，旧授权立即失效。"
     }
 
-    /// 重置演练状态至初始零选中、零确认态。
+    /// 重置演练状态至初始零选中、零确认态，并撤销任何已签发令牌。
     func resetDrill() {
         activeTask?.cancel()
         activeTask = nil
         mutationEpoch &+= 1
-        revokeTokenInBackgroundIfNeeded(issuedAuthorization, reason: "重置演练状态")
+        scheduleBackgroundRevokeIfNeeded(issuedAuthorization, reason: "重置演练状态")
         issuedAuthorization = nil
         builtManifest = nil
         lastErrorMessage = nil
@@ -283,6 +305,15 @@ final class TransactionPreviewDrillViewModel {
         resetConfirmationFlags()
         for index in candidates.indices {
             candidates[index].isSelected = false
+        }
+    }
+
+    /// 供测试等待同步状态变更触发的后台权威撤销任务全部完成。
+    func flushPendingRevocations() async {
+        let tasks = pendingRevokeTasks
+        pendingRevokeTasks.removeAll()
+        for task in tasks {
+            await task.value
         }
     }
 
@@ -311,7 +342,7 @@ final class TransactionPreviewDrillViewModel {
         activeTask?.cancel()
         activeTask = nil
         mutationEpoch &+= 1
-        revokeTokenInBackgroundIfNeeded(issuedAuthorization, reason: reason)
+        scheduleBackgroundRevokeIfNeeded(issuedAuthorization, reason: reason)
         issuedAuthorization = nil
         builtManifest = nil
         lastErrorMessage = nil
@@ -324,7 +355,7 @@ final class TransactionPreviewDrillViewModel {
         activeTask = nil
         mutationEpoch &+= 1
         if let token = issuedAuthorization {
-            revokeTokenInBackgroundIfNeeded(token, reason: reason)
+            scheduleBackgroundRevokeIfNeeded(token, reason: reason)
             issuedAuthorization = nil
             statusMessage = reason
         }
@@ -339,16 +370,25 @@ final class TransactionPreviewDrillViewModel {
         isApplyingProgrammaticReset = false
     }
 
-    private func revokeTokenInBackgroundIfNeeded(_ token: DeletionAuthorization?, reason: String) {
+    private func revokeOnAuthority(_ token: DeletionAuthorization, reason: String) async {
+        await authority.revoke(
+            authorizationID: token.id,
+            at: Self.fixedClockDate,
+            reason: reason
+        )
+    }
+
+    private func scheduleBackgroundRevokeIfNeeded(_ token: DeletionAuthorization?, reason: String) {
         guard let token else { return }
         let authority = self.authority
-        Task {
+        let task = Task {
             await authority.revoke(
                 authorizationID: token.id,
                 at: Self.fixedClockDate,
                 reason: reason
             )
         }
+        pendingRevokeTasks.append(task)
     }
 
     private static func makeInitialCandidates(denylist: HardcodedDenylist) -> [TransactionDrillCandidate] {
@@ -440,10 +480,7 @@ struct TransactionPreviewDrillView: View {
             dryRunBoundaryBanner
             candidateSelectionCard
             manifestPreviewCard
-
-            if viewModel.builtManifest != nil {
-                tieredConfirmationCard
-            }
+            tieredConfirmationCard
 
             if let error = viewModel.lastErrorMessage {
                 feedbackBanner(message: error, isError: true)
@@ -582,16 +619,28 @@ struct TransactionPreviewDrillView: View {
     private var tieredConfirmationCard: some View {
         GroupBox(isEnglish ? "3. Tiered RiskConfirmation & Dry-Run Authority" : "3. 分层风险确认与干跑授权验证") {
             VStack(alignment: .leading, spacing: 8) {
+                if viewModel.builtManifest == nil {
+                    Text(
+                        isEnglish
+                            ? "Confirmation is disabled until an immutable manifest is built."
+                            : "尚未生成不可变事务清单，当前不可勾选分层确认。"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
                 Toggle(
                     isEnglish ? "R1+ Manifest Confirmation (Required)" : "确认执行不可变事务清单（R1+ 必填）",
                     isOn: $viewModel.isR1Confirmed
                 )
+                .disabled(viewModel.builtManifest == nil)
 
                 if viewModel.manifestRequiresR2Confirmation {
                     Toggle(
                         isEnglish ? "R2 Explicit Confirmation (Non-cache / Unconfirmed)" : "显式确认 R2 风险条目（非纯缓存 / 未知释放量）",
                         isOn: $viewModel.isR2ExplicitlyConfirmed
                     )
+                    .disabled(viewModel.builtManifest == nil)
                 }
 
                 if viewModel.manifestRequiresR3Confirmation {
@@ -601,11 +650,14 @@ struct TransactionPreviewDrillView: View {
                             : "R3 高影响数据额外二次确认（\(viewModel.manifestR3ItemCount) 项）",
                         isOn: $viewModel.isR3ExtraConfirmed
                     )
+                    .disabled(viewModel.builtManifest == nil)
+
                     TextField(
                         isEnglish ? "R3 Confirmation Reason (Required)" : "请输入 R3 二次确认原因（必填）",
                         text: $viewModel.r3ConfirmationReason
                     )
                     .textFieldStyle(.roundedBorder)
+                    .disabled(viewModel.builtManifest == nil)
                 }
 
                 HStack(spacing: 10) {
@@ -613,7 +665,11 @@ struct TransactionPreviewDrillView: View {
                         viewModel.triggerIssueDryRun()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.isPerformingAuthorityCall)
+                    .disabled(
+                        viewModel.builtManifest == nil
+                            || viewModel.issuedAuthorization != nil
+                            || viewModel.isPerformingAuthorityCall
+                    )
 
                     Button(isEnglish ? "Revoke Authorization" : "撤销授权令牌") {
                         viewModel.triggerRevokeDryRun()
@@ -634,8 +690,8 @@ struct TransactionPreviewDrillView: View {
                 Text("Fingerprint: \(String(token.manifestFingerprint.prefix(24)))…")
                 Text(
                     isEnglish
-                        ? "Authorized Items: \(token.authorizedItemIDs.count) · TTL: \(Int(TransactionPreviewDrillViewModel.defaultAuthorizationTTL))s"
-                        : "覆盖条目数：\(token.authorizedItemIDs.count) · 有效期：\(Int(TransactionPreviewDrillViewModel.defaultAuthorizationTTL)) 秒"
+                        ? "Authorized Items: \(token.authorizedItemIDs.count) · Fixed Drill Clock TTL: \(Int(TransactionPreviewDrillViewModel.defaultAuthorizationTTL))s (not a live countdown)"
+                        : "覆盖条目数：\(token.authorizedItemIDs.count) · 固定演练时钟有效期：\(Int(TransactionPreviewDrillViewModel.defaultAuthorizationTTL)) 秒（非真实实时倒计时）"
                 )
             }
             .font(.caption.monospaced())
