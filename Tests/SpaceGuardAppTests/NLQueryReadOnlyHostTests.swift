@@ -145,11 +145,18 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
 
     @MainActor
     func testRapidConcurrentSetEnabledConvergesExecutorStateToLatestValue() async throws {
-        // 使用可控同步门确定性制造「旧意图 true 延后完成、新意图 false 先完成」的交错调度
+        // 使用可控同步门确定性制造「旧意图延后完成、新意图先完成」的交错调度
+        let sample = NLQuerySyntheticDataset.completeSample.snapshot(
+            evaluatedAt: NLQueryReadOnlyHostViewModel.fixedEvaluatedAt
+        )
+        let provider = SuspendingNLQueryIndexProvider(snapshot: sample)
         let gateController = SetEnabledInterleavingGate()
-        let vm = NLQueryReadOnlyHostViewModel(onBeforeApplyExecutorEnabled: { desired in
-            await gateController.waitIfIntercepted(desired: desired)
-        })
+        let vm = NLQueryReadOnlyHostViewModel(
+            indexProvider: provider,
+            onBeforeApplyExecutorEnabled: { desired in
+                await gateController.waitIfIntercepted(desired: desired)
+            }
+        )
 
         // 1. 先发出旧意图 true 并确定性等待其已进入 setEnabled(true) 挂起
         await gateController.interceptNext(desired: true)
@@ -161,8 +168,7 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
         await latestFalseTask.value
         XCTAssertFalse(vm.isEnabled)
 
-        // 3. 此时放行延后的旧意图 true：即使它晚到写了一次 executor.setEnabled(true)，
-        // 收敛循环也会检测到 isEnabled == false != true 并重新将 executor 收敛回 false
+        // 3. 放行延后的旧意图 true：因开关意图代次已过期，直接丢弃而不覆写执行器
         await gateController.releaseIntercepted(desired: true)
         await staleTrueTask.value
 
@@ -171,7 +177,8 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
         XCTAssertNil(vm.outcome)
         XCTAssertEqual(vm.errorMessage, NLQueryExecutionError.featureDisabled.message(locale: .zhHans))
 
-        // 4. 反向验证：旧意图 false 延后完成、最新意图 true 先完成，最终必须收敛为启用
+        // 4. 反向验证：旧关闭 false 延后完成、最新开启 true 先完成，且紧接着在途执行合法查询；
+        // 旧关闭在查询加载挂起期间才放行，绝不能拒绝或因递增 enabledGeneration 而误杀该查询
         await gateController.interceptNext(desired: false)
         let staleFalseTask = Task { await vm.setEnabled(false) }
         try await gateController.waitUntilInterceptedEntered(desired: false)
@@ -180,17 +187,42 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
         await latestTrueTask.value
         XCTAssertTrue(vm.isEnabled)
 
+        // 在最新开启返回后、放行旧关闭前发起只读查询并等待其进入索引加载挂起
+        vm.queryText = "list caches and limit 10"
+        let inFlightQueryTask = Task { @MainActor in
+            await vm.runQuery(locale: .zhHans)
+        }
+        try await provider.waitUntilLoadEntered()
+        XCTAssertTrue(vm.isRunning)
+
+        // 放行延后的旧关闭 false -> 按意图代次丢弃，不影响在途查询
         await gateController.releaseIntercepted(desired: false)
         await staleFalseTask.value
-
         XCTAssertTrue(vm.isEnabled)
-        await vm.runQuery(locale: .zhHans)
+
+        // 同值点击开启（true -> true）同样不得取消或清空正在执行的合法查询
+        await vm.setEnabled(true)
+        XCTAssertTrue(vm.isRunning)
+
+        // 放行索引加载 -> 该次只读查询必须完整命中，不被旧关闭或同值点击拒绝/丢弃
+        provider.resumeLoad()
+        await inFlightQueryTask.value
+
+        XCTAssertFalse(vm.isRunning)
         XCTAssertNil(vm.errorMessage)
         if case let .matched(page) = vm.outcome {
             XCTAssertFalse(page.items.isEmpty)
         } else {
-            XCTFail("最终收敛为启用后查询应正常命中")
+            XCTFail("最新开启后发起的在途查询不得被延后的旧关闭或同值点击影响，实际结果：\(String(describing: vm.outcome))")
         }
+
+        // 5. 直接验证 NLQueryReadOnlyExecutor 按严格单调 intentGeneration 丢弃过期或同代次写入
+        let directExecutor = NLQueryReadOnlyExecutor(indexProvider: provider, isEnabled: false)
+        await directExecutor.setEnabled(true, intentGeneration: 2)
+        await directExecutor.setEnabled(false, intentGeneration: 2) // 同代次重放 -> 丢弃
+        await directExecutor.setEnabled(false, intentGeneration: 1) // 过期代次 -> 丢弃
+        let stillEnabled = await directExecutor.isFeatureEnabled()
+        XCTAssertTrue(stillEnabled)
     }
 
     @MainActor

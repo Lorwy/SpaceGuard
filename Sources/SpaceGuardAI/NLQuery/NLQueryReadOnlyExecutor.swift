@@ -163,6 +163,7 @@ package actor NLQueryReadOnlyExecutor {
     private let maxSnapshotRecords: Int
     private var isEnabled: Bool
     private var enabledGeneration: UInt64 = 0
+    private var latestIntentGeneration: UInt64 = 0
 
     package init(
         indexProvider: any NLQueryReadOnlyIndexProviding,
@@ -179,6 +180,16 @@ package actor NLQueryReadOnlyExecutor {
             isEnabled = enabled
             enabledGeneration &+= 1
         }
+    }
+
+    /// 按严格单调开关意图代次更新启用状态；若 `intentGeneration <= latestIntentGeneration` 则直接丢弃，
+    /// 避免过期并发切换或同代次重放污染当前启用态或无谓递增 `enabledGeneration` 误杀新发起的合法查询。
+    package func setEnabled(_ enabled: Bool, intentGeneration: UInt64) {
+        guard intentGeneration > latestIntentGeneration else {
+            return
+        }
+        latestIntentGeneration = intentGeneration
+        setEnabled(enabled)
     }
 
     package func isFeatureEnabled() -> Bool {

@@ -148,6 +148,7 @@ final class NLQueryReadOnlyHostViewModel {
     @ObservationIgnored private let syntheticStore: SyntheticNLQueryIndexStore?
     @ObservationIgnored private let executor: NLQueryReadOnlyExecutor
     @ObservationIgnored private let onBeforeApplyExecutorEnabled: (@Sendable (Bool) async -> Void)?
+    @ObservationIgnored private var toggleIntentGeneration: UInt64 = 0
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
@@ -166,19 +167,20 @@ final class NLQueryReadOnlyHostViewModel {
         }
     }
 
-    /// 显式开启或关闭只读筛选：状态变更时立即取消在途请求、清空旧结果并持续收敛底层执行器状态。
+    /// 显式开启或关闭只读筛选：仅在开关状态实际变化时取消在途请求与重置分页（同值点击不干扰在途合法查询），
+    /// 并按严格单调意图代次更新底层执行器，过期并发切换在抵达执行器时直接丢弃。
     func setEnabled(_ enabled: Bool) async {
-        invalidateInFlightAndResetPagination()
-        isEnabled = enabled
-        // 持续收敛直至底层 executor 启用状态与当前 MainActor 最新值一致，杜绝并发切换乱序漂移
-        while true {
-            let desired = isEnabled
-            await onBeforeApplyExecutorEnabled?(desired)
-            await executor.setEnabled(desired)
-            if isEnabled == desired {
-                break
-            }
+        if isEnabled != enabled {
+            invalidateInFlightAndResetPagination()
+            isEnabled = enabled
         }
+        toggleIntentGeneration &+= 1
+        let capturedIntentGeneration = toggleIntentGeneration
+        await onBeforeApplyExecutorEnabled?(enabled)
+        guard capturedIntentGeneration == toggleIntentGeneration else {
+            return
+        }
+        await executor.setEnabled(enabled, intentGeneration: capturedIntentGeneration)
     }
 
     /// 执行当前查询；默认重置至第一页。
