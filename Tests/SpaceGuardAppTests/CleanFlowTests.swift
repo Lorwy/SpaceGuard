@@ -2946,7 +2946,7 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(summaries.first?.id, manifest.id)
         XCTAssertNil(summaries.first?.observedVolumeDeltaBytes)
 
-        // 3. 符号链接账本路径与非空 WAL sidecar 均必须 fail-closed 拒绝
+        // 3. 符号链接账本路径、非空 WAL sidecar、以及待恢复 rollback -journal 均必须 fail-closed 拒绝
         let symlinkURL = ledgerDir.appendingPathComponent("link.sqlite")
         try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: dbURL.path)
         await hostVM.selectLedger(url: symlinkURL)
@@ -2962,8 +2962,37 @@ final class CleanFlowTests: XCTestCase {
         }
         try? FileManager.default.removeItem(at: walURL)
 
-        // 4. 对账日志损坏时 fail-closed 失败且绝不创建 .lock 文件
+        let rollbackJournalURL = URL(fileURLWithPath: dbURL.path + "-journal")
+        try Data("pending-rollback-journal".utf8).write(to: rollbackJournalURL)
+        await hostVM.selectLedger(url: dbURL)
+        if case .failed = hostVM.state {} else {
+            XCTFail("存在非空 -journal 回滚日志时必须 fail-closed 拒绝读取（不得回退到已核验空历史）")
+        }
+        try? FileManager.default.removeItem(at: rollbackJournalURL)
+
+        // 4. 存在真实未决对账记录时，正常只读加载必须暴露该未决记录并保留联合快照一致性
         let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: dbURL)
+        let journal = ReconciliationJournal(journalURL: journalURL)
+        try journal.markPendingReconciliation(
+            operationID: manifest.id,
+            itemID: manifest.items[0].id,
+            originalPath: filePath,
+            state: .unresolvedDestination,
+            trashPath: executed?.outcomes.first?.trashPath,
+            errorReason: "模拟只读核验未决记录",
+            at: Self.baseDate
+        )
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: journalURL.path + ".lock"))
+        let filesWithPending = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
+        await hostVM.selectLedger(url: dbURL)
+        XCTAssertEqual(filesWithPending, Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path)))
+        if case let .verified(verifiedWithPending) = hostVM.state {
+            XCTAssertEqual(verifiedWithPending.first?.pendingReconciliationRecords.count, 1)
+        } else {
+            XCTFail("存在合法对账日志时应正常读取并展示未决记录")
+        }
+
+        // 5. 对账日志损坏时 fail-closed 失败且绝不创建 .lock 文件
         try Data("{broken-ro-journal".utf8).write(to: journalURL)
         let filesBeforeCorruptRead = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
         await hostVM.selectLedger(url: dbURL)

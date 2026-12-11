@@ -116,15 +116,16 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         }
         defer { Darwin.close(parentFD) }
 
-        // 检查 WAL sidecar：若存在非空或非常规文件的 -wal，拒绝读取未 checkpoint 的不完整账本
-        try Self.ensureNoUncheckpointedWAL(in: parentFD, databaseName: dbName, basePath: dbURL.path)
+        // 1. 检查 SQLite sidecar（-wal / -journal）：存在非空或非常规文件时拒绝读取不完整账本
+        try Self.ensureNoPendingSQLiteSidecars(in: parentFD, databaseName: dbName, basePath: dbURL.path)
 
-        // 纯只读读取 .reconciliation.json（绝不创建 .lock 文件）
+        // 2. 纯只读读取 .reconciliation.json（绝不创建 .lock 文件），并保留读取前快照（absent / present+stat）
         let journalName = dbName + ".reconciliation.json"
-        let reconciliationRecords = try Self.readReconciliationRecordsReadOnly(
+        let journalPath = dbURL.appendingPathExtension("reconciliation.json").path
+        let beforeJournal = try Self.readReconciliationSnapshotReadOnly(
             in: parentFD,
             fileName: journalName,
-            fullPath: dbURL.appendingPathExtension("reconciliation.json").path
+            fullPath: journalPath
         )
 
         errno = 0
@@ -158,14 +159,14 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
             let operations = try await ledger.recentOperations(limit: limit)
             try await ledger.close()
 
-            // 读取完成后复核 FD 与目录项身份及大小未在读取窗口期发生篡改，并复查 WAL
+            // 3. 联合快照复核：账本 FD 与目录项身份/大小/mtime/ctime、SQLite sidecars、以及对账日志（含 absent 状态）须全部未漂移
             var afterFDStat = stat()
             errno = 0
             guard Darwin.fstat(dbFD, &afterFDStat) == 0,
                   Self.sameFileObservation(beforeStat, afterFDStat) else {
                 throw SpaceGuardError.toctouMismatch(
                     path: dbURL.path,
-                    reason: "只读读取期间事务账本文件句柄状态发生变更"
+                    reason: "只读读取期间事务账本文件句柄状态或时间戳发生变更"
                 )
             }
             var afterAtStat = stat()
@@ -174,13 +175,19 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
                   Self.sameFileObservation(beforeStat, afterAtStat) else {
                 throw SpaceGuardError.toctouMismatch(
                     path: dbURL.path,
-                    reason: "只读读取期间事务账本目录项被替换或移除"
+                    reason: "只读读取期间事务账本目录项被替换或修改"
                 )
             }
-            try Self.ensureNoUncheckpointedWAL(in: parentFD, databaseName: dbName, basePath: dbURL.path)
+            try Self.ensureNoPendingSQLiteSidecars(in: parentFD, databaseName: dbName, basePath: dbURL.path)
+            try Self.verifyReconciliationSnapshotUnchanged(
+                beforeJournal,
+                in: parentFD,
+                fileName: journalName,
+                fullPath: journalPath
+            )
 
             return operations.map { op in
-                let pending = reconciliationRecords.filter { $0.operationID == op.manifest.id }
+                let pending = beforeJournal.records.filter { $0.operationID == op.manifest.id }
                 return OperationExecutionSummary(
                     operation: op,
                     observedVolumeDeltaBytes: nil,
@@ -193,42 +200,59 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         }
     }
 
-    private static func ensureNoUncheckpointedWAL(
+    private enum ReconciliationSnapshot {
+        case absent
+        case present(stat: stat, records: [ReconciliationRecord])
+
+        var records: [ReconciliationRecord] {
+            switch self {
+            case .absent:
+                return []
+            case let .present(_, records):
+                return records
+            }
+        }
+    }
+
+    private static func ensureNoPendingSQLiteSidecars(
         in parentFD: Int32,
         databaseName: String,
         basePath: String
     ) throws {
-        let walName = databaseName + "-wal"
-        var walStat = stat()
-        errno = 0
-        guard Darwin.fstatat(parentFD, walName, &walStat, AT_SYMLINK_NOFOLLOW) == 0 else {
-            let err = errno
-            if err == ENOENT {
-                return
+        for suffix in ["-wal", "-journal"] {
+            let sidecarName = databaseName + suffix
+            let sidecarPath = basePath + suffix
+            var sidecarStat = stat()
+            errno = 0
+            guard Darwin.fstatat(parentFD, sidecarName, &sidecarStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+                let err = errno
+                if err == ENOENT {
+                    continue
+                }
+                throw mapPosixError(err, operation: "fstatat(\(suffix))", path: sidecarPath)
             }
-            throw mapPosixError(err, operation: "fstatat(wal)", path: basePath + "-wal")
-        }
-        guard (walStat.st_mode & S_IFMT) == S_IFREG else {
-            throw SpaceGuardError.storageError(reason: "事务账本 WAL 文件类型异常（\(basePath)-wal）")
-        }
-        guard walStat.st_size == 0 else {
-            throw SpaceGuardError.storageError(
-                reason: "检测到未合并的 SQLite WAL 日志（\(walStat.st_size) 字节），只读模式拒绝读取可能不完整的事务账本"
-            )
+            guard (sidecarStat.st_mode & S_IFMT) == S_IFREG else {
+                throw SpaceGuardError.storageError(reason: "事务账本附属日志文件类型异常（\(sidecarPath)）")
+            }
+            guard sidecarStat.st_size == 0 else {
+                throw SpaceGuardError.storageError(
+                    reason: "检测到未合并或待恢复的 SQLite 日志 \(suffix)（\(sidecarStat.st_size) 字节），只读模式拒绝核验可能不一致的账本"
+                )
+            }
         }
     }
 
-    private static func readReconciliationRecordsReadOnly(
+    private static func readReconciliationSnapshotReadOnly(
         in parentFD: Int32,
         fileName: String,
         fullPath: String
-    ) throws -> [ReconciliationRecord] {
+    ) throws -> ReconciliationSnapshot {
         errno = 0
         let fd = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             let err = errno
             if err == ENOENT {
-                return []
+                return .absent
             }
             if err == ELOOP {
                 throw SpaceGuardError.toctouMismatch(
@@ -271,12 +295,64 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
             }
         }
 
+        var postReadStat = stat()
+        errno = 0
+        guard Darwin.fstat(fd, &postReadStat) == 0,
+              sameFileObservation(st, postReadStat) else {
+            throw SpaceGuardError.toctouMismatch(
+                path: fullPath,
+                reason: "对账日志在读取过程中发生并发变更"
+            )
+        }
+
         do {
-            return try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+            let records = try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+            return .present(stat: st, records: records)
         } catch {
             throw SpaceGuardError.storageError(
                 reason: "对账日志读取或解码失败（\(fullPath)），已锁定停止：\(error.localizedDescription)"
             )
+        }
+    }
+
+    private static func verifyReconciliationSnapshotUnchanged(
+        _ snapshot: ReconciliationSnapshot,
+        in parentFD: Int32,
+        fileName: String,
+        fullPath: String
+    ) throws {
+        var currentStat = stat()
+        errno = 0
+        let rc = Darwin.fstatat(parentFD, fileName, &currentStat, AT_SYMLINK_NOFOLLOW)
+        switch snapshot {
+        case .absent:
+            if rc == 0 {
+                throw SpaceGuardError.toctouMismatch(
+                    path: fullPath,
+                    reason: "只读核验窗口内新出现了对账日志，快照不一致，已停止展示"
+                )
+            }
+            guard errno == ENOENT else {
+                throw mapPosixError(errno, operation: "fstatat(reconciliation)", path: fullPath)
+            }
+        case let .present(beforeStat, _):
+            guard rc == 0 else {
+                let err = errno
+                if err == ENOENT {
+                    throw SpaceGuardError.toctouMismatch(
+                        path: fullPath,
+                        reason: "只读核验窗口内对账日志被移除，快照不一致，已停止展示"
+                    )
+                }
+                throw mapPosixError(err, operation: "fstatat(reconciliation)", path: fullPath)
+            }
+            guard (currentStat.st_mode & S_IFMT) == S_IFREG,
+                  sameFileObservation(beforeStat, currentStat) else {
+                throw SpaceGuardError.toctouMismatch(
+                    path: fullPath,
+                    reason: "只读核验窗口内对账日志发生修改或替换，快照不一致，已停止展示"
+                )
+            }
         }
     }
 
@@ -285,6 +361,10 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
             && lhs.st_ino == rhs.st_ino
             && lhs.st_size == rhs.st_size
             && lhs.st_mode == rhs.st_mode
+            && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec
+            && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+            && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec
+            && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
     }
 
     private static func realPathSync(_ path: String) -> String? {
