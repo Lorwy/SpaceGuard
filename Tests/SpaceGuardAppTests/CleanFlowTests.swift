@@ -2841,206 +2841,96 @@ final class CleanFlowTests: XCTestCase {
         try await env.close()
     }
 
-    // MARK: - 11. #176 主窗口 .operations 零写入只读账本接入与宿主页
+    // MARK: - 11. #176 主窗口 .operations 纯只读宿主与可注入离线快照
 
     @MainActor
-    func testReadOnlyPersistedOpsServiceLoadsLedgerZeroWriteAndBlocksAllMutations() async throws {
-        let root = try XCTUnwrap(tempRootURL)
-        let missingURL = root.appendingPathComponent("does-not-exist.sqlite")
-
-        // 1. 未选择账本或指定不存在的路径 -> fail-closed 报错，绝不新建空数据库文件
-        let nilService = ReadOnlyPersistedOpsService(databaseURL: nil)
-        do {
-            _ = try await nilService.loadRecentHistory(limit: 10)
-            XCTFail("未选择账本时必须报错")
-        } catch is SpaceGuardError {}
-
-        let missingService = ReadOnlyPersistedOpsService(databaseURL: missingURL)
-        do {
-            _ = try await missingService.loadRecentHistory(limit: 10)
-            XCTFail("不存在的路径必须报错且不得新建空数据库")
-        } catch is SpaceGuardError {}
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingURL.path))
-
-        // 2. 用临时环境写入一笔真实事务后关闭（确保无残留 WAL），验证零写入只读加载与目录完全不变
-        let ledgerDir = root.appendingPathComponent("ro-ledger-dir", isDirectory: true)
-        try FileManager.default.createDirectory(at: ledgerDir, withIntermediateDirectories: true)
-        let dbURL = ledgerDir.appendingPathComponent("ops.sqlite")
-        let fs = InMemoryFileSystem()
-        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
-        let authority = AuthorizationAuthority()
-        let probe = InMemoryProbe(fs: fs)
-        let clock: @Sendable () -> Date = { Self.baseDate }
-        let executor = try DeletionExecutorActor(
-            databaseURL: dbURL,
-            authority: authority,
-            preflightVerifier: PreflightVerifier(clock: clock),
-            probe: probe,
-            trashAdapter: InMemoryTrashAdapter(fs: fs),
-            capacityMeasurer: SequenceCapacityMeasurer(values: [10_000, 11_024]),
-            denylist: denylist,
-            clock: clock
-        )
-        let undoExecutor = try UndoExecutorActor(
-            databaseURL: dbURL,
-            restoreAdapter: InMemoryUndoRestoreAdapter(fs: fs),
-            probe: probe,
-            destinationChecker: InMemoryUndoDestinationChecker(fs: fs),
-            denylist: denylist,
-            clock: clock
-        )
-        let writerService = DeletionTransactionService(
-            authority: authority,
-            preflightVerifier: PreflightVerifier(clock: clock),
-            executor: executor,
-            undoExecutor: undoExecutor,
-            denylist: denylist,
-            clock: clock
-        )
-
-        let filePath = "\(Self.testHome)/Library/Caches/com.example.rohost/item.bin"
-        fs.putFile(path: filePath, fileID: 951, size: 1024, modifiedAt: Self.baseDate)
-        let candidate = DeletionCandidate(
-            identity: FileIdentity(volumeID: 10, fileID: 951),
-            canonicalPath: filePath,
-            resolvedPath: filePath,
-            fileType: .regularFile,
-            logicalBytes: 1024,
-            estimatedReclaimableBytes: 1024,
-            modifiedAt: Self.baseDate,
-            riskLevel: .r1,
-            ruleID: "cache.rohost",
-            isSelected: true
-        )
-        let manifest = try ManifestBuilder.build(
-            from: [candidate],
-            operationType: .cleanup,
-            denylist: denylist,
-            createdAt: Self.baseDate
-        )
-        let writerVM = OpsCenterViewModel(service: writerService, clock: clock)
-        _ = await writerVM.beginPreview(for: manifest)
-        writerVM.confirmationDraft.isR1Confirmed = true
-        let executed = await writerVM.confirmAndExecute()
-        XCTAssertEqual(executed?.status, .completed)
-
-        // 2a. 在同一进程仍有活跃 FeatureLedger（executor/undoExecutor 尚未 close）时，必须在打开 FD 前直接拒绝，且绝不干扰现有连接
-        let activeReadOnlyService = ReadOnlyPersistedOpsService(databaseURL: dbURL)
-        do {
-            _ = try await activeReadOnlyService.loadRecentHistory(limit: 10)
-            XCTFail("同进程仍有活跃 FeatureLedger 时必须在打开前直接拒绝")
-        } catch is SpaceGuardError {}
-
-        try await executor.close()
-        try await undoExecutor.close()
-
-        // 2b. 非 .sqlite 扩展名或硬链接（st_nlink > 1）文件必须在打开前拒绝
-        let nonSQLiteURL = ledgerDir.appendingPathComponent("other.database")
-        try Data("not-sqlite".utf8).write(to: nonSQLiteURL)
-        do {
-            _ = try await ReadOnlyPersistedOpsService(databaseURL: nonSQLiteURL).loadRecentHistory(limit: 10)
-            XCTFail("非 .sqlite 扩展名必须拒绝")
-        } catch is SpaceGuardError {}
-        try? FileManager.default.removeItem(at: nonSQLiteURL)
-
-        let hardlinkURL = ledgerDir.appendingPathComponent("hardlink.sqlite")
-        try FileManager.default.linkItem(at: dbURL, to: hardlinkURL)
-        do {
-            _ = try await ReadOnlyPersistedOpsService(databaseURL: hardlinkURL).loadRecentHistory(limit: 10)
-            XCTFail("多硬链接账本（st_nlink > 1）必须拒绝")
-        } catch is SpaceGuardError {}
-        try? FileManager.default.removeItem(at: hardlinkURL)
-
-        // 清理可能存在的 -wal/-shm 以便对比只读加载零副作用
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: dbURL.path + "-wal"))
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: dbURL.path + "-shm"))
-        let filesBeforeRead = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
-
+    func testOpsReadOnlyHostViewModelStateTransitionsStaleLoadIsolationAndSampleSnapshot() async throws {
+        // 1. 默认未配置数据源 -> .unselected，不触碰任何磁盘 SQLite
         let hostVM = OpsReadOnlyHostViewModel()
         XCTAssertEqual(hostVM.state, .unselected)
-        await hostVM.selectLedger(url: dbURL)
+        XCTAssertNil(hostVM.activeSourceLabel)
+        await hostVM.reload()
+        XCTAssertEqual(hostVM.state, .unselected)
 
-        let filesAfterRead = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
-        XCTAssertEqual(filesBeforeRead, filesAfterRead, "零写入只读加载绝不能产生 .lock/-wal/-shm 等任何新文件")
-
-        guard case let .verified(summaries) = hostVM.state else {
+        // 2. 加载内置合成只读示例快照 -> 暴露未决对账与未知实测卷变化，且可清除恢复 .unselected
+        let sampleProvider = InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
+        await hostVM.load(provider: sampleProvider)
+        guard case let .verified(sampleSummaries) = hostVM.state else {
             XCTFail("期望状态为 .verified，实际为 \(hostVM.state)")
             return
         }
-        XCTAssertEqual(summaries.count, 1)
-        XCTAssertEqual(summaries.first?.id, manifest.id)
-        XCTAssertNil(summaries.first?.observedVolumeDeltaBytes)
+        XCTAssertEqual(sampleSummaries.count, 1)
+        XCTAssertEqual(sampleSummaries.first?.pendingReconciliationRecords.count, 1)
+        XCTAssertNil(sampleSummaries.first?.observedVolumeDeltaBytes)
+        XCTAssertEqual(hostVM.activeSourceLabel, sampleProvider.sourceLabel)
 
-        // 3. 符号链接账本路径、非空 WAL sidecar、以及待恢复 rollback -journal 均必须 fail-closed 拒绝
-        let symlinkURL = ledgerDir.appendingPathComponent("link.sqlite")
-        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: dbURL.path)
-        await hostVM.selectLedger(url: symlinkURL)
-        if case .failed = hostVM.state {} else {
-            XCTFail("符号链接账本路径必须 fail-closed 失败")
-        }
-
-        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
-        try Data("uncheckpointed-wal".utf8).write(to: walURL)
-        await hostVM.selectLedger(url: dbURL)
-        if case .failed = hostVM.state {} else {
-            XCTFail("存在非空 -wal 时必须 fail-closed 拒绝读取")
-        }
-        try? FileManager.default.removeItem(at: walURL)
-
-        let rollbackJournalURL = URL(fileURLWithPath: dbURL.path + "-journal")
-        try Data("pending-rollback-journal".utf8).write(to: rollbackJournalURL)
-        await hostVM.selectLedger(url: dbURL)
-        if case .failed = hostVM.state {} else {
-            XCTFail("存在非空 -journal 回滚日志时必须 fail-closed 拒绝读取（不得回退到已核验空历史）")
-        }
-        try? FileManager.default.removeItem(at: rollbackJournalURL)
-
-        // 4. 存在真实未决对账记录时，正常只读加载必须暴露该未决记录并保留联合快照一致性
-        let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: dbURL)
-        let journal = ReconciliationJournal(journalURL: journalURL)
-        try journal.markPendingReconciliation(
-            operationID: manifest.id,
-            itemID: manifest.items[0].id,
-            originalPath: filePath,
-            state: .unresolvedDestination,
-            trashPath: executed?.outcomes.first?.trashPath,
-            errorReason: "模拟只读核验未决记录",
-            at: Self.baseDate
-        )
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: journalURL.path + ".lock"))
-        let filesWithPending = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
-        await hostVM.selectLedger(url: dbURL)
-        XCTAssertEqual(filesWithPending, Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path)))
-        if case let .verified(verifiedWithPending) = hostVM.state {
-            XCTAssertEqual(verifiedWithPending.first?.pendingReconciliationRecords.count, 1)
-        } else {
-            XCTFail("存在合法对账日志时应正常读取并展示未决记录")
-        }
-
-        // 5. 对账日志损坏时 fail-closed 失败且绝不创建 .lock 文件
-        try Data("{broken-ro-journal".utf8).write(to: journalURL)
-        let filesBeforeCorruptRead = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
-        await hostVM.selectLedger(url: dbURL)
-        if case .failed = hostVM.state {} else {
-            XCTFail("对账日志损坏时必须 fail-closed 失败")
-        }
-        let filesAfterCorruptRead = Set(try FileManager.default.contentsOfDirectory(atPath: ledgerDir.path))
-        XCTAssertEqual(filesBeforeCorruptRead, filesAfterCorruptRead)
-
-        hostVM.clearSelection()
+        hostVM.clearProvider()
         XCTAssertEqual(hostVM.state, .unselected)
-        XCTAssertNil(hostVM.selectedDatabaseURL)
+        XCTAssertNil(hostVM.activeSourceLabel)
 
-        // 5. 所有写入口均强制 fail-closed 拒绝（ENOTSUP）
-        let readOnlyService = ReadOnlyPersistedOpsService(databaseURL: dbURL)
-        do {
-            _ = try await readOnlyService.staticPreflight(manifest: manifest)
-            XCTFail("只读服务必须拒绝 staticPreflight")
-        } catch is SpaceGuardError {}
-        do {
-            _ = try await readOnlyService.restore(operationID: manifest.id, itemID: manifest.items[0].id)
-            XCTFail("只读服务必须拒绝 restore")
-        } catch is SpaceGuardError {}
+        // 3. 挂起加载期间被 clearProvider() 取消 -> 过期完成绝不能覆盖 .unselected
+        final class SuspendingReadOnlyProvider: OpsReadOnlyHistoryProviding, @unchecked Sendable {
+            let sourceLabel = "挂起测试只读源"
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<[OpsReadOnlyHistoryEntry], Error>?
+            private var waiter: CheckedContinuation<Void, Never>?
+            private var started = false
+
+            func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+                try await withCheckedThrowingContinuation { cont in
+                    let pendingWaiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                        started = true
+                        continuation = cont
+                        let w = waiter
+                        waiter = nil
+                        return w
+                    }
+                    pendingWaiter?.resume()
+                }
+            }
+
+            func waitUntilStarted() async {
+                await withCheckedContinuation { cont in
+                    let already = lock.withLock { () -> Bool in
+                        if started { return true }
+                        waiter = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+
+            func resume(with summaries: [OpsReadOnlyHistoryEntry]) {
+                let cont = lock.withLock { () -> CheckedContinuation<[OpsReadOnlyHistoryEntry], Error>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: summaries)
+            }
+        }
+
+        let suspendingProvider = SuspendingReadOnlyProvider()
+        let staleTask = Task { await hostVM.load(provider: suspendingProvider) }
+        await suspendingProvider.waitUntilStarted()
+        XCTAssertEqual(hostVM.state, .loading)
+
+        hostVM.clearProvider()
+        XCTAssertEqual(hostVM.state, .unselected)
+        suspendingProvider.resume(with: sampleSummaries)
+        await staleTask.value
+        XCTAssertEqual(hostVM.state, .unselected)
+
+        // 4. 失败数据源 -> .failed 状态，明确提示错误而不伪装为空历史
+        let failingProvider = InjectedOpsReadOnlyHistoryProvider(sourceLabel: "损坏快照") {
+            throw SpaceGuardError.storageError(reason: "模拟对账或快照损坏")
+        }
+        await hostVM.load(provider: failingProvider)
+        if case let .failed(reason) = hostVM.state {
+            XCTAssertTrue(reason.contains("模拟对账或快照损坏"))
+        } else {
+            XCTFail("期望状态为 .failed，实际为 \(hostVM.state)")
+        }
     }
 
     @MainActor
@@ -3054,7 +2944,8 @@ final class CleanFlowTests: XCTestCase {
 
         let page = OpsReadOnlyHostPage(
             fdaChecker: shellState.fdaChecker,
-            localization: shellState.localization
+            localization: shellState.localization,
+            provider: InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
         )
         let pageHost = NSHostingView(rootView: page)
         pageHost.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
