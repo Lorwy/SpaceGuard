@@ -243,7 +243,20 @@ public actor OTAManagerActor {
         // 提交前检查 1：预取消任务绝不触发拉取或修改状态
         try Task.checkCancellation()
 
-        let payload = try await fetcher.fetchLatest()
+        let payload: OTAFetchPayload
+        do {
+            payload = try await fetcher.fetchLatest()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch SpaceGuardError.cancelled {
+            // 生产端 HTTPSOTAFetcher 在调用方取消时抛出 SpaceGuardError.cancelled，在此统一为 CancellationError
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
         // 提交前检查 2：非协作拉取器返回载荷后若已取消，在验签与落盘前中止
         try Task.checkCancellation()
         let verified = try verifier.verify(payload: payload)

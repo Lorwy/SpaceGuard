@@ -3414,8 +3414,25 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(midCancelSnapshot.availableRollbackVersions.isEmpty)
         #expect(midCancelSnapshot.highestPublishedAt == nil)
 
-        // 3. 关闭取消注入后再次调用应正常激活（证明 isTransitioning 与 seenVersions 未被污染）
+        // 3. 模拟生产 HTTPSOTAFetcher 取消时抛出 SpaceGuardError.cancelled：应统一收敛为 CancellationError 且不落盘
         await fetcher.setCancelCurrentTaskOnFetch(false)
+        await fetcher.setFailureError(SpaceGuardError.cancelled)
+        do {
+            _ = try await manager.applyUpdate()
+            Issue.record("传输抛出 SpaceGuardError.cancelled 时应当统一抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("SpaceGuardError.cancelled 未统一收敛为 CancellationError: \(error)")
+        }
+        #expect(await fetcher.fetchCount == 2)
+        #expect(!FileManager.default.fileExists(atPath: archiveURL.path))
+        let transportCancelSnapshot = await manager.currentStatusSnapshot()
+        #expect(transportCancelSnapshot.activeVersion == nil)
+        #expect(transportCancelSnapshot.highestPublishedAt == nil)
+
+        // 4. 清除注入后再次调用应正常激活（证明 isTransitioning 与 seenVersions 未被污染）
+        await fetcher.setFailureError(nil)
         let applied = try await manager.applyUpdate()
         #expect(applied.packVersion == "1.0.0")
         let finalSnapshot = await manager.currentStatusSnapshot()
@@ -3557,6 +3574,45 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(!afterRollbackCancel.isChecking)
         #expect(afterRollbackCancel.lastErrorMessage == nil)
         #expect(afterRollbackCancel.managerSnapshot.activeVersion == "1.0.0")
+
+        // 5. 传输层直接抛出与 HTTPSOTAFetcher 相同的 SpaceGuardError.cancelled：
+        // 必须统一为 CancellationError、不写错误、不写冷却时间，且不推进时钟立即可再检查成功
+        let transportCancelArchiveURL = tempDir.appendingPathComponent("ota-transport-cancel.json")
+        let transportCancelFetcher = CancelThenReturnPayloadOTAFetcher(
+            payload: v1,
+            cancelCurrentTaskOnFetch: false,
+            failureError: SpaceGuardError.cancelled
+        )
+        let transportCancelManager = try OTAManagerActor(
+            archiveURL: transportCancelArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: transportCancelFetcher,
+            clock: { baseDate }
+        )
+        let transportCancelCoordinator = OTASyncCoordinator(
+            manager: transportCancelManager,
+            policy: try OTASyncPolicy(isAutomaticCheckEnabled: true, minimumCheckInterval: 3600),
+            clock: { baseDate }
+        )
+        do {
+            _ = try await transportCancelCoordinator.checkForUpdates(trigger: .scheduled)
+            Issue.record("传输抛出 SpaceGuardError.cancelled 时协调器应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("协调器未将 SpaceGuardError.cancelled 收敛为 CancellationError: \(error)")
+        }
+        let afterTransportCancel = await transportCancelCoordinator.status()
+        #expect(!afterTransportCancel.isChecking)
+        #expect(afterTransportCancel.lastCheckAttemptAt == nil)
+        #expect(afterTransportCancel.lastErrorMessage == nil)
+        #expect(!FileManager.default.fileExists(atPath: transportCancelArchiveURL.path))
+
+        await transportCancelFetcher.setFailureError(nil)
+        let afterTransportCancelRetry = try await transportCancelCoordinator.checkForUpdates(trigger: .scheduled)
+        #expect(afterTransportCancelRetry == .updated(packVersion: "1.0.0"))
     }
 
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
@@ -3610,16 +3666,26 @@ private final class AsyncGate: Sendable {
 private actor CancelThenReturnPayloadOTAFetcher: OTAFetching {
     private let payload: OTAFetchPayload
     private var cancelCurrentTaskOnFetch: Bool
+    private var failureError: (any Error & Sendable)?
     private(set) var fetchCount = 0
     private(set) var didCancelCurrentTask = false
 
-    init(payload: OTAFetchPayload, cancelCurrentTaskOnFetch: Bool) {
+    init(
+        payload: OTAFetchPayload,
+        cancelCurrentTaskOnFetch: Bool,
+        failureError: (any Error & Sendable)? = nil
+    ) {
         self.payload = payload
         self.cancelCurrentTaskOnFetch = cancelCurrentTaskOnFetch
+        self.failureError = failureError
     }
 
     func setCancelCurrentTaskOnFetch(_ enabled: Bool) {
         cancelCurrentTaskOnFetch = enabled
+    }
+
+    func setFailureError(_ error: (any Error & Sendable)?) {
+        failureError = error
     }
 
     func fetchLatest() async throws -> OTAFetchPayload {
@@ -3633,6 +3699,9 @@ private actor CancelThenReturnPayloadOTAFetcher: OTAFetching {
             if cancelled {
                 didCancelCurrentTask = true
             }
+        }
+        if let failureError {
+            throw failureError
         }
         return payload
     }

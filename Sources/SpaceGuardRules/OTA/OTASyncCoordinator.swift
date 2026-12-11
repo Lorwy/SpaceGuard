@@ -162,6 +162,9 @@ public actor OTASyncCoordinator {
             // 取消绝不污染冷却时间戳或错误状态，原样向上传播
             lastCheckAttemptAt = previousCheckAttemptAt
             throw CancellationError()
+        } catch SpaceGuardError.cancelled {
+            lastCheckAttemptAt = previousCheckAttemptAt
+            throw CancellationError()
         } catch {
             lastErrorMessage = error.localizedDescription
             return .failed(reason: error.localizedDescription)
@@ -241,6 +244,8 @@ public actor OTASyncCoordinator {
             lastErrorMessage = nil
             return value
         } catch is CancellationError {
+            throw CancellationError()
+        } catch SpaceGuardError.cancelled {
             throw CancellationError()
         } catch {
             lastErrorMessage = error.localizedDescription
