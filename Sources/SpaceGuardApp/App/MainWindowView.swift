@@ -30,6 +30,8 @@ struct MainWindowView: View {
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     )
+                case .uninstall:
+                    SelectedLocalAppPreviewPage()
                 default:
                     detailContent(for: shellState.selectedDestination)
                 }

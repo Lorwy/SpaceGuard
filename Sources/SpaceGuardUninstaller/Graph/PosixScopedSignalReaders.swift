@@ -139,7 +139,7 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         try Self.withMaterializationDisabled {
             let opened = try openAnchoredDescriptor(for: fileURL, expectDirectory: false)
             defer { _ = Darwin.close(opened.fd) }
-            let dict = try readBoundedPlistFromFD(fd: opened.fd, displayPath: opened.canonicalPath)
+            let dict = try Self.readBoundedPlistFromFD(fd: opened.fd, displayPath: opened.canonicalPath, maxPlistBytes: maxPlistBytes)
             return (dict, opened.canonicalPath)
         }
     }
@@ -184,7 +184,7 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
                 )
             }
 
-            return try readBoundedPlistFromFD(fd: currentFD, displayPath: runningPath)
+            return try Self.readBoundedPlistFromFD(fd: currentFD, displayPath: runningPath, maxPlistBytes: maxPlistBytes)
         }
     }
 
@@ -296,7 +296,106 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         }
     }
 
-    private func readBoundedPlistFromFD(fd: Int32, displayPath: String) throws -> [String: Any] {
+    /// 仅在调用方确认选择之后使用：身份在持续持有的 App FD 上取得，不推断选中时已有可信身份。
+    public static func readSelectedLocalAppInfo(at appURL: URL) throws -> SelectedLocalAppInfo {
+        let path = appURL.path
+        let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        let host = appURL.host?.lowercased()
+        guard appURL.isFileURL, host == nil || host == "" || host == "localhost",
+              path.hasPrefix("/"), !path.utf8.contains(0),
+              !parts.isEmpty, parts.count <= 128,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              let name = parts.last, name.count > 4, name.lowercased().hasSuffix(".app") else {
+            throw SpaceGuardError.invalidPath(path: path, reason: "需要明确选择一个本地 App 包")
+        }
+        return try withMaterializationDisabled {
+            let flags: Int32 = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC
+            var directory = Darwin.open("/", flags)
+            guard directory >= 0 else { throw mapPosixError(errno, operation: "open", path: path) }
+            defer { _ = Darwin.close(directory) }
+            for part in parts {
+                try Task.checkCancellation()
+                _ = try selectedBundleIdentity(directory, path: path, isDirectory: true)
+                let next = Darwin.openat(directory, String(part), flags)
+                guard next >= 0 else { throw mapPosixError(errno, operation: "openat", path: path) }
+                _ = Darwin.close(directory)
+                directory = next
+            }
+
+            try Task.checkCancellation()
+            let appIdentity = try selectedBundleIdentity(directory, path: path, isDirectory: true)
+            let contents = Darwin.openat(directory, "Contents", flags)
+            guard contents >= 0 else { throw mapPosixError(errno, operation: "openat(Contents)", path: path) }
+            defer { _ = Darwin.close(contents) }
+            _ = try selectedBundleIdentity(contents, path: path, isDirectory: true, expectedVolume: appIdentity.volumeID)
+            var observedInfo = stat()
+            guard fstatat(contents, "Info.plist", &observedInfo, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw mapPosixError(errno, operation: "fstatat(Info.plist)", path: path)
+            }
+            guard observedInfo.st_mode & S_IFMT == S_IFREG,
+                  observedInfo.st_flags & UInt32(SF_DATALESS) == 0,
+                  observedInfo.st_nlink == 1, observedInfo.st_dev != 0, observedInfo.st_ino != 0,
+                  UInt64(UInt32(bitPattern: observedInfo.st_dev)) == appIdentity.volumeID else {
+                throw SpaceGuardError.invalidPath(path: path, reason: "Info.plist 不是已核验的本地同卷普通文件")
+            }
+            let plist = Darwin.openat(contents, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard plist >= 0 else { throw mapPosixError(errno, operation: "openat(Info.plist)", path: path) }
+            defer { _ = Darwin.close(plist) }
+            let infoIdentity = try selectedBundleIdentity(plist, path: path, isDirectory: false,
+                                                          expectedVolume: appIdentity.volumeID)
+            guard infoIdentity.fileID == UInt64(observedInfo.st_ino) else {
+                throw SpaceGuardError.toctouMismatch(path: path, reason: "Info.plist 身份发生变化")
+            }
+            try Task.checkCancellation()
+            let dictionary = try readBoundedPlistFromFD(fd: plist, displayPath: path, maxPlistBytes: 1_048_576)
+            try Task.checkCancellation()
+            let currentApp = try selectedBundleIdentity(directory, path: path, isDirectory: true)
+            let currentInfo = try selectedBundleIdentity(plist, path: path, isDirectory: false,
+                                                         expectedVolume: appIdentity.volumeID)
+            guard currentApp == appIdentity, currentInfo == infoIdentity,
+                  let bundleID = selectedDisplayField(dictionary["CFBundleIdentifier"]) else {
+                throw SpaceGuardError.invalidPath(path: path, reason: "无法核实该包的身份或 Bundle ID")
+            }
+            return SelectedLocalAppInfo(
+                name: selectedDisplayField(dictionary["CFBundleDisplayName"])
+                    ?? selectedDisplayField(dictionary["CFBundleName"]) ?? String(name.dropLast(4)),
+                bundleID: bundleID,
+                version: selectedDisplayField(dictionary["CFBundleShortVersionString"])
+                    ?? selectedDisplayField(dictionary["CFBundleVersion"])
+            )
+        }
+    }
+
+    private static func selectedDisplayField(_ value: Any?) -> String? {
+        guard let raw = value as? String, raw.utf8.count <= 512,
+              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        let field = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return field.isEmpty ? nil : field
+    }
+
+    private static func selectedBundleIdentity(
+        _ fd: Int32, path: String, isDirectory: Bool, expectedVolume: UInt64? = nil
+    ) throws -> FileIdentity {
+        var info = stat()
+        var volume = statfs()
+        guard Darwin.fstat(fd, &info) == 0, fstatfs(fd, &volume) == 0 else {
+            throw mapPosixError(errno, operation: "检查本地包范围", path: path)
+        }
+        let volumeID = UInt64(UInt32(bitPattern: info.st_dev))
+        guard volume.f_flags & UInt32(MNT_LOCAL) != 0,
+              info.st_flags & UInt32(SF_DATALESS) == 0,
+              info.st_dev != 0, info.st_ino != 0,
+              expectedVolume == nil || volumeID == expectedVolume,
+              info.st_mode & S_IFMT == (isDirectory ? S_IFDIR : S_IFREG),
+              isDirectory || info.st_nlink == 1 else {
+            throw SpaceGuardError.invalidPath(path: path, reason: "包范围不是已核验的本地同卷对象")
+        }
+        return FileIdentity(volumeID: volumeID, fileID: UInt64(info.st_ino))
+    }
+
+    private static func readBoundedPlistFromFD(
+        fd: Int32, displayPath: String, maxPlistBytes: Int
+    ) throws -> [String: Any] {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0 else {
             throw Self.mapPosixError(errno, operation: "fstat(plist)", path: displayPath)
@@ -608,5 +707,18 @@ public struct ConservativeUnknownCodeSignatureReader: CodeSignatureReading, Send
 
     public func readCodeSignature(atAppURL appURL: URL) -> AppCodeSignatureSignal {
         AppCodeSignatureSignal(signatureState: .unknown)
+    }
+}
+
+/// 只读单包入口对 App 层暴露的最少元数据，不代表签名、安装来源或文件归属。
+public struct SelectedLocalAppInfo: Equatable, Sendable {
+    public let name: String
+    public let bundleID: String
+    public let version: String?
+
+    public init(name: String, bundleID: String, version: String?) {
+        self.name = name
+        self.bundleID = bundleID
+        self.version = version
     }
 }

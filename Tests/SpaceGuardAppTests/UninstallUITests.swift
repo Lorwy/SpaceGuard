@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 @testable import SpaceGuardApp
 import SpaceGuardCore
 import SpaceGuardUninstaller
@@ -63,6 +64,107 @@ final class UninstallUITests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSelectedAppDoesNotReadUntilConfirmationAndReportsOnlyMinimalBundleFields() async throws {
+        let fixture = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let controller = SelectedLocalAppPreviewController()
+        XCTAssertNil(controller.confirm())
+        controller.choose(fixture.app)
+        XCTAssertEqual(controller.phase, .awaitingConfirmation(fixture.app))
+        XCTAssertEqual(controller.snapshot, .unavailable)
+        let task = try XCTUnwrap(controller.confirm())
+        XCTAssertNil(controller.confirm())
+        await task.value
+        guard case let .loaded(_, info) = controller.phase else {
+            return XCTFail("自建普通 App 包应能读取有限元数据")
+        }
+        XCTAssertEqual(info, .init(name: "Synthetic Editor", bundleID: "example.selected", version: "2.4"))
+        let app = try XCTUnwrap(controller.snapshot.applications.first)
+        XCTAssertEqual(app.version, "2.4")
+        XCTAssertNil(app.candidates)
+        XCTAssertTrue(controller.snapshot.message(isEnglish: true).contains("unverified"))
+    }
+
+    @MainActor
+    func testSelectedAppCancelReplacementAndLateResultDoNotShowOldEvidence() async throws {
+        let reader = SelectedAppProbe()
+        let controller = SelectedLocalAppPreviewController { await reader.read($0) }
+        let first = URL(fileURLWithPath: "/Fixture/First.app", isDirectory: true)
+        let second = URL(fileURLWithPath: "/Fixture/Second.app", isDirectory: true)
+        controller.choose(first)
+        controller.choose(nil)
+        let zero = await reader.requestCount
+        XCTAssertEqual(zero, 0)
+        XCTAssertNil(controller.confirm())
+        controller.choose(first)
+        let old = try XCTUnwrap(controller.confirm())
+        try await reader.waitForRequests(1)
+        controller.choose(second)
+        await reader.completeFirst(with: .init(name: "Old", bundleID: "fixture.old", version: nil))
+        await old.value
+        XCTAssertEqual(controller.phase, .awaitingConfirmation(second))
+        XCTAssertEqual(controller.snapshot, .unavailable)
+
+        let pending = try XCTUnwrap(controller.confirm())
+        try await reader.waitForRequests(2)
+        controller.cancel()
+        await reader.completeFirst(with: .init(name: "New", bundleID: "fixture.new", version: "3"))
+        await pending.value
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertEqual(controller.snapshot, .unavailable)
+    }
+
+    @MainActor
+    func testSelectedAppWithOrdinaryIncompleteMetadataIsUnavailable() async throws {
+        let fixture = try makeSelectedAppFixture(includeBundleID: false)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let controller = SelectedLocalAppPreviewController()
+        controller.choose(fixture.root)
+        XCTAssertEqual(controller.phase, .unavailable)
+        XCTAssertNil(controller.confirm())
+        controller.choose(fixture.app)
+        let pending = try XCTUnwrap(controller.confirm())
+        await pending.value
+        XCTAssertEqual(controller.phase, .unavailable)
+        XCTAssertTrue(controller.snapshot.applications.isEmpty)
+    }
+
+    @MainActor
+    func testUninstallRouteMountsWithoutOpeningSelectionOrActivatingWindow() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let state = AppShellState(selectedDestination: .uninstall)
+        let host = NSHostingView(rootView: MainWindowView(shellState: state))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(state.selectedDestination, .uninstall)
+        XCTAssertTrue(window.contentView === host)
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+    }
+
+    private func makeSelectedAppFixture(includeBundleID: Bool = true) throws -> (root: URL, app: URL) {
+        // 仅把测试自身临时根锚定到 macOS 的真实本地命名空间，而非改变产品拒跟随边界。
+        let base = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(base) }
+        let root = URL(fileURLWithPath: String(cString: base), isDirectory: true)
+            .appendingPathComponent("SpaceGuard-selected-app-\(UUID())", isDirectory: true)
+        let app = root.appendingPathComponent("Synthetic.app", isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        var fields: [String: String] = [
+            "CFBundleDisplayName": "Synthetic Editor", "CFBundleShortVersionString": "2.4",
+            "CFBundleVersion": "100", "CFBundleExecutable": "IgnoredField"
+        ]
+        if includeBundleID { fields["CFBundleIdentifier"] = "example.selected" }
+        let plist = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
+        try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        return (root, app)
+    }
+
     private func exampleApplication() throws -> UninstallPreviewSnapshot.Application {
         let home = "/SyntheticHome"
         var builder = OwnershipGraphBuilder(discoveryCoverage: .partialVolumes,
@@ -89,5 +191,28 @@ final class UninstallUITests: XCTestCase {
                                                   applicationGroups: ["group.example.shared"]),
             observedAt: Date(timeIntervalSince1970: 1_765_000_000)
         )
+    }
+}
+
+private actor SelectedAppProbe {
+    private(set) var requestCount = 0
+    private var pending: [CheckedContinuation<SelectedLocalAppInfo, Never>] = []
+
+    func read(_ url: URL) async -> SelectedLocalAppInfo {
+        requestCount += 1
+        return await withCheckedContinuation { pending.append($0) }
+    }
+
+    func waitForRequests(_ count: Int) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while requestCount < count {
+            if clock.now >= deadline { throw CocoaError(.coderReadCorrupt) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func completeFirst(with info: SelectedLocalAppInfo) {
+        pending.removeFirst().resume(returning: info)
     }
 }
