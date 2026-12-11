@@ -8,10 +8,127 @@ import Testing
 
 private let otaFixtureHome = "/Users/OTAFixture"
 
-/// 测试用线程安全 Mock OTA 拉取器，支持可选挂起钩子以验证并发隔离，不触碰任何真实网络。
+private enum OTATestGateError: Error, Equatable, Sendable {
+    case timedOut(String)
+}
+
+/// 受锁保护的单终态同步门：无论 `finish` 发生在 `register` 之前还是之后，
+/// 均只消费一次终态结果且不在持锁期间唤醒 continuation。
+private final class BoundedOTAGate<Value: Sendable>: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
+    }
+
+    let label: String
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    init(label: String) {
+        self.label = label
+    }
+
+    var isCompleted: Bool {
+        lock.withLock {
+            if case .completed = state {
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func finish(_ result: Result<Value, Error>) -> Bool {
+        let outcome: (didFinish: Bool, waiterToResume: CheckedContinuation<Value, Error>?) = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return (true, nil)
+            case let .waiting(continuation):
+                state = .completed(result)
+                return (true, continuation)
+            case .completed:
+                return (false, nil)
+            }
+        }
+        outcome.waiterToResume?.resume(with: result)
+        return outcome.didFinish
+    }
+
+    func register(_ continuation: CheckedContinuation<Value, Error>) -> Result<Value, Error>? {
+        lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return .failure(OTATestGateError.timedOut("\(label): duplicate waiter"))
+            case let .completed(result):
+                return result
+            }
+        }
+    }
+
+    func wait(timeoutSeconds: Double = 2.0) async throws -> Value {
+        try await awaitBoundedOTAGate(self, timeoutSeconds: timeoutSeconds)
+    }
+}
+
+private func awaitBoundedOTAGate<Value: Sendable>(
+    _ gate: BoundedOTAGate<Value>,
+    timeoutSeconds: Double = 2.0
+) async throws -> Value {
+    let timeoutTask = Task {
+        try? await Task.sleep(for: .seconds(timeoutSeconds))
+        guard !Task.isCancelled else { return }
+        gate.finish(.failure(OTATestGateError.timedOut(gate.label)))
+    }
+    defer { timeoutTask.cancel() }
+
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            if Task.isCancelled {
+                gate.finish(.failure(CancellationError()))
+            }
+            if let immediate = gate.register(continuation) {
+                continuation.resume(with: immediate)
+            }
+        }
+    } onCancel: {
+        gate.finish(.failure(CancellationError()))
+    }
+}
+
+private struct OTAFetchSuspensionHandle: Sendable {
+    let enteredGate: BoundedOTAGate<Void>
+    let releaseGate: BoundedOTAGate<Void>
+    let timeoutSeconds: Double
+
+    init(label: String, timeoutSeconds: Double = 2.0) {
+        self.enteredGate = BoundedOTAGate<Void>(label: "\(label).entered")
+        self.releaseGate = BoundedOTAGate<Void>(label: "\(label).release")
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    func waitUntilEntered(timeoutSeconds: Double? = nil) async throws {
+        try await enteredGate.wait(timeoutSeconds: timeoutSeconds ?? self.timeoutSeconds)
+    }
+
+    func release() {
+        releaseGate.finish(.success(()))
+    }
+
+    func suspendFetch() async throws {
+        enteredGate.finish(.success(()))
+        try await releaseGate.wait(timeoutSeconds: timeoutSeconds)
+    }
+}
+
+/// 测试用线程安全 Mock OTA 拉取器，支持受控单终态同步门挂起以验证并发隔离，不触碰任何真实网络。
 private actor MockOTAFetcher: OTAFetching {
     private var nextPayload: OTAFetchPayload
-    private var fetchDelayNanoseconds: UInt64 = 0
+    private var nextSuspension: OTAFetchSuspensionHandle?
 
     init(payload: OTAFetchPayload) {
         self.nextPayload = payload
@@ -21,13 +138,19 @@ private actor MockOTAFetcher: OTAFetching {
         self.nextPayload = payload
     }
 
-    func setDelay(nanoseconds: UInt64) {
-        self.fetchDelayNanoseconds = nanoseconds
+    func armNextFetchSuspension(
+        label: String = "MockOTAFetcher",
+        timeoutSeconds: Double = 2.0
+    ) -> OTAFetchSuspensionHandle {
+        let handle = OTAFetchSuspensionHandle(label: label, timeoutSeconds: timeoutSeconds)
+        self.nextSuspension = handle
+        return handle
     }
 
     func fetchLatest() async throws -> OTAFetchPayload {
-        if fetchDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: fetchDelayNanoseconds)
+        if let suspension = nextSuspension {
+            nextSuspension = nil
+            try await suspension.suspendFetch()
         }
         return nextPayload
     }
@@ -915,18 +1038,20 @@ struct OTATests {
         _ = try await manager.applyUpdate()
 
         await fetcher.setPayload(payloadV2)
-        await fetcher.setDelay(nanoseconds: 150_000_000)
+        let suspension = await fetcher.armNextFetchSuspension(label: "applyUpdate.v2")
+        defer { suspension.release() }
 
         let updateTask = Task {
             try await manager.applyUpdate()
         }
-        try await Task.sleep(nanoseconds: 30_000_000)
+        try await suspension.waitUntilEntered()
 
         // 在 applyUpdate 挂起期间发起并发回滚：必须被互斥门禁拒绝，不得交错破坏状态
         await #expect(throws: SpaceGuardError.self) {
             try await manager.rollbackToPrevious()
         }
 
+        suspension.release()
         let applied = try await updateTask.value
         #expect(applied.packVersion == "v2")
         #expect(await manager.activeOTAVersion() == "v2")
@@ -1401,7 +1526,7 @@ private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
         case success(statusCode: Int, headers: [String: String], chunks: [Data])
         case redirect(statusCode: Int, location: URL)
         case rawFinishWithoutResponse
-        case hangUntilStopped
+        case hangUntilStopped(onStarted: (@Sendable () -> Void)? = nil)
     }
 
     private static let lock = NSLock()
@@ -1486,7 +1611,7 @@ private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
             if !isStopped {
                 client?.urlProtocolDidFinishLoading(self)
             }
-        case .hangUntilStopped:
+        case let .hangUntilStopped(onStarted):
             guard !isStopped,
                   let response = HTTPURLResponse(
                       url: url,
@@ -1497,6 +1622,7 @@ private final class StubOTAURLProtocol: URLProtocol, @unchecked Sendable {
                 return
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            onStarted?()
         }
     }
 
@@ -1834,7 +1960,12 @@ struct HTTPSOTAFetcherTests {
         // 3. 提前已取消的 Task 与挂起请求途中取消，均在离线环境下确定性返回 .cancelled
         let host = "cancel-\(UUID().uuidString.lowercased()).spaceguard.test"
         defer { StubOTAURLProtocol.unregister(host: host) }
-        StubOTAURLProtocol.register(host: host) { _ in .hangUntilStopped }
+        let inFlightStarted = BoundedOTAGate<Void>(label: "StubOTAURLProtocol.inFlightStarted")
+        StubOTAURLProtocol.register(host: host) { _ in
+            .hangUntilStopped(onStarted: {
+                inFlightStarted.finish(.success(()))
+            })
+        }
 
         let transport = URLSessionOTAHTTPTransport(
             timeoutInterval: 10,
@@ -1842,24 +1973,33 @@ struct HTTPSOTAFetcherTests {
         )
         let hangURL = try #require(URL(string: "https://\(host)/ota/hang.json"))
 
+        let preCancelStarted = BoundedOTAGate<Void>(label: "transport.preCancelStarted")
+        let preCancelProceed = BoundedOTAGate<Void>(label: "transport.preCancelProceed")
+        defer { preCancelProceed.finish(.success(())) }
         let preCancelledTask = Task {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            preCancelStarted.finish(.success(()))
+            _ = try? await preCancelProceed.wait(timeoutSeconds: 2.0)
+            #expect(Task.isCancelled)
             return try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
         }
+        defer { preCancelledTask.cancel() }
+        try await preCancelStarted.wait(timeoutSeconds: 2.0)
         preCancelledTask.cancel()
+        preCancelProceed.finish(.success(()))
         do {
             _ = try await preCancelledTask.value
             Issue.record("提前取消的 Task 不应成功返回")
-        } catch is CancellationError {
-            // 睡眠阶段已感知取消
         } catch let error as SpaceGuardError {
             #expect(error == .cancelled)
         }
+        #expect(StubOTAURLProtocol.hitCount(forHost: host) == 0)
 
         let inFlightTask = Task {
             try await transport.send(URLRequest(url: hangURL), maxBytes: 512, allowedHosts: [host])
         }
-        try await Task.sleep(nanoseconds: 30_000_000)
+        defer { inFlightTask.cancel() }
+        try await inFlightStarted.wait(timeoutSeconds: 2.0)
+        #expect(StubOTAURLProtocol.hitCount(forHost: host) == 1)
         inFlightTask.cancel()
         do {
             _ = try await inFlightTask.value
@@ -1948,7 +2088,7 @@ struct HTTPSOTAFetcherTests {
 
 private actor CountingOTAFetcher: OTAFetching {
     private var nextPayload: OTAFetchPayload
-    private var delayNanoseconds: UInt64 = 0
+    private var nextSuspension: OTAFetchSuspensionHandle?
     private(set) var fetchCount = 0
 
     init(payload: OTAFetchPayload) {
@@ -1959,14 +2099,20 @@ private actor CountingOTAFetcher: OTAFetching {
         self.nextPayload = payload
     }
 
-    func setDelay(nanoseconds: UInt64) {
-        self.delayNanoseconds = nanoseconds
+    func armNextFetchSuspension(
+        label: String = "CountingOTAFetcher",
+        timeoutSeconds: Double = 2.0
+    ) -> OTAFetchSuspensionHandle {
+        let handle = OTAFetchSuspensionHandle(label: label, timeoutSeconds: timeoutSeconds)
+        self.nextSuspension = handle
+        return handle
     }
 
     func fetchLatest() async throws -> OTAFetchPayload {
         fetchCount += 1
-        if delayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: delayNanoseconds)
+        if let suspension = nextSuspension {
+            nextSuspension = nil
+            try await suspension.suspendFetch()
         }
         return nextPayload
     }
@@ -2185,7 +2331,6 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(await fetcher.fetchCount == 2)
 
         // 4. 单飞互斥：并发检查时后发请求被拒绝且不触发额外拉取
-        await fetcher.setDelay(nanoseconds: 120_000_000)
         let v3 = try makeSignedPayload(
             privateKey: keyPair,
             packVersion: "3.0.0",
@@ -2196,14 +2341,17 @@ struct OTARecoveryAndSyncCoordinatorTests {
             expiresAt: baseDate.addingTimeInterval(86_400)
         )
         await fetcher.setPayload(v3)
+        let suspension = await fetcher.armNextFetchSuspension(label: "syncCoordinator.v3")
+        defer { suspension.release() }
 
         let firstTask = Task {
             try await coordinator.checkForUpdates(trigger: .manual)
         }
-        try await Task.sleep(nanoseconds: 25_000_000)
+        try await suspension.waitUntilEntered()
         await #expect(throws: SpaceGuardError.self) {
             try await coordinator.checkForUpdates(trigger: .manual)
         }
+        suspension.release()
         let firstOutcome = try await firstTask.value
         #expect(firstOutcome == .updated(packVersion: "3.0.0"))
         #expect(await fetcher.fetchCount == 3)
@@ -2883,7 +3031,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(try await coordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "2.0.0"))
 
         // 检查 v3 通过可控同步点精确挂起在 fetch 内部，并发调用均必须精确命中“协调器忙”而非其他错误
-        let gatedFetcher = BlockingGateOTAFetcher(payload: v3)
+        let gatedFetcher = CountingOTAFetcher(payload: v3)
         let gatedManager = try OTAManagerActor(
             archiveURL: tempDir.appendingPathComponent("ota-gated-archive.json"),
             homeDirectory: otaFixtureHome,
@@ -2901,12 +3049,13 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(try await gatedCoordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "2.0.0"))
 
         await gatedFetcher.setPayload(v3)
-        await gatedFetcher.armGate()
+        let v3Suspension = await gatedFetcher.armNextFetchSuspension(label: "gatedCoordinator.v3")
+        defer { v3Suspension.release() }
 
         let inFlight = Task {
             try await gatedCoordinator.checkForUpdates(trigger: .manual)
         }
-        await gatedFetcher.waitUntilFetchEntered()
+        try await v3Suspension.waitUntilEntered()
 
         let busyStatus = await gatedCoordinator.status()
         #expect(busyStatus.isChecking)
@@ -2933,7 +3082,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(statusAfterRejections.lastErrorMessage == nil)
         #expect(await gatedFetcher.fetchCount == 3)
 
-        await gatedFetcher.releaseGate()
+        v3Suspension.release()
         #expect(try await inFlight.value == .updated(packVersion: "3.0.0"))
         #expect(!(await gatedCoordinator.status()).isChecking)
 
@@ -2948,7 +3097,8 @@ struct OTARecoveryAndSyncCoordinatorTests {
             fetcher: gatedFetcher,
             clock: { clock.now() }
         )
-        let hookGate = AsyncGate()
+        let hookGate = AsyncGate(label: "lockedCoordinator.afterSnapshot")
+        defer { hookGate.release() }
         let lockedCoordinator = OTASyncCoordinator(
             manager: lockedManager,
             clock: { clock.now() },
@@ -2959,7 +3109,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
         let lockedCheckTask = Task {
             try await lockedCoordinator.checkForUpdates(trigger: .manual)
         }
-        await hookGate.waitUntilEntered()
+        try await hookGate.waitUntilEntered()
         try await assertThrowsBusy(reason: expectedBusyReason) {
             try await lockedCoordinator.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: baseDate)
         }
@@ -2967,7 +3117,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
             try await lockedCoordinator.recoverLockedArchive(with: v3, trustedMinimumPublishedAt: baseDate)
         }
         #expect((await lockedCoordinator.status()).managerSnapshot.isArchiveLocked)
-        await hookGate.release()
+        hookGate.release()
         let lockedOutcome = try await lockedCheckTask.value
         guard case .skippedLocked = lockedOutcome else {
             Issue.record("预期锁定档案返回 skippedLocked，实际：\(lockedOutcome)")
@@ -3114,6 +3264,86 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(finalStatus.lastErrorMessage == nil)
     }
 
+    @Test("受锁单终态同步门在超时、取消与先终结后登记场景下均确定性收敛")
+    func boundedOTAGateCleansUpOnTimeoutCancelAndPreCompletedRegistration() async throws {
+        // 1. 有限超时自动收敛为 OTATestGateError.timedOut，且后续 finish 不会再触发唤醒
+        let timedOutGate = BoundedOTAGate<Void>(label: "selfTest.timeout")
+        do {
+            try await timedOutGate.wait(timeoutSeconds: 0.03)
+            Issue.record("超时门控应当抛出 OTATestGateError.timedOut")
+        } catch let error as OTATestGateError {
+            #expect(error == .timedOut("selfTest.timeout"))
+        }
+        #expect(timedOutGate.isCompleted)
+        #expect(!timedOutGate.finish(.success(())))
+        #expect(!timedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.timeout"))))
+
+        // 2. 挂起中取消自动收敛为 CancellationError，且后续无论同类还是异类 finish 均返回 false
+        let cancelledGate = BoundedOTAGate<Void>(label: "selfTest.cancelInFlight")
+        let startedGate = BoundedOTAGate<Void>(label: "selfTest.cancelStarted")
+        let waitingTask = Task {
+            startedGate.finish(.success(()))
+            try await cancelledGate.wait(timeoutSeconds: 2.0)
+        }
+        defer { waitingTask.cancel() }
+        try await startedGate.wait(timeoutSeconds: 2.0)
+        waitingTask.cancel()
+        do {
+            try await waitingTask.value
+            Issue.record("取消门控应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        #expect(cancelledGate.isCompleted)
+        #expect(!cancelledGate.finish(.success(())))
+        #expect(!cancelledGate.finish(.failure(CancellationError())))
+
+        // 3. 先终结后登记：立即可得终态不挂起，且仅有首次迁移返回 true
+        let preTimedOutGate = BoundedOTAGate<Void>(label: "selfTest.preTimeout")
+        #expect(preTimedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.preTimeout"))))
+        #expect(!preTimedOutGate.finish(.failure(OTATestGateError.timedOut("selfTest.preTimeout"))))
+        do {
+            try await preTimedOutGate.wait(timeoutSeconds: 2.0)
+            Issue.record("先超时后登记应当立即抛出 OTATestGateError.timedOut")
+        } catch let error as OTATestGateError {
+            #expect(error == .timedOut("selfTest.preTimeout"))
+        }
+
+        // 3b. 同类重复信号（先 .success(1) 再 .success(2)、以及两次 CancellationError）均仅首次返回 true
+        let valueRaceGate = BoundedOTAGate<Int>(label: "selfTest.valueRace")
+        #expect(valueRaceGate.finish(.success(1)))
+        #expect(!valueRaceGate.finish(.success(2)))
+        #expect(!valueRaceGate.finish(.failure(CancellationError())))
+        #expect(try await valueRaceGate.wait(timeoutSeconds: 2.0) == 1)
+
+        let cancelRaceGate = BoundedOTAGate<Void>(label: "selfTest.cancelRace")
+        #expect(cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.success(())))
+
+        // 4. 提前已取消的 Task 调用 wait 立即抛出 CancellationError 并收敛
+        let preCancelledGate = BoundedOTAGate<Void>(label: "selfTest.preCancelled")
+        let preCancelReady = BoundedOTAGate<Void>(label: "selfTest.preCancelReady")
+        let preCancelGo = BoundedOTAGate<Void>(label: "selfTest.preCancelGo")
+        defer { preCancelGo.finish(.success(())) }
+        let preCancelledTask = Task {
+            preCancelReady.finish(.success(()))
+            _ = try? await preCancelGo.wait(timeoutSeconds: 2.0)
+            try await preCancelledGate.wait(timeoutSeconds: 2.0)
+        }
+        defer { preCancelledTask.cancel() }
+        try await preCancelReady.wait(timeoutSeconds: 2.0)
+        preCancelledTask.cancel()
+        preCancelGo.finish(.success(()))
+        do {
+            try await preCancelledTask.value
+            Issue.record("提前取消的 Task 等待门控应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        #expect(preCancelledGate.isCompleted)
+    }
+
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
@@ -3136,80 +3366,27 @@ private final class ManagedAtomicFlag: @unchecked Sendable {
     func mark() { lock.withLock { flag = true } }
 }
 
-private actor AsyncGate {
-    private var isArmed = true
-    private var hasEntered = false
-    private var enteredWaiter: CheckedContinuation<Void, Never>?
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
+private final class AsyncGate: Sendable {
+    private let enteredGate: BoundedOTAGate<Void>
+    private let releaseGate: BoundedOTAGate<Void>
+    private let timeoutSeconds: Double
 
-    func enterAndWait() async {
-        hasEntered = true
-        enteredWaiter?.resume()
-        enteredWaiter = nil
-        guard isArmed else { return }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
+    init(label: String, timeoutSeconds: Double = 2.0) {
+        self.enteredGate = BoundedOTAGate<Void>(label: "\(label).entered")
+        self.releaseGate = BoundedOTAGate<Void>(label: "\(label).release")
+        self.timeoutSeconds = timeoutSeconds
     }
 
-    func waitUntilEntered() async {
-        if hasEntered { return }
-        await withCheckedContinuation { continuation in
-            enteredWaiter = continuation
-        }
+    func enterAndWait() async {
+        enteredGate.finish(.success(()))
+        _ = try? await releaseGate.wait(timeoutSeconds: timeoutSeconds)
+    }
+
+    func waitUntilEntered(timeoutSeconds: Double? = nil) async throws {
+        try await enteredGate.wait(timeoutSeconds: timeoutSeconds ?? self.timeoutSeconds)
     }
 
     func release() {
-        isArmed = false
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
-private actor BlockingGateOTAFetcher: OTAFetching {
-    private var payload: OTAFetchPayload
-    private(set) var fetchCount = 0
-    private var gateArmed = false
-    private var fetchEntered = false
-    private var enteredContinuation: CheckedContinuation<Void, Never>?
-    private var proceedContinuation: CheckedContinuation<Void, Never>?
-
-    init(payload: OTAFetchPayload) {
-        self.payload = payload
-    }
-
-    func setPayload(_ payload: OTAFetchPayload) {
-        self.payload = payload
-    }
-
-    func armGate() {
-        gateArmed = true
-        fetchEntered = false
-    }
-
-    func waitUntilFetchEntered() async {
-        if fetchEntered { return }
-        await withCheckedContinuation { continuation in
-            enteredContinuation = continuation
-        }
-    }
-
-    func releaseGate() {
-        gateArmed = false
-        proceedContinuation?.resume()
-        proceedContinuation = nil
-    }
-
-    func fetchLatest() async throws -> OTAFetchPayload {
-        fetchCount += 1
-        if gateArmed {
-            fetchEntered = true
-            enteredContinuation?.resume()
-            enteredContinuation = nil
-            await withCheckedContinuation { continuation in
-                proceedContinuation = continuation
-            }
-        }
-        return payload
+        releaseGate.finish(.success(()))
     }
 }
