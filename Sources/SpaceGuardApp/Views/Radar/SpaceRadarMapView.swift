@@ -134,7 +134,7 @@ public final class RadarViewModel {
 
         let task = Task { @MainActor in
             do {
-                let result = try await scanner.scan(rootURL: url) { [weak self] progress in
+                let result = try await scanner.scan(rootURL: url) { [weak self = self] progress in
                     await MainActor.run {
                         guard let self, self.currentScanGeneration == generation else { return }
                         self.scanProgress = progress
