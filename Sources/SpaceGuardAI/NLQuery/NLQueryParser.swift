@@ -2,23 +2,23 @@ import Foundation
 import SpaceGuardCore
 
 /// 解析器只产出对既有索引的筛选数据，不代表扫描、读取内容或执行任何操作的授权。
-enum NLQueryTarget: Sendable, Equatable {
+package enum NLQueryTarget: Sendable, Equatable {
     case node(FileEntryType)
     case category(AIPathCategory)
 }
 
-enum NLQuerySort: Sendable, Equatable {
+package enum NLQuerySort: Sendable, Equatable {
     case allocatedBytesDescending
     case modifiedNewestFirst
 }
 
 /// 严格语法的只读计划，不含路径、命令、原文或自由拼接字段。
-struct NLQueryPlan: Sendable, Equatable {
-    let target: NLQueryTarget
-    let minimumAllocatedBytes: UInt64?
-    let modifiedMoreThanDays: Int?
-    let sort: NLQuerySort
-    let limit: Int
+package struct NLQueryPlan: Sendable, Equatable {
+    package let target: NLQueryTarget
+    package let minimumAllocatedBytes: UInt64?
+    package let modifiedMoreThanDays: Int?
+    package let sort: NLQuerySort
+    package let limit: Int
 
     fileprivate init(
         target: NLQueryTarget, minimumAllocatedBytes: UInt64?, modifiedMoreThanDays: Int?,
@@ -32,7 +32,7 @@ struct NLQueryPlan: Sendable, Equatable {
     }
 }
 
-enum NLQueryFailure: Error, Sendable, Equatable {
+package enum NLQueryFailure: Error, Sendable, Equatable {
     case empty
     case inputTooLong
     case readOnlyOnly
@@ -41,7 +41,7 @@ enum NLQueryFailure: Error, Sendable, Equatable {
     case invalidValue
     case tooManyConditions
 
-    func message(locale: AILocale) -> String {
+    package func message(locale: AILocale) -> String {
         switch (self, locale) {
         case (.empty, .zhHans): return "请输入要查找的内容。"
         case (.inputTooLong, .zhHans): return "输入过长，请缩短查询。"
@@ -61,7 +61,7 @@ enum NLQueryFailure: Error, Sendable, Equatable {
     }
 }
 
-enum NLQueryParser {
+package enum NLQueryParser {
     private static let maximumInputBytes = 256
     private static let maximumConditions = 4
     private static let maximumLimit = 100
@@ -70,7 +70,7 @@ enum NLQueryParser {
     /// 支持「查找缓存且至少占用2GiB且最多10条」和同一白名单的英文形式。
     /// 大小是占用字节下限（含等于），最后修改时间是距求值时刻严格超过给定天数。
     /// 缺省按占用从高到低取前 20 条。这里只生成计划，不在此处选择时钟或读取数据。
-    static func parse(_ input: String) -> Result<NLQueryPlan, NLQueryFailure> {
+    package static func parse(_ input: String) -> Result<NLQueryPlan, NLQueryFailure> {
         // 限制原始 UTF-8：归一化之前先拒绝超长输入，不展开整个字符串。
         guard input.utf8.prefix(maximumInputBytes + 1).count <= maximumInputBytes else {
             return .failure(.inputTooLong)
