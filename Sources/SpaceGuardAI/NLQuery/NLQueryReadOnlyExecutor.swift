@@ -45,29 +45,29 @@ package struct NLQueryIndexSnapshot: Sendable, Equatable {
     }
 }
 
-/// 只读索引数据源协议（禁止写语句、禁止任意 SQL、禁止扫描未授权目录）。
+/// 只读索引数据源协议（禁止写语句、禁止任意 SQL、禁止扫描未授权目录；`maxRecords` 为单次读取处理预算）。
 package protocol NLQueryReadOnlyIndexProviding: Sendable {
-    func loadReadOnlySnapshot() async throws -> NLQueryIndexSnapshot
+    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot
 }
 
 /// 纯内存只读索引数据源，用于隔离单测与离线验证。
 package struct InMemoryNLQueryIndexProvider: NLQueryReadOnlyIndexProviding, Sendable {
-    private let loader: @Sendable () async throws -> NLQueryIndexSnapshot
+    private let loader: @Sendable (_ maxRecords: Int) async throws -> NLQueryIndexSnapshot
 
     package init(snapshot: NLQueryIndexSnapshot) {
-        self.loader = { snapshot }
+        self.loader = { _ in snapshot }
     }
 
-    package init(loader: @escaping @Sendable () async throws -> NLQueryIndexSnapshot) {
+    package init(loader: @escaping @Sendable (_ maxRecords: Int) async throws -> NLQueryIndexSnapshot) {
         self.loader = loader
     }
 
-    package func loadReadOnlySnapshot() async throws -> NLQueryIndexSnapshot {
-        try await loader()
+    package func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
+        try await loader(maxRecords)
     }
 }
 
-/// 有界分页请求（严格限定 offset 与 pageSize 范围）。
+/// 有界分页请求（严格限定 `offset` 与 `pageSize` 范围；本阶段仅作用于单次加载快照内切片，不提供跨请求快照稳定性）。
 package struct NLQueryPageRequest: Sendable, Equatable {
     package static let maximumOffset = 10_000
     package static let maximumPageSize = 100
@@ -81,7 +81,7 @@ package struct NLQueryPageRequest: Sendable, Equatable {
     }
 }
 
-/// 有界分页筛选结果。
+/// 单次加载快照内的有界分页筛选结果（不保证跨多次独立查询的快照游标一致性）。
 package struct NLQueryPageResult: Sendable, Equatable {
     package let plan: NLQueryPlan
     package let items: [NLQueryIndexRecord]
@@ -100,7 +100,7 @@ package enum NLQueryExecutionOutcome: Sendable, Equatable {
     case emptyWithCoverageGap(coverage: NLQueryIndexCoverage)
     /// 存在已存数据，但当前筛选条件未命中任何记录
     case noMatches(plan: NLQueryPlan, coverage: NLQueryIndexCoverage)
-    /// 命中并经过确定性排序与有界分页的结果
+    /// 命中并经过确定性排序与单次快照内有界切片的结果
     case matched(NLQueryPageResult)
 }
 
@@ -110,6 +110,7 @@ package enum NLQueryExecutionError: Error, Sendable, Equatable {
     case parseFailure(NLQueryFailure)
     case invalidPagination
     case invalidEvaluationContext
+    case indexBudgetExceeded(coverage: NLQueryIndexCoverage)
     case corruptedIndex
     case indexUnavailable
     case cancelled
@@ -130,6 +131,10 @@ package enum NLQueryExecutionError: Error, Sendable, Equatable {
             return "时间评估上下文无效，已拒绝执行只读筛选。"
         case (.invalidEvaluationContext, .en):
             return "The evaluation timestamp is invalid; read-only filtering was rejected."
+        case (.indexBudgetExceeded, .zhHans):
+            return "只读索引超过单次处理上限，当前结果不可用。"
+        case (.indexBudgetExceeded, .en):
+            return "The read-only index exceeds the single-request processing budget; results are unavailable."
         case (.corruptedIndex, .zhHans):
             return "只读索引快照存在重复或异常记录，已 fail-closed 拦截。"
         case (.corruptedIndex, .en):
@@ -148,22 +153,32 @@ package enum NLQueryExecutionError: Error, Sendable, Equatable {
 
 /// 受限只读自然语言索引筛选执行器：
 /// - 默认关闭（`isEnabled == false`），未启用时零访问索引提供方；
-/// - 仅接受 `NLQueryParser.parse(_:)` 产出的受限 `NLQueryPlan`，绝不执行模型文本或自由 SQL；
-/// - 零网络、零真实文件读写、零写语句，支持有界分页、协同取消与 fail-closed 索引校验。
+/// - 使用单调递增 `enabledGeneration` 隔离异步挂起：关闭后（即使随后重新开启）旧挂起请求绝不复活；
+/// - 强制施加单次快照记录处理预算（`maxSnapshotRecords`），超限立即拒绝并返回 `.indexBudgetExceeded`；
+/// - 仅接受 `NLQueryParser.parse(_:)` 产出的受限 `NLQueryPlan`，绝不执行模型文本、自由 SQL 或任何写语句。
 package actor NLQueryReadOnlyExecutor {
+    package static let defaultMaxSnapshotRecords = 4_096
+
     private let indexProvider: any NLQueryReadOnlyIndexProviding
+    private let maxSnapshotRecords: Int
     private var isEnabled: Bool
+    private var enabledGeneration: UInt64 = 0
 
     package init(
         indexProvider: any NLQueryReadOnlyIndexProviding,
-        isEnabled: Bool = false
+        isEnabled: Bool = false,
+        maxSnapshotRecords: Int = defaultMaxSnapshotRecords
     ) {
         self.indexProvider = indexProvider
         self.isEnabled = isEnabled
+        self.maxSnapshotRecords = max(1, maxSnapshotRecords)
     }
 
     package func setEnabled(_ enabled: Bool) {
-        isEnabled = enabled
+        if isEnabled != enabled {
+            isEnabled = enabled
+            enabledGeneration &+= 1
+        }
     }
 
     package func isFeatureEnabled() -> Bool {
@@ -178,6 +193,8 @@ package actor NLQueryReadOnlyExecutor {
         guard isEnabled else {
             return .failure(.featureDisabled)
         }
+        let capturedGeneration = enabledGeneration
+
         guard !Task.isCancelled else {
             return .failure(.cancelled)
         }
@@ -199,18 +216,29 @@ package actor NLQueryReadOnlyExecutor {
             return .failure(.parseFailure(failure))
         }
 
+        let budget = maxSnapshotRecords
         let snapshot: NLQueryIndexSnapshot
         do {
-            snapshot = try await indexProvider.loadReadOnlySnapshot()
+            snapshot = try await indexProvider.loadReadOnlySnapshot(maxRecords: budget)
         } catch is CancellationError {
             return .failure(.cancelled)
         } catch {
             return .failure(.indexUnavailable)
         }
 
+        // 挂起恢复后立即核对启用态与代次：关闭后再重新开启也绝不复活上一代挂起请求。
+        guard isEnabled, capturedGeneration == enabledGeneration else {
+            return .failure(.featureDisabled)
+        }
         guard !Task.isCancelled else {
             return .failure(.cancelled)
         }
+
+        // 在分配去重集合、过滤或排序前先行检查记录数预算。
+        guard snapshot.records.count <= maxSnapshotRecords else {
+            return .failure(.indexBudgetExceeded(coverage: snapshot.coverage))
+        }
+
         guard Self.validateSnapshotFailClosed(snapshot) else {
             return .failure(.corruptedIndex)
         }

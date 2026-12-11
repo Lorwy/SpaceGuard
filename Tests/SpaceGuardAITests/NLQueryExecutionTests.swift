@@ -5,6 +5,7 @@ import Testing
 
 private actor CountingIndexProvider: NLQueryReadOnlyIndexProviding {
     private(set) var loadCount: Int = 0
+    private(set) var lastRequestedMaxRecords: Int?
     private let delayNanoseconds: UInt64
     private let snapshot: NLQueryIndexSnapshot
 
@@ -13,13 +14,46 @@ private actor CountingIndexProvider: NLQueryReadOnlyIndexProviding {
         self.delayNanoseconds = delayNanoseconds
     }
 
-    func loadReadOnlySnapshot() async throws -> NLQueryIndexSnapshot {
+    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
         loadCount += 1
+        lastRequestedMaxRecords = maxRecords
         if delayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: delayNanoseconds)
         }
         try Task.checkCancellation()
         return snapshot
+    }
+}
+
+private actor SuspendableIndexProvider: NLQueryReadOnlyIndexProviding {
+    private var snapshot: NLQueryIndexSnapshot
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var resumedEarly = false
+    private(set) var isSuspended = false
+
+    init(snapshot: NLQueryIndexSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
+        _ = maxRecords
+        if !resumedEarly {
+            isSuspended = true
+            await withCheckedContinuation { continuation in
+                waiter = continuation
+            }
+        }
+        return snapshot
+    }
+
+    func resume() {
+        isSuspended = false
+        if let continuation = waiter {
+            waiter = nil
+            continuation.resume()
+        } else {
+            resumedEarly = true
+        }
     }
 }
 
@@ -291,5 +325,73 @@ struct NLQueryExecutionTests {
         task.cancel()
         let cancelOutcome = await task.value
         #expect(cancelOutcome == .failure(.cancelled))
+    }
+
+    @Test func disablingWhileSuspendedPreventsStaleResultEvenAfterReenabling() async {
+        let provider = SuspendableIndexProvider(
+            snapshot: NLQueryIndexSnapshot(
+                coverage: .complete,
+                records: [
+                    record(suffix: 1, label: "cache-one", bytes: 4096, ageSeconds: 10)
+                ]
+            )
+        )
+        let executor = NLQueryReadOnlyExecutor(indexProvider: provider, isEnabled: true)
+
+        let queryTask = Task {
+            await executor.execute(query: "list caches", evaluatedAt: evaluatedAt)
+        }
+        for _ in 0..<50 where await !provider.isSuspended {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(await provider.isSuspended)
+
+        // 挂起期间先关闭再重新开启：上一代挂起请求绝不能复活返回数据
+        await executor.setEnabled(false)
+        await executor.setEnabled(true)
+        await provider.resume()
+
+        let outcome = await queryTask.value
+        #expect(outcome == .failure(.featureDisabled))
+    }
+
+    @Test func enforcesBoundedSnapshotBudgetBeforeProcessingAndPreservesCoverage() async {
+        let budget = 64
+        let withinBudgetRecords = (1...budget).map { idx in
+            record(suffix: idx, label: "cache-\(idx)", bytes: UInt64(idx) * 1024, ageSeconds: 60)
+        }
+        let overBudgetRecords = (1...(budget + 1)).map { idx in
+            record(suffix: idx, label: "cache-\(idx)", bytes: UInt64(idx) * 1024, ageSeconds: 60)
+        }
+
+        let withinProvider = CountingIndexProvider(
+            snapshot: NLQueryIndexSnapshot(coverage: .complete, records: withinBudgetRecords)
+        )
+        let withinExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: withinProvider,
+            isEnabled: true,
+            maxSnapshotRecords: budget
+        )
+        let withinResult = await withinExecutor.execute(query: "list caches and limit 10", evaluatedAt: evaluatedAt)
+        guard case let .success(.matched(page)) = withinResult else {
+            Issue.record("等于预算上限的正常集合应顺利返回：\(withinResult)")
+            return
+        }
+        #expect(page.items.count == 10)
+        #expect(page.totalMatchedInSnapshot == budget)
+        #expect(await withinProvider.lastRequestedMaxRecords == budget)
+
+        // 超出预算（包含权限缺口状态）：必须返回 .indexBudgetExceeded(coverage:) 而不伪装成空库或无命中
+        let overProvider = CountingIndexProvider(
+            snapshot: NLQueryIndexSnapshot(coverage: .partialPermissionGap, records: overBudgetRecords)
+        )
+        let overExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: overProvider,
+            isEnabled: true,
+            maxSnapshotRecords: budget
+        )
+        let overResult = await overExecutor.execute(query: "list caches", evaluatedAt: evaluatedAt)
+        #expect(overResult == .failure(.indexBudgetExceeded(coverage: .partialPermissionGap)))
+        #expect(await overProvider.lastRequestedMaxRecords == budget)
     }
 }
