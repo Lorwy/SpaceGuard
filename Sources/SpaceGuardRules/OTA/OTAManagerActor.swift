@@ -356,6 +356,22 @@ public actor OTAManagerActor {
                 continue
             }
 
+            if let ledger {
+                do {
+                    try await verifyLedgerMatchesArchiveRecord(
+                        version: targetVersion,
+                        archiveRecord: record,
+                        in: ledger
+                    )
+                } catch {
+                    enterLedgerDivergenceLock(
+                        reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
+                        observedWatermark: archiveState.highestPublishedAt
+                    )
+                    throw error
+                }
+            }
+
             var nextState = archiveState
             nextState.activeVersion = targetVersion
             if let idx = nextState.rollbackStack.lastIndex(of: targetVersion) {
@@ -448,6 +464,22 @@ public actor OTAManagerActor {
             localPack: localPack,
             otaPack: verified.pack
         )
+
+        if let ledger {
+            do {
+                try await verifyLedgerMatchesArchiveRecord(
+                    version: targetVersion,
+                    archiveRecord: record,
+                    in: ledger
+                )
+            } catch {
+                enterLedgerDivergenceLock(
+                    reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
+                    observedWatermark: archiveState.highestPublishedAt
+                )
+                throw error
+            }
+        }
 
         var nextState = archiveState
         nextState.activeVersion = targetVersion
@@ -665,8 +697,6 @@ public actor OTAManagerActor {
 
         do {
             let activeInLedger = try await ledger.activeRulePack(source: .ota)
-            let allInLedger = try await ledger.allRulePackVersions(source: .ota)
-            let ledgerByVersion = Dictionary(uniqueKeysWithValues: allInLedger.map { ($0.version, $0) })
 
             guard activeInLedger?.version == archiveState.activeVersion else {
                 enterLedgerDivergenceLock(
@@ -678,41 +708,33 @@ public actor OTAManagerActor {
 
             if let activeVersion = archiveState.activeVersion {
                 guard let record = archiveState.records[activeVersion],
-                      let activeRecordInLedger = activeInLedger,
-                      activeRecordInLedger.rollbackEligible,
-                      activeRecordInLedger.signatureEd25519 == record.signatureData else {
+                      activeInLedger?.isActive == true else {
                     enterLedgerDivergenceLock(
-                        reason: "OTA 活跃版本 \(activeVersion) 的账本签名或回滚资格与持久化档案不一致，已锁定切换",
+                        reason: "OTA 活跃版本 \(activeVersion) 缺少有效档案或账本活跃标志不一致，已锁定切换",
                         observedWatermark: archiveState.highestPublishedAt
                     )
                     return
                 }
-
-                let parsedPack = try RulePackParser.parse(record.rulesData, source: .ota)
-                let storedRules = try await ledger.cleanupRules(source: .ota, version: activeVersion)
-                let expectedIDs = Set(parsedPack.rules.map(\.id))
-                let storedIDs = Set(storedRules.map(\.id))
-                guard storedRules.count == parsedPack.rules.count,
-                      storedIDs == expectedIDs else {
-                    enterLedgerDivergenceLock(
-                        reason: "OTA 活跃版本 \(activeVersion) 的 CleanupRule 账本规则集与签名档案不一致，已锁定切换",
-                        observedWatermark: archiveState.highestPublishedAt
-                    )
-                    return
-                }
+                try await verifyLedgerMatchesArchiveRecord(
+                    version: activeVersion,
+                    archiveRecord: record,
+                    in: ledger
+                )
             }
 
-            for stackVersion in archiveState.rollbackStack {
-                guard let archiveRecord = archiveState.records[stackVersion],
-                      let ledgerVersion = ledgerByVersion[stackVersion],
-                      ledgerVersion.rollbackEligible,
-                      ledgerVersion.signatureEd25519 == archiveRecord.signatureData else {
+            for stackVersion in archiveState.rollbackStack where stackVersion != archiveState.activeVersion {
+                guard let archiveRecord = archiveState.records[stackVersion] else {
                     enterLedgerDivergenceLock(
-                        reason: "OTA 回滚栈版本 \(stackVersion) 在 FeatureLedger 中缺失、无回滚资格或签名不一致，已锁定切换",
+                        reason: "OTA 回滚栈版本 \(stackVersion) 在持久化档案中缺失，已锁定切换",
                         observedWatermark: archiveState.highestPublishedAt
                     )
                     return
                 }
+                try await verifyLedgerMatchesArchiveRecord(
+                    version: stackVersion,
+                    archiveRecord: archiveRecord,
+                    in: ledger
+                )
             }
         } catch {
             enterLedgerDivergenceLock(
@@ -720,6 +742,68 @@ public actor OTAManagerActor {
                 observedWatermark: archiveState.highestPublishedAt
             )
         }
+    }
+
+    private func verifyLedgerMatchesArchiveRecord(
+        version: String,
+        archiveRecord: OTASignedArchiveRecord,
+        in ledger: FeatureLedger
+    ) async throws {
+        guard let ledgerVersion = try await ledger.rulePackVersion(source: .ota, version: version),
+              ledgerVersion.rollbackEligible,
+              ledgerVersion.signatureEd25519 == archiveRecord.signatureData else {
+            throw SpaceGuardError.storageError(
+                reason: "OTA 版本 \(version) 在 FeatureLedger 中缺失、无回滚资格或签名字节不一致"
+            )
+        }
+
+        let parsedPack = try RulePackParser.parse(archiveRecord.rulesData, source: .ota)
+        let expectedRules = try Self.extractCleanupRules(from: archiveRecord.rulesData, expectedPack: parsedPack)
+        let storedRules = try await ledger.cleanupRules(source: .ota, version: version)
+
+        guard storedRules.count == expectedRules.count else {
+            throw SpaceGuardError.storageError(
+                reason: "OTA 版本 \(version) 的 CleanupRule 数量（\(storedRules.count)）与签名档案（\(expectedRules.count)）不一致"
+            )
+        }
+
+        let storedByID = Dictionary(uniqueKeysWithValues: storedRules.map { ($0.id, $0) })
+        guard storedByID.count == storedRules.count else {
+            throw SpaceGuardError.storageError(
+                reason: "OTA 版本 \(version) 的 FeatureLedger 规则存在重复 id"
+            )
+        }
+
+        for expected in expectedRules {
+            guard let stored = storedByID[expected.id] else {
+                throw SpaceGuardError.storageError(
+                    reason: "OTA 版本 \(version) 的 FeatureLedger 缺失规则 \(expected.id)"
+                )
+            }
+            guard stored.enabled == expected.enabled else {
+                throw SpaceGuardError.storageError(
+                    reason: "OTA 版本 \(version) 规则 \(expected.id) 的 enabled 状态（\(stored.enabled)）与预期不一致"
+                )
+            }
+            let expectedCanonical = try Self.canonicalizeRuleDefinitionJSON(expected.definitionJSON)
+            let storedCanonical = try Self.canonicalizeRuleDefinitionJSON(stored.definitionJSON)
+            guard expectedCanonical == storedCanonical else {
+                throw SpaceGuardError.storageError(
+                    reason: "OTA 版本 \(version) 规则 \(expected.id) 的正文定义与已签名档案不一致"
+                )
+            }
+        }
+    }
+
+    private static func canonicalizeRuleDefinitionJSON(_ definitionJSON: String) throws -> Data {
+        let obj = try JSONSerialization.jsonObject(with: Data(definitionJSON.utf8))
+        guard let dict = obj as? [String: Any] else {
+            throw SpaceGuardError.invalidRulePack(reason: "CleanupRule 定义不是合法 JSON 对象")
+        }
+        return try JSONSerialization.data(
+            withJSONObject: dict,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
     }
 
     private func enterLedgerDivergenceLock(reason: String, observedWatermark: Date?) {
