@@ -2840,4 +2840,116 @@ final class CleanFlowTests: XCTestCase {
 
         try await env.close()
     }
+
+    // MARK: - 11. #176 主窗口 .operations 纯只读宿主与可注入离线快照
+
+    @MainActor
+    func testOpsReadOnlyHostViewModelStateTransitionsStaleLoadIsolationAndSampleSnapshot() async throws {
+        // 1. 默认未配置数据源 -> .unselected，不触碰任何磁盘 SQLite
+        let hostVM = OpsReadOnlyHostViewModel()
+        XCTAssertEqual(hostVM.state, .unselected)
+        XCTAssertNil(hostVM.activeSourceLabel)
+        await hostVM.reload()
+        XCTAssertEqual(hostVM.state, .unselected)
+
+        // 2. 加载内置合成只读示例快照 -> 暴露未决对账与未知实测卷变化，且可清除恢复 .unselected
+        let sampleProvider = InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
+        await hostVM.load(provider: sampleProvider)
+        guard case let .verified(sampleSummaries) = hostVM.state else {
+            XCTFail("期望状态为 .verified，实际为 \(hostVM.state)")
+            return
+        }
+        XCTAssertEqual(sampleSummaries.count, 1)
+        XCTAssertEqual(sampleSummaries.first?.pendingReconciliationRecords.count, 1)
+        XCTAssertNil(sampleSummaries.first?.observedVolumeDeltaBytes)
+        XCTAssertEqual(hostVM.activeSourceLabel, sampleProvider.sourceLabel)
+
+        hostVM.clearProvider()
+        XCTAssertEqual(hostVM.state, .unselected)
+        XCTAssertNil(hostVM.activeSourceLabel)
+
+        // 3. 挂起加载期间被 clearProvider() 取消 -> 过期完成绝不能覆盖 .unselected
+        final class SuspendingReadOnlyProvider: OpsReadOnlyHistoryProviding, @unchecked Sendable {
+            let sourceLabel = "挂起测试只读源"
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<[OpsReadOnlyHistoryEntry], Error>?
+            private var waiter: CheckedContinuation<Void, Never>?
+            private var started = false
+
+            func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+                try await withCheckedThrowingContinuation { cont in
+                    let pendingWaiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                        started = true
+                        continuation = cont
+                        let w = waiter
+                        waiter = nil
+                        return w
+                    }
+                    pendingWaiter?.resume()
+                }
+            }
+
+            func waitUntilStarted() async {
+                await withCheckedContinuation { cont in
+                    let already = lock.withLock { () -> Bool in
+                        if started { return true }
+                        waiter = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+
+            func resume(with summaries: [OpsReadOnlyHistoryEntry]) {
+                let cont = lock.withLock { () -> CheckedContinuation<[OpsReadOnlyHistoryEntry], Error>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: summaries)
+            }
+        }
+
+        let suspendingProvider = SuspendingReadOnlyProvider()
+        let staleTask = Task { await hostVM.load(provider: suspendingProvider) }
+        await suspendingProvider.waitUntilStarted()
+        XCTAssertEqual(hostVM.state, .loading)
+
+        hostVM.clearProvider()
+        XCTAssertEqual(hostVM.state, .unselected)
+        suspendingProvider.resume(with: sampleSummaries)
+        await staleTask.value
+        XCTAssertEqual(hostVM.state, .unselected)
+
+        // 4. 失败数据源 -> .failed 状态，明确提示错误而不伪装为空历史
+        let failingProvider = InjectedOpsReadOnlyHistoryProvider(sourceLabel: "损坏快照") {
+            throw SpaceGuardError.storageError(reason: "模拟对账或快照损坏")
+        }
+        await hostVM.load(provider: failingProvider)
+        if case let .failed(reason) = hostVM.state {
+            XCTAssertTrue(reason.contains("模拟对账或快照损坏"))
+        } else {
+            XCTFail("期望状态为 .failed，实际为 \(hostVM.state)")
+        }
+    }
+
+    @MainActor
+    func testMainWindowOperationsAndHostPageMountCleanlyInNSHostingView() {
+        let shellState = AppShellState()
+        shellState.navigate(to: .operations)
+        let mainHost = NSHostingView(rootView: MainWindowView(shellState: shellState))
+        mainHost.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+        mainHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(mainHost.fittingSize.height, 0)
+
+        let page = OpsReadOnlyHostPage(
+            fdaChecker: shellState.fdaChecker,
+            localization: shellState.localization,
+            provider: InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
+        )
+        let pageHost = NSHostingView(rootView: page)
+        pageHost.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
+        pageHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(pageHost.fittingSize.height, 0)
+    }
 }

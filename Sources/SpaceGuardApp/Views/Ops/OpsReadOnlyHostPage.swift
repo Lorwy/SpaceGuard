@@ -1,0 +1,391 @@
+import Foundation
+import Observation
+import SpaceGuardCore
+import SpaceGuardDeletion
+import SpaceGuardStorage
+import SwiftUI
+
+/// 主窗口 `.operations` 只读历史展示条目（纯内存只读视图模型，可由 `OperationExecutionSummary` 或合成示例构造）。
+public struct OpsReadOnlyHistoryEntry: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let manifest: OperationManifest
+    public let status: OperationStatus
+    public let outcomes: [OperationItemOutcome]
+    public let actualFreedBytes: Int64?
+    public let observedVolumeDeltaBytes: Int64?
+    public let pendingReconciliationRecords: [ReconciliationRecord]
+
+    public var estimatedReclaimableBytes: Int64? {
+        manifest.estimatedReclaimableBytes
+    }
+
+    public init(
+        manifest: OperationManifest,
+        status: OperationStatus,
+        outcomes: [OperationItemOutcome],
+        actualFreedBytes: Int64?,
+        observedVolumeDeltaBytes: Int64?,
+        pendingReconciliationRecords: [ReconciliationRecord] = []
+    ) {
+        self.id = manifest.id
+        self.manifest = manifest
+        self.status = status
+        self.outcomes = outcomes
+        self.actualFreedBytes = actualFreedBytes
+        self.observedVolumeDeltaBytes = observedVolumeDeltaBytes
+        self.pendingReconciliationRecords = pendingReconciliationRecords
+    }
+
+    public init(summary: OperationExecutionSummary) {
+        self.id = summary.id
+        self.manifest = summary.manifest
+        self.status = summary.status
+        self.outcomes = summary.outcomes
+        self.actualFreedBytes = summary.actualFreedBytes
+        self.observedVolumeDeltaBytes = summary.observedVolumeDeltaBytes
+        self.pendingReconciliationRecords = summary.pendingReconciliationRecords
+    }
+}
+
+/// 主窗口 `.operations` 只读历史数据源协议（仅接受显式注入或确定性内存离线快照，绝不打开任意磁盘 SQLite）。
+public protocol OpsReadOnlyHistoryProviding: Sendable {
+    /// 只读数据源描述标签（例如「离线示例快照」或注入来源标识）。
+    var sourceLabel: String { get }
+
+    /// 异步加载只读事务历史记录；无法核验或数据损坏时直接抛出错误。
+    func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry]
+}
+
+/// 纯内存只读快照数据源（可用于显式离线快照注入或合成示例展示，零磁盘/SQLite 访问）。
+public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sendable {
+    public let sourceLabel: String
+    private let loader: @Sendable () async throws -> [OpsReadOnlyHistoryEntry]
+
+    public init(
+        sourceLabel: String,
+        summaries: [OpsReadOnlyHistoryEntry]
+    ) {
+        self.sourceLabel = sourceLabel
+        self.loader = { summaries }
+    }
+
+    public init(
+        sourceLabel: String,
+        loader: @escaping @Sendable () async throws -> [OpsReadOnlyHistoryEntry]
+    ) {
+        self.sourceLabel = sourceLabel
+        self.loader = loader
+    }
+
+    public func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+        try await loader()
+    }
+
+    /// 确定性内存合成示例只读事务（仅用于主窗口结构预览，明确标注非真实本机操作记录）。
+    public static func samplePreviewProvider() -> InjectedOpsReadOnlyHistoryProvider {
+        let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let sampleOpID = UUID(uuidString: "00000000-0000-0000-0000-000000000176") ?? UUID()
+        let sampleItemID = UUID(uuidString: "00000000-0000-0000-0000-000000000177") ?? UUID()
+        let sampleItem = OperationManifestItem(
+            id: sampleItemID,
+            identity: FileIdentity(volumeID: 1, fileID: 1001),
+            canonicalPath: "~/Library/Caches/com.example.preview/sample.cache",
+            fileType: .regularFile,
+            logicalBytes: 4096,
+            modifiedAt: fixedDate,
+            riskLevel: .r1,
+            ruleID: "preview.cache"
+        )
+        let manifest = OperationManifest(
+            id: sampleOpID,
+            createdAt: fixedDate,
+            operationType: .cleanup,
+            items: [sampleItem],
+            estimatedReclaimableBytes: 4096
+        )
+        let outcome = OperationItemOutcome(
+            itemID: sampleItemID,
+            status: .completed,
+            trashPath: "~/.Trash/sample.cache",
+            error: nil
+        )
+        let pendingRecord = ReconciliationRecord(
+            operationID: sampleOpID,
+            itemID: sampleItemID,
+            originalPath: sampleItem.canonicalPath,
+            trashPath: outcome.trashPath,
+            state: .unresolvedDestination,
+            errorReason: "示例未决对账记录（只读展示，禁止撤销或重试）",
+            updatedAt: fixedDate
+        )
+        let entry = OpsReadOnlyHistoryEntry(
+            manifest: manifest,
+            status: .partiallyCompleted,
+            outcomes: [outcome],
+            actualFreedBytes: nil,
+            observedVolumeDeltaBytes: nil,
+            pendingReconciliationRecords: [pendingRecord]
+        )
+        return InjectedOpsReadOnlyHistoryProvider(
+            sourceLabel: "合成只读示例快照（非本机真实记录）",
+            summaries: [entry]
+        )
+    }
+}
+
+/// 主窗口 `.operations` 只读宿主页状态。
+public enum OpsReadOnlyHostState: Sendable, Equatable {
+    case unselected
+    case loading
+    case verified([OpsReadOnlyHistoryEntry])
+    case failed(String)
+}
+
+/// 主窗口 `.operations` 专用只读 ViewModel（绝不暴露或触发任何删除/撤销写操作）。
+@MainActor
+@Observable
+public final class OpsReadOnlyHostViewModel {
+    public private(set) var activeSourceLabel: String?
+    public private(set) var state: OpsReadOnlyHostState = .unselected
+
+    private var activeProvider: (any OpsReadOnlyHistoryProviding)?
+    @ObservationIgnored private var loadEpoch: UInt64 = 0
+    @ObservationIgnored private var activeLoadID: UUID?
+
+    public init(provider: (any OpsReadOnlyHistoryProviding)? = nil) {
+        self.activeProvider = provider
+        self.activeSourceLabel = provider?.sourceLabel
+    }
+
+    public func load(provider: any OpsReadOnlyHistoryProviding) async {
+        activeProvider = provider
+        activeSourceLabel = provider.sourceLabel
+        await reload()
+    }
+
+    public func reload() async {
+        guard let provider = activeProvider else {
+            invalidateInFlightLoads()
+            state = .unselected
+            return
+        }
+
+        loadEpoch &+= 1
+        let capturedEpoch = loadEpoch
+        let loadID = UUID()
+        activeLoadID = loadID
+        state = .loading
+
+        do {
+            let loaded = try await provider.loadReadOnlyHistory()
+            guard activeLoadID == loadID, capturedEpoch == loadEpoch else {
+                return
+            }
+            activeLoadID = nil
+            state = .verified(loaded)
+        } catch {
+            guard activeLoadID == loadID, capturedEpoch == loadEpoch else {
+                return
+            }
+            activeLoadID = nil
+            state = .failed("只读核验历史快照失败，已暂停展示：\(error.localizedDescription)")
+        }
+    }
+
+    public func clearProvider() {
+        activeProvider = nil
+        activeSourceLabel = nil
+        invalidateInFlightLoads()
+        state = .unselected
+    }
+
+    private func invalidateInFlightLoads() {
+        loadEpoch &+= 1
+        activeLoadID = nil
+    }
+}
+
+/// 主窗口 `.operations` 目的地的纯只读事务中心宿主页（不开放任意本地 SQLite 文件选择，绝不渲染撤销/删除按钮）。
+struct OpsReadOnlyHostPage: View {
+    let fdaChecker: FDAChecker
+    let localization: LocalizationController
+
+    @State private var viewModel: OpsReadOnlyHostViewModel
+
+    init(
+        fdaChecker: FDAChecker,
+        localization: LocalizationController,
+        provider: (any OpsReadOnlyHistoryProviding)? = nil
+    ) {
+        self.fdaChecker = fdaChecker
+        self.localization = localization
+        self._viewModel = State(
+            initialValue: OpsReadOnlyHostViewModel(provider: provider)
+        )
+    }
+
+    private var isEnglish: Bool {
+        localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                headerSection
+
+                if MainWindowView.shouldShowFDAGuide(for: .operations, fdaChecker: fdaChecker) {
+                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
+                }
+
+                contentSection
+            }
+            .padding(20)
+        }
+        .task {
+            if viewModel.activeSourceLabel != nil, case .unselected = viewModel.state {
+                await viewModel.reload()
+            }
+        }
+    }
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(localization.text(AppDestination.operations.titleKey))
+                        .font(.title2.bold())
+                    Text(
+                        isEnglish
+                        ? "Read-only operations & reconciliation host (deletion and undo are disabled in this window)."
+                        : "只读事务中心与对账状态宿主页（主窗口完全停用删除执行与撤销操作）。"
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if viewModel.activeSourceLabel != nil {
+                    Button(isEnglish ? "Reload" : "刷新核验") {
+                        Task { await viewModel.reload() }
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(isEnglish ? "Clear" : "清除快照") {
+                        viewModel.clearProvider()
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button(isEnglish ? "Load Sample Snapshot" : "加载只读示例快照") {
+                        Task {
+                            await viewModel.load(provider: InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider())
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            if let sourceLabel = viewModel.activeSourceLabel {
+                Text((isEnglish ? "Data source: " : "当前只读数据源：") + sourceLabel)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var contentSection: some View {
+        switch viewModel.state {
+        case .unselected:
+            Text(
+                isEnglish
+                ? "No persisted operation ledger is connected in the read-only main window. You may load the synthetic read-only sample snapshot to inspect the reconciliation and history layout."
+                : "主窗口尚未接入持久化事务账本（未读取本地操作记录）。可点击右上角「加载只读示例快照」预览事务历史与未决对账状态展示。"
+            )
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+
+        case .loading:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(isEnglish ? "Loading read-only operation snapshot..." : "正在加载只读事务快照...")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+
+        case let .failed(reason):
+            Text(reason)
+                .font(.subheadline)
+                .foregroundStyle(.red)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+
+        case let .verified(summaries):
+            if summaries.isEmpty {
+                Text(isEnglish ? "Verified: no operation records in this snapshot." : "已核验：当前只读快照内暂无事务记录。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+            } else {
+                ForEach(summaries) { summary in
+                    readOnlyOperationCard(summary)
+                }
+            }
+        }
+    }
+
+    private func readOnlyOperationCard(_ summary: OpsReadOnlyHistoryEntry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("事务 \(summary.id.uuidString)")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(summary.status.rawValue)
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.16), in: Capsule())
+            }
+
+            HStack(spacing: 16) {
+                Text("估算可回收：\(SpaceMetricFormatter.formatBytes(summary.estimatedReclaimableBytes))")
+                Text("实测卷容量变化：\(SpaceMetricFormatter.formatSignedDelta(summary.observedVolumeDeltaBytes))")
+                Text("账本记录释放：\(SpaceMetricFormatter.formatBytes(summary.actualFreedBytes))")
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+
+            if !summary.pendingReconciliationRecords.isEmpty {
+                Text("存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录（只读展示，禁止撤销或重试）")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            ForEach(summary.manifest.items) { item in
+                let outcome = summary.outcomes.first(where: { $0.itemID == item.id })
+                HStack(spacing: 8) {
+                    Text(item.canonicalPath)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Text(outcome?.status.rawValue ?? "unknown")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
