@@ -352,4 +352,83 @@ final class AIInterpreterFlowTests: XCTestCase {
         await vm.executeAuthorizedExplanation(for: targetB)
         XCTAssertEqual(transport.callCount, 0)
     }
+
+    @MainActor
+    func testTargetChangeClearsEvaluationDraftsAndCancelsInFlightAndModeOffResetsBusy() async throws {
+        let authority = AIConsentAndConfigurationAuthority()
+        let responseBody = try makeResponseJSON(suggestedRisk: .r1)
+        let stubTransport = StubAIHTTPTransport(result: .success(AIHTTPResponse(statusCode: 200, body: responseBody)))
+        let vm = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: stubTransport,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let targetA = makeSSHKeyTarget()
+        let observed = Date(timeIntervalSince1970: 1_700_000_000)
+        let targetB = AITargetSafetyContext(
+            rawPath: "\(Self.testHome)/Library/Caches/com.example.other",
+            isDirectory: true,
+            nodeType: .directory,
+            allocatedBytes: 4096,
+            logicalBytes: 2048,
+            fileCount: 2,
+            timestamps: TimestampSet(modifiedAt: observed, firstSeenAt: observed),
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+
+        // 1. targetB 产出评估与规则草稿后切换至 targetA -> 旧结果与旧草稿必须立即清空
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+        await vm.prepareEnvelopePreview(for: targetB)
+        XCTAssertTrue(vm.approveOneShotConsentForCurrentPreview(for: targetB))
+        await vm.executeAuthorizedExplanation(for: targetB)
+        XCTAssertNotNil(vm.evaluation)
+        vm.previewDistilledLocalRule()
+        XCTAssertNotNil(vm.distilledDraft)
+        XCTAssertNotNil(vm.distilledRuleJSONPreview)
+
+        vm.syncTargetContext(targetA)
+        XCTAssertNil(vm.evaluation)
+        XCTAssertNil(vm.distilledDraft)
+        XCTAssertNil(vm.distilledRuleJSONPreview)
+        XCTAssertNil(vm.preparedPreview)
+        XCTAssertFalse(vm.hasPendingOneShotConsent)
+
+        // 2. 在途请求中：切换目标应立即取消在途请求且不发布旧结果；模式 Picker 切回 .off 应立即清 isBusy 并撤回授权
+        let suspendingTransport = CancellableSuspendingAIHTTPTransport()
+        let liveVM = AIInterpreterViewModel(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(),
+            transport: suspendingTransport,
+            homeDirectory: Self.testHome
+        )
+        liveVM.mode = .local
+        liveVM.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        liveVM.modelName = "qwen2.5"
+        await liveVM.prepareEnvelopePreview(for: targetA)
+        XCTAssertTrue(liveVM.approveOneShotConsentForCurrentPreview(for: targetA))
+
+        let inFlightTask = Task {
+            await liveVM.executeAuthorizedExplanation(for: targetA)
+        }
+        for _ in 0..<20 where suspendingTransport.startCount == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(suspendingTransport.startCount, 1)
+        XCTAssertTrue(liveVM.isBusy)
+
+        // 模拟用户通过 Picker 直接将 mode 切为 .off
+        liveVM.mode = .off
+        XCTAssertFalse(liveVM.isBusy)
+        XCTAssertEqual(suspendingTransport.cancellationCount, 1)
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .off)
+        await inFlightTask.value
+        XCTAssertFalse(liveVM.isBusy)
+        XCTAssertNil(liveVM.evaluation)
+    }
 }

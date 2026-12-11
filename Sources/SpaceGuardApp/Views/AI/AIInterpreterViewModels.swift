@@ -24,10 +24,10 @@ public final class AIInterpreterViewModel {
         didSet {
             if oldValue != mode {
                 draftMutationEpoch &+= 1
-                invalidateConsentAndPreview()
+                invalidateConsentPreviewAndInFlight(clearEvaluation: mode == .off)
                 if mode == .off {
-                    cancelInFlightTaskOnly()
                     authorizedSession?.authority.revokeAllAndDisable()
+                    errorMessage = nil
                 }
             }
         }
@@ -189,10 +189,25 @@ public final class AIInterpreterViewModel {
         preparedPreview = nil
     }
 
+    private func clearEvaluationAndDrafts() {
+        evaluation = nil
+        distilledDraft = nil
+        distilledRuleJSONPreview = nil
+    }
+
     private func cancelInFlightTaskOnly() {
         activeAuthorizedTask?.cancel()
         activeAuthorizedTask = nil
         activeAuthorizedTaskID = nil
+        isBusy = false
+    }
+
+    private func invalidateConsentPreviewAndInFlight(clearEvaluation: Bool) {
+        invalidateConsentAndPreview()
+        cancelInFlightTaskOnly()
+        if clearEvaluation {
+            clearEvaluationAndDrafts()
+        }
     }
 
     private func currentDraftConfiguration() -> AIProviderConfiguration {
@@ -211,12 +226,13 @@ public final class AIInterpreterViewModel {
         )
     }
 
-    /// 同步当前视图目标上下文：若目标发生变化，立即作废旧预览、旧单次许可与旧配置任务代次。
+    /// 同步当前视图目标上下文：若目标发生变化，立即作废旧预览、旧单次许可、旧解释结果与草稿，并取消在途任务。
     public func syncTargetContext(_ target: AITargetSafetyContext) {
         if boundTargetContext != target {
             draftMutationEpoch &+= 1
             boundTargetContext = target
-            invalidateConsentAndPreview()
+            invalidateConsentPreviewAndInFlight(clearEvaluation: true)
+            errorMessage = nil
         }
     }
 
@@ -365,11 +381,10 @@ public final class AIInterpreterViewModel {
             return
         }
 
+        let capturedEpoch = draftMutationEpoch
         isBusy = true
         errorMessage = nil
-        evaluation = nil
-        distilledDraft = nil
-        distilledRuleJSONPreview = nil
+        clearEvaluationAndDrafts()
 
         let taskID = UUID()
         let task = Task<AIRiskGateEvaluation, Error> {
@@ -392,12 +407,16 @@ public final class AIInterpreterViewModel {
 
         do {
             let result = try await task.value
-            if activeAuthorizedTaskID == taskID {
+            if activeAuthorizedTaskID == taskID,
+               capturedEpoch == draftMutationEpoch,
+               boundTargetContext == effectiveTarget {
                 evaluation = result
             }
         } catch {
-            if activeAuthorizedTaskID == taskID {
-                evaluation = nil
+            if activeAuthorizedTaskID == taskID,
+               capturedEpoch == draftMutationEpoch,
+               boundTargetContext == effectiveTarget {
+                clearEvaluationAndDrafts()
                 errorMessage = error.localizedDescription
             }
         }
@@ -408,20 +427,13 @@ public final class AIInterpreterViewModel {
         draftMutationEpoch &+= 1
         pendingAuthorizedApproval = nil
         cancelInFlightTaskOnly()
-        isBusy = false
         errorMessage = AIInterpreterError.networkFailure(reason: "请求已取消").localizedDescription
     }
 
     /// 立即取消在途请求、作废旧配置/预览任务、清空预览与许可、撤回权威层全部授权并切回 `.off`。
     public func revokeAllAuthorizedAccess() {
         draftMutationEpoch &+= 1
-        pendingAuthorizedApproval = nil
-        preparedPreview = nil
-        evaluation = nil
-        distilledDraft = nil
-        distilledRuleJSONPreview = nil
-        cancelInFlightTaskOnly()
-        isBusy = false
+        invalidateConsentPreviewAndInFlight(clearEvaluation: true)
         authorizedSession?.authority.revokeAllAndDisable()
         mode = .off
         errorMessage = nil
@@ -429,16 +441,19 @@ public final class AIInterpreterViewModel {
 
     /// 执行纯本地离线模拟解释（绑定当前配置代次与预览内容，不触发外部网络请求）。
     public func explainTargetOfflineSimulation(_ target: AITargetSafetyContext) async {
+        syncTargetContext(target)
+        let capturedEpoch = draftMutationEpoch
         isBusy = true
         errorMessage = nil
-        evaluation = nil
-        distilledDraft = nil
-        distilledRuleJSONPreview = nil
+        clearEvaluationAndDrafts()
         defer { isBusy = false }
 
         let generation = await applyConfiguration()
         await prepareEnvelopePreview(for: target)
 
+        guard capturedEpoch == draftMutationEpoch || boundTargetContext == target else {
+            return
+        }
         guard let preview = preparedPreview else {
             if errorMessage == nil {
                 errorMessage = AIInterpreterError.invalidInputPath(reason: "无法生成脱敏预览").localizedDescription
@@ -447,13 +462,18 @@ public final class AIInterpreterViewModel {
         }
 
         do {
-            evaluation = try await interpreter.explainOfflineSimulation(
+            let result = try await interpreter.explainOfflineSimulation(
                 preparedPreview: preview,
                 expectedGeneration: generation,
                 homeDirectory: homeDirectory
             )
+            if boundTargetContext == target {
+                evaluation = result
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            if boundTargetContext == target {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
