@@ -1054,29 +1054,8 @@ struct OwnershipGraphTests {
         #expect(errorBatch.readFailures.count == 1)
     }
 
-    @Test("collectAppRecord 透传上游安装身份并拒绝身份失配")
-    func collectorPassesInstallationIdentityAndRejectsMismatch() throws {
-        final class SpyIdentityBundleInfoReader: BundleInfoReading, @unchecked Sendable {
-            private let lock = NSLock()
-            private(set) var capturedExpectedIdentities: [FileIdentity?] = []
-            private let signal: AppBundleInfoSignal
-
-            init(signal: AppBundleInfoSignal) {
-                self.signal = signal
-            }
-
-            func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
-                try readBundleInfo(atAppURL: appURL, expectedIdentity: nil)
-            }
-
-            func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity?) throws -> AppBundleInfoSignal {
-                lock.lock()
-                capturedExpectedIdentities.append(expectedIdentity)
-                lock.unlock()
-                return signal
-            }
-        }
-
+    @Test("PosixScopedBundleInfoReader 校验上游安装身份并拒绝失配与零身份")
+    func posixScopedBundleInfoReaderVerifiesExpectedIdentityAndRejectsMismatch() throws {
         let sandbox = try TempFixtureSandbox()
         defer { sandbox.cleanup() }
 
@@ -1086,37 +1065,26 @@ struct OwnershipGraphTests {
             displayName: "VerifiedApp"
         )
         let realIdentity = try sandbox.root.inspectDirectoryIdentity(at: appURL).identity
+        let reader = PosixScopedBundleInfoReader(scope: sandbox.root)
 
-        let spyReader = SpyIdentityBundleInfoReader(
-            signal: AppBundleInfoSignal(
-                bundleID: "com.example.verified",
-                displayName: "VerifiedApp",
-                shortVersion: nil,
-                executableName: nil
-            )
-        )
-        let spyCollector = AppIdentitySignalCollector(
-            bundleInfoReader: spyReader,
-            codeSignatureReader: ConservativeUnknownCodeSignatureReader(),
-            containerReader: StubSandboxContainerReader(entries: [:]),
-            receiptReader: StubPackageReceiptReader(receiptsByPath: [:], batchesByDirectory: [:])
-        )
-        _ = try spyCollector.collectAppRecord(installation: realIdentity, atAppURL: appURL)
-        #expect(spyReader.capturedExpectedIdentities == [realIdentity])
-
-        let scopedCollector = AppIdentitySignalCollector(
-            bundleInfoReader: PosixScopedBundleInfoReader(scope: sandbox.root),
-            codeSignatureReader: ConservativeUnknownCodeSignatureReader(),
-            containerReader: PosixScopedSandboxContainerReader(scope: sandbox.root),
-            receiptReader: PosixScopedPackageReceiptReader(scope: sandbox.root)
-        )
-        let matched = try scopedCollector.collectAppRecord(installation: realIdentity, atAppURL: appURL)
-        #expect(matched.record.identity.bundleID == "com.example.verified")
+        let matched = try reader.readBundleInfo(atAppURL: appURL, expectedIdentity: realIdentity)
+        #expect(matched.bundleID == "com.example.verified")
 
         let wrongIdentity = FileIdentity(volumeID: realIdentity.volumeID, fileID: realIdentity.fileID &+ 1)
         do {
-            _ = try scopedCollector.collectAppRecord(installation: wrongIdentity, atAppURL: appURL)
-            Issue.record("collectAppRecord 传入失配 installation 时必须抛 toctouMismatch")
+            _ = try reader.readBundleInfo(atAppURL: appURL, expectedIdentity: wrongIdentity)
+            Issue.record("传入失配 expectedIdentity 时必须抛 toctouMismatch")
+        } catch let error as SpaceGuardError {
+            guard case .toctouMismatch = error else {
+                Issue.record("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+
+        let zeroIdentity = FileIdentity(volumeID: 0, fileID: 0)
+        do {
+            _ = try reader.readBundleInfo(atAppURL: appURL, expectedIdentity: zeroIdentity)
+            Issue.record("传入零值 expectedIdentity 时必须抛 toctouMismatch")
         } catch let error as SpaceGuardError {
             guard case .toctouMismatch = error else {
                 Issue.record("期望 toctouMismatch，实际为: \(error)")

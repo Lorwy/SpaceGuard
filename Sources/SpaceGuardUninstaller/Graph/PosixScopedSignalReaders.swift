@@ -416,12 +416,23 @@ public struct PosixScopedBundleInfoReader: BundleInfoReading, Sendable {
         self.scope = scope
     }
 
+    /// 离线/作用域内按路径只读入口（不校验上游 `FileIdentity`；生产归属接线须走身份绑定入口，将在后续子卡接入 `AppIdentitySignalCollector`）。
     public func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
-        try readBundleInfo(atAppURL: appURL, expectedIdentity: nil)
+        try readBundleInfoInternal(atAppURL: appURL, expectedIdentity: nil)
     }
 
-    /// 绑定可选上游身份，在同一 `.app` 目录句柄内相对读取 `Contents/Info.plist`。
+    /// 绑定非零上游安装身份，在同一 `.app` 目录句柄内校验 `fstat` 一致性并相对读取 `Contents/Info.plist`。
     public func readBundleInfo(
+        atAppURL appURL: URL,
+        expectedIdentity: FileIdentity
+    ) throws -> AppBundleInfoSignal {
+        guard expectedIdentity.volumeID != 0, expectedIdentity.fileID != 0 else {
+            throw SpaceGuardError.toctouMismatch(path: appURL.path, reason: "拒绝零值上游安装身份")
+        }
+        return try readBundleInfoInternal(atAppURL: appURL, expectedIdentity: expectedIdentity)
+    }
+
+    private func readBundleInfoInternal(
         atAppURL appURL: URL,
         expectedIdentity: FileIdentity?
     ) throws -> AppBundleInfoSignal {
