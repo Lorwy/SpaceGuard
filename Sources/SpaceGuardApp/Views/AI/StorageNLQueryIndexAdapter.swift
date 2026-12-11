@@ -3,22 +3,22 @@ import SpaceGuardAI
 import SpaceGuardCore
 import SpaceGuardStorage
 
-/// 明确声明只读索引的数据来源与覆盖契约（禁止将“未选定扫描”或“仅目录扫描”推导为完整空库）。
+/// 明确声明只读索引的数据来源：
+/// 本阶段 `StorageActor` 尚未提供同一批次的普通文件级完整覆盖证明，因此所有基于扫描 ID 的读取
+/// 仅能保留可展示的命中记录与已知权限缺口，绝不凭“已完成”或样本节点数推导 `.complete`。
 enum StorageNLQueryIndexSource: Sendable, Equatable {
     /// 未选定任何扫描（coverage 为 `.unknown`，绝不伪装为已知空库）
     case unselected
     /// 经调用方显式证实的空白存储（coverage 为 `.complete` 且记录为空）
     case verifiedEmptyStore
-    /// 仅包含目录级节点的历史扫描（缺少普通文件级索引，coverage 绝不标为 `.complete`）
-    case directoryOnlyScan(scanID: Int64)
-    /// 声明包含普通文件级节点的完整扫描（仍须核验完成态、权限缺口、预算截断与实际文件节点存在性）
-    case fullFileNodeScan(scanID: Int64)
+    /// 从 `StorageActor` 指定扫描读取的有界节点视图（无存储覆盖证明时 coverage 最多为 `.partialPermissionGap` / `.unknown`）
+    case scan(scanID: Int64)
 }
 
 /// 将 `StorageActor` 只读扫描索引安全桥接为 `NLQueryReadOnlyIndexProviding`：
 /// - 仅调用 `StorageActor` 只读分页接口（`scan(id:)` 与 `fileNodes(scanID:parentID:afterID:limit:)`），绝不执行写操作或自由 SQL；
-/// - 严格遵守 `maxRecords` 单次读取预算，达到 `maxRecords + 1` 即刻截断，且未遍历尾部绝不标为 `.complete`；
-/// - 严格区分已知空库、未选定扫描、仅目录扫描、权限缺口与未知覆盖（绝不凭 `.completed` 推导 `.complete`）；
+/// - 严格遵守 `maxRecords` 单次读取预算，达到 `maxRecords + 1` 即刻截断；
+/// - 严格遵守最小保守覆盖语义：无存储级完整覆盖证明时不返回 `.complete`（保留可展示命中与已知 `.partialPermissionGap`，其余标 `.unknown`）；
 /// - 彻底脱敏：只输出 `AIPathCategory` 与不含任何原始路径/文件名的合成标签（`[dir #id]` / `[file #id]`）。
 struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
     private static let storagePageLimit = 1_000
@@ -35,18 +35,13 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         try Task.checkCancellation()
 
         let scanID: Int64
-        let allowsCompleteFileCoverage: Bool
         switch source {
         case .unselected:
             return NLQueryIndexSnapshot(coverage: .unknown, records: [])
         case .verifiedEmptyStore:
             return NLQueryIndexSnapshot(coverage: .complete, records: [])
-        case let .directoryOnlyScan(id):
+        case let .scan(id):
             scanID = id
-            allowsCompleteFileCoverage = false
-        case let .fullFileNodeScan(id):
-            scanID = id
-            allowsCompleteFileCoverage = true
         }
 
         guard maxRecords > 0 else {
@@ -67,7 +62,6 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         }
 
         var hasPermissionGap = scan.inaccessibleCount > 0
-        var sawRegularFile = false
         var records: [NLQueryIndexRecord] = []
         var visitedDirectoryIDs: Set<Int64> = []
         var parentQueue: [Int64?] = [nil]
@@ -116,12 +110,9 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
                             throw NLQueryExecutionError.corruptedIndex
                         }
                         parentQueue.append(indexed.id)
-                    } else if node.fileType == .regularFile {
-                        sawRegularFile = true
                     }
                     records.append(try Self.makeRedactedRecord(from: indexed))
                     if records.count >= budgetCutoff {
-                        // 超过预算时仍有未遍历尾部，绝不可标为 `.complete`；已知权限缺口保留。
                         let truncatedCoverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .unknown
                         return NLQueryIndexSnapshot(coverage: truncatedCoverage, records: records)
                     }
@@ -138,15 +129,9 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
             }
         }
 
-        // 仅当来源声明为全量文件扫描、非空、实际观测到普通文件节点且无权限缺口时，才可标为 `.complete`。
-        let coverage: NLQueryIndexCoverage
-        if hasPermissionGap {
-            coverage = .partialPermissionGap
-        } else if allowsCompleteFileCoverage, !records.isEmpty, sawRegularFile {
-            coverage = .complete
-        } else {
-            coverage = .unknown
-        }
+        // 本阶段 StorageActor 无同一批次的普通文件级完整覆盖证明；
+        // 有权限缺口时返回 .partialPermissionGap，其余保守返回 .unknown，绝不误报 .complete。
+        let coverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .unknown
         return NLQueryIndexSnapshot(coverage: coverage, records: records)
     }
 

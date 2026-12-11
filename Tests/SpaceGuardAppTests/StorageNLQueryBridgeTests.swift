@@ -43,8 +43,8 @@ struct StorageNLQueryBridgeTests {
         try await storage.close()
     }
 
-    @Test("运行中、缺失、已完成但零节点以及仅目录扫描均绝不标为 complete")
-    func incompleteEmptyCompletedOrDirectoryOnlyScansNeverClaimComplete() async throws {
+    @Test("运行中、缺失、零节点、仅目录以及部分普通文件扫描均绝不标为 complete")
+    func scansWithoutStorageCoverageProofNeverClaimComplete() async throws {
         let context = try TempStorageContext()
         defer { context.cleanup() }
 
@@ -57,7 +57,7 @@ struct StorageNLQueryBridgeTests {
             startedAt: context.referenceDate.addingTimeInterval(-300)
         )
         let runningExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: runningScanID))
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: runningScanID))
         )
         await runningExecutor.setEnabled(true)
         #expect(
@@ -65,7 +65,7 @@ struct StorageNLQueryBridgeTests {
                 == .success(.emptyWithCoverageGap(coverage: .unknown))
         )
 
-        // 2. 已完成但零节点（finishScan 不强制写入 FileNode）
+        // 2. 已完成但零节点
         let emptyCompletedScanID = try await storage.beginScan(
             rootPath: "/Synthetic/Users/alice",
             volumeUUID: UUID(),
@@ -78,7 +78,7 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 0
         )
         let emptyCompletedExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: emptyCompletedScanID))
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: emptyCompletedScanID))
         )
         await emptyCompletedExecutor.setEnabled(true)
         #expect(
@@ -86,30 +86,56 @@ struct StorageNLQueryBridgeTests {
                 == .success(.emptyWithCoverageGap(coverage: .unknown))
         )
 
-        // 3. 已完成但仅含目录节点（即使误传 fullFileNodeScan 或明确 directoryOnlyScan，对文件查询均不得标 complete）
+        // 3. 已完成但仅含目录节点
         let dirOnlyScanID = try await seedDirectoryOnlyCompletedScan(storage: storage, referenceDate: context.referenceDate)
-        for source in [
-            StorageNLQueryIndexSource.directoryOnlyScan(scanID: dirOnlyScanID),
-            StorageNLQueryIndexSource.fullFileNodeScan(scanID: dirOnlyScanID)
-        ] {
-            let dirOnlyExecutor = NLQueryReadOnlyExecutor(
-                indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: source)
-            )
-            await dirOnlyExecutor.setEnabled(true)
-            let fileQueryResult = await dirOnlyExecutor.execute(
-                query: "find files",
-                evaluatedAt: context.referenceDate
-            )
-            guard case let .success(.noMatches(_, coverage)) = fileQueryResult else {
-                Issue.record("仅目录扫描查找普通文件应返回 noMatches 且不标 complete，实际：\(fileQueryResult)")
-                return
-            }
-            #expect(coverage == .unknown)
+        let dirOnlyExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: dirOnlyScanID))
+        )
+        await dirOnlyExecutor.setEnabled(true)
+        let dirFileQueryResult = await dirOnlyExecutor.execute(
+            query: "find files",
+            evaluatedAt: context.referenceDate
+        )
+        guard case let .success(.noMatches(_, dirCoverage)) = dirFileQueryResult else {
+            Issue.record("仅目录扫描查找普通文件应返回 noMatches 且不标 complete，实际：\(dirFileQueryResult)")
+            return
         }
+        #expect(dirCoverage == .unknown)
 
-        // 4. 不存在的 scanID
+        // 4. 已完成但只保存了部分普通文件节点（有一条 regularFile 仍不能证明索引完整）
+        let partialFilesScanID = try await seedPartialRegularFilesCompletedScan(
+            storage: storage,
+            referenceDate: context.referenceDate
+        )
+        let partialFilesExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: partialFilesScanID))
+        )
+        await partialFilesExecutor.setEnabled(true)
+
+        let partialMatched = await partialFilesExecutor.execute(
+            query: "find files",
+            evaluatedAt: context.referenceDate
+        )
+        guard case let .success(.matched(partialPage)) = partialMatched else {
+            Issue.record("部分普通文件扫描应保留可展示命中，实际：\(partialMatched)")
+            return
+        }
+        #expect(partialPage.items.count == 1)
+        #expect(partialPage.coverage == .unknown)
+
+        let partialMissed = await partialFilesExecutor.execute(
+            query: "find files and using at least 999GB",
+            evaluatedAt: context.referenceDate
+        )
+        guard case let .success(.noMatches(_, partialNoMatchCoverage)) = partialMissed else {
+            Issue.record("部分普通文件扫描未命中时不得标为 complete，实际：\(partialMissed)")
+            return
+        }
+        #expect(partialNoMatchCoverage == .unknown)
+
+        // 5. 不存在的 scanID
         let missingExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: 99_999))
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: 99_999))
         )
         await missingExecutor.setEnabled(true)
         #expect(
@@ -132,11 +158,11 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 0
         )
 
-        let adapter = StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: scanID))
+        let adapter = StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
         let executor = NLQueryReadOnlyExecutor(indexProvider: adapter)
         await executor.setEnabled(true)
 
-        // 中文筛选：大于等于 1GiB 且最后修改超过 30 天的缓存（仅命中 2 个已知旧缓存，modifiedAt == nil 节点绝不伪造命中）
+        // 中文筛选：大于等于 1GiB 且最后修改超过 30 天的缓存（命中 2 个已知旧缓存，modifiedAt == nil 节点绝不伪造命中）
         let zhResult = await executor.execute(
             query: "查找缓存且至少占用1GiB且最后修改超过30天",
             page: NLQueryPageRequest(offset: 0, pageSize: 1),
@@ -147,7 +173,7 @@ struct StorageNLQueryBridgeTests {
             Issue.record("预期返回 matched 分页结果，实际为：\(zhResult)")
             return
         }
-        #expect(page0.coverage == .complete)
+        #expect(page0.coverage == .unknown)
         #expect(page0.totalMatchedInSnapshot == 2)
         #expect(page0.hasMoreWithinLimit == true)
         #expect(page0.items.count == 1)
@@ -239,7 +265,7 @@ struct StorageNLQueryBridgeTests {
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: scanID))
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
         )
         await executor.setEnabled(true)
 
@@ -271,14 +297,14 @@ struct StorageNLQueryBridgeTests {
         defer { context.cleanup() }
 
         let storage = try StorageActor(databaseURL: context.dbURL)
-        let completeScanID = try await seedCompletedScan(
+        let scanID = try await seedCompletedScan(
             storage: storage,
             referenceDate: context.referenceDate,
             inaccessibleCount: 0
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: completeScanID)),
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID)),
             maxSnapshotRecords: 3
         )
         await executor.setEnabled(true)
@@ -293,7 +319,7 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 2
         )
         let gapExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: gapScanID)),
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: gapScanID)),
             maxSnapshotRecords: 3
         )
         await gapExecutor.setEnabled(true)
@@ -330,6 +356,37 @@ struct StorageNLQueryBridgeTests {
                     fileType: .directory,
                     size: SizeMetrics(logicalBytes: 2_000_000_000, allocatedBytes: 2_000_000_000),
                     timestamps: TimestampSet(modifiedAt: referenceDate.addingTimeInterval(-40 * 86_400), firstSeenAt: referenceDate),
+                    lastSeenAt: referenceDate,
+                    permissionState: .accessible
+                )
+            ],
+            scanID: scanID
+        )
+        try await storage.finishScan(
+            id: scanID,
+            status: .completed,
+            finishedAt: referenceDate,
+            inaccessibleCount: 0
+        )
+        return scanID
+    }
+
+    private func seedPartialRegularFilesCompletedScan(storage: StorageActor, referenceDate: Date) async throws -> Int64 {
+        let scanID = try await storage.beginScan(
+            rootPath: "/Synthetic/Users/alice",
+            volumeUUID: UUID(),
+            startedAt: referenceDate.addingTimeInterval(-80)
+        )
+        _ = try await storage.appendFileNodes(
+            [
+                FileNode(
+                    parentID: nil,
+                    name: "partial-sample.bin",
+                    path: "/Synthetic/Users/alice/Documents/partial-sample.bin",
+                    identity: FileIdentity(volumeID: 1, fileID: 400),
+                    fileType: .regularFile,
+                    size: SizeMetrics(logicalBytes: 64_000_000, allocatedBytes: 64_000_000),
+                    timestamps: TimestampSet(modifiedAt: referenceDate.addingTimeInterval(-10 * 86_400), firstSeenAt: referenceDate),
                     lastSeenAt: referenceDate,
                     permissionState: .accessible
                 )
