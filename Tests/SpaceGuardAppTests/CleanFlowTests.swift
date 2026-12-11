@@ -2187,7 +2187,13 @@ final class CleanFlowTests: XCTestCase {
         final class SuspendingOTAController: OTARulePackControlling, @unchecked Sendable {
             private let lock = NSLock()
             private var pendingContinuation: CheckedContinuation<Void, Never>?
-            private(set) var syncCallCount = 0
+            private var entered = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var rawSyncCallCount = 0
+
+            var syncCallCount: Int {
+                lock.withLock { rawSyncCallCount }
+            }
 
             func loadStatus() async -> CleanOTAStatusSnapshot {
                 CleanOTAStatusSnapshot(supportsManualSync: true)
@@ -2202,11 +2208,33 @@ final class CleanFlowTests: XCTestCase {
             }
 
             func checkForUpdatesManually() async throws -> CleanOTAStatusSnapshot {
-                lock.withLock { syncCallCount += 1 }
                 await withCheckedContinuation { continuation in
-                    lock.withLock { pendingContinuation = continuation }
+                    let waitersToResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                        rawSyncCallCount += 1
+                        pendingContinuation = continuation
+                        entered = true
+                        let waiters = enteredWaiters
+                        enteredWaiters.removeAll()
+                        return waiters
+                    }
+                    waitersToResume.forEach { $0.resume() }
                 }
                 return CleanOTAStatusSnapshot(activeVersion: "1.0.1", supportsManualSync: true)
+            }
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { continuation in
+                    let shouldResumeImmediately = lock.withLock { () -> Bool in
+                        if entered {
+                            return true
+                        }
+                        enteredWaiters.append(continuation)
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                    }
+                }
             }
 
             func resume() {
@@ -2226,7 +2254,7 @@ final class CleanFlowTests: XCTestCase {
         let firstTask = Task {
             await concurrentVM.checkForOTAUpdatesManually()
         }
-        await Task.yield()
+        await suspendingController.waitUntilEntered()
         XCTAssertTrue(concurrentVM.isPerformingOTAOperation)
 
         // 进行中触发第二次变更必须被单飞互斥拒绝，不重入控制器
