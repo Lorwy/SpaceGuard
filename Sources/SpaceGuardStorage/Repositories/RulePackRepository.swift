@@ -40,21 +40,56 @@ extension FeatureLedger {
             FROM RulePackVersion WHERE source = ? AND is_active = 1
             """,
             [.text(source.rawValue)]
-        ) { row in
-            let signature: Data?
-            if let encoded = try row.optionalText(2) {
-                guard let decoded = Data(base64Encoded: encoded), decoded.count == 64 else {
-                    throw invalid("invalid stored Ed25519 signature bytes")
-                }
-                signature = decoded
-            } else {
-                signature = nil
+        ) { try decodeRulePackVersion($0) }.first
+    }
+
+    /// 停用指定来源的活动版本留档（保留历史记录与回滚资格，用于回退至无 OTA 基线或可信基线恢复）。
+    public func deactivateRulePack(source: RulePackSource) throws {
+        try database.transaction {
+            try clearRulePackActivation(source)
+        }
+    }
+
+    /// 按来源与版本号精确读取规则包留档记录。
+    public func rulePackVersion(source: RulePackSource, version: String) throws -> RulePackVersion? {
+        try database.query(
+            """
+            SELECT version, source, signature_ed25519, installed_at, is_active, rollback_eligible
+            FROM RulePackVersion WHERE source = ? AND version = ?
+            """,
+            [.text(source.rawValue), .ledgerText(version)]
+        ) { try decodeRulePackVersion($0) }.first
+    }
+
+    /// 读取指定来源的全部规则包留档记录（按安装时间与版本号升序）。
+    public func allRulePackVersions(source: RulePackSource) throws -> [RulePackVersion] {
+        try database.query(
+            """
+            SELECT version, source, signature_ed25519, installed_at, is_active, rollback_eligible
+            FROM RulePackVersion WHERE source = ? ORDER BY installed_at ASC, version ASC
+            """,
+            [.text(source.rawValue)]
+        ) { try decodeRulePackVersion($0) }
+    }
+
+    private func decodeRulePackVersion(_ row: SQLRow) throws -> RulePackVersion {
+        let signature: Data?
+        if let encoded = try row.optionalText(2) {
+            guard let decoded = Data(base64Encoded: encoded), decoded.count == 64 else {
+                throw invalid("invalid stored Ed25519 signature bytes")
             }
-            return try RulePackVersion(
-                version: row.text(0), source: row.ledgerCode(1), signatureEd25519: signature,
-                installedAt: row.ledgerTime(3), isActive: row.integer(4) == 1, rollbackEligible: row.integer(5) == 1
-            )
-        }.first
+            signature = decoded
+        } else {
+            signature = nil
+        }
+        return try RulePackVersion(
+            version: row.text(0),
+            source: row.ledgerCode(1),
+            signatureEd25519: signature,
+            installedAt: row.ledgerTime(3),
+            isActive: row.integer(4) == 1,
+            rollbackEligible: row.integer(5) == 1
+        )
     }
 
     /// 针对已具备回滚资格的版本登记活动状态。资格策略和回滚校验由规则模块承担。

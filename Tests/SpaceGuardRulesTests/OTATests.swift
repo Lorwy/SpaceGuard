@@ -2280,6 +2280,260 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(status.lastCheckAttemptAt == nil)
         #expect(!status.isChecking)
     }
+
+    @Test("OTAManagerActor 与 FeatureLedger 全生命周期双写同步及跨重启一致性核验")
+    func otaManagerAndFeatureLedgerLifecycleSyncAcrossRestarts() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerSync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTASyncV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.sync.v2", packVersion: "2.0.0", path: "~/Library/Caches/OTASyncV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let ledger1 = try FeatureLedger(databaseURL: dbURL)
+        let fetcher = MockOTAFetcher(payload: v1)
+        let manager1 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger1,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(180) }
+        )
+        #expect(await !manager1.isArchivePausedForRecovery())
+
+        _ = try await manager1.applyUpdate()
+        await fetcher.setPayload(v2)
+        _ = try await manager1.applyUpdate()
+
+        #expect(try await ledger1.activeRulePack(source: .ota)?.version == "2.0.0")
+        #expect(try await ledger1.cleanupRules(source: .ota, version: "2.0.0").map(\.id) == ["ota.sync.v2"])
+        try await ledger1.close()
+
+        // 重启后用新 Ledger 实例打开并审计一致性
+        let ledger2 = try FeatureLedger(databaseURL: dbURL)
+        let manager2 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger2,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(240) }
+        )
+        let snap2 = await manager2.currentStatusSnapshot()
+        #expect(!snap2.isArchiveLocked)
+        #expect(snap2.activeVersion == "2.0.0")
+
+        // 回滚至 v1，再回滚至无 OTA 基线，均同步更新账本并在重启后通过一致性审计
+        let rolledToV1 = try await manager2.rollbackToPrevious()
+        #expect(rolledToV1 == "1.0.0")
+        #expect(try await ledger2.activeRulePack(source: .ota)?.version == "1.0.0")
+
+        let rolledToBaseline = try await manager2.rollbackToPrevious()
+        #expect(rolledToBaseline == nil)
+        #expect(try await ledger2.activeRulePack(source: .ota) == nil)
+        try await ledger2.close()
+
+        let ledger3 = try FeatureLedger(databaseURL: dbURL)
+        let manager3 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger3,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+        let snap3 = await manager3.currentStatusSnapshot()
+        #expect(!snap3.isArchiveLocked)
+        #expect(snap3.activeVersion == nil)
+        try await ledger3.close()
+    }
+
+    @Test("启动发现 OTA 档案与 FeatureLedger 漂移时立即 fail-closed 锁定并降级基线")
+    func otaManagerLocksFailClosedWhenStartupLedgerDivergesFromArchive() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerDiverge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.diverge.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTADivergeV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        // 先仅用无 ledger 管理器写入档案 v1，此时账本内没有任何记录 -> 启动审计必须锁定
+        let fetcher = MockOTAFetcher(payload: v1)
+        let archiveOnlyManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await archiveOnlyManager.applyUpdate()
+
+        let emptyLedger = try FeatureLedger(databaseURL: dbURL)
+        let lockedManager = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: emptyLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(120) }
+        )
+        let snap = await lockedManager.currentStatusSnapshot()
+        #expect(snap.isArchiveLocked)
+        #expect(snap.activeVersion == nil)
+        #expect(snap.lockReason != nil)
+        try await emptyLedger.close()
+    }
+
+    @Test("OTA 双写账本中途失败时立即 fail-closed 锁定并在可信恢复后对齐解锁")
+    func otaManagerDualWriteFailureLocksAndSupportsTrustedRecoveryAlignment() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTALedgerFail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let dbURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dual.v1", packVersion: "1.0.0", path: "~/Library/Caches/OTADualV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dual.v2", packVersion: "2.0.0", path: "~/Library/Caches/OTADualV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(180),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let failNextSync = ManagedAtomicFlag()
+        failNextSync.mark()
+
+        let ledger1 = try FeatureLedger(databaseURL: dbURL)
+        let fetcher = MockOTAFetcher(payload: v1)
+        let manager1 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger1,
+            beforeLedgerSyncHook: {
+                if failNextSync.value {
+                    throw SpaceGuardError.storageError(reason: "模拟 FeatureLedger 双写中断")
+                }
+            },
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+
+        do {
+            _ = try await manager1.applyUpdate()
+            Issue.record("双写中断应抛出 SpaceGuardError")
+        } catch is SpaceGuardError {}
+        let lockedSnap = await manager1.currentStatusSnapshot()
+        #expect(lockedSnap.isArchiveLocked)
+        #expect(lockedSnap.activeVersion == nil)
+        #expect(try await ledger1.activeRulePack(source: .ota) == nil)
+
+        // 账本同步钩子仍失败时，recoverLockedArchiveToBaseline 必须拒绝解锁且不动档案
+        do {
+            _ = try await manager1.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: baseDate)
+            Issue.record("账本同步失败时应拒绝恢复并抛出 SpaceGuardError")
+        } catch is SpaceGuardError {}
+        #expect(await manager1.isArchivePausedForRecovery())
+        try await ledger1.close()
+
+        // 取消故障注入并用新 Ledger 实例启动：启动审计仍保持锁定；执行可信恢复后对齐解锁
+        let ledger2 = try FeatureLedger(databaseURL: dbURL)
+        let manager2 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger2,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(240) }
+        )
+        #expect(await manager2.isArchivePausedForRecovery())
+
+        let recoveryResult = try await manager2.recoverLockedArchive(
+            with: v2,
+            trustedMinimumPublishedAt: baseDate
+        )
+        #expect(recoveryResult.activeVersion == "2.0.0")
+        #expect(await !manager2.isArchivePausedForRecovery())
+        #expect(try await ledger2.activeRulePack(source: .ota)?.version == "2.0.0")
+        try await ledger2.close()
+
+        // 再次重启以正常账本核验完全一致
+        let ledger3 = try FeatureLedger(databaseURL: dbURL)
+        let manager3 = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger3,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+        let snap3 = await manager3.currentStatusSnapshot()
+        #expect(!snap3.isArchiveLocked)
+        #expect(snap3.activeVersion == "2.0.0")
+        try await ledger3.close()
+    }
 }
 
 private final class ManagedAtomicFlag: @unchecked Sendable {

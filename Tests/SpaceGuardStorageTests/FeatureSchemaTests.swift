@@ -279,7 +279,20 @@ struct FeatureSchemaTests {
         try await ledger.recordRulePackRollback(source: .ota, to: "1")
         #expect(try await ledger.activeRulePack(source: .ota) == first)
         #expect(try await ledger.cleanupRules(source: .ota, version: "1") == [rule])
+        #expect(try await ledger.rulePackVersion(source: .ota, version: "1") == first)
+        #expect(try await ledger.rulePackVersion(source: .ota, version: "missing") == nil)
+        let allVersions = try await ledger.allRulePackVersions(source: .ota)
+        #expect(allVersions.map(\.version) == ["1", "2"])
+
+        try await ledger.deactivateRulePack(source: .ota)
+        #expect(try await ledger.activeRulePack(source: .ota) == nil)
+        #expect(try await ledger.allRulePackVersions(source: .ota).count == 2)
         try await ledger.close()
+
+        let reopened = try FeatureLedger(databaseURL: fixture.url)
+        #expect(try await reopened.activeRulePack(source: .ota) == nil)
+        #expect(try await reopened.rulePackVersion(source: .ota, version: "1")?.rollbackEligible == true)
+        try await reopened.close()
     }
 
     @Test func operationAndOrderedItemsCommitTogetherAndRetainExactManifest() async throws {
