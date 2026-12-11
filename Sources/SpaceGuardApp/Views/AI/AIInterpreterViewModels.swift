@@ -89,6 +89,7 @@ public final class AIInterpreterViewModel {
     private let authorizedSession: AuthorizedSession?
     private let denylist: HardcodedDenylist
     private let homeDirectory: String
+    @ObservationIgnored private let onBeforeAuthorityCommit: (@Sendable () async -> Void)?
     @ObservationIgnored private var draftMutationEpoch: UInt64 = 0
     private var pendingAuthorizedApproval: PendingAuthorizedApproval?
     @ObservationIgnored private var activeAuthorizedTask: Task<AIRiskGateEvaluation, Error>?
@@ -157,6 +158,7 @@ public final class AIInterpreterViewModel {
         self.authorizedSession = nil
         self.denylist = denylist
         self.homeDirectory = homeDirectory
+        self.onBeforeAuthorityCommit = nil
     }
 
     /// 由单一权威 `AIConsentAndConfigurationAuthority` 派生受控传输客户端，确保预览、授权、取消与传输同源。
@@ -183,6 +185,34 @@ public final class AIInterpreterViewModel {
         self.endpointURLString = initialConfig.endpointURL?.absoluteString ?? ""
         self.modelName = initialConfig.modelName
         self.keychainAccount = initialConfig.keychainAccount ?? ""
+        self.onBeforeAuthorityCommit = nil
+    }
+
+    internal init(
+        authority: AIConsentAndConfigurationAuthority,
+        keychain: any AIKeychainStoring = InMemoryAIKeychainStore(),
+        transport: any AIHTTPTransporting,
+        interpreter: AIInterpreterActor = AIInterpreterActor(),
+        denylist: HardcodedDenylist = HardcodedDenylist(),
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        onBeforeAuthorityCommit: (@Sendable () async -> Void)?
+    ) {
+        let initialConfig = authority.currentConfigurationState().configuration
+        let client = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist
+        )
+        self.interpreter = interpreter
+        self.authorizedSession = AuthorizedSession(authority: authority, client: client)
+        self.denylist = denylist
+        self.homeDirectory = homeDirectory
+        self.mode = initialConfig.mode
+        self.endpointURLString = initialConfig.endpointURL?.absoluteString ?? ""
+        self.modelName = initialConfig.modelName
+        self.keychainAccount = initialConfig.keychainAccount ?? ""
+        self.onBeforeAuthorityCommit = onBeforeAuthorityCommit
     }
 
     private func invalidateConsentAndPreview() {
@@ -245,6 +275,7 @@ public final class AIInterpreterViewModel {
         let capturedEpoch = draftMutationEpoch
         let config = currentDraftConfiguration()
         let actorGeneration = await interpreter.updateConfiguration(config)
+        await onBeforeAuthorityCommit?()
         guard let session = authorizedSession else {
             return actorGeneration
         }

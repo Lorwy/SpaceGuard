@@ -411,13 +411,79 @@ final class AIInterpreterFlowTests: XCTestCase {
 
     @MainActor
     func testStaleConfigOrPreviewTaskCannotOverwriteRevokedMode() async throws {
+        final class CommitBarrier: @unchecked Sendable {
+            private let lock = NSLock()
+            private var enteredCount = 0
+            private var enteredWaiters: [(id: UUID, gate: BoundedSignalGate)] = []
+            private var isReleased = false
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func enterAndPause() async {
+                let matched: [BoundedSignalGate] = lock.withLock {
+                    enteredCount += 1
+                    guard enteredCount >= 2 else { return [] }
+                    let pending = enteredWaiters.map(\.gate)
+                    enteredWaiters.removeAll()
+                    return pending
+                }
+                matched.forEach { $0.complete(with: .success(())) }
+                await withCheckedContinuation { cont in
+                    let shouldResume = lock.withLock { () -> Bool in
+                        if isReleased { return true }
+                        releaseWaiters.append(cont)
+                        return false
+                    }
+                    if shouldResume {
+                        cont.resume()
+                    }
+                }
+            }
+
+            func waitUntilBothEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+                try await awaitSignalWithTimeout(
+                    description: "等待旧配置与预览任务同时抵达权威提交边界",
+                    timeoutSeconds: timeoutSeconds,
+                    enqueue: { [self] waiterID, gate in
+                        lock.withLock {
+                            if enteredCount >= 2 { return true }
+                            enteredWaiters.append((id: waiterID, gate: gate))
+                            return false
+                        }
+                    },
+                    removeWaiter: { [self] waiterID in
+                        lock.withLock {
+                            guard let idx = enteredWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                            return enteredWaiters.remove(at: idx).gate
+                        }
+                    }
+                )
+            }
+
+            func release() {
+                let pending = lock.withLock { () -> (entered: [BoundedSignalGate], release: [CheckedContinuation<Void, Never>]) in
+                    isReleased = true
+                    let e = enteredWaiters.map(\.gate)
+                    enteredWaiters.removeAll()
+                    let r = releaseWaiters
+                    releaseWaiters.removeAll()
+                    return (e, r)
+                }
+                pending.entered.forEach { $0.complete(with: .failure(CancellationError())) }
+                pending.release.forEach { $0.resume() }
+            }
+        }
+
         let authority = AIConsentAndConfigurationAuthority()
         let transport = StubAIHTTPTransport()
+        let barrier = CommitBarrier()
         let vm = AIInterpreterViewModel(
             authority: authority,
             keychain: InMemoryAIKeychainStore(),
             transport: transport,
-            homeDirectory: Self.testHome
+            homeDirectory: Self.testHome,
+            onBeforeAuthorityCommit: {
+                await barrier.enterAndPause()
+            }
         )
         let target = makeSSHKeyTarget()
 
@@ -425,15 +491,21 @@ final class AIInterpreterFlowTests: XCTestCase {
         vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
         vm.modelName = "qwen2.5"
 
-        // 启动旧配置/预览任务（让其先抓取 .local 草稿并挂起在 actor 边界），随后立即撤回全部授权
+        // 启动旧配置/预览任务并确定性等待其跨过 actor 更新停留在提交边界，随后再撤回全部授权
         let staleConfigTask = Task {
             await vm.applyConfiguration()
         }
         let stalePreviewTask = Task {
             await vm.prepareEnvelopePreview(for: target)
         }
-        await Task.yield()
+        defer {
+            barrier.release()
+            staleConfigTask.cancel()
+            stalePreviewTask.cancel()
+        }
+        try await barrier.waitUntilBothEntered()
         vm.revokeAllAuthorizedAccess()
+        barrier.release()
 
         _ = await staleConfigTask.value
         await stalePreviewTask.value
@@ -794,23 +866,23 @@ final class AIInterpreterFlowTests: XCTestCase {
             private let lock = NSLock()
             private var connectivityContinuation: CheckedContinuation<Void, Error>?
             private var connectivityEntered = false
-            private var connectivityWaiters: [CheckedContinuation<Void, Never>] = []
+            private var connectivityWaiters: [(id: UUID, gate: BoundedSignalGate)] = []
 
             private var explainContinuation: CheckedContinuation<Data, Error>?
             private var explainEntered = false
-            private var explainWaiters: [CheckedContinuation<Void, Never>] = []
+            private var explainWaiters: [(id: UUID, gate: BoundedSignalGate)] = []
 
             func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
                 _ = configuration
                 try await withCheckedThrowingContinuation { cont in
-                    let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    let waiters = lock.withLock { () -> [BoundedSignalGate] in
                         connectivityContinuation = cont
                         connectivityEntered = true
-                        let pending = connectivityWaiters
+                        let pending = connectivityWaiters.map(\.gate)
                         connectivityWaiters.removeAll()
                         return pending
                     }
-                    waiters.forEach { $0.resume() }
+                    waiters.forEach { $0.complete(with: .success(())) }
                 }
             }
 
@@ -818,37 +890,55 @@ final class AIInterpreterFlowTests: XCTestCase {
                 _ = requestData
                 _ = configuration
                 return try await withCheckedThrowingContinuation { cont in
-                    let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    let waiters = lock.withLock { () -> [BoundedSignalGate] in
                         explainContinuation = cont
                         explainEntered = true
-                        let pending = explainWaiters
+                        let pending = explainWaiters.map(\.gate)
                         explainWaiters.removeAll()
                         return pending
                     }
-                    waiters.forEach { $0.resume() }
+                    waiters.forEach { $0.complete(with: .success(())) }
                 }
             }
 
-            func waitUntilConnectivityEntered() async {
-                await withCheckedContinuation { cont in
-                    let shouldResume = lock.withLock { () -> Bool in
-                        if connectivityEntered { return true }
-                        connectivityWaiters.append(cont)
-                        return false
+            func waitUntilConnectivityEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+                try await awaitSignalWithTimeout(
+                    description: "等待连通性诊断进入挂起",
+                    timeoutSeconds: timeoutSeconds,
+                    enqueue: { [self] waiterID, gate in
+                        lock.withLock {
+                            if connectivityEntered { return true }
+                            connectivityWaiters.append((id: waiterID, gate: gate))
+                            return false
+                        }
+                    },
+                    removeWaiter: { [self] waiterID in
+                        lock.withLock {
+                            guard let idx = connectivityWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                            return connectivityWaiters.remove(at: idx).gate
+                        }
                     }
-                    if shouldResume { cont.resume() }
-                }
+                )
             }
 
-            func waitUntilExplainEntered() async {
-                await withCheckedContinuation { cont in
-                    let shouldResume = lock.withLock { () -> Bool in
-                        if explainEntered { return true }
-                        explainWaiters.append(cont)
-                        return false
+            func waitUntilExplainEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+                try await awaitSignalWithTimeout(
+                    description: "等待离线解释进入挂起",
+                    timeoutSeconds: timeoutSeconds,
+                    enqueue: { [self] waiterID, gate in
+                        lock.withLock {
+                            if explainEntered { return true }
+                            explainWaiters.append((id: waiterID, gate: gate))
+                            return false
+                        }
+                    },
+                    removeWaiter: { [self] waiterID in
+                        lock.withLock {
+                            guard let idx = explainWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                            return explainWaiters.remove(at: idx).gate
+                        }
                     }
-                    if shouldResume { cont.resume() }
-                }
+                )
             }
 
             func resumeConnectivity() {
@@ -868,9 +958,27 @@ final class AIInterpreterFlowTests: XCTestCase {
                 }
                 cont?.resume(with: result)
             }
+
+            func cancelPending() {
+                let pending = lock.withLock {
+                    let c = connectivityContinuation
+                    connectivityContinuation = nil
+                    let e = explainContinuation
+                    explainContinuation = nil
+                    let cWaiters = connectivityWaiters.map(\.gate)
+                    connectivityWaiters.removeAll()
+                    let eWaiters = explainWaiters.map(\.gate)
+                    explainWaiters.removeAll()
+                    return (c, e, cWaiters + eWaiters)
+                }
+                pending.0?.resume(throwing: CancellationError())
+                pending.1?.resume(throwing: CancellationError())
+                pending.2.forEach { $0.complete(with: .failure(CancellationError())) }
+            }
         }
 
         let simulator = SuspendingConnectivityAndExplainSimulator()
+        defer { simulator.cancelPending() }
         let actor = AIInterpreterActor(
             offlineSimulator: simulator,
             denylist: HardcodedDenylist(homeDirectory: Self.testHome)
@@ -890,7 +998,8 @@ final class AIInterpreterFlowTests: XCTestCase {
         let task1 = Task {
             await vm.testConnectivityOfflineSimulation()
         }
-        await simulator.waitUntilConnectivityEntered()
+        defer { task1.cancel() }
+        try await simulator.waitUntilConnectivityEntered()
         XCTAssertTrue(vm.isBusy)
 
         // 2. 取消当前请求后，立即启动较新的离线解释任务并等待其挂起
@@ -900,7 +1009,8 @@ final class AIInterpreterFlowTests: XCTestCase {
         let task2 = Task {
             await vm.explainTargetOfflineSimulation(target)
         }
-        await simulator.waitUntilExplainEntered()
+        defer { task2.cancel() }
+        try await simulator.waitUntilExplainEntered()
         XCTAssertTrue(vm.isBusy)
 
         // 3. 放行已取消的旧连通性诊断 -> 绝不能冲掉 task2 的 isBusy 或发布过期诊断
