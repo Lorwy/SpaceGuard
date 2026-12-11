@@ -2923,8 +2923,33 @@ final class CleanFlowTests: XCTestCase {
         writerVM.confirmationDraft.isR1Confirmed = true
         let executed = await writerVM.confirmAndExecute()
         XCTAssertEqual(executed?.status, .completed)
+
+        // 2a. 在同一进程仍有活跃 FeatureLedger（executor/undoExecutor 尚未 close）时，必须在打开 FD 前直接拒绝，且绝不干扰现有连接
+        let activeReadOnlyService = ReadOnlyPersistedOpsService(databaseURL: dbURL)
+        do {
+            _ = try await activeReadOnlyService.loadRecentHistory(limit: 10)
+            XCTFail("同进程仍有活跃 FeatureLedger 时必须在打开前直接拒绝")
+        } catch is SpaceGuardError {}
+
         try await executor.close()
         try await undoExecutor.close()
+
+        // 2b. 非 .sqlite 扩展名或硬链接（st_nlink > 1）文件必须在打开前拒绝
+        let nonSQLiteURL = ledgerDir.appendingPathComponent("other.database")
+        try Data("not-sqlite".utf8).write(to: nonSQLiteURL)
+        do {
+            _ = try await ReadOnlyPersistedOpsService(databaseURL: nonSQLiteURL).loadRecentHistory(limit: 10)
+            XCTFail("非 .sqlite 扩展名必须拒绝")
+        } catch is SpaceGuardError {}
+        try? FileManager.default.removeItem(at: nonSQLiteURL)
+
+        let hardlinkURL = ledgerDir.appendingPathComponent("hardlink.sqlite")
+        try FileManager.default.linkItem(at: dbURL, to: hardlinkURL)
+        do {
+            _ = try await ReadOnlyPersistedOpsService(databaseURL: hardlinkURL).loadRecentHistory(limit: 10)
+            XCTFail("多硬链接账本（st_nlink > 1）必须拒绝")
+        } catch is SpaceGuardError {}
+        try? FileManager.default.removeItem(at: hardlinkURL)
 
         // 清理可能存在的 -wal/-shm 以便对比只读加载零副作用
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: dbURL.path + "-wal"))

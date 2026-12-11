@@ -83,8 +83,9 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         guard dbURL.isFileURL,
               !dbURL.hasDirectoryPath,
               !dbURL.path.isEmpty,
-              !dbURL.path.utf8.contains(0) else {
-            throw SpaceGuardError.storageError(reason: "事务账本路径不合法：\(dbURL.path)")
+              !dbURL.path.utf8.contains(0),
+              dbURL.pathExtension.lowercased() == "sqlite" else {
+            throw SpaceGuardError.storageError(reason: "仅支持选择扩展名为 .sqlite 的离线事务账本文件：\(dbURL.path)")
         }
 
         let parentURL = dbURL.deletingLastPathComponent()
@@ -116,10 +117,47 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         }
         defer { Darwin.close(parentFD) }
 
-        // 1. 检查 SQLite sidecar（-wal / -journal）：存在非空或非常规文件时拒绝读取不完整账本
+        var mountInfo = statfs()
+        guard Darwin.fstatfs(parentFD, &mountInfo) == 0,
+              (mountInfo.f_flags & UInt32(MNT_LOCAL)) != 0 else {
+            throw SpaceGuardError.storageError(reason: "只读模式仅支持本地挂载卷上的事务账本：\(resolvedParent)")
+        }
+
+        // 1. 检查 SQLite sidecar（-wal / -journal / -shm）：存在非空或非常规文件时拒绝读取不完整账本
         try Self.ensureNoPendingSQLiteSidecars(in: parentFD, databaseName: dbName, basePath: dbURL.path)
 
-        // 2. 纯只读读取 .reconciliation.json（绝不创建 .lock 文件），并保留读取前快照（absent / present+stat）
+        // 2. 在打开任何文件描述符前先通过 fstatat 校验常规单链接文件并向同进程 inode 门禁申请只读租约，
+        //    确保绝不会因 open/close 释放同进程已有 FeatureLedger 连接的 POSIX fcntl 锁
+        var preOpenStat = stat()
+        errno = 0
+        guard Darwin.fstatat(parentFD, dbName, &preOpenStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+            let err = errno
+            if err == ENOENT {
+                throw SpaceGuardError.storageError(reason: "选定的事务账本文件不存在：\(dbURL.path)")
+            }
+            throw Self.mapPosixError(err, operation: "fstatat(ledgerPreOpen)", path: dbURL.path)
+        }
+        guard (preOpenStat.st_mode & S_IFMT) == S_IFREG else {
+            throw SpaceGuardError.storageError(reason: "选定的事务账本路径不是常规文件（含符号链接或目录）：\(dbURL.path)")
+        }
+        guard preOpenStat.st_uid == Darwin.geteuid() else {
+            throw SpaceGuardError.permissionDenied(path: dbURL.path, errnoCode: EACCES)
+        }
+        guard preOpenStat.st_nlink == 1 else {
+            throw SpaceGuardError.storageError(reason: "只读模式拒绝读取存在多硬链接的事务账本（st_nlink=\(preOpenStat.st_nlink)）")
+        }
+        let ledgerIdentity = FileIdentity(
+            volumeID: UInt64(UInt32(bitPattern: preOpenStat.st_dev)),
+            fileID: UInt64(preOpenStat.st_ino)
+        )
+        guard let readOnlyLease = FeatureLedger.acquireReadOnlyLeaseIfIdle(for: ledgerIdentity) else {
+            throw SpaceGuardError.storageError(
+                reason: "当前进程内仍有活跃的 FeatureLedger 连接占用该账本，已拒绝打开文件描述符以保护 POSIX 锁安全"
+            )
+        }
+        defer { withExtendedLifetime(readOnlyLease) {} }
+
+        // 3. 纯只读读取 .reconciliation.json（绝不创建 .lock 文件），并保留读取前快照（absent / present+stat）
         let journalName = dbName + ".reconciliation.json"
         let journalPath = dbURL.appendingPathExtension("reconciliation.json").path
         let beforeJournal = try Self.readReconciliationSnapshotReadOnly(
@@ -150,8 +188,12 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         guard Darwin.fstat(dbFD, &beforeStat) == 0 else {
             throw Self.mapPosixError(errno, operation: "fstat(ledger)", path: dbURL.path)
         }
-        guard (beforeStat.st_mode & S_IFMT) == S_IFREG else {
-            throw SpaceGuardError.storageError(reason: "选定的事务账本路径不是常规文件：\(dbURL.path)")
+        guard (beforeStat.st_mode & S_IFMT) == S_IFREG,
+              Self.sameFileObservation(preOpenStat, beforeStat) else {
+            throw SpaceGuardError.toctouMismatch(
+                path: dbURL.path,
+                reason: "事务账本在申请租约与打开句柄之间发生变更"
+            )
         }
 
         let ledger = try FeatureLedger(readOnlyLedgerFrom: dbFD)
@@ -219,7 +261,7 @@ public final class ReadOnlyPersistedOpsService: CleanTransactionServicing, @unch
         databaseName: String,
         basePath: String
     ) throws {
-        for suffix in ["-wal", "-journal"] {
+        for suffix in ["-wal", "-journal", "-shm"] {
             let sidecarName = databaseName + suffix
             let sidecarPath = basePath + suffix
             var sidecarStat = stat()
@@ -647,7 +689,7 @@ struct OpsReadOnlyHostPage: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if let sqliteType = UTType(filenameExtension: "sqlite") {
-            panel.allowedContentTypes = [sqliteType, .database]
+            panel.allowedContentTypes = [sqliteType]
         }
         panel.prompt = isEnglish ? "Inspect" : "只读核验"
         guard panel.runModal() == .OK, let url = panel.url else { return }
