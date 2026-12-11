@@ -10,6 +10,8 @@ enum CleanHostSection: String, CaseIterable, Identifiable, Sendable {
     case selectedDirectoryDedupe
     /// 纯内存声明式规则 R0–R4 风险分级离线演示
     case ruleRiskPreview
+    /// 纯内存 AI/Dev 专项工程发现与脏 Git Worktree 保护离线演示
+    case devDiscoveryPreview
 
     var id: String { rawValue }
 }
@@ -365,17 +367,20 @@ struct CleanReadOnlyHostPage: View {
 
     @State private var selectedSection: CleanHostSection
     @State private var rulePreviewViewModel: CleanRuleRiskPreviewViewModel
+    @State private var devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel
 
     init(
         fdaChecker: FDAChecker,
         localization: LocalizationController,
         initialSection: CleanHostSection = .selectedDirectoryDedupe,
-        rulePreviewViewModel: CleanRuleRiskPreviewViewModel = CleanRuleRiskPreviewViewModel()
+        rulePreviewViewModel: CleanRuleRiskPreviewViewModel = CleanRuleRiskPreviewViewModel(),
+        devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel = DevDiscoveryReadOnlyPreviewViewModel()
     ) {
         self.fdaChecker = fdaChecker
         self.localization = localization
         self._selectedSection = State(initialValue: initialSection)
         self._rulePreviewViewModel = State(initialValue: rulePreviewViewModel)
+        self._devDiscoveryViewModel = State(initialValue: devDiscoveryViewModel)
     }
 
     private var isEnglish: Bool {
@@ -394,6 +399,7 @@ struct CleanReadOnlyHostPage: View {
                 Picker(isEnglish ? "Mode" : "子视图", selection: $selectedSection) {
                     Text(isEnglish ? "Selected Folder Dedupe" : "选定目录查重").tag(CleanHostSection.selectedDirectoryDedupe)
                     Text(isEnglish ? "Rule Risk Tiers (Offline Sample)" : "规则风险分级（离线样例）").tag(CleanHostSection.ruleRiskPreview)
+                    Text(isEnglish ? "Dev Builds & Git Guard (Sample)" : "开发构建与 Git 保护（样例）").tag(CleanHostSection.devDiscoveryPreview)
                 }
                 .pickerStyle(.segmented)
 
@@ -409,6 +415,12 @@ struct CleanReadOnlyHostPage: View {
 
                 case .ruleRiskPreview:
                     ruleRiskPreviewContent
+
+                case .devDiscoveryPreview:
+                    DevDiscoveryReadOnlyPreviewView(
+                        localization: localization,
+                        viewModel: devDiscoveryViewModel
+                    )
                 }
             }
             .padding(24)
