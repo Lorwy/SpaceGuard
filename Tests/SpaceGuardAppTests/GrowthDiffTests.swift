@@ -2887,3 +2887,66 @@ extension GrowthDiffTests {
         return SelectedDirectoryFileObservation(scan: scan)
     }
 }
+
+
+extension GrowthDiffTests {
+    @MainActor
+    func testHistoryLoadedButCurrentSnapshotEvidenceIsIncompleteOrUnverified() throws {
+        let current = rankingBatch([.init("/fixture/a", 2, 10)], id: 2)
+        let unavailable: [(ScanSnapshotBatchRead, String, String)] = [
+            (.noScan, "没有可用的当前快照", "No current snapshot"),
+            (.unverified(current.scan), "证据无法核验", "could not be verified"),
+            (.incomplete(current.scan), "覆盖不完整", "incomplete coverage"),
+            (.overLimit(current.scan), "超过读取上限", "exceeds the read limit")
+        ]
+        for (input, chinese, english) in unavailable {
+            let zh = try XCTUnwrap(GrowthHistoryUnavailableNotice(result: .currentUnavailable(input), isEnglish: false).message)
+            let en = try XCTUnwrap(GrowthHistoryUnavailableNotice(result: .currentUnavailable(input), isEnglish: true).message)
+            XCTAssertTrue(zh.contains(chinese))
+            XCTAssertTrue(en.contains(english))
+            XCTAssertFalse(zh.contains("退出") || en.contains("reopen"))
+        }
+    }
+
+    @MainActor
+    func testHistoryBaselineNoticeExplainsExistingReasonAndDoesNotLabelComparableOrLoading() throws {
+        let current = rankingBatch([.init("/fixture/a", 2, 10)], id: 2)
+        let baseline = rankingBatch([.init("/fixture/a", 2, 10)])
+        let unavailable: [(ScanSnapshotBaselineUnavailable, String)] = [
+            (.noAttemptAtCutoff, "shorter window"),
+            (.noVerifiedComparableScope, "same folder and volume"),
+            (.retentionOrCoverageLost, "lacks records or complete coverage"),
+            (.priorAttemptLimit, "verification limit"),
+            (.proofAttemptLimit, "verification limit"),
+            (.batchMemberLimit, "verification limit")
+        ]
+        for (reason, phrase) in unavailable {
+            let result = ScanSnapshotHistoryRead.baselineUnavailable(current: current, reason: reason)
+            let message = try XCTUnwrap(GrowthHistoryUnavailableNotice(result: result, isEnglish: true).message)
+            XCTAssertTrue(message.contains(phrase))
+            XCTAssertFalse(message.contains("reopen"))
+        }
+        let compared = ScanSnapshotHistoryRead.comparison(current: current, baseline: baseline, actualSpan: 3600)
+        XCTAssertNil(GrowthHistoryUnavailableNotice(result: compared, isEnglish: true).message)
+        XCTAssertNil(GrowthHistoryUnavailableNotice(result: nil, isEnglish: false).message)
+    }
+
+    @MainActor
+    func testHistoryUnavailableNoticeMountsInInvisibleNonKeyWindow() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 330),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let current = rankingBatch([], id: 2)
+        let notice = GrowthHistoryUnavailableNotice(
+            result: .currentUnavailable(.incomplete(current.scan)), isEnglish: false
+        )
+        let hosted = NSHostingView(rootView: notice)
+        window.contentView = hosted
+        window.layoutIfNeeded()
+        XCTAssertTrue(hosted.window === window)
+        XCTAssertTrue(notice.message?.contains("覆盖不完整") == true)
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+    }
+}
