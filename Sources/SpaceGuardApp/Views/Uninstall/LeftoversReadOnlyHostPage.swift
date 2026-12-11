@@ -6,25 +6,25 @@ import SpaceGuardUninstaller
 import SwiftUI
 
 /// 残留治理只读宿主页数据来源类型。
-public enum LeftoversSnapshotSourceKind: Sendable, Equatable {
+package enum LeftoversSnapshotSourceKind: Sendable, Equatable {
     /// 纯内存合成离线示例，不代表本机真实应用或残留文件。
     case example
-    /// 外部注入的只读观测快照，未经本机实时全盘复核，可能存在覆盖缺口。
+    /// 外部注入的只读观测快照，未经本机实时全盘复核，禁止参与高置信推荐。
     case injectedUnverified
 }
 
 /// 主窗口 `.leftovers` 只读残留展示条目。
-public struct LeftoversReadOnlyEntry: Identifiable, Sendable, Equatable {
-    public let id: UUID
-    public let displayName: String
-    public let path: String
-    public let targetKind: CandidateTargetKind
-    public let decision: LeftoverDecision
-    public let estimatedBytes: Int64?
-    public let isExampleSample: Bool
-    public let evidenceSummary: String
+package struct LeftoversReadOnlyEntry: Identifiable, Sendable, Equatable {
+    package let id: UUID
+    package let displayName: String
+    package let path: String
+    package let targetKind: CandidateTargetKind
+    package let decision: LeftoverDecision
+    package let estimatedBytes: Int64?
+    package let isExampleSample: Bool
+    package let evidenceSummary: String
 
-    public init(
+    package init(
         id: UUID,
         displayName: String,
         path: String,
@@ -45,7 +45,7 @@ public struct LeftoversReadOnlyEntry: Identifiable, Sendable, Equatable {
     }
 
     /// 使用真实 `LeftoverClassifier` 对注入候选与历史账本执行只读分类并构造展示条目。
-    public static func classified(
+    package static func classified(
         id: UUID = UUID(),
         displayName: String,
         candidate: LeftoverCandidate,
@@ -70,14 +70,14 @@ public struct LeftoversReadOnlyEntry: Identifiable, Sendable, Equatable {
 }
 
 /// 主窗口 `.leftovers` 只读证据快照。
-public struct LeftoversReadOnlySnapshot: Sendable, Equatable {
-    public let sourceKind: LeftoversSnapshotSourceKind
-    public let sourceLabel: String
-    public let entries: [LeftoversReadOnlyEntry]
-    public let hasHistoryOverflow: Bool
-    public let hasGraphCoverageGap: Bool
+package struct LeftoversReadOnlySnapshot: Sendable, Equatable {
+    package let sourceKind: LeftoversSnapshotSourceKind
+    package let sourceLabel: String
+    package let entries: [LeftoversReadOnlyEntry]
+    package let hasHistoryOverflow: Bool
+    package let hasGraphCoverageGap: Bool
 
-    public init(
+    package init(
         sourceKind: LeftoversSnapshotSourceKind,
         sourceLabel: String,
         entries: [LeftoversReadOnlyEntry],
@@ -93,22 +93,22 @@ public struct LeftoversReadOnlySnapshot: Sendable, Equatable {
 }
 
 /// 主窗口 `.leftovers` 只读快照数据源协议（禁止扫描目录、访问 `~/.Trash` 或打开磁盘 SQLite）。
-public protocol LeftoversReadOnlySnapshotProviding: Sendable {
+package protocol LeftoversReadOnlySnapshotProviding: Sendable {
     var sourceLabel: String { get }
     func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot
 }
 
 /// 纯内存注入式只读残留证据数据源。
-public struct InjectedLeftoversReadOnlySnapshotProvider: LeftoversReadOnlySnapshotProviding, Sendable {
-    public let sourceLabel: String
+package struct InjectedLeftoversReadOnlySnapshotProvider: LeftoversReadOnlySnapshotProviding, Sendable {
+    package let sourceLabel: String
     private let loader: @Sendable () async throws -> LeftoversReadOnlySnapshot
 
-    public init(snapshot: LeftoversReadOnlySnapshot) {
+    package init(snapshot: LeftoversReadOnlySnapshot) {
         self.sourceLabel = snapshot.sourceLabel
         self.loader = { snapshot }
     }
 
-    public init(
+    package init(
         sourceLabel: String,
         loader: @escaping @Sendable () async throws -> LeftoversReadOnlySnapshot
     ) {
@@ -116,12 +116,12 @@ public struct InjectedLeftoversReadOnlySnapshotProvider: LeftoversReadOnlySnapsh
         self.loader = loader
     }
 
-    public func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot {
+    package func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot {
         try await loader()
     }
 
     /// 构造基于真实 `LeftoverClassifier` 与合成路径（`/Synthetic/Users/preview/...`）的确定性离线示例快照。
-    public static func samplePreviewProvider() -> InjectedLeftoversReadOnlySnapshotProvider {
+    package static func samplePreviewProvider() -> InjectedLeftoversReadOnlySnapshotProvider {
         let label = "合成只读示例快照（非本机真实记录）"
         return InjectedLeftoversReadOnlySnapshotProvider(sourceLabel: label) {
             let syntheticHome = "/Synthetic/Users/preview"
@@ -360,8 +360,17 @@ public struct InjectedLeftoversReadOnlySnapshotProvider: LeftoversReadOnlySnapsh
     }
 }
 
+/// L1 体积汇总状态：显式区分未加载/已拦截、有界字节合计、未知体积、溢出不可用与未核验来源不统计。
+package enum L1BytesTotalState: Sendable, Equatable {
+    case noVerifiedSnapshot
+    case notApplicableForUnverifiedSource
+    case unknownOnly
+    case bounded(bytes: Int64, hasUnknown: Bool)
+    case overflowUnavailable
+}
+
 /// 主窗口 `.leftovers` 只读加载状态。
-public enum LeftoversReadOnlyLoadState: Sendable, Equatable {
+package enum LeftoversReadOnlyLoadState: Sendable, Equatable {
     case unselected
     case loading(sourceLabel: String)
     case verified(LeftoversReadOnlySnapshot)
@@ -371,17 +380,17 @@ public enum LeftoversReadOnlyLoadState: Sendable, Equatable {
 /// 主窗口 `.leftovers` 只读状态机与统计 ViewModel（严禁执行目录扫描、废纸篓读取或文件删除）。
 @MainActor
 @Observable
-public final class LeftoversReadOnlyHostViewModel {
-    public private(set) var loadState: LeftoversReadOnlyLoadState = .unselected
-    public var confidenceFilter: LeftoverConfidence?
-    public var selectedEntryID: UUID?
+package final class LeftoversReadOnlyHostViewModel {
+    package private(set) var loadState: LeftoversReadOnlyLoadState = .unselected
+    package var confidenceFilter: LeftoverConfidence?
+    package var selectedEntryID: UUID?
 
     @ObservationIgnored private var loadEpoch: UInt64 = 0
 
-    public init() {}
+    package init() {}
 
     /// 从显式注入数据源异步加载只读证据，并以递增代次丢弃过期异步结果。
-    public func load(from provider: any LeftoversReadOnlySnapshotProviding) async {
+    package func load(from provider: any LeftoversReadOnlySnapshotProviding) async {
         loadEpoch &+= 1
         let capturedEpoch = loadEpoch
         confidenceFilter = nil
@@ -406,12 +415,12 @@ public final class LeftoversReadOnlyHostViewModel {
     }
 
     /// 加载合成只读示例快照。
-    public func loadSamplePreview() async {
+    package func loadSamplePreview() async {
         await load(from: InjectedLeftoversReadOnlySnapshotProvider.samplePreviewProvider())
     }
 
     /// 清除当前预览并使任何在途加载立即失效，避免旧证据跨状态残留。
-    public func clearSelection() {
+    package func clearSelection() {
         loadEpoch &+= 1
         confidenceFilter = nil
         selectedEntryID = nil
@@ -419,13 +428,13 @@ public final class LeftoversReadOnlyHostViewModel {
     }
 
     /// 当前已核验的只读快照（未加载或 fail-closed 失败时返回 `nil`）。
-    public var currentSnapshot: LeftoversReadOnlySnapshot? {
+    package var currentSnapshot: LeftoversReadOnlySnapshot? {
         guard case let .verified(snapshot) = loadState else { return nil }
         return snapshot
     }
 
     /// 按 `L1 -> L2 -> L3 -> L4` 排序并应用当前置信度筛选后的条目列表。
-    public var filteredEntries: [LeftoversReadOnlyEntry] {
+    package var filteredEntries: [LeftoversReadOnlyEntry] {
         guard let snapshot = currentSnapshot else { return [] }
         let sorted = snapshot.entries.sorted { lhs, rhs in
             let leftRank = Self.confidenceSortOrder(lhs.decision.confidence)
@@ -440,37 +449,70 @@ public final class LeftoversReadOnlyHostViewModel {
     }
 
     /// 指定置信度级别下的条目数量。
-    public func count(for confidence: LeftoverConfidence) -> Int {
+    package func count(for confidence: LeftoverConfidence) -> Int {
         guard let snapshot = currentSnapshot else { return 0 }
         return snapshot.entries.filter { $0.decision.confidence == confidence }.count
     }
 
-    /// 仅统计 `L1` 且建议预览的候选条数；`L2–L4` 永不计入推荐数量。
-    public var l1PreviewCandidateCount: Int {
-        guard let snapshot = currentSnapshot else { return 0 }
+    /// 仅统计独立示例来源中 `L1` 且建议预览的候选条数；`.injectedUnverified` 与 `L2–L4` 永不计入推荐。
+    package var l1PreviewCandidateCount: Int {
+        guard let snapshot = currentSnapshot, snapshot.sourceKind == .example else { return 0 }
         return snapshot.entries.filter {
             $0.decision.confidence == .l1 && $0.decision.suggestsPreview
         }.count
     }
 
-    /// 仅累加 `L1` 条目的已知估算字节数；`L2–L4` 永不计入推荐清理量。
-    public var l1KnownBytes: Int64 {
-        guard let snapshot = currentSnapshot else { return 0 }
-        return snapshot.entries.reduce(into: Int64(0)) { partial, entry in
-            guard entry.decision.confidence == .l1,
-                  entry.decision.suggestsPreview,
-                  let bytes = entry.estimatedBytes else {
-                return
-            }
-            partial += bytes
+    /// L1 体积统计状态：有界累加，绝不溢出崩溃，也不把未知、溢出或未核验/失败状态显示为 0。
+    package var l1BytesTotalState: L1BytesTotalState {
+        guard let snapshot = currentSnapshot else { return .noVerifiedSnapshot }
+        guard snapshot.sourceKind == .example else {
+            return .notApplicableForUnverifiedSource
         }
+
+        let l1Entries = snapshot.entries.filter {
+            $0.decision.confidence == .l1 && $0.decision.suggestsPreview
+        }
+        guard !l1Entries.isEmpty else {
+            return .bounded(bytes: 0, hasUnknown: false)
+        }
+
+        var sum: Int64 = 0
+        var hasKnown = false
+        var hasUnknown = false
+        for entry in l1Entries {
+            guard let bytes = entry.estimatedBytes else {
+                hasUnknown = true
+                continue
+            }
+            hasKnown = true
+            let (nextSum, overflow) = sum.addingReportingOverflow(bytes)
+            if overflow {
+                return .overflowUnavailable
+            }
+            sum = nextSum
+        }
+
+        if !hasKnown && hasUnknown {
+            return .unknownOnly
+        }
+        return .bounded(bytes: sum, hasUnknown: hasUnknown)
     }
 
-    /// 是否存在缺少字节统计的 `L1` 条目。
-    public var l1HasUnknownBytes: Bool {
-        guard let snapshot = currentSnapshot else { return false }
-        return snapshot.entries.contains {
-            $0.decision.confidence == .l1 && $0.decision.suggestsPreview && $0.estimatedBytes == nil
+    /// 仅在存在有界 L1 合计字节数时返回非空值；溢出、全未知或未核验来源均返回 `nil`。
+    package var l1KnownBytes: Int64? {
+        guard case let .bounded(bytes, _) = l1BytesTotalState else { return nil }
+        return bytes
+    }
+
+    /// 是否存在缺少字节统计的独立示例 `L1` 条目。
+    package var l1HasUnknownBytes: Bool {
+        switch l1BytesTotalState {
+        case .unknownOnly:
+            return true
+        case let .bounded(_, hasUnknown):
+            return hasUnknown
+        case .noVerifiedSnapshot, .notApplicableForUnverifiedSource, .overflowUnavailable:
+            return false
         }
     }
 
@@ -500,6 +542,9 @@ public final class LeftoversReadOnlyHostViewModel {
             }
             if snapshot.sourceKind == .example && !entry.isExampleSample {
                 return "示例快照中包含非示例标记条目，已拒绝混合展示。"
+            }
+            if snapshot.sourceKind != .example && entry.isExampleSample {
+                return "非示例快照中包含示例标记条目，已拒绝混合展示。"
             }
         }
         if (snapshot.hasHistoryOverflow || snapshot.hasGraphCoverageGap)
@@ -681,7 +726,7 @@ struct LeftoversReadOnlyHostPage: View {
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(viewModel.filteredEntries) { entry in
-                        entryRow(entry)
+                        entryRow(entry, sourceKind: snapshot.sourceKind)
                     }
                 }
             }
@@ -715,22 +760,32 @@ struct LeftoversReadOnlyHostPage: View {
     private func summaryAndFilters(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isEnglish ? "L1 Preview Candidates (No Delete Auth)" : "L1 建议预览数（非删除授权）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("\(viewModel.l1PreviewCandidateCount)")
-                        .font(.title3.bold().monospacedDigit())
-                }
+                if snapshot.sourceKind == .example {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Sample L1 Preview Candidates" : "示例 L1 建议预览数（非删除授权）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(viewModel.l1PreviewCandidateCount)")
+                            .font(.title3.bold().monospacedDigit())
+                    }
 
-                Divider().frame(height: 28)
+                    Divider().frame(height: 28)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isEnglish ? "L1 Known Bytes (L2–L4 Excluded)" : "L1 已知体积（不含 L2–L4）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(formattedL1Bytes)
-                        .font(.title3.bold().monospacedDigit())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Sample L1 Known Bytes (L2–L4 Excluded)" : "示例 L1 已知体积（不含 L2–L4）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(formattedL1Bytes)
+                            .font(.title3.bold().monospacedDigit())
+                    }
+                } else {
+                    Text(
+                        isEnglish
+                            ? "Unverified source: observations are display-only and excluded from L1 recommendations."
+                            : "未核验外部来源：仅只读展示观测条目，不参与高置信（L1）推荐汇总。"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
                 }
 
                 Spacer()
@@ -759,11 +814,22 @@ struct LeftoversReadOnlyHostPage: View {
     }
 
     private var formattedL1Bytes: String {
-        let base = ByteCountFormatter.string(fromByteCount: viewModel.l1KnownBytes, countStyle: .file)
-        if viewModel.l1HasUnknownBytes {
-            return isEnglish ? "\(base) + unknown" : "\(base)（含未知体积）"
+        switch viewModel.l1BytesTotalState {
+        case .noVerifiedSnapshot:
+            return isEnglish ? "Unavailable" : "暂无"
+        case .notApplicableForUnverifiedSource:
+            return isEnglish ? "Excluded (unverified source)" : "不计入（未核验来源）"
+        case .unknownOnly:
+            return isEnglish ? "Unknown" : "体积未知"
+        case .overflowUnavailable:
+            return isEnglish ? "Total unavailable" : "合计不可用"
+        case let .bounded(bytes, hasUnknown):
+            let base = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            if hasUnknown {
+                return isEnglish ? "\(base) + unknown" : "\(base)（含未知体积）"
+            }
+            return base
         }
-        return base
     }
 
     private func filterButton(confidence: LeftoverConfidence?, title: String) -> some View {
@@ -775,8 +841,18 @@ struct LeftoversReadOnlyHostPage: View {
         .tint(isSelected ? .accentColor : .secondary)
     }
 
-    private func entryRow(_ entry: LeftoversReadOnlyEntry) -> some View {
+    private func entryRow(_ entry: LeftoversReadOnlyEntry, sourceKind: LeftoversSnapshotSourceKind) -> some View {
         let isSelected = viewModel.selectedEntryID == entry.id
+        let recommendationLabel: String = {
+            if sourceKind == .injectedUnverified {
+                return isEnglish
+                    ? "Unverified source · Excluded from recommendation · Unchecked"
+                    : "来源未经核验 · 不参与高置信推荐 · 默认未勾选"
+            }
+            return isEnglish
+                ? (entry.decision.suggestsPreview ? "Sample preview · Unchecked" : "Not recommended · Unchecked")
+                : (entry.decision.suggestsPreview ? "示例建议预览 · 默认未勾选" : "不计入推荐 · 默认未勾选")
+        }()
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 Text(entry.decision.confidence.rawValue.uppercased())
@@ -813,13 +889,9 @@ struct LeftoversReadOnlyHostPage: View {
                     .foregroundStyle(.primary)
                 Text("·")
                     .foregroundStyle(.secondary)
-                Text(
-                    isEnglish
-                        ? (entry.decision.suggestsPreview ? "Preview suggested · Unchecked" : "Not recommended · Unchecked")
-                        : (entry.decision.suggestsPreview ? "仅建议预览 · 默认未勾选" : "不计入推荐 · 默认未勾选")
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Text(recommendationLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Text(entry.evidenceSummary)

@@ -13,7 +13,8 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         let viewModel = LeftoversReadOnlyHostViewModel()
         XCTAssertEqual(viewModel.loadState, .unselected)
         XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
-        XCTAssertEqual(viewModel.l1KnownBytes, 0)
+        XCTAssertNil(viewModel.l1KnownBytes)
+        XCTAssertEqual(viewModel.l1BytesTotalState, .noVerifiedSnapshot)
 
         await viewModel.loadSamplePreview()
 
@@ -33,8 +34,9 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertEqual(viewModel.count(for: .l3), 1)
         XCTAssertEqual(viewModel.count(for: .l4), 2)
 
-        // L1 仅建议预览，L2-L4 不计入推荐数与推荐清理字节
+        // `.injectedUnverified` 来源不参与高置信推荐，但在测试示例（.example）中 L1 仅建议预览、L2-L4 不计入
         XCTAssertEqual(viewModel.l1PreviewCandidateCount, 1)
+        XCTAssertEqual(viewModel.l1BytesTotalState, .bounded(bytes: 12_582_912, hasUnknown: false))
         XCTAssertEqual(viewModel.l1KnownBytes, 12_582_912)
         XCTAssertFalse(viewModel.l1HasUnknownBytes)
 
@@ -66,7 +68,92 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertNil(viewModel.selectedEntryID)
         XCTAssertTrue(viewModel.filteredEntries.isEmpty)
         XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
-        XCTAssertEqual(viewModel.l1KnownBytes, 0)
+        XCTAssertNil(viewModel.l1KnownBytes)
+        XCTAssertEqual(viewModel.l1BytesTotalState, .noVerifiedSnapshot)
+    }
+
+    @MainActor
+    func testUnverifiedSourceExcludesL1RecommendationsAndBoundedSumHandlesOverflowAndUnknown() async {
+        let viewModel = LeftoversReadOnlyHostViewModel()
+
+        // 1. `.injectedUnverified` 来源：即使携带 L1 + verifiedHistoricalOwner 也不计入高置信推荐
+        let unverifiedSnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .injectedUnverified,
+            sourceLabel: "injected-raw",
+            entries: [
+                LeftoversReadOnlyEntry(
+                    id: UUID(),
+                    displayName: "Unverified L1",
+                    path: "/Synthetic/Unverified",
+                    targetKind: .caches,
+                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
+                    estimatedBytes: 4096,
+                    isExampleSample: false,
+                    evidenceSummary: "unverified"
+                )
+            ]
+        )
+        await viewModel.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: unverifiedSnapshot))
+        guard case .verified = viewModel.loadState else {
+            return XCTFail("未核验观测列表应保留只读展示")
+        }
+        XCTAssertEqual(viewModel.filteredEntries.count, 1)
+        XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
+        XCTAssertEqual(viewModel.l1BytesTotalState, .notApplicableForUnverifiedSource)
+        XCTAssertNil(viewModel.l1KnownBytes)
+
+        // 2. 独立示例 L1 体积累加溢出：绝不崩溃，状态为 .overflowUnavailable 且 l1KnownBytes == nil
+        let overflowSnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .example,
+            sourceLabel: "overflow-sample",
+            entries: [
+                LeftoversReadOnlyEntry(
+                    id: UUID(),
+                    displayName: "Big A",
+                    path: "/Synthetic/BigA",
+                    targetKind: .caches,
+                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
+                    estimatedBytes: Int64.max - 10,
+                    isExampleSample: true,
+                    evidenceSummary: "big a"
+                ),
+                LeftoversReadOnlyEntry(
+                    id: UUID(),
+                    displayName: "Big B",
+                    path: "/Synthetic/BigB",
+                    targetKind: .caches,
+                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
+                    estimatedBytes: 100,
+                    isExampleSample: true,
+                    evidenceSummary: "big b"
+                )
+            ]
+        )
+        await viewModel.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: overflowSnapshot))
+        XCTAssertEqual(viewModel.l1BytesTotalState, .overflowUnavailable)
+        XCTAssertNil(viewModel.l1KnownBytes)
+
+        // 3. 仅有未知体积的独立示例 L1：绝不把未知显示为 0
+        let unknownOnlySnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .example,
+            sourceLabel: "unknown-sample",
+            entries: [
+                LeftoversReadOnlyEntry(
+                    id: UUID(),
+                    displayName: "Unknown L1",
+                    path: "/Synthetic/UnknownL1",
+                    targetKind: .caches,
+                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
+                    estimatedBytes: nil,
+                    isExampleSample: true,
+                    evidenceSummary: "unknown size"
+                )
+            ]
+        )
+        await viewModel.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: unknownOnlySnapshot))
+        XCTAssertEqual(viewModel.l1BytesTotalState, .unknownOnly)
+        XCTAssertNil(viewModel.l1KnownBytes)
+        XCTAssertTrue(viewModel.l1HasUnknownBytes)
     }
 
     @MainActor
@@ -245,6 +332,25 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                         )
                     ]
                 )
+            ),
+            (
+                "mixed-non-example-with-sample-flag",
+                LeftoversReadOnlySnapshot(
+                    sourceKind: .injectedUnverified,
+                    sourceLabel: "mixed-reverse",
+                    entries: [
+                        LeftoversReadOnlyEntry(
+                            id: UUID(),
+                            displayName: "Sample Flag In Injected",
+                            path: "/Synthetic/Flag",
+                            targetKind: .caches,
+                            decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
+                            estimatedBytes: 512,
+                            isExampleSample: true,
+                            evidenceSummary: "mixed-reverse"
+                        )
+                    ]
+                )
             )
         ]
 
@@ -256,7 +362,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             }
             XCTAssertFalse(message.isEmpty)
             XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
-            XCTAssertEqual(viewModel.l1KnownBytes, 0)
+            XCTAssertNil(viewModel.l1KnownBytes)
         }
     }
 
