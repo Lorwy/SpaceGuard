@@ -133,7 +133,7 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
         }
     }
 
-    /// 在同一授权锁内原子校验配置、核销一次性凭证并同步启动传输；若撤回为先则直接拒绝且绝不启动传输。
+    /// 在同一授权锁内原子校验配置、核销一次性凭证并同步启动传输；若撤回为先或当前任务已取消则直接拒绝且绝不启动传输。
     internal func commitAndStartDispatch(
         preview: AIPreparedRequestPreview,
         consent: AIPerRequestConsentToken,
@@ -141,9 +141,12 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
         expectedInitialGeneration: UInt64,
         expectedInitialConfiguration: AIProviderConfiguration,
         startTransport: (_ committedConfiguration: AIProviderConfiguration, _ onFinish: @escaping @Sendable () -> Void) -> @Sendable () -> Void
-    ) throws -> UUID {
+    ) throws -> (dispatchID: UUID, cancelHandle: @Sendable () -> Void) {
         let dispatchID = UUID()
-        try lock.withLock {
+        let singleCancelHandle: @Sendable () -> Void = try lock.withLock {
+            guard !Task.isCancelled else {
+                throw AIInterpreterError.networkFailure(reason: "请求已取消")
+            }
             guard configuration.mode != .off,
                   let currentEndpoint = configuration.endpointURL,
                   configurationGeneration == expectedInitialGeneration,
@@ -175,16 +178,26 @@ public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
             }
 
             let finishRelay = FinishRelay()
-            let cancelHandle = startTransport(configuration) {
+            let rawCancel = startTransport(configuration) {
                 finishRelay.markFinished()
             }
+            let onceCancel = Self.makeOnceCancel(rawCancel)
             if !finishRelay.bindLateCleanup({ [weak self] in
                 self?.removeInFlightCanceller(dispatchID)
             }) {
-                inFlightCancellers[dispatchID] = cancelHandle
+                inFlightCancellers[dispatchID] = onceCancel
             }
+            return onceCancel
         }
-        return dispatchID
+        return (dispatchID, singleCancelHandle)
+    }
+
+    private static func makeOnceCancel(_ raw: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+        let box = TransportCancelBox()
+        box.set(raw)
+        return {
+            box.cancel()
+        }
     }
 
     private func removeInFlightCanceller(_ dispatchID: UUID) {
@@ -441,23 +454,30 @@ private final class TransportCancelBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelHandler: (@Sendable () -> Void)?
     private var isCancelled = false
+    private var hasInvoked = false
 
     func set(_ handler: @escaping @Sendable () -> Void) {
-        let shouldCancelImmediately = lock.withLock { () -> Bool in
+        let toInvoke: (@Sendable () -> Void)? = lock.withLock {
             cancelHandler = handler
-            return isCancelled
+            if isCancelled && !hasInvoked {
+                hasInvoked = true
+                return handler
+            }
+            return nil
         }
-        if shouldCancelImmediately {
-            handler()
-        }
+        toInvoke?()
     }
 
     func cancel() {
-        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+        let toInvoke: (@Sendable () -> Void)? = lock.withLock {
             isCancelled = true
-            return cancelHandler
+            guard !hasInvoked, let handler = cancelHandler else {
+                return nil
+            }
+            hasInvoked = true
+            return handler
         }
-        handler?()
+        toInvoke?()
     }
 }
 
@@ -732,12 +752,16 @@ public actor AIAuthorizedTransportClient {
         self.maxResponseBytes = max(1024, maxResponseBytes)
     }
 
-    /// 校验可信配置与一次性授权后在同一授权临界区内启动传输，最终返回经本地风险门禁收口后的评估结果。
+    /// 校验可信配置与一次性授权后在同一授权临界区内启动传输，支持调用任务取消（提交前拒发、在途解锁后单次取消）。
     public func executeAuthorizedExplanation(
         preview: AIPreparedRequestPreview,
         consent: AIPerRequestConsentToken,
         homeDirectory: String? = nil
     ) async throws -> AIRiskGateEvaluation {
+        guard !Task.isCancelled else {
+            throw AIInterpreterError.networkFailure(reason: "请求已取消")
+        }
+
         let initialState = authority.currentConfigurationState()
         let initialConfig = initialState.configuration
         let initialGeneration = initialState.generation
@@ -788,51 +812,69 @@ public actor AIAuthorizedTransportClient {
             bearerToken = secret
         }
 
+        guard !Task.isCancelled else {
+            throw AIInterpreterError.networkFailure(reason: "请求已取消")
+        }
+
         let allowedHosts: Set<String> = [normalizedHost]
         let transferState = AIOneShotTransferState()
+        let cancelBox = TransportCancelBox()
 
-        let response = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
-            do {
-                _ = try authority.commitAndStartDispatch(
-                    preview: preview,
-                    consent: consent,
-                    recomputedEnvelopeSHA256: recomputedSHA256,
-                    expectedInitialGeneration: initialGeneration,
-                    expectedInitialConfiguration: initialConfig
-                ) { committedConfig, onFinish in
-                    var request = URLRequest(
-                        url: endpointURL,
-                        cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-                        timeoutInterval: committedConfig.timeoutSeconds
-                    )
-                    request.httpMethod = "POST"
-                    request.httpShouldHandleCookies = false
-                    request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-                    request.setValue("application/json", forHTTPHeaderField: "Accept")
-                    if let bearerToken {
-                        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-                    }
-                    request.httpBody = recomputedData
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
+                if Task.isCancelled {
+                    _ = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
+                } else {
+                    do {
+                        let committed = try authority.commitAndStartDispatch(
+                            preview: preview,
+                            consent: consent,
+                            recomputedEnvelopeSHA256: recomputedSHA256,
+                            expectedInitialGeneration: initialGeneration,
+                            expectedInitialConfiguration: initialConfig
+                        ) { committedConfig, onFinish in
+                            var request = URLRequest(
+                                url: endpointURL,
+                                cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+                                timeoutInterval: committedConfig.timeoutSeconds
+                            )
+                            request.httpMethod = "POST"
+                            request.httpShouldHandleCookies = false
+                            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                            request.setValue("application/json", forHTTPHeaderField: "Accept")
+                            if let bearerToken {
+                                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+                            }
+                            request.httpBody = recomputedData
 
-                    return transport.start(
-                        request,
-                        maxBytes: maxResponseBytes,
-                        timeoutSeconds: committedConfig.timeoutSeconds,
-                        mode: committedConfig.mode,
-                        allowedHosts: allowedHosts
-                    ) { result in
-                        onFinish()
-                        if let pending = transferState.settle(result) {
-                            pending.continuation.resume(with: pending.result)
+                            return transport.start(
+                                request,
+                                maxBytes: maxResponseBytes,
+                                timeoutSeconds: committedConfig.timeoutSeconds,
+                                mode: committedConfig.mode,
+                                allowedHosts: allowedHosts
+                            ) { result in
+                                onFinish()
+                                if let pending = transferState.settle(result) {
+                                    pending.continuation.resume(with: pending.result)
+                                }
+                            }
                         }
+                        cancelBox.set(committed.cancelHandle)
+                    } catch {
+                        _ = transferState.settle(.failure(error))
                     }
                 }
+
                 let attachment = transferState.attach(continuation: continuation)
                 if let immediate = attachment.immediateResult {
                     continuation.resume(with: immediate)
                 }
-            } catch {
-                continuation.resume(throwing: error)
+            }
+        } onCancel: {
+            cancelBox.cancel()
+            if let pending = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))) {
+                pending.continuation.resume(with: pending.result)
             }
         }
 

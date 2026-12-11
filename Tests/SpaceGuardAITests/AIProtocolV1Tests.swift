@@ -781,6 +781,121 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertFalse(shouldStart)
         XCTAssertNil(state.settle(.success(AIHTTPResponse(statusCode: 200, body: Data("late".utf8)))))
     }
+
+    func testCallerTaskCancellationRejectsBeforeDispatchAndCancelsInFlightOnceWithoutDisablingAuthority() async throws {
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let remoteURL = try XCTUnwrap(URL(string: "https://ai.spaceguard.test/v1/chat/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: remoteURL,
+            modelName: "gpt-test",
+            keychainAccount: "acct",
+            timeoutSeconds: 15
+        )
+        let interpreter = AIInterpreterActor(
+            configuration: config,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            denylist: denylist
+        )
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/Tool",
+            isDirectory: true,
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let preview = try await interpreter.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let authority = AIConsentAndConfigurationAuthority(configuration: config)
+
+        // 1. 提交前调用任务取消：在异步读取 Keychain 期间取消该 Task（绝不关闭 authority 配置）
+        let preCancelToken = try authority.issueConsent(for: preview)
+        let countingTransport = CountingMockAITransport(responseBody: Data())
+        let taskHolder = TaskCancellationHolder()
+        let hookKeychain = SuspendingHookAIKeychainStore(secret: "secret") {
+            taskHolder.cancel()
+        }
+        let preCancelClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: hookKeychain,
+            transport: countingTransport,
+            denylist: denylist
+        )
+        let preCancelTask = Task {
+            try await preCancelClient.executeAuthorizedExplanation(
+                preview: preview,
+                consent: preCancelToken,
+                homeDirectory: "/Users/alice"
+            )
+        }
+        taskHolder.set(preCancelTask)
+        do {
+            _ = try await preCancelTask.value
+            XCTFail("提交前取消的调用任务应当拒绝外发")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望取消错误 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(countingTransport.sendCount, 0)
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
+
+        // 2. 在途时调用任务取消：仅取消调用方 Task（不撤回全局配置），单次触发取消句柄并保证只结束一次
+        let inFlightToken = try authority.issueConsent(for: preview)
+        let hangingTransport = HangingMockAITransport()
+        let inFlightClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            transport: hangingTransport,
+            denylist: denylist
+        )
+        let inFlightTask = Task {
+            try await inFlightClient.executeAuthorizedExplanation(
+                preview: preview,
+                consent: inFlightToken,
+                homeDirectory: "/Users/alice"
+            )
+        }
+        await hangingTransport.waitUntilStarted()
+        inFlightTask.cancel()
+        do {
+            _ = try await inFlightTask.value
+            XCTFail("在途取消的调用任务不应成功返回")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望取消错误 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertTrue(hangingTransport.wasCancelled)
+        XCTAssertEqual(hangingTransport.cancelCount, 1)
+        // 全局配置仍保持启用，不靠全局关闭代替单次调用取消；即使随后撤回也不会二次触发该句柄
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
+        authority.revokeAllAndDisable()
+        XCTAssertEqual(hangingTransport.cancelCount, 1)
+    }
+}
+
+private final class TaskCancellationHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<AIRiskGateEvaluation, Error>?
+    private var cancelPending = false
+
+    func set(_ t: Task<AIRiskGateEvaluation, Error>) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            task = t
+            return cancelPending
+        }
+        if shouldCancel { t.cancel() }
+    }
+
+    func cancel() {
+        let target = lock.withLock { () -> Task<AIRiskGateEvaluation, Error>? in
+            cancelPending = true
+            return task
+        }
+        target?.cancel()
+    }
 }
 
 private actor SuspendingHookAIKeychainStore: AIKeychainStoring {
@@ -837,10 +952,11 @@ private final class CountingMockAITransport: AIHTTPTransporting, @unchecked Send
 private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Sendable {
     private let lock = NSLock()
     private var started = false
-    private var cancelled = false
+    private var _cancelCount = 0
     private var waiter: CheckedContinuation<Void, Never>?
 
-    var wasCancelled: Bool { lock.withLock { cancelled } }
+    var wasCancelled: Bool { lock.withLock { _cancelCount > 0 } }
+    var cancelCount: Int { lock.withLock { _cancelCount } }
 
     func waitUntilStarted() async {
         await withCheckedContinuation { continuation in
@@ -873,7 +989,7 @@ private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Senda
 
         return { [weak self] in
             self?.lock.withLock {
-                self?.cancelled = true
+                self?._cancelCount += 1
             }
             completion(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
         }
