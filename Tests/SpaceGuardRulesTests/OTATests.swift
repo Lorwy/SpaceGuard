@@ -2756,6 +2756,75 @@ struct OTARecoveryAndSyncCoordinatorTests {
             #expect(try await liveLedger.activeRulePack(source: .ota)?.version == "2.0.0")
             try await liveLedger.close()
         }
+
+        // 4. SQLite 字节不同但 Swift Unicode 规范等价的重复 rule.id（NFC vs NFD）不得触发 Dictionary(uniqueKeysWithValues:) 崩溃，
+        //    必须可失败查重并进入锁定降级基线
+        let unicodeArchiveURL = tempDir.appendingPathComponent("unicode-dup-archive.json")
+        let unicodeDBURL = tempDir.appendingPathComponent("unicode-dup-ledger.sqlite")
+        let nfcID = "ota.dup.\u{00E9}"
+        let nfdID = "ota.dup.e\u{0301}"
+        let dupArchivePayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.dup.first", packVersion: "1.0.0", path: "~/Library/Caches/DupFirst", defaultSelected: false),
+                makeRuleEntry(id: "ota.dup.second", packVersion: "1.0.0", path: "~/Library/Caches/DupSecond", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let dupSeedManager = try OTAManagerActor(
+            archiveURL: unicodeArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: MockOTAFetcher(payload: dupArchivePayload),
+            clock: { baseDate.addingTimeInterval(60) }
+        )
+        _ = try await dupSeedManager.applyUpdate()
+
+        let dupLedger = try FeatureLedger(databaseURL: unicodeDBURL)
+        let dupRuleJSON1 = String(
+            decoding: try JSONSerialization.data(
+                withJSONObject: makeRuleEntry(id: nfcID, packVersion: "1.0.0", path: "~/Library/Caches/DupNFC", defaultSelected: false),
+                options: [.sortedKeys]
+            ),
+            as: UTF8.self
+        )
+        let dupRuleJSON2 = String(
+            decoding: try JSONSerialization.data(
+                withJSONObject: makeRuleEntry(id: nfdID, packVersion: "1.0.0", path: "~/Library/Caches/DupNFD", defaultSelected: false),
+                options: [.sortedKeys]
+            ),
+            as: UTF8.self
+        )
+        try await dupLedger.storeRulePack(
+            RulePackVersion(
+                version: "1.0.0",
+                source: .ota,
+                signatureEd25519: dupArchivePayload.signatureData,
+                installedAt: baseDate.addingTimeInterval(60),
+                isActive: true,
+                rollbackEligible: true
+            ),
+            rules: [
+                CleanupRule(id: nfcID, definitionJSON: dupRuleJSON1, enabled: true),
+                CleanupRule(id: nfdID, definitionJSON: dupRuleJSON2, enabled: true)
+            ]
+        )
+
+        let dupLockedManager = try await OTAManagerActor.openWithLedger(
+            archiveURL: unicodeArchiveURL,
+            ledger: dupLedger,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: MockOTAFetcher(payload: dupArchivePayload),
+            clock: { baseDate.addingTimeInterval(90) }
+        )
+        #expect(await dupLockedManager.isArchivePausedForRecovery())
+        #expect(await dupLockedManager.activeOTAVersion() == nil)
+        try await dupLedger.close()
     }
 
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {

@@ -767,11 +767,14 @@ public actor OTAManagerActor {
             )
         }
 
-        let storedByID = Dictionary(uniqueKeysWithValues: storedRules.map { ($0.id, $0) })
-        guard storedByID.count == storedRules.count else {
-            throw SpaceGuardError.storageError(
-                reason: "OTA 版本 \(version) 的 FeatureLedger 规则存在重复 id"
-            )
+        var storedByID: [String: CleanupRule] = [:]
+        storedByID.reserveCapacity(storedRules.count)
+        for stored in storedRules {
+            if storedByID.updateValue(stored, forKey: stored.id) != nil {
+                throw SpaceGuardError.storageError(
+                    reason: "OTA 版本 \(version) 的 FeatureLedger 规则存在重复或规范等价的 id（\(stored.id)）"
+                )
+            }
         }
 
         for expected in expectedRules {
