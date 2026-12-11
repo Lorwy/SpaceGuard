@@ -390,15 +390,13 @@ public struct OTAManagerAdapter: OTARulePackControlling, Sendable {
 /// 内部由同一 `manager` 构造 `OTASyncCoordinator`，确保状态展示、手动同步、回滚与锁定档案恢复作用于同一权威档案实例。
 public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
     private let coordinator: OTASyncCoordinator
-    private let manager: OTAManagerActor
 
-    /// 由单一 `OTAManagerActor` 派生同步协调器，杜绝展示对象与执行对象分叉。
+    /// 由单一 `OTAManagerActor` 派生同步协调器，全部状态切换均经协调器单飞互斥调度，杜绝绕过。
     public init(
         manager: OTAManagerActor,
         policy: OTASyncPolicy? = nil,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.manager = manager
         self.coordinator = OTASyncCoordinator(manager: manager, policy: policy, clock: clock)
     }
 
@@ -442,7 +440,7 @@ public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
     }
 
     public func rollback(to version: String) async throws -> OTAStatusSnapshot {
-        try await manager.rollback(to: version)
+        try await coordinator.rollback(to: version)
         return await currentSnapshot(lastSyncOutcomeSummary: "已回滚至 OTA \(version)")
     }
 
@@ -450,8 +448,10 @@ public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
         trustedMinimumPublishedAt: Date?,
         expectedLockReason: String?
     ) async throws -> OTAStatusSnapshot {
-        try await verifyAuthoritativeLockedArchive(manager: manager, expectedLockReason: expectedLockReason)
-        _ = try await manager.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: trustedMinimumPublishedAt)
+        _ = try await coordinator.recoverLockedArchiveToBaseline(
+            trustedMinimumPublishedAt: trustedMinimumPublishedAt,
+            expectedLockReason: expectedLockReason
+        )
         return await currentSnapshot(lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线")
     }
 

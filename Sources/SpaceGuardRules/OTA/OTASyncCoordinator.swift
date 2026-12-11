@@ -125,7 +125,7 @@ public actor OTASyncCoordinator {
     /// 在首次异步挂起前即占位单飞互斥锁，并在挂起恢复后二次复核自动开关与冷却期；跳过项绝不更新 `lastCheckAttemptAt`。
     public func checkForUpdates(trigger: OTASyncTrigger) async throws -> OTASyncOutcome {
         guard !isChecking else {
-            throw SpaceGuardError.invalidRulePack(reason: "OTA 更新检查正在进行中，拒绝并发重入")
+            throw SpaceGuardError.invalidRulePack(reason: "OTA 更新检查或状态切换正在进行中，拒绝并发重入")
         }
         isChecking = true
         defer { isChecking = false }
@@ -174,10 +174,76 @@ public actor OTASyncCoordinator {
         return nil
     }
 
-    /// 转发一键回滚至上一有效版本（或基线）。
+    /// 转发一键回滚至上一有效版本（或基线），纳入单飞互斥保护。
     @discardableResult
     public func rollbackToPrevious() async throws -> String? {
-        try await manager.rollbackToPrevious()
+        try await runExclusiveMutation {
+            try await manager.rollbackToPrevious()
+        }
+    }
+
+    /// 转发回滚至指定已存历史版本，纳入单飞互斥保护。
+    package func rollback(to targetVersion: String) async throws {
+        try await runExclusiveMutation {
+            try await manager.rollback(to: targetVersion)
+        }
+    }
+
+    /// 经由协调器单飞互斥执行受控恢复（基线模式），核验档案锁定态与原因后解除锁定。
+    @discardableResult
+    package func recoverLockedArchiveToBaseline(
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String? = nil
+    ) async throws -> OTARecoveryResult {
+        try await runExclusiveMutation {
+            try await verifyLockedArchive(expectedLockReason: expectedLockReason)
+            return try await manager.recoverLockedArchiveToBaseline(
+                trustedMinimumPublishedAt: trustedMinimumPublishedAt
+            )
+        }
+    }
+
+    /// 经由协调器单飞互斥执行受控恢复（已验签包模式），核验档案锁定态与原因后解除锁定。
+    @discardableResult
+    package func recoverLockedArchive(
+        with payload: OTAFetchPayload,
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String? = nil
+    ) async throws -> OTARecoveryResult {
+        try await runExclusiveMutation {
+            try await verifyLockedArchive(expectedLockReason: expectedLockReason)
+            return try await manager.recoverLockedArchive(
+                with: payload,
+                trustedMinimumPublishedAt: trustedMinimumPublishedAt
+            )
+        }
+    }
+
+    private func runExclusiveMutation<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+        guard !isChecking else {
+            throw SpaceGuardError.invalidRulePack(reason: "OTA 更新检查或状态切换正在进行中，拒绝并发重入")
+        }
+        isChecking = true
+        defer { isChecking = false }
+
+        do {
+            let value = try await body()
+            lastErrorMessage = nil
+            return value
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func verifyLockedArchive(expectedLockReason: String?) async throws {
+        let live = await manager.currentStatusSnapshot()
+        guard live.isArchiveLocked else {
+            throw SpaceGuardError.invalidRulePack(reason: "目标 OTA 档案当前未处于锁定状态，拒绝执行恢复")
+        }
+        if let expectedLockReason, live.lockReason != expectedLockReason {
+            throw SpaceGuardError.invalidRulePack(reason: "目标 OTA 档案锁定原因已发生变化，请刷新并重新确认")
+        }
     }
 
     /// 读取当前调度器与底层 OTA 管理器只读状态快照。
