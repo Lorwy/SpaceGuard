@@ -72,7 +72,7 @@ final class UninstallUITests: XCTestCase {
         XCTAssertNil(controller.confirm())
         controller.choose(fixture.app)
         XCTAssertEqual(controller.phase, .awaitingConfirmation(fixture.app))
-        XCTAssertEqual(controller.snapshot, .unavailable)
+        XCTAssertNil(controller.appInfo)
         let task = try XCTUnwrap(controller.confirm())
         XCTAssertNil(controller.confirm())
         await task.value
@@ -80,10 +80,21 @@ final class UninstallUITests: XCTestCase {
             return XCTFail("自建普通 App 包应能读取有限元数据")
         }
         XCTAssertEqual(info, .init(name: "Synthetic Editor", bundleID: "example.selected", version: "2.4"))
-        let app = try XCTUnwrap(controller.snapshot.applications.first)
-        XCTAssertEqual(app.version, "2.4")
-        XCTAssertNil(app.candidates)
-        XCTAssertTrue(controller.snapshot.message(isEnglish: true).contains("unverified"))
+        let report = SelectedLocalAppPreviewReport(info: try XCTUnwrap(controller.appInfo), isEnglish: false)
+        XCTAssertEqual(report.info.name, "Synthetic Editor")
+        XCTAssertEqual(report.info.bundleID, "example.selected")
+        XCTAssertEqual(report.version, "2.4")
+        XCTAssertEqual(report.title, "从 Info.plist 读取的应用信息")
+        XCTAssertEqual(report.signatureStatus, "签名未核验。")
+        XCTAssertEqual(report.ownershipStatus, "未检查其他文件，无法判断文件归属或是否有残留。")
+
+        let host = NSHostingView(rootView: SelectedLocalAppPreviewPage(controller: controller))
+        host.frame = NSRect(x: 0, y: 0, width: 600, height: 420)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(host.window)
+        XCTAssertEqual(controller.appInfo, info)
+        controller.choose(nil)
+        XCTAssertNil(controller.appInfo)
     }
 
     @MainActor
@@ -104,7 +115,7 @@ final class UninstallUITests: XCTestCase {
         await reader.completeFirst(with: .init(name: "Old", bundleID: "fixture.old", version: nil))
         await old.value
         XCTAssertEqual(controller.phase, .awaitingConfirmation(second))
-        XCTAssertEqual(controller.snapshot, .unavailable)
+        XCTAssertNil(controller.appInfo)
 
         let pending = try XCTUnwrap(controller.confirm())
         try await reader.waitForRequests(2)
@@ -112,7 +123,7 @@ final class UninstallUITests: XCTestCase {
         await reader.completeFirst(with: .init(name: "New", bundleID: "fixture.new", version: "3"))
         await pending.value
         XCTAssertEqual(controller.phase, .idle)
-        XCTAssertEqual(controller.snapshot, .unavailable)
+        XCTAssertNil(controller.appInfo)
     }
 
     @MainActor
@@ -127,7 +138,17 @@ final class UninstallUITests: XCTestCase {
         let pending = try XCTUnwrap(controller.confirm())
         await pending.value
         XCTAssertEqual(controller.phase, .unavailable)
-        XCTAssertTrue(controller.snapshot.applications.isEmpty)
+        XCTAssertNil(controller.appInfo)
+    }
+
+    func testSelectedAppEnglishReportDistinguishesMissingVersionFromUnverifiedEvidence() {
+        let info = SelectedLocalAppInfo(name: "Synthetic App", bundleID: "example.selected", version: nil)
+        let report = SelectedLocalAppPreviewReport(info: info, isEnglish: true)
+        XCTAssertEqual(report.title, "App information read from Info.plist")
+        XCTAssertEqual(report.version, "Not available")
+        XCTAssertEqual(report.signatureStatus, "Signature not verified.")
+        XCTAssertEqual(report.ownershipStatus, "No other files were checked. File ownership and leftovers are unknown.")
+        XCTAssertEqual(SelectedLocalAppPreviewReport(info: info, isEnglish: false).version, "未提供")
     }
 
     @MainActor

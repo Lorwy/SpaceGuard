@@ -247,9 +247,9 @@ final class SelectedLocalAppPreviewController {
         self.read = read
     }
 
-    var snapshot: UninstallPreviewSnapshot {
-        guard case let .loaded(id, info) = phase else { return .unavailable }
-        return .unverified([.init(id: id, name: info.name, bundleID: info.bundleID, candidates: nil, version: info.version)])
+    var appInfo: SelectedLocalAppInfo? {
+        guard case let .loaded(_, info) = phase else { return nil }
+        return info
     }
 
     func choose(_ url: URL?) {
@@ -292,10 +292,31 @@ final class SelectedLocalAppPreviewController {
     }
 }
 
+/// 单个 App 的包内元数据，不是签名、安装身份或归属证据。
+struct SelectedLocalAppPreviewReport {
+    let info: SelectedLocalAppInfo
+    let isEnglish: Bool
+
+    var title: String { isEnglish ? "App information read from Info.plist" : "从 Info.plist 读取的应用信息" }
+    var nameLabel: String { isEnglish ? "Name" : "名称" }
+    var versionLabel: String { isEnglish ? "Version" : "版本" }
+    var version: String { info.version ?? (isEnglish ? "Not available" : "未提供") }
+    var signatureStatus: String { isEnglish ? "Signature not verified." : "签名未核验。" }
+    var ownershipStatus: String {
+        isEnglish
+            ? "No other files were checked. File ownership and leftovers are unknown."
+            : "未检查其他文件，无法判断文件归属或是否有残留。"
+    }
+}
+
 struct SelectedLocalAppPreviewPage: View {
     @Environment(\.locale) private var locale
-    @State private var controller = SelectedLocalAppPreviewController()
+    @State private var controller: SelectedLocalAppPreviewController
     @State private var panel: NSOpenPanel?
+
+    init(controller: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController()) {
+        _controller = State(initialValue: controller)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -322,7 +343,16 @@ struct SelectedLocalAppPreviewPage: View {
                 }
             }
             .padding(.horizontal, 16)
-            UninstallPreviewView(snapshot: controller.snapshot)
+            if let info = controller.appInfo {
+                ScrollView {
+                    reportView(SelectedLocalAppPreviewReport(
+                        info: info,
+                        isEnglish: locale.language.languageCode?.identifier == "en"
+                    ))
+                    .padding(.horizontal, 16)
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(.top, 16)
         .onDisappear {
@@ -331,6 +361,22 @@ struct SelectedLocalAppPreviewPage: View {
             active?.cancel(nil)
             controller.cancel()
         }
+    }
+
+    private func reportView(_ report: SelectedLocalAppPreviewReport) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: report.title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            LabeledContent(report.nameLabel) { Text(verbatim: report.info.name).textSelection(.enabled) }
+            LabeledContent("Bundle ID") { Text(verbatim: report.info.bundleID).textSelection(.enabled) }
+            LabeledContent(report.versionLabel) { Text(verbatim: report.version).textSelection(.enabled) }
+            Text(verbatim: report.signatureStatus)
+                .foregroundStyle(.secondary)
+            Text(verbatim: report.ownershipStatus)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func pickApp() {
