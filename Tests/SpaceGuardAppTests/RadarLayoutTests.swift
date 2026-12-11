@@ -181,6 +181,44 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertNil(TreemapLayoutEngine.hitTest(point: CGPoint(x: 500, y: 500), in: items))
     }
 
+    func testTreemapAccessibleSummaryUsesAllDrawnItemsAndBoundsSpokenEntries() {
+        let amounts: [(String, Int64)] = [("Alpha", .max), ("Beta", .max), ("Gamma", .max), ("Delta", .max), ("Zero", 0)]
+        let nodes = amounts.map { label, bytes in
+            makeFileNode(id: label, name: label, path: "/"+label, allocatedBytes: bytes)
+        }
+        let items = TreemapLayoutEngine.layout(nodes: nodes, in: CGRect(x: 0, y: 0, width: 700, height: 400))
+        let occluded = TreemapRectItem(nodeID: "occluded", label: "Occluded", allocatedBytes: .max,
+                                      rect: CGRect(x: 0, y: 0, width: 2, height: 2), depth: 0, isDirectory: false)
+        let input = Array(items.reversed()) + [occluded]
+        let english = TreemapCanvasView.accessibleSummary(items: input, locale: Locale(identifier: "en"))
+        let chinese = TreemapCanvasView.accessibleSummary(items: input, locale: Locale(identifier: "zh-Hans"))
+        XCTAssertTrue(english.contains("Alpha: 25%; Beta: 25%; Delta: 25%"))
+        XCTAssertTrue(english.contains("directory tree"))
+        XCTAssertTrue(chinese.contains("主要物理占用比例"))
+        XCTAssertFalse(english.contains("Gamma"))
+        XCTAssertFalse(english.contains("Occluded"))
+        XCTAssertFalse(chinese.contains("Zero"))
+        XCTAssertTrue(TreemapCanvasView.accessibleSummary(items: [occluded], locale: Locale(identifier: "en"))
+            .hasPrefix("No visible items"))
+    }
+
+    @MainActor
+    func testTreemapAccessibleSummaryViewMountsWithoutActivatingWindow() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 350),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let nodes = [makeFileNode(id: "node", name: "Node", path: "/fixture/node", allocatedBytes: 100)]
+        let host = NSHostingView(rootView: TreemapCanvasView(
+            nodes: nodes, selectedNodeID: nil, depth: 0, onSelectNode: { _ in }, onDrillDown: { _ in }
+        ).environment(\.locale, Locale(identifier: "en")))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(host.window === window)
+        XCTAssertFalse(window.isKeyWindow || window.isVisible)
+    }
+
     // MARK: - 2. 选择、下钻与面包屑回退测试
 
     @MainActor
