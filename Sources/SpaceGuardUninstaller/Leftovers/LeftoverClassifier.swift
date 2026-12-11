@@ -2,11 +2,11 @@ import Foundation
 import SpaceGuardCore
 
 /// 残留排序不是删除授权；L1 也必须经过预览，L2–L4 不计入推荐量。
-enum LeftoverConfidence: String, Sendable {
+public enum LeftoverConfidence: String, Sendable, CaseIterable, Hashable {
     case l1, l2, l3, l4
 }
 
-enum LeftoverReason: Sendable, Equatable {
+public enum LeftoverReason: Sendable, Equatable, Hashable {
     case verifiedHistoricalOwner
     case nameOrPathOnly
     case insufficientEvidence
@@ -20,23 +20,42 @@ enum LeftoverReason: Sendable, Equatable {
     case sharingConflict
 }
 
-struct LeftoverDecision: Sendable, Equatable {
-    let confidence: LeftoverConfidence
-    let reason: LeftoverReason
+public struct LeftoverDecision: Sendable, Equatable {
+    public let confidence: LeftoverConfidence
+    public let reason: LeftoverReason
 
-    var suggestsPreview: Bool { confidence == .l1 }
-    var defaultSelected: Bool { false }
+    public init(confidence: LeftoverConfidence, reason: LeftoverReason) {
+        self.confidence = confidence
+        self.reason = reason
+    }
+
+    public var suggestsPreview: Bool { confidence == .l1 }
+    public var defaultSelected: Bool { false }
 }
 
 /// 仅代表已注入的对象证据。调用方必须事先验证卷世代和真实对象，不能拿同名路径补认。
-struct LeftoverObjectSnapshot: Sendable, Equatable {
-    let identity: FileIdentity
-    let volumeGeneration: UUID
-    let createdAt: Date
-    let entryType: FileEntryType
-    let isDataless: Bool
+public struct LeftoverObjectSnapshot: Sendable, Equatable {
+    public let identity: FileIdentity
+    public let volumeGeneration: UUID
+    public let createdAt: Date
+    public let entryType: FileEntryType
+    public let isDataless: Bool
 
-    var isSupported: Bool {
+    public init(
+        identity: FileIdentity,
+        volumeGeneration: UUID,
+        createdAt: Date,
+        entryType: FileEntryType,
+        isDataless: Bool
+    ) {
+        self.identity = identity
+        self.volumeGeneration = volumeGeneration
+        self.createdAt = createdAt
+        self.entryType = entryType
+        self.isDataless = isDataless
+    }
+
+    public var isSupported: Bool {
         identity.volumeID != 0 && identity.fileID != 0
             && createdAt.timeIntervalSinceReferenceDate.isFinite
             && !isDataless && (entryType == .directory || entryType == .regularFile)
@@ -44,67 +63,116 @@ struct LeftoverObjectSnapshot: Sendable, Equatable {
 }
 
 /// 来自经验证的历史归属，引用精确捕获事件和目标原始路径，不承认单独的路径线索。
-struct LeftoverHistoricalBinding: Sendable {
-    let trashEventID: LeftoverTrashEvent.ID
-    let owner: AppInstallationKey
-    let exactPath: String
-    let object: LeftoverObjectSnapshot
+public struct LeftoverHistoricalBinding: Sendable {
+    public let trashEventID: LeftoverTrashEvent.ID
+    public let owner: AppInstallationKey
+    public let exactPath: String
+    public let object: LeftoverObjectSnapshot
+
+    public init(
+        trashEventID: LeftoverTrashEvent.ID,
+        owner: AppInstallationKey,
+        exactPath: String,
+        object: LeftoverObjectSnapshot
+    ) {
+        self.trashEventID = trashEventID
+        self.owner = owner
+        self.exactPath = exactPath
+        self.object = object
+    }
 }
 
-enum LeftoverOwnershipClue: Sendable {
+public enum LeftoverOwnershipClue: Sendable {
     case none
     case nameOrPath
     case verified(LeftoverHistoricalBinding)
 }
 
 /// “已排除”必须来自同轮有覆盖证明的观察；缺失不能从空列表推断。
-enum LeftoverReferenceState: Sendable {
+public enum LeftoverReferenceState: Sendable {
     case absent, present, unknown
 }
 
-struct LeftoverNegativeEvidence: Sendable {
-    var runningProcess: LeftoverReferenceState = .unknown
-    var startupItem: LeftoverReferenceState = .unknown
-    var otherProductReference: LeftoverReferenceState = .unknown
+public struct LeftoverNegativeEvidence: Sendable {
+    public var runningProcess: LeftoverReferenceState = .unknown
+    public var startupItem: LeftoverReferenceState = .unknown
+    public var otherProductReference: LeftoverReferenceState = .unknown
 
-    var hasKnownReference: Bool {
+    public init(
+        runningProcess: LeftoverReferenceState = .unknown,
+        startupItem: LeftoverReferenceState = .unknown,
+        otherProductReference: LeftoverReferenceState = .unknown
+    ) {
+        self.runningProcess = runningProcess
+        self.startupItem = startupItem
+        self.otherProductReference = otherProductReference
+    }
+
+    public var hasKnownReference: Bool {
         runningProcess == .present || startupItem == .present || otherProductReference == .present
     }
 
-    var isComplete: Bool {
+    public var isComplete: Bool {
         runningProcess == .absent && startupItem == .absent && otherProductReference == .absent
     }
 }
 
-struct LeftoverCandidate: Sendable {
-    let target: CandidateTargetInput
-    var current: LeftoverObjectSnapshot?
+public struct LeftoverCandidate: Sendable {
+    public let target: CandidateTargetInput
+    public var current: LeftoverObjectSnapshot?
     /// 当前对象和反证来自同一轮已验证观测。调用方仍须辨别目录、挂载和路径组件，禁止以词法路径代替真实验证。
-    var observedAt: Date?
-    var ownership: LeftoverOwnershipClue = .none
-    var executableName: String?
-    var references = LeftoverNegativeEvidence()
+    public var observedAt: Date?
+    public var ownership: LeftoverOwnershipClue = .none
+    public var executableName: String?
+    public var references = LeftoverNegativeEvidence()
+
+    public init(
+        target: CandidateTargetInput,
+        current: LeftoverObjectSnapshot? = nil,
+        observedAt: Date? = nil,
+        ownership: LeftoverOwnershipClue = .none,
+        executableName: String? = nil,
+        references: LeftoverNegativeEvidence = LeftoverNegativeEvidence()
+    ) {
+        self.target = target
+        self.current = current
+        self.observedAt = observedAt
+        self.ownership = ownership
+        self.executableName = executableName
+        self.references = references
+    }
 }
 
 /// 注入源明确观察到 App 被移入废纸篓；不从路径或名称推断、也不访问系统废纸篓。
-struct LeftoverTrashEvent: Sendable, Equatable {
-    struct ID: Sendable, Hashable {
-        let sourceGeneration: UUID
-        let sequence: UInt64
+public struct LeftoverTrashEvent: Sendable, Equatable {
+    public struct ID: Sendable, Hashable {
+        public let sourceGeneration: UUID
+        public let sequence: UInt64
+
+        public init(sourceGeneration: UUID, sequence: UInt64) {
+            self.sourceGeneration = sourceGeneration
+            self.sequence = sequence
+        }
     }
 
-    let id: ID
-    let installation: InstalledAppRecord
-    let observedAt: Date
+    public let id: ID
+    public let installation: InstalledAppRecord
+    public let observedAt: Date
+
+    public init(id: ID, installation: InstalledAppRecord, observedAt: Date) {
+        self.id = id
+        self.installation = installation
+        self.observedAt = observedAt
+    }
 }
 
 /// 同一输入批次内的有限去重账本。不同流世代的序号不互相覆盖。
-struct LeftoverTrashHistory: Sendable {
-    enum IngestResult: Sendable, Equatable {
+public struct LeftoverTrashHistory: Sendable {
+    public enum IngestResult: Sendable, Equatable {
         case recorded, duplicate, conflict, invalid, capacityExceeded
     }
 
-    enum SourceCoverage: Sendable, Equatable {
+    public enum SourceCoverage: Sendable, Equatable {
         case unknown, verified, interrupted
     }
 
@@ -116,14 +184,14 @@ struct LeftoverTrashHistory: Sendable {
     private let limit: Int
     private var admissions: [LeftoverTrashEvent.ID: Admission] = [:]
     private var sourceCoverage: [UUID: SourceCoverage] = [:]
-    private(set) var hasOverflow = false
+    public private(set) var hasOverflow = false
 
-    init(limit: Int = 1_024) {
+    public init(limit: Int = 1_024) {
         self.limit = max(0, limit)
     }
 
     /// 只接收注入来源的覆盖结论；事件自身或重复上报不能使已失效的同世代恢复可信。
-    mutating func reportCoverage(_ report: SourceCoverage, for generation: UUID) {
+    public mutating func reportCoverage(_ report: SourceCoverage, for generation: UUID) {
         switch sourceCoverage[generation] {
         case .interrupted:
             return
@@ -140,11 +208,11 @@ struct LeftoverTrashHistory: Sendable {
         }
     }
 
-    func hasVerifiedCoverage(for id: LeftoverTrashEvent.ID) -> Bool {
+    public func hasVerifiedCoverage(for id: LeftoverTrashEvent.ID) -> Bool {
         !hasOverflow && sourceCoverage[id.sourceGeneration] == .verified
     }
 
-    mutating func ingest(_ event: LeftoverTrashEvent) -> IngestResult {
+    public mutating func ingest(_ event: LeftoverTrashEvent) -> IngestResult {
         if let existing = admissions[event.id] {
             if case let .event(original) = existing, original == event {
                 return .duplicate
@@ -170,17 +238,21 @@ struct LeftoverTrashHistory: Sendable {
         return .recorded
     }
 
-    func event(for id: LeftoverTrashEvent.ID) -> LeftoverTrashEvent? {
+    public func event(for id: LeftoverTrashEvent.ID) -> LeftoverTrashEvent? {
         guard case let .event(event) = admissions[id] else { return nil }
         return event
     }
 }
 
 /// 注入态判定是只读函数，不扫描、访问文件、询问进程或执行清理。
-struct LeftoverClassifier: Sendable {
-    let graph: OwnershipGraph
+public struct LeftoverClassifier: Sendable {
+    public let graph: OwnershipGraph
 
-    func classify(_ candidate: LeftoverCandidate, against history: LeftoverTrashHistory) -> LeftoverDecision {
+    public init(graph: OwnershipGraph) {
+        self.graph = graph
+    }
+
+    public func classify(_ candidate: LeftoverCandidate, against history: LeftoverTrashHistory) -> LeftoverDecision {
         let target = candidate.target
         let assessment = graph.assess(target: target)
         let path = assessment.targetPath

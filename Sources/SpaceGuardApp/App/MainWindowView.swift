@@ -32,6 +32,11 @@ struct MainWindowView: View {
                     )
                 case .uninstall:
                     SelectedLocalAppPreviewPage()
+                case .leftovers:
+                    LeftoversReadOnlyHostPage(
+                        fdaChecker: shellState.fdaChecker,
+                        localization: localization
+                    )
                 case .operations:
                     OpsReadOnlyHostPage(
                         fdaChecker: shellState.fdaChecker,
