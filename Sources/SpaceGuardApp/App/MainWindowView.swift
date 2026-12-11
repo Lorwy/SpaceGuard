@@ -90,8 +90,12 @@ struct MainWindowView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(localization.text(destination.placeholderKey))
-                        .font(.body)
+                    if destination == .clean {
+                        SelectedDirectoryDedupeView(isEnglish: localization.effectiveLocaleIdentifier == "en")
+                    } else {
+                        Text(localization.text(destination.placeholderKey))
+                            .font(.body)
+                    }
 
                     HStack(spacing: 8) {
                         Image(systemName: "eye.fill")
