@@ -130,6 +130,8 @@ public actor OTASyncCoordinator {
         isChecking = true
         defer { isChecking = false }
 
+        try Task.checkCancellation()
+
         if let preflightSkip = evaluateScheduledGate(trigger: trigger, now: clock()) {
             return preflightSkip
         }
@@ -138,6 +140,7 @@ public actor OTASyncCoordinator {
         if let afterSnapshotSuspendHook {
             await afterSnapshotSuspendHook()
         }
+        try Task.checkCancellation()
 
         let postSuspendNow = clock()
         if let postSuspendSkip = evaluateScheduledGate(trigger: trigger, now: postSuspendNow) {
@@ -147,6 +150,7 @@ public actor OTASyncCoordinator {
             return .skippedLocked(reason: snapshotBefore.lockReason)
         }
 
+        let previousCheckAttemptAt = lastCheckAttemptAt
         lastCheckAttemptAt = postSuspendNow
 
         do {
@@ -154,6 +158,13 @@ public actor OTASyncCoordinator {
             lastSuccessAt = clock()
             lastErrorMessage = nil
             return .updated(packVersion: applied.packVersion)
+        } catch is CancellationError {
+            // 取消绝不污染冷却时间戳或错误状态，原样向上传播
+            lastCheckAttemptAt = previousCheckAttemptAt
+            throw CancellationError()
+        } catch SpaceGuardError.cancelled {
+            lastCheckAttemptAt = previousCheckAttemptAt
+            throw CancellationError()
         } catch {
             lastErrorMessage = error.localizedDescription
             return .failed(reason: error.localizedDescription)
@@ -226,10 +237,16 @@ public actor OTASyncCoordinator {
         isChecking = true
         defer { isChecking = false }
 
+        try Task.checkCancellation()
+
         do {
             let value = try await body()
             lastErrorMessage = nil
             return value
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch SpaceGuardError.cancelled {
+            throw CancellationError()
         } catch {
             lastErrorMessage = error.localizedDescription
             throw error
@@ -238,6 +255,7 @@ public actor OTASyncCoordinator {
 
     private func verifyLockedArchive(expectedLockReason: String?) async throws {
         let live = await manager.currentStatusSnapshot()
+        try Task.checkCancellation()
         guard live.isArchiveLocked else {
             throw SpaceGuardError.invalidRulePack(reason: "目标 OTA 档案当前未处于锁定状态，拒绝执行恢复")
         }
