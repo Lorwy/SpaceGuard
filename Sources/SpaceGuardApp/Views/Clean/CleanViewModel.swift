@@ -30,11 +30,19 @@ public final class CleanViewModel {
     public private(set) var isPerformingOTAOperation: Bool = false
 
     /// 宿主显式注入的可信防版本倒退水位线（绝不自动伪造 `Date()`）
-    public var trustedRecoveryWatermark: Date?
+    public var trustedRecoveryWatermark: Date? {
+        didSet {
+            if oldValue != trustedRecoveryWatermark {
+                pendingRecoveryConfirmation = nil
+                isConfirmingOTARecovery = false
+            }
+        }
+    }
 
     /// 是否处于锁定档案恢复至基线的二次确认态
     public private(set) var isConfirmingOTARecovery: Bool = false
 
+    private var pendingRecoveryConfirmation: (status: OTAStatusSnapshot, watermark: Date)?
     private let otaController: (any OTARulePackControlling)?
 
     public init(
@@ -167,7 +175,9 @@ public final class CleanViewModel {
         guard let otaController, !isPerformingOTAOperation else { return }
         isPerformingOTAOperation = true
         defer { isPerformingOTAOperation = false }
-        otaStatus = await otaController.loadStatus()
+        let updated = await otaController.loadStatus()
+        otaStatus = updated
+        invalidateRecoveryConfirmationIfStatusChanged(updated)
     }
 
     /// 显式手动触发一次 OTA 在线更新检查。
@@ -184,18 +194,20 @@ public final class CleanViewModel {
         }
     }
 
-    /// 进入锁定档案恢复的二次确认态（缺少可信水位线时拒绝进入确认态）。
+    /// 进入锁定档案恢复的二次确认态（绑定当前锁定状态与宿主可信水位线）。
     public func requestLockedOTARecoveryConfirmation() {
         guard otaController != nil else {
+            clearRecoveryConfirmation()
             lastErrorMessage = "当前未配置 OTA 规则控制器"
             return
         }
         guard otaStatus.isPausedForRecovery else {
+            clearRecoveryConfirmation()
             lastErrorMessage = "当前 OTA 档案未处于锁定状态"
             return
         }
-        guard trustedRecoveryWatermark != nil else {
-            isConfirmingOTARecovery = false
+        guard let watermark = trustedRecoveryWatermark else {
+            clearRecoveryConfirmation()
             lastErrorMessage = "缺少可信防倒退水位线，禁止重置损坏档案"
             return
         }
@@ -204,20 +216,48 @@ public final class CleanViewModel {
             return
         }
         lastErrorMessage = nil
+        pendingRecoveryConfirmation = (status: otaStatus, watermark: watermark)
         isConfirmingOTARecovery = true
     }
 
     /// 取消锁定档案恢复的二次确认态。
     public func cancelLockedOTARecoveryConfirmation() {
-        isConfirmingOTARecovery = false
+        clearRecoveryConfirmation()
     }
 
-    /// 携带可信水位线备份损坏档案并恢复至内置基线（绝不伪造默认水位线）。
-    public func recoverLockedOTAArchiveToBaseline(trustedMinimumPublishedAt: Date? = nil) async {
-        let effectiveWatermark = trustedMinimumPublishedAt ?? trustedRecoveryWatermark
-        isConfirmingOTARecovery = false
+    /// 校验并一次性消费已绑定的二次确认与宿主可信水位线，执行备份损坏档案并恢复至内置基线。
+    /// 绝不接受调用方传入未证明来源的日期参数；未确认、已取消或状态/水位线变更一律拒绝且不调用控制器。
+    public func recoverLockedOTAArchiveToBaseline() async {
+        guard !isPerformingOTAOperation else {
+            lastErrorMessage = "OTA 操作正在进行中，请等待当前操作完成"
+            return
+        }
+        let consumedConfirmation = pendingRecoveryConfirmation
+        clearRecoveryConfirmation()
+
+        guard otaController != nil else {
+            lastErrorMessage = "当前未配置 OTA 规则控制器"
+            return
+        }
+        guard let consumedConfirmation else {
+            lastErrorMessage = "请先完成锁定档案恢复的二次确认"
+            return
+        }
+        guard otaStatus.isPausedForRecovery, consumedConfirmation.status == otaStatus else {
+            lastErrorMessage = "OTA 锁定状态已发生变化，请重新确认恢复操作"
+            return
+        }
+        guard let hostWatermark = trustedRecoveryWatermark else {
+            lastErrorMessage = "缺少可信防倒退水位线，禁止重置损坏档案"
+            return
+        }
+        guard consumedConfirmation.watermark == hostWatermark else {
+            lastErrorMessage = "可信防倒退水位线已变更，请重新确认恢复操作"
+            return
+        }
+
         await performOTATransition(actionLabel: "OTA 档案恢复") { controller in
-            try await controller.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: effectiveWatermark)
+            try await controller.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: hostWatermark)
         }
     }
 
@@ -232,6 +272,17 @@ public final class CleanViewModel {
     public func rollbackOTA(to version: String) async {
         await performOTATransition(actionLabel: "OTA 回滚") { controller in
             try await controller.rollback(to: version)
+        }
+    }
+
+    private func clearRecoveryConfirmation() {
+        pendingRecoveryConfirmation = nil
+        isConfirmingOTARecovery = false
+    }
+
+    private func invalidateRecoveryConfirmationIfStatusChanged(_ updatedStatus: OTAStatusSnapshot) {
+        if let pending = pendingRecoveryConfirmation, pending.status != updatedStatus {
+            clearRecoveryConfirmation()
         }
     }
 
@@ -250,11 +301,15 @@ public final class CleanViewModel {
         isPerformingOTAOperation = true
         defer { isPerformingOTAOperation = false }
         do {
-            otaStatus = try await operation(otaController)
+            let updated = try await operation(otaController)
+            otaStatus = updated
+            invalidateRecoveryConfirmationIfStatusChanged(updated)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = "\(actionLabel)失败：\(error.localizedDescription)"
-            otaStatus = await otaController.loadStatus()
+            let refreshed = await otaController.loadStatus()
+            otaStatus = refreshed
+            invalidateRecoveryConfirmationIfStatusChanged(refreshed)
         }
     }
 }

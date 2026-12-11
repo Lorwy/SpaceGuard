@@ -2227,4 +2227,108 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(concurrentVM.otaStatus.activeVersion, "1.0.1")
         XCTAssertNil(concurrentVM.lastErrorMessage)
     }
+
+    @MainActor
+    func testOTARecoveryExecutionEnforcesBoundConfirmationAndOneShotConsumption() async throws {
+        final class SpyRecoveryController: OTARulePackControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var status: CleanOTAStatusSnapshot
+            private(set) var recoveryWatermarks: [Date?] = []
+
+            init(initialStatus: CleanOTAStatusSnapshot) {
+                self.status = initialStatus
+            }
+
+            func setStatus(_ newStatus: CleanOTAStatusSnapshot) {
+                lock.withLock { status = newStatus }
+            }
+
+            func loadStatus() async -> CleanOTAStatusSnapshot {
+                lock.withLock { status }
+            }
+
+            func rollbackToPrevious() async throws -> CleanOTAStatusSnapshot {
+                lock.withLock { status }
+            }
+
+            func rollback(to version: String) async throws -> CleanOTAStatusSnapshot {
+                lock.withLock { status }
+            }
+
+            func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> CleanOTAStatusSnapshot {
+                lock.withLock {
+                    recoveryWatermarks.append(trustedMinimumPublishedAt)
+                    status = CleanOTAStatusSnapshot(
+                        activeVersion: nil,
+                        rollbackVersions: [],
+                        isPausedForRecovery: false,
+                        lockReason: nil,
+                        supportsManualSync: true,
+                        lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线"
+                    )
+                    return status
+                }
+            }
+        }
+
+        let lockedStatusA = CleanOTAStatusSnapshot(
+            isPausedForRecovery: true,
+            lockReason: "档案哈希不一致",
+            supportsManualSync: true
+        )
+        let spy = SpyRecoveryController(initialStatus: lockedStatusA)
+        let watermark1 = Self.baseDate
+        let watermark2 = Self.baseDate.addingTimeInterval(120)
+        let vm = CleanViewModel(otaController: spy, trustedRecoveryWatermark: watermark1)
+        await vm.refreshOTAStatus()
+
+        // 1. 未经二次确认直接调用恢复入口 -> 拒绝且控制器收到 0 次调用
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks.count, 0)
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        // 2. 确认后又取消 -> 拒绝且控制器收到 0 次调用
+        vm.requestLockedOTARecoveryConfirmation()
+        XCTAssertTrue(vm.isConfirmingOTARecovery)
+        vm.cancelLockedOTARecoveryConfirmation()
+        XCTAssertFalse(vm.isConfirmingOTARecovery)
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks.count, 0)
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        // 3. 确认后宿主水位线发生变更 -> 自动失效并拒绝，控制器仍为 0 次调用
+        vm.requestLockedOTARecoveryConfirmation()
+        XCTAssertTrue(vm.isConfirmingOTARecovery)
+        vm.trustedRecoveryWatermark = watermark2
+        XCTAssertFalse(vm.isConfirmingOTARecovery)
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks.count, 0)
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        // 4. 确认后锁定状态在后台刷新中发生变化 -> 自动失效并拒绝，控制器仍为 0 次调用
+        vm.requestLockedOTARecoveryConfirmation()
+        XCTAssertTrue(vm.isConfirmingOTARecovery)
+        spy.setStatus(CleanOTAStatusSnapshot(
+            isPausedForRecovery: true,
+            lockReason: "锁定原因已更新",
+            supportsManualSync: true
+        ))
+        await vm.refreshOTAStatus()
+        XCTAssertFalse(vm.isConfirmingOTARecovery)
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks.count, 0)
+
+        // 5. 正常确认并执行一次 -> 控制器精确收到 1 次且绑定 watermark2；再次直接调用被一次性消费拦截
+        vm.requestLockedOTARecoveryConfirmation()
+        XCTAssertTrue(vm.isConfirmingOTARecovery)
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks, [watermark2])
+        XCTAssertFalse(vm.isConfirmingOTARecovery)
+        XCTAssertFalse(vm.otaStatus.isPausedForRecovery)
+        XCTAssertNil(vm.lastErrorMessage)
+
+        await vm.recoverLockedOTAArchiveToBaseline()
+        XCTAssertEqual(spy.recoveryWatermarks.count, 1)
+        XCTAssertNotNil(vm.lastErrorMessage)
+    }
 }
