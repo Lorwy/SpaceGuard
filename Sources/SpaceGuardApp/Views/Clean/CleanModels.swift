@@ -241,15 +241,43 @@ public struct OTAStatusSnapshot: Sendable, Equatable {
     public let rollbackVersions: [String]
     /// 是否因档案损坏或校验异常被锁定等待恢复
     public let isPausedForRecovery: Bool
+    /// 档案锁定原因（未锁定时为 `nil`）
+    public let lockReason: String?
+    /// 是否已启用周期性自动检查（默认 `false`）
+    public let isAutomaticCheckEnabled: Bool
+    /// 当前控制器是否支持手动在线同步检查
+    public let supportsManualSync: Bool
+    /// 最近一次实际发起拉取尝试的时间
+    public let lastCheckAttemptAt: Date?
+    /// 最近一次成功更新激活的时间
+    public let lastSuccessAt: Date?
+    /// 最近一次同步检查失败原因
+    public let lastSyncErrorMessage: String?
+    /// 最近一次同步或恢复操作的简明中文摘要
+    public let lastSyncOutcomeSummary: String?
 
     public init(
         activeVersion: String? = nil,
         rollbackVersions: [String] = [],
-        isPausedForRecovery: Bool = false
+        isPausedForRecovery: Bool = false,
+        lockReason: String? = nil,
+        isAutomaticCheckEnabled: Bool = false,
+        supportsManualSync: Bool = false,
+        lastCheckAttemptAt: Date? = nil,
+        lastSuccessAt: Date? = nil,
+        lastSyncErrorMessage: String? = nil,
+        lastSyncOutcomeSummary: String? = nil
     ) {
         self.activeVersion = activeVersion
         self.rollbackVersions = rollbackVersions
         self.isPausedForRecovery = isPausedForRecovery
+        self.lockReason = lockReason
+        self.isAutomaticCheckEnabled = isAutomaticCheckEnabled
+        self.supportsManualSync = supportsManualSync
+        self.lastCheckAttemptAt = lastCheckAttemptAt
+        self.lastSuccessAt = lastSuccessAt
+        self.lastSyncErrorMessage = lastSyncErrorMessage
+        self.lastSyncOutcomeSummary = lastSyncOutcomeSummary
     }
 
     /// 供界面展示的当前规则包版本文案。
@@ -261,14 +289,39 @@ public struct OTAStatusSnapshot: Sendable, Equatable {
     }
 }
 
-/// 清理视图依赖的 OTA 规则包查询与回滚控制协议。
+/// 避免与同名入口结构体 `SpaceGuardApp` 消歧的清理 OTA 快照别名。
+public typealias CleanOTAStatusSnapshot = OTAStatusSnapshot
+
+/// 清理视图依赖的 OTA 规则包查询、同步、恢复与回滚控制协议。
 public protocol OTARulePackControlling: Sendable {
     func loadStatus() async -> OTAStatusSnapshot
     func rollbackToPrevious() async throws -> OTAStatusSnapshot
     func rollback(to version: String) async throws -> OTAStatusSnapshot
+    func checkForUpdatesManually() async throws -> OTAStatusSnapshot
+    func setAutomaticCheckEnabled(_ enabled: Bool) async throws -> OTAStatusSnapshot
+    func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot
 }
 
-/// 基于真实 `OTAManagerActor` 的适配器实现。
+public extension OTARulePackControlling {
+    /// Fail-closed 默认实现：未接入在线同步协调器的控制器拒绝手动检查更新。
+    func checkForUpdatesManually() async throws -> OTAStatusSnapshot {
+        throw SpaceGuardError.invalidRulePack(reason: "当前 OTA 控制器未接入在线同步协调器")
+    }
+
+    /// Fail-closed 默认实现：未接入在线同步协调器的控制器拒绝修改自动检查策略。
+    func setAutomaticCheckEnabled(_ enabled: Bool) async throws -> OTAStatusSnapshot {
+        _ = enabled
+        throw SpaceGuardError.invalidRulePack(reason: "当前 OTA 控制器不支持切换自动检查策略")
+    }
+
+    /// Fail-closed 默认实现：未接入可信恢复入口的控制器拒绝重置锁定档案。
+    func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+        _ = trustedMinimumPublishedAt
+        throw SpaceGuardError.invalidRulePack(reason: "当前 OTA 控制器不支持受控档案恢复")
+    }
+}
+
+/// 基于真实 `OTAManagerActor` 的适配器实现（仅本地回滚与可信档案恢复；不支持在线同步）。
 public struct OTAManagerAdapter: OTARulePackControlling, Sendable {
     private let manager: OTAManagerActor
 
@@ -290,14 +343,99 @@ public struct OTAManagerAdapter: OTARulePackControlling, Sendable {
         return await currentSnapshot()
     }
 
-    private func currentSnapshot() async -> OTAStatusSnapshot {
-        let active = await manager.activeOTAVersion()
-        let versions = await manager.availableRollbackVersions()
-        let locked = await manager.isArchivePausedForRecovery()
+    public func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+        _ = try await manager.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: trustedMinimumPublishedAt)
+        return await currentSnapshot(lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线")
+    }
+
+    private func currentSnapshot(lastSyncOutcomeSummary: String? = nil) async -> OTAStatusSnapshot {
+        let snap = await manager.currentStatusSnapshot()
         return OTAStatusSnapshot(
-            activeVersion: active,
-            rollbackVersions: versions,
-            isPausedForRecovery: locked
+            activeVersion: snap.activeVersion,
+            rollbackVersions: snap.availableRollbackVersions,
+            isPausedForRecovery: snap.isArchiveLocked,
+            lockReason: snap.lockReason,
+            isAutomaticCheckEnabled: false,
+            supportsManualSync: false,
+            lastSyncOutcomeSummary: lastSyncOutcomeSummary
+        )
+    }
+}
+
+/// 基于 `OTASyncCoordinator` 与 `OTAManagerActor` 的完整控制适配器：
+/// 支持显式手动更新检查、自动检查策略切换、持久化回滚及携带可信水位的锁定档案恢复。
+public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
+    private let coordinator: OTASyncCoordinator
+    private let manager: OTAManagerActor
+
+    public init(coordinator: OTASyncCoordinator, manager: OTAManagerActor) {
+        self.coordinator = coordinator
+        self.manager = manager
+    }
+
+    public func loadStatus() async -> OTAStatusSnapshot {
+        await currentSnapshot()
+    }
+
+    public func checkForUpdatesManually() async throws -> OTAStatusSnapshot {
+        let outcome = try await coordinator.checkForUpdates(trigger: .manual)
+        switch outcome {
+        case let .updated(version):
+            return await currentSnapshot(lastSyncOutcomeSummary: "已更新并免重启激活 OTA \(version)")
+        case let .skippedLocked(reason):
+            throw SpaceGuardError.invalidRulePack(
+                reason: reason ?? "OTA 档案处于锁定待恢复状态，拒绝拉取更新"
+            )
+        case let .failed(reason):
+            throw SpaceGuardError.invalidRulePack(reason: reason)
+        case .skippedDisabled:
+            return await currentSnapshot(lastSyncOutcomeSummary: "已跳过检查：自动检查未开启")
+        case let .skippedCooldown(nextAllowedAt):
+            return await currentSnapshot(lastSyncOutcomeSummary: "已跳过检查：尚在冷却期（至 \(nextAllowedAt.ISO8601Format())）")
+        }
+    }
+
+    public func setAutomaticCheckEnabled(_ enabled: Bool) async throws -> OTAStatusSnapshot {
+        let current = await coordinator.status()
+        let newPolicy = try OTASyncPolicy(
+            isAutomaticCheckEnabled: enabled,
+            minimumCheckInterval: current.policy.minimumCheckInterval
+        )
+        await coordinator.updatePolicy(newPolicy)
+        let summary = enabled ? "已开启周期性自动检查" : "已关闭周期性自动检查"
+        return await currentSnapshot(lastSyncOutcomeSummary: summary)
+    }
+
+    public func rollbackToPrevious() async throws -> OTAStatusSnapshot {
+        let version = try await coordinator.rollbackToPrevious()
+        let summary = version.map { "已回滚至 OTA \($0)" } ?? "已回滚至内置基线"
+        return await currentSnapshot(lastSyncOutcomeSummary: summary)
+    }
+
+    public func rollback(to version: String) async throws -> OTAStatusSnapshot {
+        try await manager.rollback(to: version)
+        return await currentSnapshot(lastSyncOutcomeSummary: "已回滚至 OTA \(version)")
+    }
+
+    public func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+        _ = try await manager.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: trustedMinimumPublishedAt)
+        return await currentSnapshot(lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线")
+    }
+
+    private func currentSnapshot(lastSyncOutcomeSummary: String? = nil) async -> OTAStatusSnapshot {
+        let syncStatus = await coordinator.status()
+        let managerSnap = syncStatus.managerSnapshot
+        return OTAStatusSnapshot(
+            activeVersion: managerSnap.activeVersion,
+            rollbackVersions: managerSnap.availableRollbackVersions,
+            isPausedForRecovery: managerSnap.isArchiveLocked,
+            lockReason: managerSnap.lockReason,
+            isAutomaticCheckEnabled: syncStatus.policy.isAutomaticCheckEnabled,
+            supportsManualSync: true,
+            lastCheckAttemptAt: syncStatus.lastCheckAttemptAt,
+            lastSuccessAt: syncStatus.lastSuccessAt,
+            lastSyncErrorMessage: syncStatus.lastErrorMessage,
+            lastSyncOutcomeSummary: lastSyncOutcomeSummary
         )
     }
 }

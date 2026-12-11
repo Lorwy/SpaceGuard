@@ -26,8 +26,14 @@ public final class CleanViewModel {
     /// 最近一次 OTA 回滚或清单构建的错误信息
     public private(set) var lastErrorMessage: String?
 
-    /// 是否正在执行 OTA 状态刷新或回滚
+    /// 是否正在执行 OTA 状态刷新、检查更新、恢复或回滚
     public private(set) var isPerformingOTAOperation: Bool = false
+
+    /// 宿主显式注入的可信防版本倒退水位线（绝不自动伪造 `Date()`）
+    public var trustedRecoveryWatermark: Date?
+
+    /// 是否处于锁定档案恢复至基线的二次确认态
+    public private(set) var isConfirmingOTARecovery: Bool = false
 
     private let otaController: (any OTARulePackControlling)?
 
@@ -36,13 +42,31 @@ public final class CleanViewModel {
         selectedCategory: CleanCandidateCategory? = nil,
         devSectionState: DevCleanupSectionState = .unavailable(reason: "开发工程与 Worktree 发现模块未启用"),
         otaStatus: OTAStatusSnapshot = OTAStatusSnapshot(),
-        otaController: (any OTARulePackControlling)? = nil
+        otaController: (any OTARulePackControlling)? = nil,
+        trustedRecoveryWatermark: Date? = nil
     ) {
         self.items = items
         self.selectedCategory = selectedCategory
         self.devSectionState = devSectionState
         self.otaStatus = otaStatus
         self.otaController = otaController
+        self.trustedRecoveryWatermark = trustedRecoveryWatermark
+    }
+
+    /// 当前是否允许触发手动 OTA 更新检查。
+    public var canCheckForOTAUpdates: Bool {
+        otaController != nil
+            && otaStatus.supportsManualSync
+            && !isPerformingOTAOperation
+            && !otaStatus.isPausedForRecovery
+    }
+
+    /// 当前是否满足恢复锁定 OTA 档案的前置门禁（必须具备可信水位线）。
+    public var canRecoverLockedOTAArchive: Bool {
+        otaController != nil
+            && otaStatus.isPausedForRecovery
+            && trustedRecoveryWatermark != nil
+            && !isPerformingOTAOperation
     }
 
     /// 按当前类别筛选后的候选项列表。
@@ -138,33 +162,89 @@ public final class CleanViewModel {
         }
     }
 
-    /// 刷新 OTA 规则包当前版本与回滚历史。
+    /// 刷新 OTA 规则包当前版本、同步状态与回滚历史。
     public func refreshOTAStatus() async {
-        guard let otaController else { return }
+        guard let otaController, !isPerformingOTAOperation else { return }
         isPerformingOTAOperation = true
         defer { isPerformingOTAOperation = false }
         otaStatus = await otaController.loadStatus()
     }
 
+    /// 显式手动触发一次 OTA 在线更新检查。
+    public func checkForOTAUpdatesManually() async {
+        await performOTATransition(actionLabel: "OTA 检查更新") { controller in
+            try await controller.checkForUpdatesManually()
+        }
+    }
+
+    /// 显式开启或关闭 OTA 周期性自动检查。
+    public func setOTAAutomaticCheckEnabled(_ enabled: Bool) async {
+        await performOTATransition(actionLabel: "OTA 自动检查设置") { controller in
+            try await controller.setAutomaticCheckEnabled(enabled)
+        }
+    }
+
+    /// 进入锁定档案恢复的二次确认态（缺少可信水位线时拒绝进入确认态）。
+    public func requestLockedOTARecoveryConfirmation() {
+        guard otaController != nil else {
+            lastErrorMessage = "当前未配置 OTA 规则控制器"
+            return
+        }
+        guard otaStatus.isPausedForRecovery else {
+            lastErrorMessage = "当前 OTA 档案未处于锁定状态"
+            return
+        }
+        guard trustedRecoveryWatermark != nil else {
+            isConfirmingOTARecovery = false
+            lastErrorMessage = "缺少可信防倒退水位线，禁止重置损坏档案"
+            return
+        }
+        guard !isPerformingOTAOperation else {
+            lastErrorMessage = "OTA 操作正在进行中，请等待当前操作完成"
+            return
+        }
+        lastErrorMessage = nil
+        isConfirmingOTARecovery = true
+    }
+
+    /// 取消锁定档案恢复的二次确认态。
+    public func cancelLockedOTARecoveryConfirmation() {
+        isConfirmingOTARecovery = false
+    }
+
+    /// 携带可信水位线备份损坏档案并恢复至内置基线（绝不伪造默认水位线）。
+    public func recoverLockedOTAArchiveToBaseline(trustedMinimumPublishedAt: Date? = nil) async {
+        let effectiveWatermark = trustedMinimumPublishedAt ?? trustedRecoveryWatermark
+        isConfirmingOTARecovery = false
+        await performOTATransition(actionLabel: "OTA 档案恢复") { controller in
+            try await controller.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: effectiveWatermark)
+        }
+    }
+
     /// 执行 OTA 一键回滚至上一有效版本（或基线）。
     public func rollbackOTAToPrevious() async {
-        await performOTATransition { controller in
+        await performOTATransition(actionLabel: "OTA 回滚") { controller in
             try await controller.rollbackToPrevious()
         }
     }
 
     /// 执行 OTA 回滚至指定历史版本。
     public func rollbackOTA(to version: String) async {
-        await performOTATransition { controller in
+        await performOTATransition(actionLabel: "OTA 回滚") { controller in
             try await controller.rollback(to: version)
         }
     }
 
     private func performOTATransition(
+        actionLabel: String,
         _ operation: (any OTARulePackControlling) async throws -> OTAStatusSnapshot
     ) async {
         guard let otaController else {
             lastErrorMessage = "当前未配置 OTA 规则控制器"
+            return
+        }
+        guard !isPerformingOTAOperation else {
+            lastErrorMessage = "OTA 操作正在进行中，请等待当前操作完成"
             return
         }
         isPerformingOTAOperation = true
@@ -173,7 +253,8 @@ public final class CleanViewModel {
             otaStatus = try await operation(otaController)
             lastErrorMessage = nil
         } catch {
-            lastErrorMessage = "OTA 回滚失败：\(error.localizedDescription)"
+            lastErrorMessage = "\(actionLabel)失败：\(error.localizedDescription)"
+            otaStatus = await otaController.loadStatus()
         }
     }
 }

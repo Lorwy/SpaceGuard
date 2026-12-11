@@ -1979,4 +1979,252 @@ final class CleanFlowTests: XCTestCase {
 
         try await env.close()
     }
+
+    // MARK: - 9. OTASyncCoordinator 手动热更同步、策略切换与档案锁定可信恢复闭环
+
+    @MainActor
+    func testOTASyncCoordinatorAdapterManualUpdateRollbackAndAutoCheckToggle() async throws {
+        let root = try XCTUnwrap(tempRootURL)
+        let archiveURL = root.appendingPathComponent("ota-sync-archive.json")
+        let signingKey = Curve25519.Signing.PrivateKey()
+
+        let baselineJSON = try JSONSerialization.data(
+            withJSONObject: ["schemaVersion": 1, "packVersion": "0.9.0", "rules": []],
+            options: [.sortedKeys]
+        )
+        let baselinePack = try RulePackParser.parse(baselineJSON, source: .builtIn)
+        let localPack = try RulePackParser.parse(baselineJSON, source: .local)
+
+        let payloadV1 = try makeSignedOTAPayload(
+            version: "1.0.0",
+            signingKey: signingKey,
+            now: Self.baseDate,
+            rulePath: "~/Library/Caches/com.ota.sync.v1"
+        )
+        let untrustedKey = Curve25519.Signing.PrivateKey()
+        let tamperedV2 = try makeSignedOTAPayload(
+            version: "2.0.0",
+            signingKey: untrustedKey,
+            now: Self.baseDate.addingTimeInterval(60),
+            rulePath: "~/Library/Caches/com.ota.sync.bad"
+        )
+
+        let fetcher = MockOTAFetcher(payload: payloadV1)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: Self.testHome,
+            publicKey: signingKey.publicKey,
+            builtinPack: baselinePack,
+            localPack: localPack,
+            fetcher: fetcher,
+            clock: { Self.baseDate.addingTimeInterval(120) }
+        )
+        let coordinator = OTASyncCoordinator(
+            manager: manager,
+            clock: { Self.baseDate.addingTimeInterval(120) }
+        )
+        let adapter = OTASyncCoordinatorAdapter(coordinator: coordinator, manager: manager)
+        let viewModel = CleanViewModel(otaController: adapter)
+
+        // 默认关闭自动检查，支持手动检查
+        await viewModel.refreshOTAStatus()
+        XCTAssertTrue(viewModel.otaStatus.supportsManualSync)
+        XCTAssertFalse(viewModel.otaStatus.isAutomaticCheckEnabled)
+        XCTAssertTrue(viewModel.canCheckForOTAUpdates)
+        XCTAssertNil(viewModel.otaStatus.activeVersion)
+
+        // 手动检查更新成功激活 1.0.0
+        await viewModel.checkForOTAUpdatesManually()
+        XCTAssertNil(viewModel.lastErrorMessage)
+        XCTAssertEqual(viewModel.otaStatus.activeVersion, "1.0.0")
+        XCTAssertNotNil(viewModel.otaStatus.lastSuccessAt)
+        XCTAssertEqual(viewModel.otaStatus.lastSyncOutcomeSummary, "已更新并免重启激活 OTA 1.0.0")
+
+        // 切换为恶意签名包后再次手动检查：必须失败并保留既有 1.0.0 版本
+        await fetcher.setPayload(tamperedV2)
+        await viewModel.checkForOTAUpdatesManually()
+        XCTAssertNotNil(viewModel.lastErrorMessage)
+        XCTAssertNotNil(viewModel.otaStatus.lastSyncErrorMessage)
+        XCTAssertEqual(viewModel.otaStatus.activeVersion, "1.0.0")
+
+        // 切换自动检查策略持久化，并验证回滚基线
+        await viewModel.setOTAAutomaticCheckEnabled(true)
+        XCTAssertNil(viewModel.lastErrorMessage)
+        XCTAssertTrue(viewModel.otaStatus.isAutomaticCheckEnabled)
+
+        await viewModel.rollbackOTAToPrevious()
+        XCTAssertNil(viewModel.lastErrorMessage)
+        XCTAssertNil(viewModel.otaStatus.activeVersion)
+    }
+
+    @MainActor
+    func testOTACorruptedArchiveLockedRecoveryRequiresTrustedWatermarkAndExplicitConfirmation() async throws {
+        let root = try XCTUnwrap(tempRootURL)
+        let archiveURL = root.appendingPathComponent("ota-corrupted-archive.json")
+        try Data("{corrupted-ota-archive".utf8).write(to: archiveURL)
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let baselineJSON = try JSONSerialization.data(
+            withJSONObject: ["schemaVersion": 1, "packVersion": "0.9.0", "rules": []],
+            options: [.sortedKeys]
+        )
+        let baselinePack = try RulePackParser.parse(baselineJSON, source: .builtIn)
+        let localPack = try RulePackParser.parse(baselineJSON, source: .local)
+
+        let validPayload = try makeSignedOTAPayload(
+            version: "1.2.0",
+            signingKey: signingKey,
+            now: Self.baseDate.addingTimeInterval(300),
+            rulePath: "~/Library/Caches/com.ota.recovered"
+        )
+        let fetcher = MockOTAFetcher(payload: validPayload)
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: Self.testHome,
+            publicKey: signingKey.publicKey,
+            builtinPack: baselinePack,
+            localPack: localPack,
+            fetcher: fetcher,
+            clock: { Self.baseDate.addingTimeInterval(360) }
+        )
+        let coordinator = OTASyncCoordinator(
+            manager: manager,
+            clock: { Self.baseDate.addingTimeInterval(360) }
+        )
+        let viewModel = CleanViewModel(
+            otaController: OTASyncCoordinatorAdapter(coordinator: coordinator, manager: manager)
+        )
+
+        // 损坏档案启动即锁定，禁止手动更新与恢复（缺失可信水位线时 fail-closed）
+        await viewModel.refreshOTAStatus()
+        XCTAssertTrue(viewModel.otaStatus.isPausedForRecovery)
+        XCTAssertNotNil(viewModel.otaStatus.lockReason)
+        XCTAssertFalse(viewModel.canCheckForOTAUpdates)
+        XCTAssertFalse(viewModel.canRecoverLockedOTAArchive)
+
+        await viewModel.checkForOTAUpdatesManually()
+        XCTAssertNotNil(viewModel.lastErrorMessage)
+        XCTAssertTrue(viewModel.otaStatus.isPausedForRecovery)
+
+        viewModel.requestLockedOTARecoveryConfirmation()
+        XCTAssertFalse(viewModel.isConfirmingOTARecovery)
+        XCTAssertNotNil(viewModel.lastErrorMessage)
+
+        await viewModel.recoverLockedOTAArchiveToBaseline()
+        XCTAssertNotNil(viewModel.lastErrorMessage)
+        XCTAssertTrue(viewModel.otaStatus.isPausedForRecovery)
+
+        // 注入可信防倒退水位线 -> 两步确认 -> 恢复基线并解锁
+        viewModel.trustedRecoveryWatermark = Self.baseDate
+        XCTAssertTrue(viewModel.canRecoverLockedOTAArchive)
+        viewModel.requestLockedOTARecoveryConfirmation()
+        XCTAssertTrue(viewModel.isConfirmingOTARecovery)
+
+        viewModel.cancelLockedOTARecoveryConfirmation()
+        XCTAssertFalse(viewModel.isConfirmingOTARecovery)
+        XCTAssertTrue(viewModel.otaStatus.isPausedForRecovery)
+
+        viewModel.requestLockedOTARecoveryConfirmation()
+        await viewModel.recoverLockedOTAArchiveToBaseline()
+        XCTAssertNil(viewModel.lastErrorMessage)
+        XCTAssertFalse(viewModel.isConfirmingOTARecovery)
+        XCTAssertFalse(viewModel.otaStatus.isPausedForRecovery)
+        XCTAssertNil(viewModel.otaStatus.activeVersion)
+
+        // 解锁后可正常拉取高于保留水位线的新签名包
+        await viewModel.checkForOTAUpdatesManually()
+        XCTAssertNil(viewModel.lastErrorMessage)
+        XCTAssertEqual(viewModel.otaStatus.activeVersion, "1.2.0")
+    }
+
+    @MainActor
+    func testOTAManagerAdapterManualSyncFailsClosedAndViewModelRejectsConcurrentMutation() async throws {
+        let root = try XCTUnwrap(tempRootURL)
+        let archiveURL = root.appendingPathComponent("ota-manager-only.json")
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let baselineJSON = try JSONSerialization.data(
+            withJSONObject: ["schemaVersion": 1, "packVersion": "0.9.0", "rules": []],
+            options: [.sortedKeys]
+        )
+        let baselinePack = try RulePackParser.parse(baselineJSON, source: .builtIn)
+        let localPack = try RulePackParser.parse(baselineJSON, source: .local)
+        let payload = try makeSignedOTAPayload(
+            version: "1.0.0",
+            signingKey: signingKey,
+            now: Self.baseDate,
+            rulePath: "~/Library/Caches/com.ota.only"
+        )
+        let manager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: Self.testHome,
+            publicKey: signingKey.publicKey,
+            builtinPack: baselinePack,
+            localPack: localPack,
+            fetcher: MockOTAFetcher(payload: payload),
+            clock: { Self.baseDate.addingTimeInterval(60) }
+        )
+
+        let managerOnlyVM = CleanViewModel(otaController: OTAManagerAdapter(manager: manager))
+        await managerOnlyVM.refreshOTAStatus()
+        XCTAssertFalse(managerOnlyVM.otaStatus.supportsManualSync)
+        XCTAssertFalse(managerOnlyVM.canCheckForOTAUpdates)
+        await managerOnlyVM.checkForOTAUpdatesManually()
+        XCTAssertNotNil(managerOnlyVM.lastErrorMessage)
+
+        final class SuspendingOTAController: OTARulePackControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var pendingContinuation: CheckedContinuation<Void, Never>?
+            private(set) var syncCallCount = 0
+
+            func loadStatus() async -> CleanOTAStatusSnapshot {
+                CleanOTAStatusSnapshot(supportsManualSync: true)
+            }
+
+            func rollbackToPrevious() async throws -> CleanOTAStatusSnapshot {
+                CleanOTAStatusSnapshot(supportsManualSync: true)
+            }
+
+            func rollback(to version: String) async throws -> CleanOTAStatusSnapshot {
+                CleanOTAStatusSnapshot(activeVersion: version, supportsManualSync: true)
+            }
+
+            func checkForUpdatesManually() async throws -> CleanOTAStatusSnapshot {
+                lock.withLock { syncCallCount += 1 }
+                await withCheckedContinuation { continuation in
+                    lock.withLock { pendingContinuation = continuation }
+                }
+                return CleanOTAStatusSnapshot(activeVersion: "1.0.1", supportsManualSync: true)
+            }
+
+            func resume() {
+                let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    let current = pendingContinuation
+                    pendingContinuation = nil
+                    return current
+                }
+                continuation?.resume()
+            }
+        }
+
+        let suspendingController = SuspendingOTAController()
+        let concurrentVM = CleanViewModel(otaController: suspendingController)
+        await concurrentVM.refreshOTAStatus()
+
+        let firstTask = Task {
+            await concurrentVM.checkForOTAUpdatesManually()
+        }
+        await Task.yield()
+        XCTAssertTrue(concurrentVM.isPerformingOTAOperation)
+
+        // 进行中触发第二次变更必须被单飞互斥拒绝，不重入控制器
+        await concurrentVM.checkForOTAUpdatesManually()
+        XCTAssertEqual(suspendingController.syncCallCount, 1)
+        XCTAssertEqual(concurrentVM.lastErrorMessage, "OTA 操作正在进行中，请等待当前操作完成")
+
+        suspendingController.resume()
+        await firstTask.value
+        XCTAssertFalse(concurrentVM.isPerformingOTAOperation)
+        XCTAssertEqual(concurrentVM.otaStatus.activeVersion, "1.0.1")
+        XCTAssertNil(concurrentVM.lastErrorMessage)
+    }
 }

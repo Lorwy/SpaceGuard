@@ -34,6 +34,12 @@ public struct CleanCandidateListView: View {
                 Label("规则策略版本：\(viewModel.otaStatus.displayVersionText)", systemImage: "shield.checkered")
                     .font(.headline)
 
+                Text(viewModel.otaStatus.isAutomaticCheckEnabled ? "自动检查：已开启" : "自动检查：已关闭")
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+
                 Spacer()
 
                 if viewModel.otaStatus.isPausedForRecovery {
@@ -42,6 +48,15 @@ public struct CleanCandidateListView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.red.opacity(0.15), in: Capsule())
+                }
+
+                if viewModel.otaStatus.supportsManualSync {
+                    Button("检查规则更新") {
+                        Task {
+                            await viewModel.checkForOTAUpdatesManually()
+                        }
+                    }
+                    .disabled(!viewModel.canCheckForOTAUpdates)
                 }
 
                 Button("回滚上一版") {
@@ -63,6 +78,47 @@ public struct CleanCandidateListView: View {
                     }
                     .disabled(viewModel.isPerformingOTAOperation || viewModel.otaStatus.isPausedForRecovery)
                 }
+            }
+
+            if viewModel.otaStatus.isPausedForRecovery {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let lockReason = viewModel.otaStatus.lockReason, !lockReason.isEmpty {
+                        Text("锁定原因：\(lockReason)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    if viewModel.trustedRecoveryWatermark == nil {
+                        Text("缺少可信防倒退水位线，禁止重置损坏档案")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if viewModel.isConfirmingOTARecovery {
+                        HStack(spacing: 10) {
+                            Button("确认备份损坏档案并恢复基线") {
+                                Task {
+                                    await viewModel.recoverLockedOTAArchiveToBaseline()
+                                }
+                            }
+                            .disabled(viewModel.isPerformingOTAOperation)
+
+                            Button("取消") {
+                                viewModel.cancelLockedOTARecoveryConfirmation()
+                            }
+                            .disabled(viewModel.isPerformingOTAOperation)
+                        }
+                    } else {
+                        Button("恢复至内置基线") {
+                            viewModel.requestLockedOTARecoveryConfirmation()
+                        }
+                        .disabled(!viewModel.canRecoverLockedOTAArchive)
+                    }
+                }
+            }
+
+            if let summary = viewModel.otaStatus.lastSyncOutcomeSummary, !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if let errorMessage = viewModel.lastErrorMessage {
