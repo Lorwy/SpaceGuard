@@ -133,6 +133,72 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
     }
 }
 
+/// 基于已打开同源 `FeatureLedger` 与 `ReconciliationJournal` 的纯只读事务历史数据源：
+/// - 绝不打开任意用户输入磁盘路径、绝不持有 `DeletionExecutorActor` 或 `UndoExecutorActor`；
+/// - 强制先核验对账日志 JSON 完整性，损坏立即 fail-closed 抛错；
+/// - 跨重启无法可靠获取实测卷变化，统一将 `observedVolumeDeltaBytes` 保持 `nil`（绝不伪造）。
+struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sendable {
+    let sourceLabel: String
+    private let ledger: FeatureLedger
+    private let reconciliationJournal: ReconciliationJournal
+    private let limit: Int
+
+    init(
+        sourceLabel: String,
+        ledger: FeatureLedger,
+        reconciliationJournal: ReconciliationJournal,
+        limit: Int = 50
+    ) {
+        self.sourceLabel = sourceLabel
+        self.ledger = ledger
+        self.reconciliationJournal = reconciliationJournal
+        self.limit = limit
+    }
+
+    func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+        try Task.checkCancellation()
+        guard (1...500).contains(limit) else {
+            throw SpaceGuardError.storageError(reason: "只读事务历史加载上限超出安全范围 (1...500)")
+        }
+
+        // 无论账本是否为空，均先行核验对账日志可读性与 JSON 完整性，绝不静默吞错。
+        _ = try reconciliationJournal.records(forOperationID: UUID())
+
+        let operations = try await ledger.recentOperations(limit: limit)
+        var seenOperationIDs = Set<UUID>()
+        var entries: [OpsReadOnlyHistoryEntry] = []
+        entries.reserveCapacity(operations.count)
+
+        for operation in operations {
+            try Task.checkCancellation()
+            let opID = operation.manifest.id
+            guard seenOperationIDs.insert(opID).inserted else {
+                throw SpaceGuardError.storageError(reason: "检测到重复事务标识 \(opID.uuidString)，已 fail-closed 中止展示")
+            }
+            if let actual = operation.actualFreedBytes, actual < 0 {
+                throw SpaceGuardError.storageError(reason: "检测到非法负实测释放字节数，已 fail-closed 中止展示")
+            }
+            if let estimated = operation.manifest.estimatedReclaimableBytes, estimated < 0 {
+                throw SpaceGuardError.storageError(reason: "检测到非法负估算可回收字节数，已 fail-closed 中止展示")
+            }
+
+            let pendingRecords = try reconciliationJournal.records(forOperationID: opID)
+            entries.append(
+                OpsReadOnlyHistoryEntry(
+                    manifest: operation.manifest,
+                    status: operation.status,
+                    outcomes: operation.outcomes,
+                    actualFreedBytes: operation.actualFreedBytes,
+                    observedVolumeDeltaBytes: nil,
+                    pendingReconciliationRecords: pendingRecords
+                )
+            )
+        }
+
+        return entries
+    }
+}
+
 /// 主窗口 `.operations` 只读宿主页状态。
 public enum OpsReadOnlyHostState: Sendable, Equatable {
     case unselected
