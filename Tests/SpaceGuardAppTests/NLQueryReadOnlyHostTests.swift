@@ -85,7 +85,7 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
     }
 
     @MainActor
-    func testEditingQueryTextClearsResultsResetsOffsetAndDiscardsInFlightQuery() async {
+    func testEditingQueryTextClearsResultsResetsOffsetAndDiscardsInFlightQuery() async throws {
         let vm = NLQueryReadOnlyHostViewModel()
         await vm.setEnabled(true)
 
@@ -116,21 +116,78 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
         XCTAssertEqual(newResult.offset, 0)
         XCTAssertEqual(newResult.totalMatchedInSnapshot, 1)
 
-        // 3. 在途异步查询期间编辑查询文本：立即取消并丢弃迟到结果
-        await vm.store.setLoadDelayNanoseconds(120_000_000)
-        let inFlightTask = Task { @MainActor in
-            await vm.runQuery(locale: .zhHans)
-        }
-        try? await Task.sleep(nanoseconds: 20_000_000)
-        XCTAssertTrue(vm.isRunning)
+        // 3. 在途异步查询期间编辑查询文本：立即取消并丢弃迟到结果（使用确定性挂起提供器，零固定 sleep）
+        let provider = SuspendingNLQueryIndexProvider(
+            snapshot: NLQuerySyntheticDataset.completeSample.snapshot(
+                evaluatedAt: NLQueryReadOnlyHostViewModel.fixedEvaluatedAt
+            )
+        )
+        let injectedVM = NLQueryReadOnlyHostViewModel(indexProvider: provider)
+        await injectedVM.setEnabled(true)
+        injectedVM.queryText = "list caches and limit 10"
 
-        vm.queryText = "list logs"
-        XCTAssertFalse(vm.isRunning)
-        XCTAssertNil(vm.outcome)
+        let inFlightTask = Task { @MainActor in
+            await injectedVM.runQuery(locale: .zhHans)
+        }
+        try await provider.waitUntilLoadEntered()
+        XCTAssertTrue(injectedVM.isRunning)
+
+        injectedVM.queryText = "list logs"
+        XCTAssertFalse(injectedVM.isRunning)
+        XCTAssertNil(injectedVM.outcome)
+
+        provider.resumeLoad()
         await inFlightTask.value
 
-        XCTAssertNil(vm.outcome, "在途编辑后旧查询迟到返回不得展示在新文本下")
-        XCTAssertFalse(vm.isRunning)
+        XCTAssertNil(injectedVM.outcome, "在途编辑后旧查询迟到返回不得展示在新文本下")
+        XCTAssertFalse(injectedVM.isRunning)
+    }
+
+    @MainActor
+    func testRapidConcurrentSetEnabledConvergesExecutorStateToLatestValue() async {
+        let vm = NLQueryReadOnlyHostViewModel()
+
+        // 1. 并发交错切换开关，最终以关闭（false）收敛
+        let t1 = Task { await vm.setEnabled(true) }
+        let t2 = Task { await vm.setEnabled(false) }
+        let t3 = Task { await vm.setEnabled(true) }
+        let t4 = Task { await vm.setEnabled(false) }
+        await t1.value
+        await t2.value
+        await t3.value
+        await t4.value
+
+        XCTAssertFalse(vm.isEnabled)
+        await vm.runQuery(locale: .zhHans)
+        XCTAssertNil(vm.outcome)
+        XCTAssertEqual(vm.errorMessage, NLQueryExecutionError.featureDisabled.message(locale: .zhHans))
+
+        // 2. 再次并发交错切换，最终以开启（true）收敛
+        let e1 = Task { await vm.setEnabled(false) }
+        let e2 = Task { await vm.setEnabled(true) }
+        await e1.value
+        await e2.value
+
+        XCTAssertTrue(vm.isEnabled)
+        await vm.runQuery(locale: .zhHans)
+        XCTAssertNil(vm.errorMessage)
+        if case let .matched(page) = vm.outcome {
+            XCTAssertFalse(page.items.isEmpty)
+        } else {
+            XCTFail("最终收敛为启用后查询应正常命中")
+        }
+    }
+
+    @MainActor
+    func testSyntheticStoreRejectsStaleEpochDatasetOverwrite() async throws {
+        let store = SyntheticNLQueryIndexStore(evaluatedAt: NLQueryReadOnlyHostViewModel.fixedEvaluatedAt)
+        await store.setDataset(.emptyStoreSample, epoch: 3)
+        await store.setDataset(.completeSample, epoch: 1)
+
+        let current = await store.currentDataset()
+        XCTAssertEqual(current, .emptyStoreSample)
+        let snapshot = try await store.loadReadOnlySnapshot(maxRecords: 20)
+        XCTAssertTrue(snapshot.records.isEmpty)
     }
 
     @MainActor
@@ -170,6 +227,130 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
             view.layoutSubtreeIfNeeded()
             XCTAssertTrue(view.window === window)
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        }
+    }
+}
+
+private struct NLQueryWaitTimeoutError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private final class BoundedNLQueryGate: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Void, Error>)
+        case completed(Result<Void, Error>)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    func register(_ continuation: CheckedContinuation<Void, Error>) {
+        let immediate: Result<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return nil
+            case .completed(let result):
+                return result
+            }
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func complete(with result: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return nil
+            case .waiting(let cont):
+                state = .completed(result)
+                return cont
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
+}
+
+private final class SuspendingNLQueryIndexProvider: NLQueryReadOnlyIndexProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let snapshot: NLQueryIndexSnapshot
+    private var hasEnteredLoad = false
+    private var loadContinuation: CheckedContinuation<NLQueryIndexSnapshot, Error>?
+    private var enteredWaiters: [(id: UUID, gate: BoundedNLQueryGate)] = []
+
+    init(snapshot: NLQueryIndexSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
+        _ = maxRecords
+        return try await withCheckedThrowingContinuation { cont in
+            let waiters = lock.withLock { () -> [BoundedNLQueryGate] in
+                hasEnteredLoad = true
+                loadContinuation = cont
+                let ready = enteredWaiters.map(\.gate)
+                enteredWaiters.removeAll()
+                return ready
+            }
+            waiters.forEach { $0.complete(with: .success(())) }
+        }
+    }
+
+    func waitUntilLoadEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
+        let waiterID = UUID()
+        let gate = BoundedNLQueryGate()
+        let alreadyEntered = lock.withLock { () -> Bool in
+            if hasEnteredLoad { return true }
+            enteredWaiters.append((id: waiterID, gate: gate))
+            return false
+        }
+        if alreadyEntered { return }
+
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try await withCheckedThrowingContinuation { cont in
+                        gate.register(cont)
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    let error = NLQueryWaitTimeoutError(message: "等待 NLQuery 索引加载进入超时（\(timeoutSeconds)s）")
+                    let pending = self.removeWaiter(id: waiterID) ?? gate
+                    pending.complete(with: .failure(error))
+                    throw error
+                }
+                _ = try await group.next()
+                group.cancelAll()
+            }
+        } onCancel: {
+            let pending = removeWaiter(id: waiterID) ?? gate
+            pending.complete(with: .failure(CancellationError()))
+        }
+    }
+
+    func resumeLoad() {
+        let cont = lock.withLock { () -> CheckedContinuation<NLQueryIndexSnapshot, Error>? in
+            let current = loadContinuation
+            loadContinuation = nil
+            return current
+        }
+        cont?.resume(returning: snapshot)
+    }
+
+    private func removeWaiter(id: UUID) -> BoundedNLQueryGate? {
+        lock.withLock {
+            guard let idx = enteredWaiters.firstIndex(where: { $0.id == id }) else { return nil }
+            return enteredWaiters.remove(at: idx).gate
         }
     }
 }

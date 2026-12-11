@@ -84,8 +84,8 @@ enum NLQuerySyntheticDataset: String, CaseIterable, Identifiable, Sendable {
 /// 线程安全纯内存只读索引数据提供器。
 actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
     private var dataset: NLQuerySyntheticDataset
+    private var datasetEpoch: UInt64 = 0
     private let evaluatedAt: Date
-    private var loadDelayNanoseconds: UInt64 = 0
 
     init(
         dataset: NLQuerySyntheticDataset = .completeSample,
@@ -95,18 +95,17 @@ actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
         self.evaluatedAt = evaluatedAt
     }
 
-    func setDataset(_ newDataset: NLQuerySyntheticDataset) {
+    func setDataset(_ newDataset: NLQuerySyntheticDataset, epoch: UInt64) {
+        guard epoch >= datasetEpoch else { return }
+        datasetEpoch = epoch
         dataset = newDataset
     }
 
-    func setLoadDelayNanoseconds(_ delay: UInt64) {
-        loadDelayNanoseconds = delay
+    func currentDataset() -> NLQuerySyntheticDataset {
+        dataset
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
-        if loadDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: loadDelayNanoseconds)
-        }
         try Task.checkCancellation()
         let snapshot = dataset.snapshot(evaluatedAt: evaluatedAt)
         guard snapshot.records.count <= maxRecords else {
@@ -146,22 +145,34 @@ final class NLQueryReadOnlyHostViewModel {
     private(set) var outcome: NLQueryExecutionOutcome?
     private(set) var errorMessage: String?
 
-    @ObservationIgnored let store: SyntheticNLQueryIndexStore
+    @ObservationIgnored private let syntheticStore: SyntheticNLQueryIndexStore?
     @ObservationIgnored private let executor: NLQueryReadOnlyExecutor
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
-    init() {
-        let store = SyntheticNLQueryIndexStore(evaluatedAt: Self.fixedEvaluatedAt)
-        self.store = store
-        self.executor = NLQueryReadOnlyExecutor(indexProvider: store, isEnabled: false)
+    init(indexProvider: (any NLQueryReadOnlyIndexProviding)? = nil) {
+        if let indexProvider {
+            self.syntheticStore = nil
+            self.executor = NLQueryReadOnlyExecutor(indexProvider: indexProvider, isEnabled: false)
+        } else {
+            let store = SyntheticNLQueryIndexStore(evaluatedAt: Self.fixedEvaluatedAt)
+            self.syntheticStore = store
+            self.executor = NLQueryReadOnlyExecutor(indexProvider: store, isEnabled: false)
+        }
     }
 
-    /// 显式开启或关闭只读筛选：状态变更时立即取消在途请求并清空旧结果。
+    /// 显式开启或关闭只读筛选：状态变更时立即取消在途请求、清空旧结果并持续收敛底层执行器状态。
     func setEnabled(_ enabled: Bool) async {
         invalidateInFlightAndResetPagination()
         isEnabled = enabled
-        await executor.setEnabled(enabled)
+        // 持续收敛直至底层 executor 启用状态与当前 MainActor 最新值一致，杜绝并发切换乱序漂移
+        while true {
+            let desired = isEnabled
+            await executor.setEnabled(desired)
+            if isEnabled == desired {
+                break
+            }
+        }
     }
 
     /// 执行当前查询；默认重置至第一页。
@@ -181,7 +192,9 @@ final class NLQueryReadOnlyHostViewModel {
 
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.store.setDataset(capturedDataset)
+            guard !Task.isCancelled, self.requestEpoch == capturedEpoch else { return }
+            await self.syntheticStore?.setDataset(capturedDataset, epoch: capturedEpoch)
+            guard !Task.isCancelled, self.requestEpoch == capturedEpoch else { return }
             let result = await self.executor.execute(
                 query: capturedQuery,
                 page: NLQueryPageRequest(offset: capturedOffset, pageSize: Self.defaultPageSize),
