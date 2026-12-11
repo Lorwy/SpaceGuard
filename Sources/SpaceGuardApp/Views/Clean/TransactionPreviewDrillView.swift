@@ -46,6 +46,7 @@ final class TransactionPreviewDrillViewModel {
     private(set) var builtManifest: OperationManifest?
     private(set) var issuedAuthorization: DeletionAuthorization?
     private(set) var isPerformingAuthorityCall: Bool = false
+    private(set) var isRevokingPendingToken: Bool = false
     private(set) var statusMessage: String?
     private(set) var lastErrorMessage: String?
 
@@ -57,7 +58,7 @@ final class TransactionPreviewDrillViewModel {
                 lastErrorMessage = "尚无已生成清单，确认状态未绑定，已保持未确认。"
                 return
             }
-            invalidateIssuedAuthorizationOnly(reason: "确认状态已变更，已自动撤销旧授权")
+            invalidateIssuedAuthorizationOnly(reason: "确认状态已变更，正在撤销旧授权")
         }
     }
 
@@ -69,7 +70,7 @@ final class TransactionPreviewDrillViewModel {
                 lastErrorMessage = "尚无已生成清单，R2 确认未绑定，已保持未确认。"
                 return
             }
-            invalidateIssuedAuthorizationOnly(reason: "R2 确认状态已变更，已自动撤销旧授权")
+            invalidateIssuedAuthorizationOnly(reason: "R2 确认状态已变更，正在撤销旧授权")
         }
     }
 
@@ -81,7 +82,7 @@ final class TransactionPreviewDrillViewModel {
                 lastErrorMessage = "尚无已生成清单，R3 确认未绑定，已保持未确认。"
                 return
             }
-            invalidateIssuedAuthorizationOnly(reason: "R3 二次确认状态已变更，已自动撤销旧授权")
+            invalidateIssuedAuthorizationOnly(reason: "R3 二次确认状态已变更，正在撤销旧授权")
         }
     }
 
@@ -93,7 +94,7 @@ final class TransactionPreviewDrillViewModel {
                 lastErrorMessage = "尚无已生成清单，R3 原因未绑定，已保持清空。"
                 return
             }
-            invalidateIssuedAuthorizationOnly(reason: "R3 确认原因已编辑，已自动撤销旧授权")
+            invalidateIssuedAuthorizationOnly(reason: "R3 确认原因已编辑，正在撤销旧授权")
         }
     }
 
@@ -101,7 +102,8 @@ final class TransactionPreviewDrillViewModel {
     @ObservationIgnored private let authority: AuthorizationAuthority
     @ObservationIgnored private var mutationEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
-    @ObservationIgnored private var pendingRevokeTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var pendingRevocationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingRevokeCount: Int = 0
     @ObservationIgnored private var isApplyingProgrammaticReset: Bool = false
 
     init(authority: AuthorizationAuthority = AuthorizationAuthority()) {
@@ -109,6 +111,10 @@ final class TransactionPreviewDrillViewModel {
         self.denylist = denylist
         self.authority = authority
         self.candidates = Self.makeInitialCandidates(denylist: denylist)
+    }
+
+    var hasPendingAuthorityWork: Bool {
+        isPerformingAuthorityCall || isRevokingPendingToken
     }
 
     var selectedCount: Int {
@@ -133,7 +139,7 @@ final class TransactionPreviewDrillViewModel {
         builtManifest?.items.filter { $0.riskLevel == .r3 }.count ?? 0
     }
 
-    /// 切换指定候选的勾选状态；受保护 R4 项绝不可被选中，任何选中变化都会使旧清单、确认与旧授权立即失效。
+    /// 切换指定候选的勾选状态；受保护 R4 项绝不可被选中，任何选中变化都会使旧清单、确认与旧授权立即失效并串行撤销。
     func toggleSelection(id: UUID) {
         guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
         guard candidates[index].isSelectable else {
@@ -144,9 +150,9 @@ final class TransactionPreviewDrillViewModel {
         invalidateManifestAndResetConfirmations(reason: "候选勾选已变更，请重新构建不可变事务清单")
     }
 
-    /// 调用真实 `ManifestBuilder.build` 生成只读不可变事务清单预览；任何重建都会清空旧确认并作废旧令牌。
+    /// 调用真实 `ManifestBuilder.build` 生成只读不可变事务清单预览；任何重建都会清空旧确认并串行撤销旧令牌。
     func buildManifestPreview() {
-        invalidateManifestAndResetConfirmations(reason: "重建清单已清空旧确认并作废旧授权")
+        invalidateManifestAndResetConfirmations(reason: "重建清单已清空旧确认并撤销旧授权")
         lastErrorMessage = nil
 
         guard selectedCount > 0 else {
@@ -187,9 +193,9 @@ final class TransactionPreviewDrillViewModel {
         }
     }
 
-    /// 按钮入口：异步触发干跑授权签发与校验（同一时刻仅允许一个在途签发与一个有效令牌）。
+    /// 按钮入口：异步触发干跑授权签发与校验（在途撤销确认完成前按钮禁用，绝不并发重入）。
     func triggerIssueDryRun() {
-        guard !isPerformingAuthorityCall, issuedAuthorization == nil else { return }
+        guard !hasPendingAuthorityWork, issuedAuthorization == nil else { return }
         activeTask = Task { [weak self] in
             await self?.issueDryRunAuthorization()
         }
@@ -197,13 +203,14 @@ final class TransactionPreviewDrillViewModel {
 
     /// 按钮入口：异步触发授权权威撤销。
     func triggerRevokeDryRun() {
-        guard !isPerformingAuthorityCall, issuedAuthorization != nil else { return }
+        guard !hasPendingAuthorityWork, issuedAuthorization != nil else { return }
         activeTask = Task { [weak self] in
             await self?.revokeDryRunAuthorization()
         }
     }
 
-    /// 调用真实 `AuthorizationAuthority` 签发并逐条核验干跑授权令牌（同一时刻仅允许一个在途签发与一个有效令牌）。
+    /// 调用真实 `AuthorizationAuthority` 签发并逐条核验干跑授权令牌：
+    /// 必须先等待所有在途撤销在权威容器中真正完成，且同一时刻仅允许一个有效令牌。
     func issueDryRunAuthorization() async {
         lastErrorMessage = nil
         guard !isPerformingAuthorityCall else {
@@ -214,6 +221,12 @@ final class TransactionPreviewDrillViewModel {
             lastErrorMessage = "当前已有生效中的干跑令牌，请先撤销该令牌后再重新签发。"
             return
         }
+
+        // 串行等待所有先前的权威撤销真正完成，彻底保证单有效令牌不变式。
+        if let revokeTask = pendingRevocationTask {
+            await revokeTask.value
+        }
+
         guard let manifest = builtManifest else {
             lastErrorMessage = "请先勾选允许的候选并生成不可变事务清单。"
             return
@@ -268,7 +281,6 @@ final class TransactionPreviewDrillViewModel {
             issuedAuthorization = token
             statusMessage = "干跑授权签发并核验通过（Dry-Run Only，未执行任何删除或废纸篓操作）。"
         } catch {
-            // 若令牌已在权威容器签发但未成功发布，必须先完整撤销收尾再报错。
             if let unpublishedToken = candidateToken {
                 await revokeOnAuthority(unpublishedToken, reason: "已签发但未成功发布的令牌统一撤销收尾")
             }
@@ -278,13 +290,16 @@ final class TransactionPreviewDrillViewModel {
         }
     }
 
-    /// 在真实 `AuthorizationAuthority` 权威容器内撤销当前干跑授权令牌。
+    /// 在真实 `AuthorizationAuthority` 权威容器内串行撤销当前干跑授权令牌。
     func revokeDryRunAuthorization() async {
         guard let token = issuedAuthorization else { return }
         let capturedEpoch = mutationEpoch
         isPerformingAuthorityCall = true
         defer { isPerformingAuthorityCall = false }
 
+        if let revokeTask = pendingRevocationTask {
+            await revokeTask.value
+        }
         await revokeOnAuthority(token, reason: "用户在干跑演练中撤销授权")
         guard capturedEpoch == mutationEpoch else { return }
         issuedAuthorization = nil
@@ -292,12 +307,12 @@ final class TransactionPreviewDrillViewModel {
         statusMessage = "已在 AuthorizationAuthority 中撤销干跑令牌，旧授权立即失效。"
     }
 
-    /// 重置演练状态至初始零选中、零确认态，并撤销任何已签发令牌。
+    /// 重置演练状态至初始零选中、零确认态，并串行撤销任何已签发令牌。
     func resetDrill() {
         activeTask?.cancel()
         activeTask = nil
         mutationEpoch &+= 1
-        scheduleBackgroundRevokeIfNeeded(issuedAuthorization, reason: "重置演练状态")
+        enqueueSerialRevocation(issuedAuthorization, reason: "重置演练状态")
         issuedAuthorization = nil
         builtManifest = nil
         lastErrorMessage = nil
@@ -305,15 +320,6 @@ final class TransactionPreviewDrillViewModel {
         resetConfirmationFlags()
         for index in candidates.indices {
             candidates[index].isSelected = false
-        }
-    }
-
-    /// 供测试等待同步状态变更触发的后台权威撤销任务全部完成。
-    func flushPendingRevocations() async {
-        let tasks = pendingRevokeTasks
-        pendingRevokeTasks.removeAll()
-        for task in tasks {
-            await task.value
         }
     }
 
@@ -342,7 +348,7 @@ final class TransactionPreviewDrillViewModel {
         activeTask?.cancel()
         activeTask = nil
         mutationEpoch &+= 1
-        scheduleBackgroundRevokeIfNeeded(issuedAuthorization, reason: reason)
+        enqueueSerialRevocation(issuedAuthorization, reason: reason)
         issuedAuthorization = nil
         builtManifest = nil
         lastErrorMessage = nil
@@ -355,7 +361,7 @@ final class TransactionPreviewDrillViewModel {
         activeTask = nil
         mutationEpoch &+= 1
         if let token = issuedAuthorization {
-            scheduleBackgroundRevokeIfNeeded(token, reason: reason)
+            enqueueSerialRevocation(token, reason: reason)
             issuedAuthorization = nil
             statusMessage = reason
         }
@@ -378,17 +384,29 @@ final class TransactionPreviewDrillViewModel {
         )
     }
 
-    private func scheduleBackgroundRevokeIfNeeded(_ token: DeletionAuthorization?, reason: String) {
+    /// 将权威撤销任务串行排入生产队列，撤销确认完成前 `isRevokingPendingToken` 保持 `true` 并阻塞再签发。
+    private func enqueueSerialRevocation(_ token: DeletionAuthorization?, reason: String) {
         guard let token else { return }
+        let previousTask = pendingRevocationTask
         let authority = self.authority
-        let task = Task {
+        pendingRevokeCount += 1
+        isRevokingPendingToken = true
+
+        let revokeTask = Task { @MainActor [weak self] in
+            await previousTask?.value
             await authority.revoke(
                 authorizationID: token.id,
                 at: Self.fixedClockDate,
                 reason: reason
             )
+            guard let self else { return }
+            self.pendingRevokeCount -= 1
+            if self.pendingRevokeCount == 0 {
+                self.isRevokingPendingToken = false
+                self.pendingRevocationTask = nil
+            }
         }
-        pendingRevokeTasks.append(task)
+        pendingRevocationTask = revokeTask
     }
 
     private static func makeInitialCandidates(denylist: HardcodedDenylist) -> [TransactionDrillCandidate] {
@@ -668,14 +686,14 @@ struct TransactionPreviewDrillView: View {
                     .disabled(
                         viewModel.builtManifest == nil
                             || viewModel.issuedAuthorization != nil
-                            || viewModel.isPerformingAuthorityCall
+                            || viewModel.hasPendingAuthorityWork
                     )
 
                     Button(isEnglish ? "Revoke Authorization" : "撤销授权令牌") {
                         viewModel.triggerRevokeDryRun()
                     }
                     .buttonStyle(.bordered)
-                    .disabled(viewModel.issuedAuthorization == nil || viewModel.isPerformingAuthorityCall)
+                    .disabled(viewModel.issuedAuthorization == nil || viewModel.hasPendingAuthorityWork)
                 }
             }
             .font(.caption)
