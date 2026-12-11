@@ -110,6 +110,32 @@ public final class OpsCenterViewModel {
         activeExecution != nil
     }
 
+    /// 历史列表为空时的状态提示（严格区分未读取、核验中、核验失败与已核验为空）。
+    public var historyEmptyStateDescription: String {
+        if isLoadingHistory {
+            return "正在核验持久化历史与对账日志..."
+        }
+        switch historyVerificationState {
+        case .unverified:
+            return "尚未读取持久化历史记录，请点击「刷新历史记录」加载并核验"
+        case .verified:
+            return "已核验：暂无已执行事务记录"
+        case .failed:
+            return "持久化历史或对账日志核验失败，暂无法确认历史记录（已锁定撤销）"
+        }
+    }
+
+    private enum ErrorMessageSource: Equatable {
+        case historyVerificationFailure(UUID)
+        case operation
+    }
+
+    private struct UndoRejection {
+        let reason: String
+        let bindToItem: Bool
+        let errorSource: ErrorMessageSource
+    }
+
     private let service: any CleanTransactionServicing
     private let clock: @Sendable () -> Date
     private var activePreviewRequestID: UUID?
@@ -117,6 +143,8 @@ public final class OpsCenterViewModel {
     private var verifiedOperationIDs: Set<UUID> = []
     @ObservationIgnored private var historyLoadEpoch: UInt64 = 0
     @ObservationIgnored private var activeHistoryLoadID: UUID?
+    @ObservationIgnored private var currentHistoryFailureID: UUID?
+    @ObservationIgnored private var errorMessageSource: ErrorMessageSource?
 
     public init(
         service: any CleanTransactionServicing,
@@ -168,6 +196,10 @@ public final class OpsCenterViewModel {
             history = merged
             verifiedOperationIDs = Set(merged.map(\.id))
             historyVerificationState = .verified
+            if let failureID = currentHistoryFailureID {
+                clearErrorMessage(onlyIf: .historyVerificationFailure(failureID))
+                currentHistoryFailureID = nil
+            }
 
             if case let .finished(activeSummary) = phase,
                let refreshed = merged.first(where: { $0.id == activeSummary.id }) {
@@ -179,9 +211,11 @@ public final class OpsCenterViewModel {
                 return
             }
             let reason = "加载持久化历史或对账日志失败，已锁定撤销：\(error.localizedDescription)"
+            let failureID = UUID()
             verifiedOperationIDs.removeAll()
+            currentHistoryFailureID = failureID
             historyVerificationState = .failed(reason)
-            errorMessage = reason
+            setErrorMessage(reason, source: .historyVerificationFailure(failureID))
         }
     }
 
@@ -191,6 +225,19 @@ public final class OpsCenterViewModel {
         isLoadingHistory = false
     }
 
+    private func setErrorMessage(_ message: String, source: ErrorMessageSource) {
+        errorMessage = message
+        errorMessageSource = source
+    }
+
+    private func clearErrorMessage(onlyIf expectedSource: ErrorMessageSource? = nil) {
+        if let expectedSource, errorMessageSource != expectedSource {
+            return
+        }
+        errorMessage = nil
+        errorMessageSource = nil
+    }
+
     /// 载入不可变清单并运行 `#7` 只读静态预检，进入事务预览阶段。
     ///
     /// 若当前已有事务正在执行，则拒绝启动新预检（不覆盖执行阶段、授权或取消状态）；
@@ -198,13 +245,13 @@ public final class OpsCenterViewModel {
     @discardableResult
     public func beginPreview(for manifest: OperationManifest) async -> Bool {
         guard activeExecution == nil else {
-            errorMessage = "当前已有事务正在执行，暂不能切换或启动新的清单预检"
+            setErrorMessage("当前已有事务正在执行，暂不能切换或启动新的清单预检", source: .operation)
             return false
         }
 
         let requestID = UUID()
         activePreviewRequestID = requestID
-        errorMessage = nil
+        clearErrorMessage()
         confirmationDraft = RiskConfirmationDraft()
         phase = .preparingPreview(manifestID: manifest.id, requestID: requestID)
 
@@ -226,7 +273,7 @@ public final class OpsCenterViewModel {
             }
             activePreviewRequestID = nil
             phase = .idle
-            errorMessage = "静态预检未通过：\(error.localizedDescription)"
+            setErrorMessage("静态预检未通过：\(error.localizedDescription)", source: .operation)
             return false
         }
     }
@@ -237,12 +284,12 @@ public final class OpsCenterViewModel {
         case let .preparingPreview(manifestID, _):
             activePreviewRequestID = nil
             confirmationDraft = RiskConfirmationDraft()
-            errorMessage = nil
+            clearErrorMessage()
             phase = .cancelled(manifestID)
         case let .previewing(manifest, _):
             activePreviewRequestID = nil
             confirmationDraft = RiskConfirmationDraft()
-            errorMessage = nil
+            clearErrorMessage()
             phase = .cancelled(manifest.id)
         default:
             return
@@ -256,13 +303,13 @@ public final class OpsCenterViewModel {
             return nil
         }
         guard confirmationDraft.isSatisfied(for: manifest) else {
-            errorMessage = "请先完成当前清单所需的全部分层风险确认"
+            setErrorMessage("请先完成当前清单所需的全部分层风险确认", source: .operation)
             return nil
         }
 
         invalidateInFlightHistoryLoad()
         activePreviewRequestID = nil
-        errorMessage = nil
+        clearErrorMessage()
         let confirmation = confirmationDraft.makeConfirmation(
             for: manifest,
             confirmedBy: "user",
@@ -319,7 +366,7 @@ public final class OpsCenterViewModel {
                 phase = .cancelled(manifest.id)
             } else {
                 phase = .previewing(manifest, report)
-                errorMessage = "事务执行失败：\(error.localizedDescription)"
+                setErrorMessage("事务执行失败：\(error.localizedDescription)", source: .operation)
             }
             return nil
         }
@@ -337,37 +384,71 @@ public final class OpsCenterViewModel {
         }
     }
 
+    /// 当前是否允许对指定事务与条目发起安全撤销（与按钮禁用态和执行入口共用同一许可条件）。
+    public func canUndoItem(operationID: UUID, itemID: UUID) -> Bool {
+        undoRejection(operationID: operationID, itemID: itemID) == nil
+    }
+
+    private func undoRejection(operationID: UUID, itemID: UUID) -> UndoRejection? {
+        guard activeExecution == nil else {
+            return UndoRejection(
+                reason: "当前已有事务正在执行，暂不能发起撤销",
+                bindToItem: false,
+                errorSource: .operation
+            )
+        }
+        guard !isLoadingHistory else {
+            return UndoRejection(
+                reason: "正在核验持久化历史与对账日志，核验完成前暂不能发起撤销",
+                bindToItem: false,
+                errorSource: .operation
+            )
+        }
+        if case let .failed(reason) = historyVerificationState {
+            return UndoRejection(
+                reason: reason,
+                bindToItem: false,
+                errorSource: currentHistoryFailureID.map(ErrorMessageSource.historyVerificationFailure) ?? .operation
+            )
+        }
+        guard let summary = history.first(where: { $0.id == operationID }),
+              verifiedOperationIDs.contains(operationID) else {
+            return UndoRejection(
+                reason: "撤销已拒绝：目标事务尚未经过持久化历史核验或不存在",
+                bindToItem: false,
+                errorSource: .operation
+            )
+        }
+        guard summary.pendingReconciliationRecords.isEmpty else {
+            return UndoRejection(
+                reason: "撤销已拒绝：存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录",
+                bindToItem: true,
+                errorSource: .operation
+            )
+        }
+        guard summary.canUndo(itemID: itemID) else {
+            return UndoRejection(
+                reason: "撤销已拒绝：当前条目不满足安全撤销条件",
+                bindToItem: true,
+                errorSource: .operation
+            )
+        }
+        return nil
+    }
+
     /// 对指定事务的单个已移入废纸篓条目发起安全不覆盖撤销。
     ///
     /// 若目的地存在冲突文件或底层拒绝还原，必须保留原条目 `.completed` 状态并展示中文冲突说明，绝不覆盖。
     @discardableResult
     public func undoItem(operationID: UUID, itemID: UUID) async -> Bool {
-        guard activeExecution == nil else {
-            errorMessage = "当前已有事务正在执行，暂不能发起撤销"
+        if let rejection = undoRejection(operationID: operationID, itemID: itemID) {
+            if rejection.bindToItem {
+                setUndoError(rejection.reason, forOperationID: operationID, itemID: itemID)
+            }
+            setErrorMessage(rejection.reason, source: rejection.errorSource)
             return false
         }
-        if case let .failed(reason) = historyVerificationState {
-            errorMessage = reason
-            return false
-        }
-        guard let summary = history.first(where: { $0.id == operationID }),
-              verifiedOperationIDs.contains(operationID) else {
-            errorMessage = "撤销已拒绝：目标事务尚未经过持久化历史核验或不存在"
-            return false
-        }
-        guard summary.pendingReconciliationRecords.isEmpty else {
-            let reason = "撤销已拒绝：存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录"
-            setUndoError(reason, forOperationID: operationID, itemID: itemID)
-            errorMessage = reason
-            return false
-        }
-        guard summary.canUndo(itemID: itemID) else {
-            let reason = "撤销已拒绝：当前条目不满足安全撤销条件"
-            setUndoError(reason, forOperationID: operationID, itemID: itemID)
-            errorMessage = reason
-            return false
-        }
-        errorMessage = nil
+        clearErrorMessage()
         do {
             let updatedOutcome = try await service.restore(operationID: operationID, itemID: itemID)
             invalidateInFlightHistoryLoad()
@@ -376,7 +457,7 @@ public final class OpsCenterViewModel {
         } catch {
             let reason = "撤销已拒绝（未覆盖任何文件）：\(error.localizedDescription)"
             setUndoError(reason, forOperationID: operationID, itemID: itemID)
-            errorMessage = reason
+            setErrorMessage(reason, source: .operation)
             return false
         }
     }

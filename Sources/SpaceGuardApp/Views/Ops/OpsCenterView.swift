@@ -162,10 +162,17 @@ public struct OpsCenterView: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private var historySectionTitle: String {
+        if viewModel.history.isEmpty && viewModel.historyVerificationState != .verified {
+            return "事务历史与撤销中心"
+        }
+        return "事务历史与撤销中心（共 \(viewModel.history.count) 条）"
+    }
+
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("事务历史与撤销中心（共 \(viewModel.history.count) 条）")
+                Text(historySectionTitle)
                     .font(.headline)
                 Spacer()
                 Button("刷新历史记录") {
@@ -174,6 +181,16 @@ public struct OpsCenterView: View {
                     }
                 }
                 .disabled(viewModel.isLoadingHistory || viewModel.isExecuting)
+            }
+
+            if viewModel.isLoadingHistory && !viewModel.history.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在重新核验持久化历史与对账日志，核验完成前已暂停撤销...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if let historyError = viewModel.historyLoadError {
@@ -186,9 +203,15 @@ public struct OpsCenterView: View {
             }
 
             if viewModel.history.isEmpty {
-                Text("暂无已执行事务记录")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if viewModel.isLoadingHistory {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(viewModel.historyEmptyStateDescription)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 ForEach(viewModel.history) { summary in
                     historyCard(summary)
@@ -238,7 +261,7 @@ public struct OpsCenterView: View {
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .disabled(viewModel.isHistoryBlockedByError || viewModel.isExecuting)
+                            .disabled(!viewModel.canUndoItem(operationID: summary.id, itemID: item.id))
                         }
                     }
 

@@ -2484,7 +2484,7 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertFalse(blockedUndo)
         XCTAssertEqual(env.fs.restoreCallCount, 0)
 
-        // 2. 清理损坏日志并写入一条真实未决记录 -> loadPersistedHistory 解锁读取但暴露未决对账，拒绝该操作撤销
+        // 清理损坏日志并写入一条真实未决记录 -> loadPersistedHistory 解锁读取、清除历史故障旧全局提示并暴露未决对账，拒绝该操作撤销
         try? FileManager.default.removeItem(at: journalURL)
         let journal = ReconciliationJournal(journalURL: journalURL)
         try journal.markPendingReconciliation(
@@ -2500,6 +2500,7 @@ final class CleanFlowTests: XCTestCase {
 
         XCTAssertFalse(opsVM.isHistoryBlockedByError)
         XCTAssertNil(opsVM.historyLoadError)
+        XCTAssertNil(opsVM.errorMessage)
         let refreshed = try XCTUnwrap(opsVM.history.first)
         XCTAssertEqual(refreshed.pendingReconciliationRecords.count, 1)
         XCTAssertFalse(refreshed.canUndo(itemID: manifest.items[0].id))
@@ -2507,6 +2508,25 @@ final class CleanFlowTests: XCTestCase {
         let pendingUndo = await opsVM.undoItem(operationID: manifest.id, itemID: manifest.items[0].id)
         XCTAssertFalse(pendingUndo)
         XCTAssertEqual(env.fs.restoreCallCount, 0)
+
+        // 2b. 历史核验失败后触发其他操作错误，随后恢复对账日志并刷新 -> 绝不覆盖该其他操作错误
+        try Data("{corrupted-again".utf8).write(to: journalURL)
+        await opsVM.loadPersistedHistory()
+        XCTAssertTrue(opsVM.isHistoryBlockedByError)
+        XCTAssertNotNil(opsVM.errorMessage)
+
+        let previewForOpError = await opsVM.beginPreview(for: manifest)
+        XCTAssertTrue(previewForOpError)
+        let blockedWithoutConfirm = await opsVM.confirmAndExecute()
+        XCTAssertNil(blockedWithoutConfirm)
+        let operationErrorBeforeRecovery = opsVM.errorMessage
+        XCTAssertEqual(operationErrorBeforeRecovery, "请先完成当前清单所需的全部分层风险确认")
+
+        try? FileManager.default.removeItem(at: journalURL)
+        await opsVM.loadPersistedHistory()
+        XCTAssertFalse(opsVM.isHistoryBlockedByError)
+        XCTAssertNil(opsVM.historyLoadError)
+        XCTAssertEqual(opsVM.errorMessage, operationErrorBeforeRecovery)
 
         try await env.close()
 
@@ -2516,6 +2536,8 @@ final class CleanFlowTests: XCTestCase {
         try Data("{empty-db-corrupted-journal".utf8).write(to: emptyJournalURL)
         let emptyOpsVM = OpsCenterViewModel(service: emptyEnv.service, clock: { Self.baseDate })
         XCTAssertEqual(emptyOpsVM.historyVerificationState, .unverified)
+        XCTAssertFalse(emptyOpsVM.historyEmptyStateDescription.contains("暂无已执行事务记录"))
+        XCTAssertTrue(emptyOpsVM.historyEmptyStateDescription.contains("尚未读取"))
         let unverifiedUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
         XCTAssertFalse(unverifiedUndo)
         XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
@@ -2523,15 +2545,19 @@ final class CleanFlowTests: XCTestCase {
         await emptyOpsVM.loadPersistedHistory()
         XCTAssertTrue(emptyOpsVM.isHistoryBlockedByError)
         XCTAssertNotNil(emptyOpsVM.historyLoadError)
+        XCTAssertNotNil(emptyOpsVM.errorMessage)
+        XCTAssertTrue(emptyOpsVM.historyEmptyStateDescription.contains("核验失败"))
         let emptyCorruptUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
         XCTAssertFalse(emptyCorruptUndo)
         XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
 
-        // 清理空库损坏日志并重新加载 -> 进入 .verified 空历史，对不存在事务发起撤销仍零调用 restore
+        // 清理空库损坏日志并重新加载 -> 进入 .verified 空历史，清除旧历史故障提示，对不存在事务发起撤销仍零调用 restore
         try? FileManager.default.removeItem(at: emptyJournalURL)
         await emptyOpsVM.loadPersistedHistory()
         XCTAssertEqual(emptyOpsVM.historyVerificationState, .verified)
         XCTAssertTrue(emptyOpsVM.history.isEmpty)
+        XCTAssertNil(emptyOpsVM.errorMessage)
+        XCTAssertEqual(emptyOpsVM.historyEmptyStateDescription, "已核验：暂无已执行事务记录")
         let unknownTargetUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
         XCTAssertFalse(unknownTargetUndo)
         XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
@@ -2539,60 +2565,103 @@ final class CleanFlowTests: XCTestCase {
         try await emptyEnv.close()
     }
 
-    @MainActor
-    func testStaleHistoryLoadCannotOverwriteNewerExecutionOrClearNewerState() async throws {
-        final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
-            private let lock = NSLock()
-            private var continuations: [CheckedContinuation<[OperationExecutionSummary], Error>] = []
-            private let inner: DeletionTransactionService
+    private final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuations: [CheckedContinuation<[OperationExecutionSummary], Error>] = []
+        private var loadWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        private var startedLoadCount = 0
+        private(set) var restoreCallCount = 0
+        private let inner: DeletionTransactionService
 
-            init(inner: DeletionTransactionService) {
-                self.inner = inner
-            }
+        init(inner: DeletionTransactionService) {
+            self.inner = inner
+        }
 
-            func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
-                try await inner.staticPreflight(manifest: manifest)
-            }
+        func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
+            try await inner.staticPreflight(manifest: manifest)
+        }
 
-            func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
-                try await inner.issueAuthorization(manifest: manifest, confirmation: confirmation)
-            }
+        func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
+            try await inner.issueAuthorization(manifest: manifest, confirmation: confirmation)
+        }
 
-            func revokeAuthorization(authorizationID: UUID, reason: String) async {
-                await inner.revokeAuthorization(authorizationID: authorizationID, reason: reason)
-            }
+        func revokeAuthorization(authorizationID: UUID, reason: String) async {
+            await inner.revokeAuthorization(authorizationID: authorizationID, reason: reason)
+        }
 
-            func execute(
-                manifest: OperationManifest,
-                authorization: DeletionAuthorization,
-                cancellationCheck: (@Sendable () -> Bool)?
-            ) async throws -> DeletionExecutionResult {
-                try await inner.execute(
-                    manifest: manifest,
-                    authorization: authorization,
-                    cancellationCheck: cancellationCheck
-                )
-            }
+        func execute(
+            manifest: OperationManifest,
+            authorization: DeletionAuthorization,
+            cancellationCheck: (@Sendable () -> Bool)?
+        ) async throws -> DeletionExecutionResult {
+            try await inner.execute(
+                manifest: manifest,
+                authorization: authorization,
+                cancellationCheck: cancellationCheck
+            )
+        }
 
-            func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
-                try await inner.restore(operationID: operationID, itemID: itemID)
-            }
+        func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+            lock.withLock { restoreCallCount += 1 }
+            return try await inner.restore(operationID: operationID, itemID: itemID)
+        }
 
-            func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
-                _ = limit
-                return try await withCheckedThrowingContinuation { cont in
-                    lock.withLock { continuations.append(cont) }
+        func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+            _ = limit
+            return try await withCheckedThrowingContinuation { cont in
+                let satisfiedWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    startedLoadCount += 1
+                    continuations.append(cont)
+                    var ready: [CheckedContinuation<Void, Never>] = []
+                    loadWaiters.removeAll { waiter in
+                        if startedLoadCount >= waiter.targetCount {
+                            ready.append(waiter.continuation)
+                            return true
+                        }
+                        return false
+                    }
+                    return ready
                 }
-            }
-
-            func resumeHistoryLoad(with summaries: [OperationExecutionSummary]) {
-                let cont = lock.withLock { () -> CheckedContinuation<[OperationExecutionSummary], Error>? in
-                    guard !continuations.isEmpty else { return nil }
-                    return continuations.removeFirst()
+                for waiter in satisfiedWaiters {
+                    waiter.resume()
                 }
-                cont?.resume(returning: summaries)
             }
         }
+
+        func waitUntilHistoryLoadCount(atLeast targetCount: Int) async {
+            await withCheckedContinuation { cont in
+                let alreadySatisfied = lock.withLock { () -> Bool in
+                    if startedLoadCount >= targetCount {
+                        return true
+                    }
+                    loadWaiters.append((targetCount: targetCount, continuation: cont))
+                    return false
+                }
+                if alreadySatisfied {
+                    cont.resume()
+                }
+            }
+        }
+
+        func resumeHistoryLoad(with summaries: [OperationExecutionSummary]) {
+            let cont = lock.withLock { () -> CheckedContinuation<[OperationExecutionSummary], Error>? in
+                guard !continuations.isEmpty else { return nil }
+                return continuations.removeFirst()
+            }
+            cont?.resume(returning: summaries)
+        }
+
+        func failHistoryLoad(with error: Error) {
+            let cont = lock.withLock { () -> CheckedContinuation<[OperationExecutionSummary], Error>? in
+                guard !continuations.isEmpty else { return nil }
+                return continuations.removeFirst()
+            }
+            cont?.resume(throwing: error)
+        }
+    }
+
+    @MainActor
+    func testStaleHistoryLoadCannotOverwriteNewerExecutionOrClearNewerState() async throws {
 
         let env = try makeOpsEnvironment(capacitySequence: [10_000, 11_024])
         let stalePath = "\(Self.testHome)/Library/Caches/com.example.stale/c.cache"
@@ -2653,6 +2722,121 @@ final class CleanFlowTests: XCTestCase {
         await secondHistoryTask.value
         XCTAssertFalse(opsVM.isLoadingHistory)
         XCTAssertEqual(opsVM.historyVerificationState, .verified)
+
+        try await env.close()
+    }
+
+    @MainActor
+    func testUndoBlockedDuringInFlightHistoryReverificationAndRestoredAfterCompletion() async throws {
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 11_024])
+        let targetPath = "\(Self.testHome)/Library/Caches/com.example.reverify/d.cache"
+        env.fs.putFile(path: targetPath, fileID: 904, size: 1024, modifiedAt: Self.baseDate)
+
+        let service = SuspendingHistoryService(inner: env.service)
+        let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+        let candidate = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 904),
+            canonicalPath: targetPath,
+            resolvedPath: targetPath,
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.reverify",
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(
+            from: [candidate],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+        let itemID = manifest.items[0].id
+
+        // 1. 首次加载挂起期间：提示明确为「正在核验」，绝不显示「暂无已执行事务记录」
+        let initialLoadTask = Task { await opsVM.loadPersistedHistory() }
+        await service.waitUntilHistoryLoadCount(atLeast: 1)
+        XCTAssertTrue(opsVM.isLoadingHistory)
+        XCTAssertTrue(opsVM.historyEmptyStateDescription.contains("正在核验"))
+        service.resumeHistoryLoad(with: [])
+        await initialLoadTask.value
+        XCTAssertEqual(opsVM.historyVerificationState, .verified)
+        XCTAssertEqual(opsVM.historyEmptyStateDescription, "已核验：暂无已执行事务记录")
+
+        // 2. 执行一笔清理事务后进入可撤销状态
+        _ = await opsVM.beginPreview(for: manifest)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let rawExecuted = await opsVM.confirmAndExecute()
+        let executed = try XCTUnwrap(rawExecuted)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        // 3. 重新核验挂起期间：按钮许可条件与入口同步拦截撤销，且零调用 restore
+        let reverifyTask = Task { await opsVM.loadPersistedHistory() }
+        await service.waitUntilHistoryLoadCount(atLeast: 2)
+        XCTAssertTrue(opsVM.isLoadingHistory)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        let blockedDuringReverify = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertFalse(blockedDuringReverify)
+        XCTAssertEqual(service.restoreCallCount, 0)
+        XCTAssertEqual(env.fs.restoreCallCount, 0)
+
+        // 4. 核验完成后恢复撤销能力并成功还原
+        service.resumeHistoryLoad(with: [executed])
+        await reverifyTask.value
+        XCTAssertFalse(opsVM.isLoadingHistory)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        let undoOK = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertTrue(undoOK)
+        XCTAssertEqual(service.restoreCallCount, 1)
+        XCTAssertEqual(env.fs.restoreCallCount, 1)
+        XCTAssertEqual(opsVM.history.first?.outcomes.first?.status, .restored)
+        XCTAssertNil(opsVM.errorMessage)
+
+        // 5. 对另一笔可撤销事务验证挂起刷新最终失败路径：刷新前可撤销 -> 刷新中零调用 -> 失败后保持锁定且零调用
+        let targetPath2 = "\(Self.testHome)/Library/Caches/com.example.reverify/e.cache"
+        env.fs.putFile(path: targetPath2, fileID: 905, size: 1024, modifiedAt: Self.baseDate)
+        let candidate2 = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 905),
+            canonicalPath: targetPath2,
+            resolvedPath: targetPath2,
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.reverify.fail",
+            isSelected: true
+        )
+        let manifest2 = try ManifestBuilder.build(
+            from: [candidate2],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+        let itemID2 = manifest2.items[0].id
+        _ = await opsVM.beginPreview(for: manifest2)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let rawExecuted2 = await opsVM.confirmAndExecute()
+        let executed2 = try XCTUnwrap(rawExecuted2)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
+
+        let failingReverifyTask = Task { await opsVM.loadPersistedHistory() }
+        await service.waitUntilHistoryLoadCount(atLeast: 3)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
+        let blockedBeforeFail = await opsVM.undoItem(operationID: executed2.id, itemID: itemID2)
+        XCTAssertFalse(blockedBeforeFail)
+        XCTAssertEqual(service.restoreCallCount, 1)
+
+        service.failHistoryLoad(with: SpaceGuardError.storageError(reason: "模拟对账日志校验失败"))
+        await failingReverifyTask.value
+        XCTAssertTrue(opsVM.isHistoryBlockedByError)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
+        let blockedAfterFail = await opsVM.undoItem(operationID: executed2.id, itemID: itemID2)
+        XCTAssertFalse(blockedAfterFail)
+        XCTAssertEqual(service.restoreCallCount, 1)
 
         try await env.close()
     }
