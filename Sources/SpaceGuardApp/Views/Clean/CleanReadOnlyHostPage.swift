@@ -364,7 +364,6 @@ final class CleanRuleRiskPreviewViewModel {
 
 /// 主窗口 `.clean` 导航目标的纯只读宿主页：默认展示选定目录查重，并支持切换至 R0–R4 规则分级离线演示。
 struct CleanReadOnlyHostPage: View {
-    let fdaChecker: FDAChecker
     let localization: LocalizationController
 
     @State private var selectedSection: CleanHostSection
@@ -373,14 +372,13 @@ struct CleanReadOnlyHostPage: View {
     @State private var transactionPreviewViewModel: TransactionPreviewDrillViewModel
 
     init(
-        fdaChecker: FDAChecker,
+        fdaChecker _: FDAChecker, // 保留原路由构造兼容；只读清理候选不请求全盘权限。
         localization: LocalizationController,
         initialSection: CleanHostSection = .selectedDirectoryDedupe,
         rulePreviewViewModel: CleanRuleRiskPreviewViewModel = CleanRuleRiskPreviewViewModel(),
         devDiscoveryViewModel: DevDiscoveryReadOnlyPreviewViewModel = DevDiscoveryReadOnlyPreviewViewModel(),
         transactionPreviewViewModel: TransactionPreviewDrillViewModel = TransactionPreviewDrillViewModel()
     ) {
-        self.fdaChecker = fdaChecker
         self.localization = localization
         self._selectedSection = State(initialValue: initialSection)
         self._rulePreviewViewModel = State(initialValue: rulePreviewViewModel)
@@ -397,9 +395,10 @@ struct CleanReadOnlyHostPage: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
 
-                if MainWindowView.shouldShowFDAGuide(for: .clean, fdaChecker: fdaChecker) {
-                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
-                }
+                Text(verbatim: scopedAccessDisclosure)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Picker(isEnglish ? "Mode" : "子视图", selection: $selectedSection) {
                     Text(isEnglish ? "Selected Folder Dedupe" : "选定目录查重").tag(CleanHostSection.selectedDirectoryDedupe)
@@ -440,6 +439,13 @@ struct CleanReadOnlyHostPage: View {
             }
             .padding(24)
         }
+    }
+
+    var scopedAccessDisclosure: String {
+        if isEnglish {
+            return "Full Disk Access is not required. Duplicate checking is limited to the local folder you choose and allow. Confirm separately before reading file contents; anything that cannot be checked remains unknown. The three demos use sample data, not files on your Mac."
+        }
+        return "无需开启「完全磁盘访问权限」。查重仅限你选择并允许读取的本机目录，读取文件内容前需另行确认。无法检查的范围仍是未知。另三个模式仅使用演示数据，不读取本机文件。"
     }
 
     private var headerSection: some View {

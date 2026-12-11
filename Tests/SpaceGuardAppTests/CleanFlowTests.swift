@@ -908,6 +908,65 @@ final class CleanFlowTests: XCTestCase {
         try await env.close()
     }
 
+    @MainActor
+    func testCleanScopedRouteAndThreeSampleModesMountWithoutRequiringFullDiskAccess() {
+        _ = NSApplication.shared
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let checker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .unknown),
+            openURLHandler: { _ in XCTFail("离屏清理页不得尝试打开系统设置") }
+        )
+        XCTAssertTrue(checker.hasCoverageGap)
+        let state = AppShellState(selectedDestination: .clean, localization: localization, fdaChecker: checker)
+        let ruleSamples = CleanRuleRiskPreviewViewModel()
+        ruleSamples.loadSamplePreview()
+        guard case let .verified(samples) = ruleSamples.loadState else {
+            return XCTFail("离线规则演示不应依赖系统权限")
+        }
+        XCTAssertFalse(samples.isEmpty)
+        XCTAssertTrue(samples.allSatisfy(\.isExampleSample))
+
+        let devSamples = DevDiscoveryReadOnlyPreviewViewModel()
+        devSamples.loadSamplePreview()
+        let drill = TransactionPreviewDrillViewModel()
+        XCTAssertNil(drill.builtManifest)
+        XCTAssertNil(drill.issuedAuthorization)
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(language)
+            let root = NSHostingView(rootView: MainWindowView(shellState: state))
+            root.frame = NSRect(x: 0, y: 0, width: 1_040, height: 780)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(root.fittingSize.height, 0)
+            XCTAssertNil(root.window)
+
+            let disclosure = language == .en
+                ? "Full Disk Access is not required. Duplicate checking is limited to the local folder you choose and allow. Confirm separately before reading file contents; anything that cannot be checked remains unknown. The three demos use sample data, not files on your Mac."
+                : "无需开启「完全磁盘访问权限」。查重仅限你选择并允许读取的本机目录，读取文件内容前需另行确认。无法检查的范围仍是未知。另三个模式仅使用演示数据，不读取本机文件。"
+            for section in CleanHostSection.allCases {
+                let page = CleanReadOnlyHostPage(
+                    fdaChecker: checker,
+                    localization: localization,
+                    initialSection: section,
+                    rulePreviewViewModel: ruleSamples,
+                    devDiscoveryViewModel: devSamples,
+                    transactionPreviewViewModel: drill
+                )
+                XCTAssertEqual(page.scopedAccessDisclosure, disclosure)
+                let host = NSHostingView(rootView: page)
+                host.frame = root.frame
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+                XCTAssertNil(host.window)
+            }
+        }
+        XCTAssertNil(drill.builtManifest)
+        XCTAssertNil(drill.issuedAuthorization)
+    }
+
     // MARK: - 8. SwiftUI 视图 NSHostingView 挂载布局烟雾测试
 
     @MainActor
