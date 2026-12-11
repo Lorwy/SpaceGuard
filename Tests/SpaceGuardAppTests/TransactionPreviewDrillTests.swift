@@ -343,4 +343,110 @@ final class TransactionPreviewDrillTests: XCTestCase {
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
         }
     }
+
+    @MainActor
+    func testHostSectionSwitchRevokesDryRunAndAllowsFreshConfirmation() async throws {
+        let vm = TransactionPreviewDrillViewModel()
+        let window = mountDrill(vm)
+        defer { window.close() }
+        let r1 = try XCTUnwrap(vm.candidates.first { $0.riskLevel == .r1 })
+        vm.toggleSelection(id: r1.id)
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        await vm.issueDryRunAuthorization()
+        let old = try XCTUnwrap(vm.issuedAuthorization)
+
+        try switchDrillSection(in: window, to: 1)
+        XCTAssertNil(vm.builtManifest)
+        XCTAssertNil(vm.issuedAuthorization)
+        XCTAssertFalse(vm.isR1Confirmed)
+        XCTAssertEqual(vm.selectedCount, 0)
+        try switchDrillSection(in: window, to: 3)
+        vm.toggleSelection(id: r1.id)
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        await vm.issueDryRunAuthorization()
+        let revoked = await vm.authorityIsRevoked(old.id)
+        XCTAssertTrue(revoked)
+        XCTAssertNotEqual(try XCTUnwrap(vm.issuedAuthorization).id, old.id)
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+    }
+
+    @MainActor
+    func testHostSectionSwitchRevokesLateInMemoryTokenWithoutRepublishing() async throws {
+        var late: DeletionAuthorization?
+        var hold: CheckedContinuation<Void, Never>?
+        let vm = TransactionPreviewDrillViewModel { token in
+            late = token
+            await withCheckedContinuation { hold = $0 }
+        }
+        let window = mountDrill(vm)
+        defer {
+            hold?.resume()
+            window.close()
+        }
+        let r1 = try XCTUnwrap(vm.candidates.first { $0.riskLevel == .r1 })
+        vm.toggleSelection(id: r1.id)
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        vm.triggerIssueDryRun()
+        for _ in 0..<1000 where hold == nil { await Task.yield() }
+        let paused = try XCTUnwrap(hold)
+        let token = try XCTUnwrap(late)
+        try switchDrillSection(in: window, to: 1)
+        try switchDrillSection(in: window, to: 3)
+        hold = nil
+        paused.resume()
+        for _ in 0..<1000 where vm.hasPendingAuthorityWork { await Task.yield() }
+        XCTAssertFalse(vm.hasPendingAuthorityWork)
+        let revoked = await vm.authorityIsRevoked(token.id)
+        XCTAssertTrue(revoked)
+        XCTAssertNil(vm.builtManifest)
+        XCTAssertNil(vm.issuedAuthorization)
+        XCTAssertFalse(vm.isR1Confirmed)
+        XCTAssertNil(vm.lastErrorMessage)
+    }
+
+    @MainActor
+    private func mountDrill(_ model: TransactionPreviewDrillViewModel) -> NSWindow {
+        _ = NSApplication.shared
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .en),
+            catalog: LocalizedCatalog.load()
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CleanReadOnlyHostPage(
+            fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)),
+            localization: localization,
+            initialSection: .transactionPreviewDrill,
+            transactionPreviewViewModel: model
+        ).environment(\.locale, localization.locale))
+        window.contentView?.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private func switchDrillSection(in window: NSWindow, to index: Int) throws {
+        let labels = [
+            "Selected Folder Dedupe", "Rule Risk Tiers (Offline Sample)",
+            "Dev Builds & Git Guard (Sample)", "Tx Preview & Tiered Confirm (Dry-Run)"
+        ]
+        func findPicker(in view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl,
+               (0..<control.segmentCount).compactMap({ control.label(forSegment: $0) }) == labels {
+                return control
+            }
+            return view.subviews.lazy.compactMap { findPicker(in: $0) }.first
+        }
+        let content = try XCTUnwrap(window.contentView)
+        let picker = try XCTUnwrap(findPicker(in: content))
+        picker.selectedSegment = index
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(picker.action), to: picker.target, from: picker))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        content.layoutSubtreeIfNeeded()
+    }
 }
