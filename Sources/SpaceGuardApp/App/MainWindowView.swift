@@ -30,6 +30,11 @@ struct MainWindowView: View {
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     )
+                case .clean:
+                    CleanReadOnlyHostPage(
+                        fdaChecker: shellState.fdaChecker,
+                        localization: localization
+                    )
                 case .uninstall:
                     SelectedLocalAppPreviewPage()
                 case .leftovers:
@@ -42,8 +47,6 @@ struct MainWindowView: View {
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     )
-                default:
-                    detailContent(for: shellState.selectedDestination)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -73,55 +76,5 @@ struct MainWindowView: View {
     /// 按原主窗口规则判定是否需要展示本机 FDA 权限引导卡片（总览始终显示，其余页面在存在覆盖缺口时显示）。
     static func shouldShowFDAGuide(for destination: AppDestination, fdaChecker: FDAChecker) -> Bool {
         destination == .overview || fdaChecker.hasCoverageGap
-    }
-
-    private func detailContent(for destination: AppDestination) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: destination.symbolName)
-                        .font(.title2)
-                        .foregroundStyle(.tint)
-                        .frame(width: 36, height: 36)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(localization.text(destination.titleKey))
-                            .font(.title2.bold())
-                        Text(localization.text(destination.subtitleKey))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if Self.shouldShowFDAGuide(for: destination, fdaChecker: shellState.fdaChecker) {
-                    FDAGuideCard(
-                        fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    if destination == .clean {
-                        SelectedDirectoryDedupeView(isEnglish: localization.effectiveLocaleIdentifier == "en")
-                    } else {
-                        Text(localization.text(destination.placeholderKey))
-                            .font(.body)
-                    }
-
-                    HStack(spacing: 8) {
-                        Image(systemName: "eye.fill")
-                            .foregroundStyle(.secondary)
-                        Text(localization.text("app.readonly.notice"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .padding(24)
-        }
     }
 }
