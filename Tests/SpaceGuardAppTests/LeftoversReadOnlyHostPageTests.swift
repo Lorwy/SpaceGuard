@@ -460,6 +460,94 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
+    func testExternalRowsAndEmptyStateStayUnverifiedInTheRealBilingualHost() async throws {
+        _ = NSApplication.shared
+        let model = LeftoversReadOnlyHostViewModel()
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let checker = FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
+        let page = LeftoversReadOnlyHostPage(fdaChecker: checker, localization: localization, viewModel: model)
+        let observedEntries = [
+            LeftoversReadOnlyEntry(
+                id: UUID(),
+                displayName: "Unverified observation",
+                path: "/Synthetic/Observation",
+                targetKind: .other,
+                decision: LeftoverDecision(confidence: .l3, reason: .insufficientEvidence),
+                estimatedBytes: nil,
+                isExampleSample: false,
+                evidenceSummary: "Supplier description for the first observation."
+            ),
+            LeftoversReadOnlyEntry(
+                id: UUID(),
+                displayName: "Previous cache observation",
+                path: "/Synthetic/CacheObservation",
+                targetKind: .caches,
+                decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
+                estimatedBytes: 4096,
+                isExampleSample: false,
+                evidenceSummary: "Supplier reports an association with an old installation."
+            )
+        ]
+        let source = "Offline observation fixture"
+        for language in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(language)
+            await model.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: .init(
+                sourceKind: .injectedUnverified, sourceLabel: source, entries: observedEntries
+            )))
+            model.confidenceFilter = .l1
+            XCTAssertEqual(model.currentSnapshot?.sourceLabel, source)
+            XCTAssertFalse(page.showsConfidenceFilters)
+            XCTAssertEqual(model.l1PreviewCandidateCount, 0)
+            XCTAssertEqual(model.count(for: .l1), 0)
+            XCTAssertEqual(model.l1BytesTotalState, .notApplicableForUnverifiedSource)
+            XCTAssertEqual(page.visibleRows.map(\.id), observedEntries.map(\.id))
+            XCTAssertEqual(page.visibleRows.map(\.displayName), observedEntries.map(\.displayName))
+            XCTAssertEqual(page.visibleRows.map(\.path), observedEntries.map(\.path))
+            XCTAssertEqual(page.visibleRows.map(\.reportedBytes), [nil, 4096])
+            XCTAssertTrue(page.visibleRows.allSatisfy { $0.exampleEvidence == nil })
+            XCTAssertEqual(page.externalOwnershipDisclosure, language == .en
+                ? "File ownership not verified." : "文件归属未经核验。")
+            assertMountsOffscreen(page)
+
+            await model.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: .init(
+                sourceKind: .injectedUnverified, sourceLabel: source, entries: [], hasGraphCoverageGap: true
+            )))
+            XCTAssertFalse(page.showsConfidenceFilters)
+            XCTAssertTrue(page.visibleRows.isEmpty)
+            XCTAssertEqual(page.emptyEntriesMessage, language == .en
+                ? "The external snapshot reports no entries. Leftovers on this Mac are unknown."
+                : "外部快照未报告条目。本机是否有残留仍未知。")
+            XCTAssertEqual(model.currentSnapshot?.hasGraphCoverageGap, true)
+            assertMountsOffscreen(page)
+
+            await model.loadSamplePreview()
+            XCTAssertTrue(page.showsConfidenceFilters)
+            XCTAssertEqual(
+                Set(page.visibleRows.compactMap { $0.exampleEvidence?.decision.confidence }),
+                Set(LeftoverConfidence.allCases)
+            )
+            XCTAssertTrue(page.visibleRows.allSatisfy { $0.exampleEvidence?.summary.isEmpty == false })
+            model.confidenceFilter = .l1
+            let l1 = try XCTUnwrap(page.visibleRows.first?.exampleEvidence)
+            XCTAssertEqual(page.visibleRows.count, 1)
+            XCTAssertEqual(l1.decision.reason, .verifiedHistoricalOwner)
+            assertMountsOffscreen(page)
+        }
+    }
+
+    @MainActor
+    private func assertMountsOffscreen(_ page: LeftoversReadOnlyHostPage, file: StaticString = #filePath, line: UInt = #line) {
+        let host = NSHostingView(rootView: page)
+        host.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0, file: file, line: line)
+        XCTAssertNil(host.window, file: file, line: line)
+    }
+
+    @MainActor
     func testMainWindowLeftoversDestinationAndHostPageMountOffscreenInBothLanguages() async {
         _ = NSApplication.shared
 
