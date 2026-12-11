@@ -343,16 +343,30 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
             defer { _ = Darwin.close(plist) }
             let infoIdentity = try selectedBundleIdentity(plist, path: path, isDirectory: false,
                                                           expectedVolume: appIdentity.volumeID)
-            guard infoIdentity.fileID == UInt64(observedInfo.st_ino) else {
-                throw SpaceGuardError.toctouMismatch(path: path, reason: "Info.plist 身份发生变化")
+            let initial = try selectedPlistObservation(observedInfo, path: path)
+            var openedInfo = stat()
+            guard Darwin.fstat(plist, &openedInfo) == 0 else {
+                throw mapPosixError(errno, operation: "fstat(Info.plist)", path: path)
+            }
+            guard initial.identity == infoIdentity, try selectedPlistObservation(openedInfo, path: path) == initial else {
+                throw SpaceGuardError.toctouMismatch(path: path, reason: "Info.plist 观测发生变化")
             }
             try Task.checkCancellation()
-            let dictionary = try readBoundedPlistFromFD(fd: plist, displayPath: path, maxPlistBytes: 1_048_576)
+            let dictionary = try readBoundedPlistFromFD(fd: plist, displayPath: path, maxPlistBytes: 1_048_576,
+                                                        expectedByteCount: initial.size)
             try Task.checkCancellation()
             let currentApp = try selectedBundleIdentity(directory, path: path, isDirectory: true)
             let currentInfo = try selectedBundleIdentity(plist, path: path, isDirectory: false,
                                                          expectedVolume: appIdentity.volumeID)
+            var readerEnd = stat()
+            var nameEnd = stat()
+            guard Darwin.fstat(plist, &readerEnd) == 0,
+                  fstatat(contents, "Info.plist", &nameEnd, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw mapPosixError(errno, operation: "复核 Info.plist 观测", path: path)
+            }
             guard currentApp == appIdentity, currentInfo == infoIdentity,
+                  try selectedPlistObservation(readerEnd, path: path) == initial,
+                  try selectedPlistObservation(nameEnd, path: path) == initial,
                   let bundleID = selectedDisplayField(dictionary["CFBundleIdentifier"]) else {
                 throw SpaceGuardError.invalidPath(path: path, reason: "无法核实该包的身份或 Bundle ID")
             }
@@ -393,8 +407,32 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         return FileIdentity(volumeID: volumeID, fileID: UInt64(info.st_ino))
     }
 
+    /// 仅用于判断单包读前后是否观察到同一版本，不作为原子快照或签名证明。
+    struct SelectedPlistObservation: Equatable {
+        let identity: FileIdentity
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
+    private static func selectedPlistObservation(_ info: stat, path: String) throws -> SelectedPlistObservation {
+        let modified = info.st_mtimespec
+        let changed = info.st_ctimespec
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_dev != 0, info.st_ino != 0,
+              info.st_flags & UInt32(SF_DATALESS) == 0, info.st_size >= 0,
+              (0..<1_000_000_000).contains(modified.tv_nsec),
+              (0..<1_000_000_000).contains(changed.tv_nsec) else {
+            throw SpaceGuardError.invalidPath(path: path, reason: "无法验证 Info.plist 的稳定观测")
+        }
+        return .init(identity: .init(volumeID: UInt64(UInt32(bitPattern: info.st_dev)), fileID: UInt64(info.st_ino)),
+                     size: info.st_size, modifiedSeconds: modified.tv_sec, modifiedNanoseconds: modified.tv_nsec,
+                     changedSeconds: changed.tv_sec, changedNanoseconds: changed.tv_nsec)
+    }
+
     private static func readBoundedPlistFromFD(
-        fd: Int32, displayPath: String, maxPlistBytes: Int
+        fd: Int32, displayPath: String, maxPlistBytes: Int, expectedByteCount: Int64? = nil
     ) throws -> [String: Any] {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0 else {
@@ -433,6 +471,9 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
             data.append(buffer, count: count)
         }
 
+        if let expectedByteCount, Int64(data.count) != expectedByteCount {
+            throw SpaceGuardError.toctouMismatch(path: displayPath, reason: "Info.plist 的读取字节数与观测不一致")
+        }
         let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
         guard let dict = obj as? [String: Any] else {
             throw SpaceGuardError.invalidPath(path: displayPath, reason: "plist 根节点必须为字典")
