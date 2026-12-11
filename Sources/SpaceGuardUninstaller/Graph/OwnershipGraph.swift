@@ -2,6 +2,75 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardStorage
 
+/// 仅阻断使用的保守集合。较旧或冲突的观察绝不添加当前记录、归属边或账本资料。
+struct OwnershipProtectionEvidence: Sendable {
+    private var bundleMembers: [String: Set<AppInstallationKey>] = [:]
+    private var groupMembers: [String: Set<AppInstallationKey>] = [:]
+    private var teamMembers: [String: Set<AppInstallationKey>] = [:]
+    private var groupRoots: [String: Set<String>] = [:]
+    private var pathReferences: [String: Set<AppInstallationKey>] = [:]
+    var hasConflictingCurrentObservation = false
+
+    mutating func observe(_ record: InstalledAppRecord) {
+        let member = record.installationKey
+        bundleMembers[member.bundleID, default: []].insert(member)
+        if let team = record.codeSignature.trustedTeamID, !team.isEmpty {
+            teamMembers[team, default: []].insert(member)
+        }
+        for group in record.codeSignature.trustedApplicationGroups {
+            groupMembers[group, default: []].insert(member)
+        }
+        addReference(record.bundlePath, member: member)
+        for container in record.containers {
+            addReference(container.containerPath, member: member)
+            if container.isGroupContainer,
+               let path = InstalledAppRecord.normalizeLexicalAbsolutePath(container.containerPath) {
+                groupMembers[container.metadataIdentifier, default: []].insert(member)
+                groupRoots[container.metadataIdentifier, default: []].insert(path)
+            }
+        }
+        for receipt in record.packageReceipts {
+            for path in receipt.ownedPaths { addReference(path, member: member) }
+        }
+    }
+
+    private mutating func addReference(_ path: String, member: AppInstallationKey) {
+        if let normalized = InstalledAppRecord.normalizeLexicalAbsolutePath(path) {
+            pathReferences[normalized, default: []].insert(member)
+        }
+    }
+
+    func conflict(
+        for target: CandidateTargetInput, path: String, currentReferences: [AppInstallationKey]
+    ) -> (OwnershipConflictState, String)? {
+        var references = pathReferences[path] ?? []
+        references.formUnion(currentReferences)
+        var bundles = Set(references.map(\.bundleID))
+        if let bundle = target.associatedBundleID { bundles.insert(bundle) }
+        if bundles.contains(where: { (bundleMembers[$0]?.count ?? 0) > 1 }) {
+            return (.duplicateBundleCopy, "不同安装副本仍有历史关联，保守阻断；该关联不代表当前归属。")
+        }
+
+        for (group, members) in groupMembers where members.count > 1 {
+            if target.associatedAppGroupID == group || (groupRoots[group]?.contains {
+                path == $0 || path.hasPrefix($0 + "/")
+            } ?? false) {
+                return (.sharedAppGroup, "曾观察到应用组共享该目录，保守阻断；该关联不代表当前归属。")
+            }
+        }
+        if let group = target.associatedAppGroupID, let members = groupMembers[group] {
+            references.formUnion(members)
+        }
+        if let team = target.associatedTeamID, let members = teamMembers[team] {
+            references.formUnion(members)
+        }
+        if references.count > 1 {
+            return (.sharedComponent, "曾观察到多个独立安装关联该项目，保守阻断；该关联不代表当前归属。")
+        }
+        return nil
+    }
+}
+
 /// 多信号有向归属图与反向共享冲突阻断引擎（只读分析，绝不执行删除、关进程或提权操作）。
 public struct OwnershipGraph: Sendable {
     /// 已发现的独立应用安装副本（严格以 `AppInstallationKey` 为键，绝不合并同 Bundle ID 第二副本）
@@ -33,6 +102,9 @@ public struct OwnershipGraph: Sendable {
 
     /// 硬编码 Denylist 护栏（Layer 0 最高优先级拦截）
     public let denylist: HardcodedDenylist
+
+    /// 由 Builder 注入；公开初始化及持久化仍只使用已选定的当前记录。
+    var retainedProtection = OwnershipProtectionEvidence()
 
     /// 当前图是否存在覆盖缺口（覆盖状态非 `.complete`、存在读取失败或存在未验证根）。
     public var hasCoverageGap: Bool {
@@ -144,6 +216,16 @@ public struct OwnershipGraph: Sendable {
             )
         }
 
+        if let (conflict, reason) = retainedProtection.conflict(
+            for: target, path: normalizedPath, currentReferences: referencingApps
+        ) {
+            return blockedAssessment(
+                normalizedPath: normalizedPath, isDirectory: target.isDirectory,
+                conflictState: conflict, hasEvidenceGap: true, edges: resolvedEdges, referencingApps: referencingApps,
+                reasons: [reason]
+            )
+        }
+
         // 4. 存在覆盖缺口、读取失败或未验证根时，严禁判为独占归属，必须明确标记不确定
         if hasEvidenceGap {
             var gapReasons = [
@@ -159,7 +241,8 @@ public struct OwnershipGraph: Sendable {
                 hasEvidenceGap: true,
                 edges: resolvedEdges,
                 referencingApps: referencingApps,
-                reasons: gapReasons
+                reasons: gapReasons,
+                blocksSelection: retainedProtection.hasConflictingCurrentObservation
             )
         }
 
@@ -379,14 +462,15 @@ public struct OwnershipGraph: Sendable {
         hasEvidenceGap: Bool,
         edges: [OwnershipGraphEdge],
         referencingApps: [AppInstallationKey],
-        reasons: [String]
+        reasons: [String],
+        blocksSelection: Bool = false
     ) -> TargetOwnershipAssessment {
         TargetOwnershipAssessment(
             targetPath: normalizedPath,
             isDirectory: target.isDirectory,
             conflictState: .none,
             ownershipClassification: classification,
-            isBlockedFromSelection: false,
+            isBlockedFromSelection: blocksSelection,
             defaultSelected: false,
             effectiveRisk: target.baseRisk.elevated(to: .r2),
             hasEvidenceGap: hasEvidenceGap,

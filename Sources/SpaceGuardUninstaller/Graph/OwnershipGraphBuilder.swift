@@ -4,7 +4,14 @@ import SpaceGuardStorage
 
 /// 归属图构建器：聚合独立应用安装副本、生成基础有向归属边并建立三大反向共享索引。
 public struct OwnershipGraphBuilder: Sendable {
-    private var appsByKey: [AppInstallationKey: InstalledAppRecord] = [:]
+    private struct CurrentObservation: Sendable {
+        let date: Date
+        var candidate: InstalledAppRecord?
+        var paths: Set<String>
+    }
+
+    private var current: [AppInstallationKey: CurrentObservation] = [:]
+    private var retainedProtection = OwnershipProtectionEvidence()
     private var extraEdges: [OwnershipGraphEdge] = []
     private var readFailures: [SignalReadFailure] = []
     private var unverifiedRoots: [String] = []
@@ -57,7 +64,30 @@ public struct OwnershipGraphBuilder: Sendable {
 
     /// 注册一个独立应用安装副本（严格按 `(volumeID, fileID, bundleID)` 区分，绝不合并不同副本）。
     public mutating func addApp(_ record: InstalledAppRecord) {
-        appsByKey[record.installationKey] = record
+        let date = record.observedAt
+        guard date.timeIntervalSinceReferenceDate.isFinite else {
+            addUnverifiedRoot(record.bundlePath)
+            return
+        }
+        // 任何已知共享信号都可用于阻断，但不会并进当前记录或其可持久化边。
+        retainedProtection.observe(record)
+        let key = record.installationKey
+        guard var latest = current[key], date <= latest.date else {
+            current[key] = .init(date: date, candidate: record, paths: [record.bundlePath])
+            return
+        }
+        guard date == latest.date else { return }
+        latest.paths.insert(record.bundlePath)
+        if let candidate = latest.candidate, !Self.hasSameEvidence(candidate, record) {
+            latest.candidate = nil
+        }
+        current[key] = latest
+    }
+
+    private static func hasSameEvidence(_ lhs: InstalledAppRecord, _ rhs: InstalledAppRecord) -> Bool {
+        lhs.bundlePath.utf8.elementsEqual(rhs.bundlePath.utf8) && lhs.bundleInfo == rhs.bundleInfo
+            && lhs.codeSignature == rhs.codeSignature && lhs.containers == rhs.containers
+            && lhs.packageReceipts == rhs.packageReceipts
     }
 
     /// 批量注册独立应用安装副本。
@@ -84,6 +114,18 @@ public struct OwnershipGraphBuilder: Sendable {
 
     /// 构建只读 `OwnershipGraph` 快照。
     public func build() -> OwnershipGraph {
+        let appsByKey = current.compactMapValues(\.candidate)
+        let conflicting = current.values.filter { $0.candidate == nil }
+        let conflictPaths = Set(conflicting.flatMap(\.paths)).sorted()
+        let conflictFailures = conflictPaths.map {
+            SignalReadFailure(path: $0, kind: .bundleInfo, reason: "同一安装在相同观察时点的归属证据冲突")
+        }
+        let allFailures = Set(readFailures + conflictFailures).sorted {
+            if $0.path != $1.path { return $0.path < $1.path }
+            if $0.kind != $1.kind { return $0.kind.rawValue < $1.kind.rawValue }
+            return $0.reason < $1.reason
+        }
+        let allUnverifiedRoots = Set(unverifiedRoots).sorted()
         var bundleIndex: [String: [InstalledAppRecord]] = [:]
         var appGroupIndex: [String: [InstalledAppRecord]] = [:]
         var teamIndex: [String: [InstalledAppRecord]] = [:]
@@ -174,13 +216,13 @@ public struct OwnershipGraphBuilder: Sendable {
         }
 
         let effectiveCoverage: AppDiscoveryCoverage
-        if (!readFailures.isEmpty || !unverifiedRoots.isEmpty) && discoveryCoverage == .complete {
+        if (!allFailures.isEmpty || !allUnverifiedRoots.isEmpty) && discoveryCoverage == .complete {
             effectiveCoverage = .incomplete
         } else {
             effectiveCoverage = discoveryCoverage
         }
 
-        return OwnershipGraph(
+        var graph = OwnershipGraph(
             appsByKey: appsByKey,
             bundleIndex: bundleIndex,
             appGroupIndex: appGroupIndex,
@@ -188,9 +230,12 @@ public struct OwnershipGraphBuilder: Sendable {
             edges: allEdges,
             edgesByTargetPath: edgesByTargetPath,
             discoveryCoverage: effectiveCoverage,
-            readFailures: readFailures,
-            unverifiedRoots: unverifiedRoots,
+            readFailures: allFailures,
+            unverifiedRoots: allUnverifiedRoots,
             denylist: denylist
         )
+        graph.retainedProtection = retainedProtection
+        graph.retainedProtection.hasConflictingCurrentObservation = !conflictPaths.isEmpty
+        return graph
     }
 }
