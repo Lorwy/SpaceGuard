@@ -386,27 +386,43 @@ package final class LeftoversReadOnlyHostViewModel {
     package var selectedEntryID: UUID?
 
     @ObservationIgnored private var loadEpoch: UInt64 = 0
+    @ObservationIgnored private var activeLoadTask: Task<LeftoversReadOnlySnapshot, Error>?
 
     package init() {}
 
-    /// 从显式注入数据源异步加载只读证据，并以递增代次丢弃过期异步结果。
+    /// 从显式注入数据源异步加载只读证据，协同取消被替代的旧加载任务并以递增代次丢弃过期异步结果。
     package func load(from provider: any LeftoversReadOnlySnapshotProviding) async {
         loadEpoch &+= 1
         let capturedEpoch = loadEpoch
+        activeLoadTask?.cancel()
         confidenceFilter = nil
         selectedEntryID = nil
         loadState = .loading(sourceLabel: provider.sourceLabel)
 
+        let loadTask = Task {
+            try await provider.loadReadOnlySnapshot()
+        }
+        activeLoadTask = loadTask
+        defer {
+            if capturedEpoch == loadEpoch {
+                activeLoadTask = nil
+            }
+        }
+
         do {
-            let snapshot = try await provider.loadReadOnlySnapshot()
-            guard capturedEpoch == loadEpoch else { return }
+            let snapshot = try await withTaskCancellationHandler {
+                try await loadTask.value
+            } onCancel: {
+                loadTask.cancel()
+            }
+            guard capturedEpoch == loadEpoch, !Task.isCancelled else { return }
             if let failureReason = Self.validateFailClosed(snapshot) {
                 loadState = .failed(sourceLabel: provider.sourceLabel, message: failureReason)
                 return
             }
             loadState = .verified(snapshot)
         } catch {
-            guard capturedEpoch == loadEpoch else { return }
+            guard capturedEpoch == loadEpoch, !Task.isCancelled else { return }
             loadState = .failed(
                 sourceLabel: provider.sourceLabel,
                 message: "只读残留证据加载失败，已中止展示：\(error.localizedDescription)"
@@ -419,9 +435,11 @@ package final class LeftoversReadOnlyHostViewModel {
         await load(from: InjectedLeftoversReadOnlySnapshotProvider.samplePreviewProvider())
     }
 
-    /// 清除当前预览并使任何在途加载立即失效，避免旧证据跨状态残留。
+    /// 清除当前预览并立即取消在途加载任务，避免旧证据跨状态残留。
     package func clearSelection() {
         loadEpoch &+= 1
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
         confidenceFilter = nil
         selectedEntryID = nil
         loadState = .unselected
