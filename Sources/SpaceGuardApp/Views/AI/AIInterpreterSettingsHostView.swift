@@ -155,10 +155,20 @@ struct SyntheticOfflineExampleSimulator: AIOfflineSimulationProviding {
     }
 }
 
+/// AI 设置宿主页子页签：Protocol v1 离线解释器与自然语言只读筛选演练。
+enum AISettingsSubSection: String, CaseIterable, Identifiable, Sendable {
+    case protocolV1Interpreter
+    case nlQueryReadOnlyFilter
+
+    var id: String { rawValue }
+}
+
 /// 设置页端内 AI 解释器纯离线模拟宿主页（默认 `.off`、无受控传输、无删除能力）。
 struct AIInterpreterSettingsHostView: View {
     let localization: LocalizationController
     @Bindable var viewModel: AIInterpreterViewModel
+    @State private var selectedSubSection: AISettingsSubSection
+    @State private var nlQueryViewModel: NLQueryReadOnlyHostViewModel
     @State private var selectedTarget: AISyntheticPreviewTarget = .appCache
 
     private var isEnglish: Bool {
@@ -171,10 +181,14 @@ struct AIInterpreterSettingsHostView: View {
 
     init(
         localization: LocalizationController,
-        viewModel: AIInterpreterViewModel
+        viewModel: AIInterpreterViewModel,
+        initialSubSection: AISettingsSubSection = .protocolV1Interpreter,
+        nlQueryViewModel: NLQueryReadOnlyHostViewModel = NLQueryReadOnlyHostViewModel()
     ) {
         self.localization = localization
         self.viewModel = viewModel
+        self._selectedSubSection = State(initialValue: initialSubSection)
+        self._nlQueryViewModel = State(initialValue: nlQueryViewModel)
     }
 
     /// 将应用语言控制器解析为 Protocol v1 语言标识。
@@ -204,12 +218,29 @@ struct AIInterpreterSettingsHostView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            offlineBoundaryBanner
-            syntheticTargetSelector
-            AIInterpreterView(
-                viewModel: viewModel,
-                targetContext: selectedTarget.safetyContext
-            )
+            Picker(isEnglish ? "AI Feature" : "AI 子能力", selection: $selectedSubSection) {
+                Text(isEnglish ? "Protocol v1 Explainer" : "Protocol v1 解释器")
+                    .tag(AISettingsSubSection.protocolV1Interpreter)
+                Text(isEnglish ? "NLQuery Read-Only Filter" : "自然语言只读筛选")
+                    .tag(AISettingsSubSection.nlQueryReadOnlyFilter)
+            }
+            .pickerStyle(.segmented)
+
+            switch selectedSubSection {
+            case .protocolV1Interpreter:
+                offlineBoundaryBanner
+                syntheticTargetSelector
+                AIInterpreterView(
+                    viewModel: viewModel,
+                    targetContext: selectedTarget.safetyContext
+                )
+
+            case .nlQueryReadOnlyFilter:
+                NLQueryReadOnlyHostView(
+                    localization: localization,
+                    viewModel: nlQueryViewModel
+                )
+            }
         }
         .onAppear {
             if viewModel.locale != resolvedAILocale {
