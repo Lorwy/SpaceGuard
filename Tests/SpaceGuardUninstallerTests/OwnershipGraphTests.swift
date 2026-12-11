@@ -1053,6 +1053,77 @@ struct OwnershipGraphTests {
         #expect(errorBatch.receipts.isEmpty)
         #expect(errorBatch.readFailures.count == 1)
     }
+
+    @Test("collectAppRecord 透传上游安装身份并拒绝身份失配")
+    func collectorPassesInstallationIdentityAndRejectsMismatch() throws {
+        final class SpyIdentityBundleInfoReader: BundleInfoReading, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var capturedExpectedIdentities: [FileIdentity?] = []
+            private let signal: AppBundleInfoSignal
+
+            init(signal: AppBundleInfoSignal) {
+                self.signal = signal
+            }
+
+            func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
+                try readBundleInfo(atAppURL: appURL, expectedIdentity: nil)
+            }
+
+            func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity?) throws -> AppBundleInfoSignal {
+                lock.lock()
+                capturedExpectedIdentities.append(expectedIdentity)
+                lock.unlock()
+                return signal
+            }
+        }
+
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+
+        let appURL = try sandbox.createMockApp(
+            relativePath: "Apps/Verified.app",
+            bundleID: "com.example.verified",
+            displayName: "VerifiedApp"
+        )
+        let realIdentity = try sandbox.root.inspectDirectoryIdentity(at: appURL).identity
+
+        let spyReader = SpyIdentityBundleInfoReader(
+            signal: AppBundleInfoSignal(
+                bundleID: "com.example.verified",
+                displayName: "VerifiedApp",
+                shortVersion: nil,
+                executableName: nil
+            )
+        )
+        let spyCollector = AppIdentitySignalCollector(
+            bundleInfoReader: spyReader,
+            codeSignatureReader: ConservativeUnknownCodeSignatureReader(),
+            containerReader: StubSandboxContainerReader(entries: [:]),
+            receiptReader: StubPackageReceiptReader(receiptsByPath: [:], batchesByDirectory: [:])
+        )
+        _ = try spyCollector.collectAppRecord(installation: realIdentity, atAppURL: appURL)
+        #expect(spyReader.capturedExpectedIdentities == [realIdentity])
+
+        let scopedCollector = AppIdentitySignalCollector(
+            bundleInfoReader: PosixScopedBundleInfoReader(scope: sandbox.root),
+            codeSignatureReader: ConservativeUnknownCodeSignatureReader(),
+            containerReader: PosixScopedSandboxContainerReader(scope: sandbox.root),
+            receiptReader: PosixScopedPackageReceiptReader(scope: sandbox.root)
+        )
+        let matched = try scopedCollector.collectAppRecord(installation: realIdentity, atAppURL: appURL)
+        #expect(matched.record.identity.bundleID == "com.example.verified")
+
+        let wrongIdentity = FileIdentity(volumeID: realIdentity.volumeID, fileID: realIdentity.fileID &+ 1)
+        do {
+            _ = try scopedCollector.collectAppRecord(installation: wrongIdentity, atAppURL: appURL)
+            Issue.record("collectAppRecord 传入失配 installation 时必须抛 toctouMismatch")
+        } catch let error as SpaceGuardError {
+            guard case .toctouMismatch = error else {
+                Issue.record("期望 toctouMismatch，实际为: \(error)")
+                return
+            }
+        }
+    }
 }
 
 // MARK: - 隔离临时目录测试沙盒辅助（直接复用生产级 PosixScopedSignalRoot 与信号读取器）

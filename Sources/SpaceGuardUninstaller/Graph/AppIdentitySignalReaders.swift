@@ -8,6 +8,16 @@ import SpaceGuardStorage
 public protocol BundleInfoReading: Sendable {
     /// 读取指定 `.app` 路径下的 `Info.plist` 元数据。
     func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal
+
+    /// 绑定可选上游安装身份读取 `.app/Contents/Info.plist` 元数据。
+    func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity?) throws -> AppBundleInfoSignal
+}
+
+public extension BundleInfoReading {
+    /// 默认向后兼容实现：未实现身份绑定的桩读取器退化为仅按路径读取。
+    func readBundleInfo(atAppURL appURL: URL, expectedIdentity: FileIdentity?) throws -> AppBundleInfoSignal {
+        try readBundleInfo(atAppURL: appURL)
+    }
 }
 
 /// 信号 2 读取器协议：查询 `.app` 静态代码签名与 Entitlements。
@@ -103,7 +113,7 @@ public struct AppIdentitySignalCollector: Sendable {
         observedAt: Date = Date()
     ) throws -> AppRecordCollectionResult {
         let normalizedAppPath = InstalledAppRecord.normalizeLexicalAbsolutePath(appURL.path) ?? appURL.path
-        let bundleInfo = try bundleInfoReader.readBundleInfo(atAppURL: appURL)
+        let bundleInfo = try bundleInfoReader.readBundleInfo(atAppURL: appURL, expectedIdentity: installation)
         let codeSignature = codeSignatureReader.readCodeSignature(atAppURL: appURL)
 
         var matchedContainers: [SandboxContainerSignal] = []
