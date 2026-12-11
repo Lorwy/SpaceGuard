@@ -283,6 +283,7 @@ public struct ReconciliationRecord: Codable, Sendable, Equatable {
 public final class ReconciliationJournal: @unchecked Sendable {
     private let journalURL: URL
     private let lockFileURL: URL
+    private let onDiskLoad: (@Sendable () -> Void)?
 
     /// 基于主数据库文件路径构造对应的对账日志文件路径。
     public static func defaultURL(forDatabaseURL databaseURL: URL) -> URL {
@@ -290,9 +291,15 @@ public final class ReconciliationJournal: @unchecked Sendable {
     }
 
     /// 创建原子对账日志实例。
-    public init(journalURL: URL) {
+    public convenience init(journalURL: URL) {
+        self.init(journalURL: journalURL, onDiskLoad: nil)
+    }
+
+    /// 仅供模块内测试观测真实磁盘加载次数的内部构造器。
+    init(journalURL: URL, onDiskLoad: (@Sendable () -> Void)?) {
         self.journalURL = journalURL
         self.lockFileURL = journalURL.appendingPathExtension("lock")
+        self.onDiskLoad = onDiskLoad
     }
 
     /// 独占领取指定条目进入初始未决状态（`inFlight` 或 `undoInFlight`）；若已存在未决记录则拒绝重复领取。
@@ -366,11 +373,16 @@ public final class ReconciliationJournal: @unchecked Sendable {
         }
     }
 
+    /// 在单次跨进程文件锁内权威读取全部未决对账记录快照（读取异常或解码损坏时直接抛出错误，绝不返回空数组）。
+    func allRecordsSnapshot() throws -> [ReconciliationRecord] {
+        try withDiskLock {
+            try loadFromDiskAuthoritatively()
+        }
+    }
+
     /// 查询指定操作关联的所有未决对账记录（读取异常或解码损坏时直接抛出错误，绝不返回空数组）。
     public func records(forOperationID operationID: UUID) throws -> [ReconciliationRecord] {
-        try withDiskLock {
-            try loadFromDiskAuthoritatively().filter { $0.operationID == operationID }
-        }
+        try allRecordsSnapshot().filter { $0.operationID == operationID }
     }
 
     private func withDiskLock<T>(_ body: () throws -> T) throws -> T {
@@ -404,6 +416,7 @@ public final class ReconciliationJournal: @unchecked Sendable {
 
     /// 严格按 `ENOENT` 区分“首次无文件”与“读取错误/损坏”；非 `ENOENT` 立即报错停止，绝不返回空数组。
     private func loadFromDiskAuthoritatively() throws -> [ReconciliationRecord] {
+        onDiskLoad?()
         do {
             let data = try Data(contentsOf: journalURL)
             return try JSONDecoder().decode([ReconciliationRecord].self, from: data)

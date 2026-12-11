@@ -1427,6 +1427,205 @@ final class ExecutionTests: XCTestCase {
         }
     }
 
+    func testRecentOperationsWithReconciliationLoadsJournalSnapshotOnceAndGroupsMultipleOperations() async throws {
+        let env = try makeTestEnvironment()
+        let authority = AuthorizationAuthority()
+        let loadCounter = DiskLoadCounter()
+        let journal = ReconciliationJournal(
+            journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL),
+            onDiskLoad: { loadCounter.increment() }
+        )
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        // 连续执行 4 笔独立删除事务并持久化进 FeatureLedger
+        var manifests: [OperationManifest] = []
+        for idx in 0..<4 {
+            let path = "\(Self.testHome)/Library/Caches/com.example.snap/item-\(idx).cache"
+            env.fs.putFile(path: path, fileID: UInt64(500 + idx), size: 1024, modifiedAt: Self.baseDate)
+            let manifest = try buildManifest(from: env.fs, paths: [path], estimatedBytes: [1024])
+            let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: env.denylist)
+            let result = try await executor.execute(manifest: manifest, authorization: auth)
+            XCTAssertEqual(result.operation.status, .completed)
+            manifests.append(manifest)
+        }
+
+        // 为第 1 笔与第 3 笔写入未决记录（第 1 笔含 2 条不同 itemID 记录），并写入 1 条无关 operationID 孤立记录
+        let extraItemID = UUID()
+        let orphanOperationID = UUID()
+        try journal.markPendingReconciliation(
+            operationID: manifests[0].id,
+            itemID: manifests[0].items[0].id,
+            originalPath: manifests[0].items[0].canonicalPath,
+            state: .movedPendingLedger,
+            trashPath: "/virtual-trash/0",
+            errorReason: "模拟未决 A1",
+            at: Self.baseDate
+        )
+        try journal.markPendingReconciliation(
+            operationID: manifests[0].id,
+            itemID: extraItemID,
+            originalPath: manifests[0].items[0].canonicalPath + ".extra",
+            state: .unresolvedDestination,
+            trashPath: nil,
+            errorReason: "模拟未决 A2",
+            at: Self.baseDate
+        )
+        try journal.markPendingReconciliation(
+            operationID: manifests[2].id,
+            itemID: manifests[2].items[0].id,
+            originalPath: manifests[2].items[0].canonicalPath,
+            state: .unresolvedUndo,
+            trashPath: "/virtual-trash/2",
+            errorReason: "模拟未决 C1",
+            at: Self.baseDate
+        )
+        try journal.markPendingReconciliation(
+            operationID: orphanOperationID,
+            itemID: UUID(),
+            originalPath: "\(Self.testHome)/Library/Caches/com.example.snap/orphan.cache",
+            state: .movedPendingLedger,
+            trashPath: "/virtual-trash/orphan",
+            errorReason: "孤立记录不应串入已查询操作",
+            at: Self.baseDate
+        )
+
+        loadCounter.reset()
+        let results = try await executor.recentOperationsWithReconciliation(limit: 10)
+        try await executor.close()
+
+        // 无论操作条数 N 为多少，均仅执行 1 次跨进程锁内磁盘读取与 JSON 解码
+        XCTAssertEqual(loadCounter.count, 1)
+        XCTAssertEqual(results.count, 4)
+        XCTAssertTrue(results.allSatisfy { $0.observedVolumeDeltaBytes == nil })
+
+        let byOperationID = Dictionary(uniqueKeysWithValues: results.map { ($0.operation.manifest.id, $0) })
+        let op0 = try XCTUnwrap(byOperationID[manifests[0].id])
+        XCTAssertEqual(Set(op0.pendingReconciliationRecords.map(\.itemID)), [manifests[0].items[0].id, extraItemID])
+        XCTAssertEqual(Set(op0.pendingReconciliationRecords.map(\.state)), [.movedPendingLedger, .unresolvedDestination])
+
+        let op1 = try XCTUnwrap(byOperationID[manifests[1].id])
+        XCTAssertTrue(op1.pendingReconciliationRecords.isEmpty)
+
+        let op2 = try XCTUnwrap(byOperationID[manifests[2].id])
+        XCTAssertEqual(op2.pendingReconciliationRecords.map(\.itemID), [manifests[2].items[0].id])
+        XCTAssertEqual(op2.pendingReconciliationRecords.map(\.state), [.unresolvedUndo])
+
+        let op3 = try XCTUnwrap(byOperationID[manifests[3].id])
+        XCTAssertTrue(op3.pendingReconciliationRecords.isEmpty)
+    }
+
+    func testRecentOperationsWithReconciliationEmptyLedgerCorruptedJournalAndClosedExecutorFailClosed() async throws {
+        let env = try makeTestEnvironment()
+        let authority = AuthorizationAuthority()
+        let loadCounter = DiskLoadCounter()
+        let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
+        let journal = ReconciliationJournal(
+            journalURL: journalURL,
+            onDiskLoad: { loadCounter.increment() }
+        )
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        // 1. 空库 + 首次无对账文件 -> 单次快照后返回空数组
+        loadCounter.reset()
+        let emptyResults = try await executor.recentOperationsWithReconciliation(limit: 10)
+        XCTAssertTrue(emptyResults.isEmpty)
+        XCTAssertEqual(loadCounter.count, 1)
+
+        // 2. limit <= 0 -> fail-fast，不触发对账日志磁盘锁
+        loadCounter.reset()
+        do {
+            _ = try await executor.recentOperationsWithReconciliation(limit: 0)
+            XCTFail("limit <= 0 必须抛出错误")
+        } catch {
+            // 期望 fail-fast 抛出参数校验错误
+        }
+        XCTAssertEqual(loadCounter.count, 0)
+
+        // 3. 空库 + 损坏 JSON 对账日志 -> 仍触发 1 次快照校验并 fail-closed 抛出 storageError
+        try Data("{corrupted-json".utf8).write(to: journalURL)
+        loadCounter.reset()
+        await assertThrowsStorageError {
+            _ = try await executor.recentOperationsWithReconciliation(limit: 10)
+        }
+        XCTAssertEqual(loadCounter.count, 1)
+
+        // 4. 关闭执行器后调用 -> 立即抛出 storageError，不触碰对账日志磁盘锁
+        try await executor.close()
+        loadCounter.reset()
+        await assertThrowsStorageError {
+            _ = try await executor.recentOperationsWithReconciliation(limit: 10)
+        }
+        XCTAssertEqual(loadCounter.count, 0)
+    }
+
+    func testReconciliationJournalAllRecordsSnapshotReturnsAllOperationsAndFailsClosedOnCorruption() throws {
+        guard let root = tempRootURL else {
+            throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
+        }
+        let loadCounter = DiskLoadCounter()
+        let journalURL = root.appendingPathComponent("snapshot-test.reconciliation.json")
+        let journal = ReconciliationJournal(
+            journalURL: journalURL,
+            onDiskLoad: { loadCounter.increment() }
+        )
+
+        // 1. 首次无文件（ENOENT）返回空数组且仅读取 1 次
+        XCTAssertTrue(try journal.allRecordsSnapshot().isEmpty)
+        XCTAssertEqual(loadCounter.count, 1)
+
+        // 2. 写入多个不同操作的未决记录后，allRecordsSnapshot 一次返回全量记录
+        let opA = UUID()
+        let opB = UUID()
+        let itemA = UUID()
+        let itemB = UUID()
+        try journal.claimInFlight(operationID: opA, itemID: itemA, originalPath: "/tmp/a", at: Self.baseDate)
+        try journal.claimInFlight(operationID: opB, itemID: itemB, originalPath: "/tmp/b", at: Self.baseDate)
+
+        loadCounter.reset()
+        let all = try journal.allRecordsSnapshot()
+        XCTAssertEqual(loadCounter.count, 1)
+        XCTAssertEqual(Set(all.map(\.operationID)), [opA, opB])
+        XCTAssertEqual(Set(all.map(\.itemID)), [itemA, itemB])
+
+        // 3. 写入损坏 JSON -> fail-closed 抛出 storageError
+        try Data("{broken".utf8).write(to: journalURL)
+        XCTAssertThrowsError(try journal.allRecordsSnapshot()) { error in
+            guard case SpaceGuardError.storageError = error else {
+                XCTFail("损坏快照期望抛出 storageError，实际为: \(error)")
+                return
+            }
+        }
+
+        // 4. 无读权限文件 -> fail-closed 抛出 storageError（验证后恢复权限以便清理）
+        try Data("[]".utf8).write(to: journalURL)
+        XCTAssertEqual(chmod(journalURL.path, 0o000), 0)
+        defer { _ = chmod(journalURL.path, 0o600) }
+        XCTAssertThrowsError(try journal.allRecordsSnapshot()) { error in
+            guard case SpaceGuardError.storageError = error else {
+                XCTFail("无权限快照期望抛出 storageError，实际为: \(error)")
+                return
+            }
+        }
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
@@ -2160,5 +2359,23 @@ private final class RecordingRefusingUndoRestoreAdapter: UndoRestoreAdapting, @u
             path: originalPath,
             errnoCode: ENOTSUP
         )
+    }
+}
+
+/// 线程安全磁盘快照读取次数计数器（用于验证单次全量快照避免 N+1 解析）。
+private final class DiskLoadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rawCount = 0
+
+    var count: Int {
+        lock.withLock { rawCount }
+    }
+
+    func increment() {
+        lock.withLock { rawCount += 1 }
+    }
+
+    func reset() {
+        lock.withLock { rawCount = 0 }
     }
 }
