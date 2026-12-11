@@ -147,10 +147,15 @@ final class NLQueryReadOnlyHostViewModel {
 
     @ObservationIgnored private let syntheticStore: SyntheticNLQueryIndexStore?
     @ObservationIgnored private let executor: NLQueryReadOnlyExecutor
+    @ObservationIgnored private let onBeforeApplyExecutorEnabled: (@Sendable (Bool) async -> Void)?
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
-    init(indexProvider: (any NLQueryReadOnlyIndexProviding)? = nil) {
+    init(
+        indexProvider: (any NLQueryReadOnlyIndexProviding)? = nil,
+        onBeforeApplyExecutorEnabled: (@Sendable (Bool) async -> Void)? = nil
+    ) {
+        self.onBeforeApplyExecutorEnabled = onBeforeApplyExecutorEnabled
         if let indexProvider {
             self.syntheticStore = nil
             self.executor = NLQueryReadOnlyExecutor(indexProvider: indexProvider, isEnabled: false)
@@ -168,6 +173,7 @@ final class NLQueryReadOnlyHostViewModel {
         // 持续收敛直至底层 executor 启用状态与当前 MainActor 最新值一致，杜绝并发切换乱序漂移
         while true {
             let desired = isEnabled
+            await onBeforeApplyExecutorEnabled?(desired)
             await executor.setEnabled(desired)
             if isEnabled == desired {
                 break

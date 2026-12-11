@@ -144,29 +144,44 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
     }
 
     @MainActor
-    func testRapidConcurrentSetEnabledConvergesExecutorStateToLatestValue() async {
-        let vm = NLQueryReadOnlyHostViewModel()
+    func testRapidConcurrentSetEnabledConvergesExecutorStateToLatestValue() async throws {
+        // 使用可控同步门确定性制造「旧意图 true 延后完成、新意图 false 先完成」的交错调度
+        let gateController = SetEnabledInterleavingGate()
+        let vm = NLQueryReadOnlyHostViewModel(onBeforeApplyExecutorEnabled: { desired in
+            await gateController.waitIfIntercepted(desired: desired)
+        })
 
-        // 1. 并发交错切换开关，最终以关闭（false）收敛
-        let t1 = Task { await vm.setEnabled(true) }
-        let t2 = Task { await vm.setEnabled(false) }
-        let t3 = Task { await vm.setEnabled(true) }
-        let t4 = Task { await vm.setEnabled(false) }
-        await t1.value
-        await t2.value
-        await t3.value
-        await t4.value
+        // 1. 先发出旧意图 true 并确定性等待其已进入 setEnabled(true) 挂起
+        await gateController.interceptNext(desired: true)
+        let staleTrueTask = Task { await vm.setEnabled(true) }
+        try await gateController.waitUntilInterceptedEntered(desired: true)
+
+        // 2. 再发出最新意图 false（不拦截，使其先于旧意图完成执行器写入）
+        let latestFalseTask = Task { await vm.setEnabled(false) }
+        await latestFalseTask.value
+        XCTAssertFalse(vm.isEnabled)
+
+        // 3. 此时放行延后的旧意图 true：即使它晚到写了一次 executor.setEnabled(true)，
+        // 收敛循环也会检测到 isEnabled == false != true 并重新将 executor 收敛回 false
+        await gateController.releaseIntercepted(desired: true)
+        await staleTrueTask.value
 
         XCTAssertFalse(vm.isEnabled)
         await vm.runQuery(locale: .zhHans)
         XCTAssertNil(vm.outcome)
         XCTAssertEqual(vm.errorMessage, NLQueryExecutionError.featureDisabled.message(locale: .zhHans))
 
-        // 2. 再次并发交错切换，最终以开启（true）收敛
-        let e1 = Task { await vm.setEnabled(false) }
-        let e2 = Task { await vm.setEnabled(true) }
-        await e1.value
-        await e2.value
+        // 4. 反向验证：旧意图 false 延后完成、最新意图 true 先完成，最终必须收敛为启用
+        await gateController.interceptNext(desired: false)
+        let staleFalseTask = Task { await vm.setEnabled(false) }
+        try await gateController.waitUntilInterceptedEntered(desired: false)
+
+        let latestTrueTask = Task { await vm.setEnabled(true) }
+        await latestTrueTask.value
+        XCTAssertTrue(vm.isEnabled)
+
+        await gateController.releaseIntercepted(desired: false)
+        await staleFalseTask.value
 
         XCTAssertTrue(vm.isEnabled)
         await vm.runQuery(locale: .zhHans)
@@ -176,6 +191,50 @@ final class NLQueryReadOnlyHostTests: XCTestCase {
         } else {
             XCTFail("最终收敛为启用后查询应正常命中")
         }
+    }
+
+    @MainActor
+    func testBoundedNLQueryGatesCleanUpOnCancelAndTimeoutIncludingPreCompletedRegistration() async throws {
+        let sample = NLQuerySyntheticDataset.emptyStoreSample.snapshot(
+            evaluatedAt: NLQueryReadOnlyHostViewModel.fixedEvaluatedAt
+        )
+        // 1. 挂起加载自身在未获 resumeLoad() 时能在超时后单次结束，绝不永久挂死
+        let timedOutProvider = SuspendingNLQueryIndexProvider(snapshot: sample, loadTimeoutSeconds: 0.05)
+        do {
+            _ = try await timedOutProvider.loadReadOnlySnapshot(maxRecords: 10)
+            XCTFail("未调用 resumeLoad 时有限超时必须抛出错误")
+        } catch is NLQueryWaitTimeoutError {
+            // 期望快速超时退出
+        }
+        // 超时后晚到的 resumeLoad 绝不二次恢复或崩溃
+        timedOutProvider.resumeLoad()
+
+        // 2. 外层任务取消也能立刻单次结束挂起加载并清理
+        let cancelledProvider = SuspendingNLQueryIndexProvider(snapshot: sample, loadTimeoutSeconds: 2.0)
+        let loadTask = Task {
+            try await cancelledProvider.loadReadOnlySnapshot(maxRecords: 10)
+        }
+        try await cancelledProvider.waitUntilLoadEntered()
+        loadTask.cancel()
+        do {
+            _ = try await loadTask.value
+            XCTFail("取消时必须抛出错误结束挂起加载")
+        } catch is CancellationError {
+            // 期望立即退出
+        }
+
+        // 3. 取消/超时先于登记的纯替身确定性回归：晚到的 register 必须立即得到终态错误
+        let preCancelledGate = BoundedNLQueryGate<Void>()
+        preCancelledGate.complete(with: .failure(CancellationError()))
+        do {
+            try await withCheckedThrowingContinuation { cont in
+                preCancelledGate.register(cont)
+            }
+            XCTFail("取消先于登记时晚到 register 必须立即抛出 CancellationError")
+        } catch is CancellationError {
+            // 期望立即返回终态
+        }
+        preCancelledGate.complete(with: .success(()))
     }
 
     @MainActor
@@ -236,18 +295,18 @@ private struct NLQueryWaitTimeoutError: Error, LocalizedError {
     var errorDescription: String? { message }
 }
 
-private final class BoundedNLQueryGate: @unchecked Sendable {
+private final class BoundedNLQueryGate<Value: Sendable>: @unchecked Sendable {
     private enum State {
         case pending
-        case waiting(CheckedContinuation<Void, Error>)
-        case completed(Result<Void, Error>)
+        case waiting(CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
     }
 
     private let lock = NSLock()
     private var state: State = .pending
 
-    func register(_ continuation: CheckedContinuation<Void, Error>) {
-        let immediate: Result<Void, Error>? = lock.withLock {
+    func register(_ continuation: CheckedContinuation<Value, Error>) {
+        let immediate: Result<Value, Error>? = lock.withLock {
             switch state {
             case .pending:
                 state = .waiting(continuation)
@@ -263,8 +322,8 @@ private final class BoundedNLQueryGate: @unchecked Sendable {
         }
     }
 
-    func complete(with result: Result<Void, Error>) {
-        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+    func complete(with result: Result<Value, Error>) {
+        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
             switch state {
             case .pending:
                 state = .completed(result)
@@ -280,34 +339,129 @@ private final class BoundedNLQueryGate: @unchecked Sendable {
     }
 }
 
+private func awaitBoundedGate<Value: Sendable>(
+    gate: BoundedNLQueryGate<Value>,
+    timeoutMessage: String,
+    timeoutSeconds: TimeInterval,
+    onTerminate: @escaping @Sendable () -> BoundedNLQueryGate<Value>?
+) async throws -> Value {
+    try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { cont in
+                    gate.register(cont)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                let error = NLQueryWaitTimeoutError(message: "\(timeoutMessage)（\(timeoutSeconds)s）")
+                let target = onTerminate() ?? gate
+                target.complete(with: .failure(error))
+                throw error
+            }
+            guard let first = try await group.next() else {
+                throw NLQueryWaitTimeoutError(message: timeoutMessage)
+            }
+            group.cancelAll()
+            return first
+        }
+    } onCancel: {
+        let target = onTerminate() ?? gate
+        target.complete(with: .failure(CancellationError()))
+    }
+}
+
+private actor SetEnabledInterleavingGate {
+    private var interceptedDesired: Bool?
+    private var enteredDesired: Bool?
+    private var enteredWaiter: (desired: Bool, gate: BoundedNLQueryGate<Void>)?
+    private var releaseGate: BoundedNLQueryGate<Void>?
+
+    func interceptNext(desired: Bool) {
+        interceptedDesired = desired
+        enteredDesired = nil
+        enteredWaiter = nil
+        releaseGate = BoundedNLQueryGate<Void>()
+    }
+
+    func waitIfIntercepted(desired: Bool) async {
+        guard interceptedDesired == desired, let releaseGate else { return }
+        interceptedDesired = nil
+        enteredDesired = desired
+        if let waiter = enteredWaiter, waiter.desired == desired {
+            enteredWaiter = nil
+            waiter.gate.complete(with: .success(()))
+        }
+        _ = try? await awaitBoundedGate(
+            gate: releaseGate,
+            timeoutMessage: "等待放行 setEnabled(\(desired)) 超时",
+            timeoutSeconds: 2.0,
+            onTerminate: { releaseGate }
+        )
+    }
+
+    func waitUntilInterceptedEntered(desired: Bool, timeoutSeconds: TimeInterval = 2.0) async throws {
+        if enteredDesired == desired { return }
+        let gate = BoundedNLQueryGate<Void>()
+        enteredWaiter = (desired: desired, gate: gate)
+        try await awaitBoundedGate(
+            gate: gate,
+            timeoutMessage: "等待 setEnabled(\(desired)) 进入拦截点超时",
+            timeoutSeconds: timeoutSeconds,
+            onTerminate: { gate }
+        )
+    }
+
+    func releaseIntercepted(desired: Bool) {
+        _ = desired
+        releaseGate?.complete(with: .success(()))
+    }
+}
+
 private final class SuspendingNLQueryIndexProvider: NLQueryReadOnlyIndexProviding, @unchecked Sendable {
     private let lock = NSLock()
     private let snapshot: NLQueryIndexSnapshot
+    private let loadTimeoutSeconds: TimeInterval
     private var hasEnteredLoad = false
-    private var loadContinuation: CheckedContinuation<NLQueryIndexSnapshot, Error>?
-    private var enteredWaiters: [(id: UUID, gate: BoundedNLQueryGate)] = []
+    private var loadGate: (id: UUID, gate: BoundedNLQueryGate<NLQueryIndexSnapshot>)?
+    private var enteredWaiters: [(id: UUID, gate: BoundedNLQueryGate<Void>)] = []
 
-    init(snapshot: NLQueryIndexSnapshot) {
+    init(snapshot: NLQueryIndexSnapshot, loadTimeoutSeconds: TimeInterval = 2.0) {
         self.snapshot = snapshot
+        self.loadTimeoutSeconds = loadTimeoutSeconds
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
         _ = maxRecords
-        return try await withCheckedThrowingContinuation { cont in
-            let waiters = lock.withLock { () -> [BoundedNLQueryGate] in
-                hasEnteredLoad = true
-                loadContinuation = cont
-                let ready = enteredWaiters.map(\.gate)
-                enteredWaiters.removeAll()
-                return ready
-            }
-            waiters.forEach { $0.complete(with: .success(())) }
+        let gateID = UUID()
+        let gate = BoundedNLQueryGate<NLQueryIndexSnapshot>()
+        let waiters = lock.withLock { () -> [BoundedNLQueryGate<Void>] in
+            hasEnteredLoad = true
+            loadGate = (id: gateID, gate: gate)
+            let ready = enteredWaiters.map(\.gate)
+            enteredWaiters.removeAll()
+            return ready
         }
+        waiters.forEach { $0.complete(with: .success(())) }
+
+        return try await awaitBoundedGate(
+            gate: gate,
+            timeoutMessage: "等待 NLQuery 挂起加载恢复超时",
+            timeoutSeconds: loadTimeoutSeconds,
+            onTerminate: { [self] in
+                lock.withLock {
+                    guard loadGate?.id == gateID else { return nil }
+                    let current = loadGate?.gate
+                    loadGate = nil
+                    return current
+                }
+            }
+        )
     }
 
     func waitUntilLoadEntered(timeoutSeconds: TimeInterval = 2.0) async throws {
         let waiterID = UUID()
-        let gate = BoundedNLQueryGate()
+        let gate = BoundedNLQueryGate<Void>()
         let alreadyEntered = lock.withLock { () -> Bool in
             if hasEnteredLoad { return true }
             enteredWaiters.append((id: waiterID, gate: gate))
@@ -315,39 +469,24 @@ private final class SuspendingNLQueryIndexProvider: NLQueryReadOnlyIndexProvidin
         }
         if alreadyEntered { return }
 
-        try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    try await withCheckedThrowingContinuation { cont in
-                        gate.register(cont)
-                    }
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    let error = NLQueryWaitTimeoutError(message: "等待 NLQuery 索引加载进入超时（\(timeoutSeconds)s）")
-                    let pending = self.removeWaiter(id: waiterID) ?? gate
-                    pending.complete(with: .failure(error))
-                    throw error
-                }
-                _ = try await group.next()
-                group.cancelAll()
-            }
-        } onCancel: {
-            let pending = removeWaiter(id: waiterID) ?? gate
-            pending.complete(with: .failure(CancellationError()))
-        }
+        try await awaitBoundedGate(
+            gate: gate,
+            timeoutMessage: "等待 NLQuery 索引加载进入超时",
+            timeoutSeconds: timeoutSeconds,
+            onTerminate: { [self] in removeWaiter(id: waiterID) }
+        )
     }
 
     func resumeLoad() {
-        let cont = lock.withLock { () -> CheckedContinuation<NLQueryIndexSnapshot, Error>? in
-            let current = loadContinuation
-            loadContinuation = nil
+        let gate = lock.withLock { () -> BoundedNLQueryGate<NLQueryIndexSnapshot>? in
+            let current = loadGate?.gate
+            loadGate = nil
             return current
         }
-        cont?.resume(returning: snapshot)
+        gate?.complete(with: .success(snapshot))
     }
 
-    private func removeWaiter(id: UUID) -> BoundedNLQueryGate? {
+    private func removeWaiter(id: UUID) -> BoundedNLQueryGate<Void>? {
         lock.withLock {
             guard let idx = enteredWaiters.firstIndex(where: { $0.id == id }) else { return nil }
             return enteredWaiters.remove(at: idx).gate
