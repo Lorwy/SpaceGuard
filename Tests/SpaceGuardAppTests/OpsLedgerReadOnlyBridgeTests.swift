@@ -5,6 +5,7 @@ import SpaceGuardCore
 import SpaceGuardDeletion
 import SpaceGuardStorage
 import SwiftUI
+import Vision
 import XCTest
 
 /// 主窗口 `.operations` 持久化 `FeatureLedger` 只读历史与内存对账快照适配器临时库集成验收测试。
@@ -266,6 +267,159 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         guard case .failed = closedVM.state else {
             XCTFail("已关闭账本刷新必须 fail-closed 进入 .failed，实际：\(closedVM.state)")
             return
+        }
+    }
+
+    @MainActor
+    func testReadOnlyRowsShowReconciliationBeforeHistoryInBothLanguages() async throws {
+        _ = NSApplication.shared
+        let operationID = UUID()
+        let date = Date(timeIntervalSince1970: 1_765_000_000)
+        let items = ["pending", "history", "no-outcome"].enumerated().map { index, name in
+            OperationManifestItem(
+                id: UUID(),
+                identity: FileIdentity(volumeID: 1, fileID: UInt64(index + 1)),
+                canonicalPath: "/Synthetic/ops/\(name).cache",
+                fileType: .regularFile,
+                logicalBytes: 4_096,
+                modifiedAt: date,
+                riskLevel: .r1,
+                ruleID: "ops.bridge.r1"
+            )
+        }
+        let pendingItem = items[0]
+        let historyItem = items[1]
+        let manifest = OperationManifest(
+            id: operationID,
+            createdAt: date,
+            operationType: .cleanup,
+            items: items,
+            estimatedReclaimableBytes: nil
+        )
+        let outcomes = [
+            OperationItemOutcome(itemID: pendingItem.id, status: .restored, trashPath: nil, error: nil),
+            OperationItemOutcome(itemID: historyItem.id, status: .completed, trashPath: nil, error: nil)
+        ]
+        let pendingRecords = [
+            pendingRecord(operationID: operationID, item: pendingItem, at: date),
+            pendingRecord(operationID: UUID(), item: historyItem, at: date)
+        ]
+        let provider = InjectedOpsReadOnlyHistoryProvider(
+            sourceLabel: "合成测试快照（非本机记录）",
+            summaries: [OpsReadOnlyHistoryEntry(
+                manifest: manifest,
+                status: .completed,
+                outcomes: outcomes,
+                actualFreedBytes: nil,
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: pendingRecords
+            )]
+        )
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let fdaChecker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .unknown),
+            observableScope: .verifiedComplete,
+            openURLHandler: { _ in }
+        )
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(language)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 980, height: 900),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let host = NSHostingView(
+                rootView: OpsReadOnlyHostPage(
+                    fdaChecker: fdaChecker,
+                    localization: localization,
+                    provider: provider
+                )
+                .environment(\.locale, localization.locale)
+            )
+            window.contentView = host
+
+            let english = language == .en
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(3))
+            var lines: [RenderedLine]
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                lines = try renderedLines(in: host, english: english)
+                if items.allSatisfy({ item in lines.contains { $0.contains(item.canonicalPath) } }) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            } while clock.now < deadline
+
+            XCTAssertTrue(host.window === window)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            let expectations = [
+                (pendingItem, english ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试"),
+                (historyItem, english ? "Ledger recorded: Moved to Trash" : "账本记载：已移入废纸篓"),
+                (items[2], english ? "No recorded result" : "无已记录结果")
+            ]
+            for (item, expectedStatus) in expectations {
+                let path = try XCTUnwrap(lines.first { $0.contains(item.canonicalPath) })
+                let status = try XCTUnwrap(lines.first { $0.contains(expectedStatus) }, "条目未显示：\(expectedStatus)")
+                XCTAssertEqual(status.midY, path.midY, accuracy: 0.015, item.canonicalPath)
+            }
+
+            let pendingSummary = english ? "Pending reconciliation records: 1" : "存在 1 条未决对账记录"
+            XCTAssertTrue(lines.contains { $0.contains(pendingSummary) }, "外事务记录不应计入本事务")
+            let displayedText = Set(lines.map { RenderedLine.normalized($0.text) })
+            let safeControls = english ? ["Reload", "Clear"] : ["刷新核验", "清除快照"]
+            let forbidden = english ? ["Undo", "Retry", "Delete", "Restored", "Ledger recorded: Restored"]
+                : ["安全撤销", "重试", "删除", "已还原", "账本记载：已还原"]
+            XCTAssertTrue(safeControls.allSatisfy { displayedText.contains(RenderedLine.normalized($0)) })
+            XCTAssertFalse(forbidden.contains { displayedText.contains(RenderedLine.normalized($0)) })
+        }
+    }
+
+    private func pendingRecord(operationID: UUID, item: OperationManifestItem, at date: Date) -> ReconciliationRecord {
+        ReconciliationRecord(
+            operationID: operationID,
+            itemID: item.id,
+            originalPath: item.canonicalPath,
+            trashPath: nil,
+            state: .unresolvedUndo,
+            errorReason: nil,
+            updatedAt: date
+        )
+    }
+
+    private struct RenderedLine {
+        let text: String
+        let midY: CGFloat
+
+        static func normalized(_ text: String) -> String {
+            text.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+
+        func contains(_ fragment: String) -> Bool {
+            Self.normalized(text).contains(Self.normalized(fragment))
+        }
+    }
+
+    /// 只识别本测试合成窗口在内存中的画面，不请求系统无障碍或截屏权限，也不写图片文件。
+    @MainActor
+    private func renderedLines(in host: NSView, english: Bool) throws -> [RenderedLine] {
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let image = bitmap.cgImage else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? []).compactMap { line in
+            guard let text = line.topCandidates(1).first?.string else { return nil }
+            return RenderedLine(text: text, midY: line.boundingBox.midY)
         }
     }
 

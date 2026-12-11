@@ -458,7 +458,10 @@ struct OpsReadOnlyHostPage: View {
     }
 
     private func readOnlyOperationCard(_ summary: OpsReadOnlyHistoryEntry) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // 注入快照也必须严格匹配当前事务，外部事务的记录不能覆盖本行历史。
+        let pendingRecords = summary.pendingReconciliationRecords.filter { $0.operationID == summary.id }
+        let pendingItemIDs = Set(pendingRecords.map(\.itemID))
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("事务 \(summary.id.uuidString)")
                     .font(.subheadline.weight(.semibold))
@@ -478,29 +481,58 @@ struct OpsReadOnlyHostPage: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
 
-            if !summary.pendingReconciliationRecords.isEmpty {
-                Text("存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录（只读展示，禁止撤销或重试）")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+            if !pendingRecords.isEmpty {
+                Text(
+                    isEnglish
+                    ? "Pending reconciliation records: \(pendingRecords.count). Undo and retry are unavailable."
+                    : "存在 \(pendingRecords.count) 条未决对账记录（只读展示，禁止撤销或重试）"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
             }
 
             ForEach(summary.manifest.items) { item in
-                let outcome = summary.outcomes.first(where: { $0.itemID == item.id })
-                HStack(spacing: 8) {
+                let isPending = pendingItemIDs.contains(item.id)
+                let recordedStatus = summary.outcomes.first(where: { $0.itemID == item.id })?.status
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(item.canonicalPath)
                         .font(.caption.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Text(outcome?.status.rawValue ?? "unknown")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    Text(
+                        isPending
+                        ? (isEnglish ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试")
+                        : historicalItemStatusText(recordedStatus)
+                    )
+                    .font(.caption.weight(isPending ? .semibold : .regular))
+                    .foregroundStyle(isPending ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(14)
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// 只展示账本历史，不将已有状态当作当前对象或还原结果的凭证。
+    private func historicalItemStatusText(_ status: OperationItemStatus?) -> String {
+        guard let status else {
+            return isEnglish ? "No recorded result" : "无已记录结果"
+        }
+        let label: String
+        switch status {
+        case .pending: label = isEnglish ? "Awaiting execution" : "等待执行"
+        case .completed: label = isEnglish ? "Moved to Trash" : "已移入废纸篓"
+        case .skipped: label = isEnglish ? "Skipped" : "已跳过"
+        case .toctouMismatch: label = isEnglish ? "Item did not match" : "条目核验不一致"
+        case .failed: label = isEnglish ? "Failed" : "失败"
+        case .restored: label = isEnglish ? "Restored" : "已还原"
+        }
+        return (isEnglish ? "Ledger recorded: " : "账本记载：") + label
     }
 }
