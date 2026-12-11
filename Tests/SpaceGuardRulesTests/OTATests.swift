@@ -2827,6 +2827,293 @@ struct OTARecoveryAndSyncCoordinatorTests {
         try await dupLedger.close()
     }
 
+    @Test("OTASyncCoordinator 单飞互斥覆盖回滚与锁定恢复并收敛错误状态")
+    func syncCoordinatorExclusiveMutexProtectsRollbacksAndClearsStaleErrorMessage() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-mutex-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_200_000)
+        let clock = MutableClock(baseDate)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.mutex.v1", packVersion: "1.0.0", path: "~/Library/Caches/MutexV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.mutex.v2", packVersion: "2.0.0", path: "~/Library/Caches/MutexV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v3 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "3.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.mutex.v3", packVersion: "3.0.0", path: "~/Library/Caches/MutexV3", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let fetcher = CountingOTAFetcher(payload: v1)
+        let manager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { clock.now() }
+        )
+        let coordinator = OTASyncCoordinator(manager: manager, clock: { clock.now() })
+
+        #expect(try await coordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "1.0.0"))
+        await fetcher.setPayload(v2)
+        #expect(try await coordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "2.0.0"))
+
+        // 检查 v3 通过可控同步点精确挂起在 fetch 内部，并发调用均必须精确命中“协调器忙”而非其他错误
+        let gatedFetcher = BlockingGateOTAFetcher(payload: v3)
+        let gatedManager = try OTAManagerActor(
+            archiveURL: tempDir.appendingPathComponent("ota-gated-archive.json"),
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: gatedFetcher,
+            clock: { clock.now() }
+        )
+        let gatedCoordinator = OTASyncCoordinator(manager: gatedManager, clock: { clock.now() })
+        let expectedBusyReason = "OTA 更新检查或状态切换正在进行中，拒绝并发重入"
+
+        await gatedFetcher.setPayload(v1)
+        #expect(try await gatedCoordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "1.0.0"))
+        await gatedFetcher.setPayload(v2)
+        #expect(try await gatedCoordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "2.0.0"))
+
+        await gatedFetcher.setPayload(v3)
+        await gatedFetcher.armGate()
+
+        let inFlight = Task {
+            try await gatedCoordinator.checkForUpdates(trigger: .manual)
+        }
+        await gatedFetcher.waitUntilFetchEntered()
+
+        let busyStatus = await gatedCoordinator.status()
+        #expect(busyStatus.isChecking)
+        #expect(busyStatus.managerSnapshot.activeVersion == "2.0.0")
+        let fetchCountDuringFlight = await gatedFetcher.fetchCount
+        #expect(fetchCountDuringFlight == 3)
+
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await gatedCoordinator.rollbackToPrevious()
+        }
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await gatedCoordinator.rollback(to: "1.0.0")
+        }
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await gatedCoordinator.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: baseDate)
+        }
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await gatedCoordinator.recoverLockedArchive(with: v3, trustedMinimumPublishedAt: baseDate)
+        }
+
+        // 被拒并发请求不得修改任何在途状态或触发额外拉取
+        let statusAfterRejections = await gatedCoordinator.status()
+        #expect(statusAfterRejections.managerSnapshot.activeVersion == "2.0.0")
+        #expect(statusAfterRejections.lastErrorMessage == nil)
+        #expect(await gatedFetcher.fetchCount == 3)
+
+        await gatedFetcher.releaseGate()
+        #expect(try await inFlight.value == .updated(packVersion: "3.0.0"))
+        #expect(!(await gatedCoordinator.status()).isChecking)
+
+        // 验证真实处于锁定状态时，挂起检查期间调用恢复同样被协调器单飞拒绝（而非进入锁定恢复逻辑）
+        let lockedArchiveURL = tempDir.appendingPathComponent("ota-locked-busy.json")
+        try Data("{corrupted".utf8).write(to: lockedArchiveURL)
+        let lockedManager = try OTAManagerActor(
+            archiveURL: lockedArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: gatedFetcher,
+            clock: { clock.now() }
+        )
+        let hookGate = AsyncGate()
+        let lockedCoordinator = OTASyncCoordinator(
+            manager: lockedManager,
+            clock: { clock.now() },
+            afterSnapshotSuspendHook: {
+                await hookGate.enterAndWait()
+            }
+        )
+        let lockedCheckTask = Task {
+            try await lockedCoordinator.checkForUpdates(trigger: .manual)
+        }
+        await hookGate.waitUntilEntered()
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await lockedCoordinator.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: baseDate)
+        }
+        try await assertThrowsBusy(reason: expectedBusyReason) {
+            try await lockedCoordinator.recoverLockedArchive(with: v3, trustedMinimumPublishedAt: baseDate)
+        }
+        #expect((await lockedCoordinator.status()).managerSnapshot.isArchiveLocked)
+        await hookGate.release()
+        let lockedOutcome = try await lockedCheckTask.value
+        guard case .skippedLocked = lockedOutcome else {
+            Issue.record("预期锁定档案返回 skippedLocked，实际：\(lockedOutcome)")
+            return
+        }
+
+        // 放行后使用原 gatedCoordinator 验证：失败更新产生 lastErrorMessage，成功回滚清空错误且不篡改时间戳
+        let invalidPayload = OTAFetchPayload(
+            manifestData: Data("invalid".utf8),
+            rulesData: Data("{}".utf8),
+            signatureData: Data()
+        )
+        await gatedFetcher.setPayload(invalidPayload)
+        let statusBeforeFailure = await gatedCoordinator.status()
+        let failedOutcome = try await gatedCoordinator.checkForUpdates(trigger: .manual)
+        guard case .failed = failedOutcome else {
+            Issue.record("预期无效载荷失败，实际：\(failedOutcome)")
+            return
+        }
+        let statusWithError = await gatedCoordinator.status()
+        #expect(statusWithError.lastErrorMessage != nil)
+        let recordedAttemptAt = statusWithError.lastCheckAttemptAt
+        let recordedSuccessAt = statusWithError.lastSuccessAt
+        #expect(recordedSuccessAt == statusBeforeFailure.lastSuccessAt)
+
+        try await gatedCoordinator.rollbackToPrevious()
+        let statusAfterRollback = await gatedCoordinator.status()
+        #expect(statusAfterRollback.managerSnapshot.activeVersion == "2.0.0")
+        #expect(statusAfterRollback.lastErrorMessage == nil)
+        #expect(statusAfterRollback.lastCheckAttemptAt == recordedAttemptAt)
+        #expect(statusAfterRollback.lastSuccessAt == recordedSuccessAt)
+
+        try await gatedCoordinator.rollback(to: "1.0.0")
+        let statusAfterTargetRollback = await gatedCoordinator.status()
+        #expect(statusAfterTargetRollback.managerSnapshot.activeVersion == "1.0.0")
+        #expect(statusAfterTargetRollback.lastErrorMessage == nil)
+    }
+
+    private func assertThrowsBusy<T>(
+        reason expectedReason: String,
+        operation: () async throws -> T
+    ) async throws {
+        do {
+            _ = try await operation()
+            Issue.record("预期抛出单飞互斥错误 \(expectedReason)，但实际执行成功")
+        } catch let error as SpaceGuardError {
+            #expect(error == .invalidRulePack(reason: expectedReason))
+        }
+    }
+
+    @Test("OTASyncCoordinator 受控恢复锁定档案（基线与已验签包模式 + expectedLockReason 守卫）")
+    func syncCoordinatorRecoversLockedArchiveViaBaselineAndSignedPayloadWithReasonGuard() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-recover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_300_000)
+        let builtinPack = try makeBuiltinPack()
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+
+        // 写入损坏档案触发启动锁定
+        try Data("{corrupted-ota-archive".utf8).write(to: archiveURL)
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.recover.v1", packVersion: "1.0.0", path: "~/Library/Caches/RecoverV1", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let fetcher = CountingOTAFetcher(payload: v1)
+        let lockedManager = try OTAManagerActor(
+            archiveURL: archiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate }
+        )
+        let coordinator = OTASyncCoordinator(manager: lockedManager, clock: { baseDate })
+
+        let skipped = try await coordinator.checkForUpdates(trigger: .manual)
+        guard case let .skippedLocked(lockReason) = skipped else {
+            Issue.record("预期损坏档案返回 skippedLocked，实际：\(skipped)")
+            return
+        }
+        #expect(lockReason != nil)
+
+        // expectedLockReason 不匹配时必须拒绝恢复并保持锁定
+        await #expect(throws: SpaceGuardError.self) {
+            try await coordinator.recoverLockedArchiveToBaseline(
+                trustedMinimumPublishedAt: baseDate,
+                expectedLockReason: "mismatched-lock-reason"
+            )
+        }
+        #expect((await coordinator.status()).managerSnapshot.isArchiveLocked)
+
+        // 传入精确 expectedLockReason 恢复至内置基线，清空错误后可继续正常激活 v1
+        let baselineRecovery = try await coordinator.recoverLockedArchiveToBaseline(
+            trustedMinimumPublishedAt: baseDate,
+            expectedLockReason: lockReason
+        )
+        #expect(baselineRecovery.activeVersion == nil)
+        let unlockedStatus = await coordinator.status()
+        #expect(!unlockedStatus.managerSnapshot.isArchiveLocked)
+        #expect(unlockedStatus.lastErrorMessage == nil)
+        #expect(try await coordinator.checkForUpdates(trigger: .manual) == .updated(packVersion: "1.0.0"))
+
+        // 再次构造损坏档案并通过 coordinator 经由已验签包直接恢复至 v2
+        let secondArchiveURL = tempDir.appendingPathComponent("ota-archive-2.json")
+        try Data("{corrupted-ota-archive-2".utf8).write(to: secondArchiveURL)
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.recover.v2", packVersion: "2.0.0", path: "~/Library/Caches/RecoverV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(120),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let secondManager = try OTAManagerActor(
+            archiveURL: secondArchiveURL,
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: CountingOTAFetcher(payload: v2),
+            clock: { baseDate }
+        )
+        let secondCoordinator = OTASyncCoordinator(manager: secondManager, clock: { baseDate })
+        let secondLockReason = (await secondCoordinator.status()).managerSnapshot.lockReason
+        let payloadRecovery = try await secondCoordinator.recoverLockedArchive(
+            with: v2,
+            trustedMinimumPublishedAt: baseDate,
+            expectedLockReason: secondLockReason
+        )
+        #expect(payloadRecovery.activeVersion == "2.0.0")
+        let finalStatus = await secondCoordinator.status()
+        #expect(!finalStatus.managerSnapshot.isArchiveLocked)
+        #expect(finalStatus.managerSnapshot.activeVersion == "2.0.0")
+        #expect(finalStatus.lastErrorMessage == nil)
+    }
+
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
@@ -2847,4 +3134,82 @@ private final class ManagedAtomicFlag: @unchecked Sendable {
     private var flag = false
     var value: Bool { lock.withLock { flag } }
     func mark() { lock.withLock { flag = true } }
+}
+
+private actor AsyncGate {
+    private var isArmed = true
+    private var hasEntered = false
+    private var enteredWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() async {
+        hasEntered = true
+        enteredWaiter?.resume()
+        enteredWaiter = nil
+        guard isArmed else { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiter = continuation
+        }
+    }
+
+    func waitUntilEntered() async {
+        if hasEntered { return }
+        await withCheckedContinuation { continuation in
+            enteredWaiter = continuation
+        }
+    }
+
+    func release() {
+        isArmed = false
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private actor BlockingGateOTAFetcher: OTAFetching {
+    private var payload: OTAFetchPayload
+    private(set) var fetchCount = 0
+    private var gateArmed = false
+    private var fetchEntered = false
+    private var enteredContinuation: CheckedContinuation<Void, Never>?
+    private var proceedContinuation: CheckedContinuation<Void, Never>?
+
+    init(payload: OTAFetchPayload) {
+        self.payload = payload
+    }
+
+    func setPayload(_ payload: OTAFetchPayload) {
+        self.payload = payload
+    }
+
+    func armGate() {
+        gateArmed = true
+        fetchEntered = false
+    }
+
+    func waitUntilFetchEntered() async {
+        if fetchEntered { return }
+        await withCheckedContinuation { continuation in
+            enteredContinuation = continuation
+        }
+    }
+
+    func releaseGate() {
+        gateArmed = false
+        proceedContinuation?.resume()
+        proceedContinuation = nil
+    }
+
+    func fetchLatest() async throws -> OTAFetchPayload {
+        fetchCount += 1
+        if gateArmed {
+            fetchEntered = true
+            enteredContinuation?.resume()
+            enteredContinuation = nil
+            await withCheckedContinuation { continuation in
+                proceedContinuation = continuation
+            }
+        }
+        return payload
+    }
 }
