@@ -100,16 +100,21 @@ final class TransactionPreviewDrillViewModel {
 
     @ObservationIgnored private let denylist: HardcodedDenylist
     @ObservationIgnored private let authority: AuthorizationAuthority
+    @ObservationIgnored private let didIssueInMemoryToken: (@MainActor (DeletionAuthorization) async -> Void)?
     @ObservationIgnored private var mutationEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRevocationTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRevokeCount: Int = 0
     @ObservationIgnored private var isApplyingProgrammaticReset: Bool = false
 
-    init(authority: AuthorizationAuthority = AuthorizationAuthority()) {
+    init(
+        authority: AuthorizationAuthority = AuthorizationAuthority(),
+        didIssueInMemoryToken: (@MainActor (DeletionAuthorization) async -> Void)? = nil
+    ) {
         let denylist = HardcodedDenylist(homeDirectory: Self.syntheticHomeDirectory)
         self.denylist = denylist
         self.authority = authority
+        self.didIssueInMemoryToken = didIssueInMemoryToken
         self.candidates = Self.makeInitialCandidates(denylist: denylist)
     }
 
@@ -198,6 +203,7 @@ final class TransactionPreviewDrillViewModel {
         guard activeTask == nil, !hasPendingAuthorityWork, issuedAuthorization == nil else { return }
         activeTask = Task { @MainActor [weak self] in
             defer { self?.activeTask = nil }
+            guard !Task.isCancelled else { return }
             await self?.issueDryRunAuthorization()
         }
     }
@@ -207,6 +213,7 @@ final class TransactionPreviewDrillViewModel {
         guard activeTask == nil, !hasPendingAuthorityWork, issuedAuthorization != nil else { return }
         activeTask = Task { @MainActor [weak self] in
             defer { self?.activeTask = nil }
+            guard !Task.isCancelled else { return }
             await self?.revokeDryRunAuthorization()
         }
     }
@@ -272,6 +279,7 @@ final class TransactionPreviewDrillViewModel {
                 denylist: denylist
             )
             candidateToken = token
+            await didIssueInMemoryToken?(token)
 
             guard capturedEpoch == mutationEpoch, !Task.isCancelled, issuedAuthorization == nil else {
                 await revokeOnAuthority(token, reason: "演练状态已变更，统一收尾过时令牌")
@@ -328,8 +336,8 @@ final class TransactionPreviewDrillViewModel {
 
     /// 重置演练状态至初始零选中、零确认态，并串行撤销任何已签发令牌。
     func resetDrill() {
+        // 保留原任务占位，避免取消收尾误清掉新任务。
         activeTask?.cancel()
-        activeTask = nil
         mutationEpoch &+= 1
         enqueueSerialRevocation(issuedAuthorization, reason: "重置演练状态")
         issuedAuthorization = nil
@@ -365,7 +373,6 @@ final class TransactionPreviewDrillViewModel {
 
     private func invalidateManifestAndResetConfirmations(reason: String) {
         activeTask?.cancel()
-        activeTask = nil
         mutationEpoch &+= 1
         enqueueSerialRevocation(issuedAuthorization, reason: reason)
         issuedAuthorization = nil
@@ -377,7 +384,6 @@ final class TransactionPreviewDrillViewModel {
 
     private func invalidateIssuedAuthorizationOnly(reason: String) {
         activeTask?.cancel()
-        activeTask = nil
         mutationEpoch &+= 1
         if let token = issuedAuthorization {
             enqueueSerialRevocation(token, reason: reason)
@@ -528,6 +534,9 @@ struct TransactionPreviewDrillView: View {
             if let token = viewModel.issuedAuthorization {
                 issuedAuthorizationCard(token: token)
             }
+        }
+        .onDisappear {
+            viewModel.resetDrill()
         }
     }
 
