@@ -7,69 +7,121 @@ import Testing
 
 @Suite("StorageActor 临时只读数据库 NLQuery 桥接集成测试")
 struct StorageNLQueryBridgeTests {
-    @Test("默认关闭拒绝读取且空白库返回明确空存储")
-    func defaultDisabledAndEmptyDatabase() async throws {
+    @Test("未选定扫描绝不伪装为已知空库，仅 verifiedEmptyStore 返回 emptyNoStoredData")
+    func unselectedDiffersFromVerifiedEmptyStore() async throws {
         let context = try TempStorageContext()
         defer { context.cleanup() }
 
         let storage = try StorageActor(databaseURL: context.dbURL)
 
-        let adapter = StorageNLQueryIndexAdapter(storage: storage, scanID: nil)
-        let executor = NLQueryReadOnlyExecutor(indexProvider: adapter)
-
-        let disabledResult = await executor.execute(
+        let unselectedExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .unselected)
+        )
+        let disabledResult = await unselectedExecutor.execute(
             query: "查找缓存且至少占用1GiB",
             evaluatedAt: context.referenceDate
         )
         #expect(disabledResult == .failure(.featureDisabled))
 
-        await executor.setEnabled(true)
-        let emptyResult = await executor.execute(
+        await unselectedExecutor.setEnabled(true)
+        let unselectedResult = await unselectedExecutor.execute(
             query: "查找缓存且至少占用1GiB",
             evaluatedAt: context.referenceDate
         )
-        #expect(emptyResult == .success(.emptyNoStoredData))
+        #expect(unselectedResult == .success(.emptyWithCoverageGap(coverage: .unknown)))
+
+        let verifiedEmptyExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .verifiedEmptyStore)
+        )
+        await verifiedEmptyExecutor.setEnabled(true)
+        let verifiedEmptyResult = await verifiedEmptyExecutor.execute(
+            query: "查找缓存且至少占用1GiB",
+            evaluatedAt: context.referenceDate
+        )
+        #expect(verifiedEmptyResult == .success(.emptyNoStoredData))
 
         try await storage.close()
     }
 
-    @Test("运行中或不存在的扫描绝不伪装为空数据")
-    func runningOrMissingScanReportsUnknownCoverageGap() async throws {
+    @Test("运行中、缺失、已完成但零节点以及仅目录扫描均绝不标为 complete")
+    func incompleteEmptyCompletedOrDirectoryOnlyScansNeverClaimComplete() async throws {
         let context = try TempStorageContext()
         defer { context.cleanup() }
 
         let storage = try StorageActor(databaseURL: context.dbURL)
+
+        // 1. 运行中扫描
         let runningScanID = try await storage.beginScan(
             rootPath: "/Synthetic/Users/alice",
             volumeUUID: UUID(),
             startedAt: context.referenceDate.addingTimeInterval(-300)
         )
-
         let runningExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, scanID: runningScanID)
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: runningScanID))
         )
         await runningExecutor.setEnabled(true)
-        let runningResult = await runningExecutor.execute(
-            query: "list caches",
-            evaluatedAt: context.referenceDate
+        #expect(
+            await runningExecutor.execute(query: "list caches", evaluatedAt: context.referenceDate)
+                == .success(.emptyWithCoverageGap(coverage: .unknown))
         )
-        #expect(runningResult == .success(.emptyWithCoverageGap(coverage: .unknown)))
 
+        // 2. 已完成但零节点（finishScan 不强制写入 FileNode）
+        let emptyCompletedScanID = try await storage.beginScan(
+            rootPath: "/Synthetic/Users/alice",
+            volumeUUID: UUID(),
+            startedAt: context.referenceDate.addingTimeInterval(-200)
+        )
+        try await storage.finishScan(
+            id: emptyCompletedScanID,
+            status: .completed,
+            finishedAt: context.referenceDate,
+            inaccessibleCount: 0
+        )
+        let emptyCompletedExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: emptyCompletedScanID))
+        )
+        await emptyCompletedExecutor.setEnabled(true)
+        #expect(
+            await emptyCompletedExecutor.execute(query: "list caches", evaluatedAt: context.referenceDate)
+                == .success(.emptyWithCoverageGap(coverage: .unknown))
+        )
+
+        // 3. 已完成但仅含目录节点（即使误传 fullFileNodeScan 或明确 directoryOnlyScan，对文件查询均不得标 complete）
+        let dirOnlyScanID = try await seedDirectoryOnlyCompletedScan(storage: storage, referenceDate: context.referenceDate)
+        for source in [
+            StorageNLQueryIndexSource.directoryOnlyScan(scanID: dirOnlyScanID),
+            StorageNLQueryIndexSource.fullFileNodeScan(scanID: dirOnlyScanID)
+        ] {
+            let dirOnlyExecutor = NLQueryReadOnlyExecutor(
+                indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: source)
+            )
+            await dirOnlyExecutor.setEnabled(true)
+            let fileQueryResult = await dirOnlyExecutor.execute(
+                query: "find files",
+                evaluatedAt: context.referenceDate
+            )
+            guard case let .success(.noMatches(_, coverage)) = fileQueryResult else {
+                Issue.record("仅目录扫描查找普通文件应返回 noMatches 且不标 complete，实际：\(fileQueryResult)")
+                return
+            }
+            #expect(coverage == .unknown)
+        }
+
+        // 4. 不存在的 scanID
         let missingExecutor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, scanID: 99_999)
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: 99_999))
         )
         await missingExecutor.setEnabled(true)
-        let missingResult = await missingExecutor.execute(
-            query: "list caches",
-            evaluatedAt: context.referenceDate
+        #expect(
+            await missingExecutor.execute(query: "list caches", evaluatedAt: context.referenceDate)
+                == .success(.emptyWithCoverageGap(coverage: .unknown))
         )
-        #expect(missingResult == .success(.emptyWithCoverageGap(coverage: .unknown)))
 
         try await storage.close()
     }
 
-    @Test("真实临时数据库多层级检索、脱敏路径、nil修改时间不伪造、分页与关库fail-closed")
-    func realTempSQLiteMultiLevelQueryRedactionPaginationAndClosedFailClosed() async throws {
+    @Test("真实临时数据库多层级检索、彻底脱敏合成标签、nil修改时间不伪造、分页与关库fail-closed")
+    func realTempSQLiteMultiLevelQueryStrictRedactionPaginationAndClosedFailClosed() async throws {
         let context = try TempStorageContext()
         defer { context.cleanup() }
 
@@ -80,7 +132,7 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 0
         )
 
-        let adapter = StorageNLQueryIndexAdapter(storage: storage, scanID: scanID)
+        let adapter = StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: scanID))
         let executor = NLQueryReadOnlyExecutor(indexProvider: adapter)
         await executor.setEnabled(true)
 
@@ -100,9 +152,9 @@ struct StorageNLQueryBridgeTests {
         #expect(page0.hasMoreWithinLimit == true)
         #expect(page0.items.count == 1)
         #expect(page0.items[0].category == .userLibraryCache)
-        #expect(page0.items[0].displayLabel.hasPrefix("~/Library/Caches/<bucket>/"))
-        #expect(!page0.items[0].displayLabel.contains("alice"))
+        #expect(page0.items[0].displayLabel.hasPrefix("~/Library/Caches/<bucket> [dir #"))
         #expect(page0.items[0].allocatedBytes == 4_294_967_296)
+        assertStrictlyRedacted(page0.items)
 
         // 第二页（offset: 1）
         let zhPage1Result = await executor.execute(
@@ -117,9 +169,9 @@ struct StorageNLQueryBridgeTests {
         #expect(page1.hasMoreWithinLimit == false)
         #expect(page1.items.count == 1)
         #expect(page1.items[0].allocatedBytes == 2_147_483_648)
-        #expect(!page1.items[0].displayLabel.contains("alice"))
+        assertStrictlyRedacted(page1.items)
 
-        // 不带天数条件时，验证 modifiedAt == nil 节点保留 nil（未使用 lastSeenAt 伪造），且根目录已脱敏为 <scan-root>
+        // 不带天数条件时，验证 modifiedAt == nil 节点保留 nil（未使用 lastSeenAt 伪造）且全部标签不含任何原始文件名/邮箱
         let allCachesResult = await executor.execute(
             query: "查找缓存且至少占用1GiB",
             evaluatedAt: context.referenceDate
@@ -128,10 +180,10 @@ struct StorageNLQueryBridgeTests {
             Issue.record("预期命中含 nil 修改时间在内的全部大缓存记录，实际为：\(allCachesResult)")
             return
         }
-        let nilDateItem = allCaches.items.first { $0.displayLabel.hasSuffix("/com.example.unknown-mtime") }
+        let nilDateItem = allCaches.items.first { $0.allocatedBytes == 1_610_612_736 }
         #expect(nilDateItem != nil)
         #expect(nilDateItem?.modifiedAt == nil)
-        #expect(allCaches.items.allSatisfy { !$0.displayLabel.contains("alice") })
+        assertStrictlyRedacted(allCaches.items)
 
         // 英文筛选开发构建产物：>= 500MB
         let enResult = await executor.execute(
@@ -144,7 +196,8 @@ struct StorageNLQueryBridgeTests {
         }
         #expect(devResult.items.count == 1)
         #expect(devResult.items[0].category == .userDevBuildArtifact)
-        #expect(devResult.items[0].displayLabel == "~/Projects/<dev_build>/.build")
+        #expect(devResult.items[0].displayLabel.hasPrefix("~/Projects/<dev_build> [dir #"))
+        assertStrictlyRedacted(devResult.items)
 
         // 写操作与任意 SQL 注入意图必须被 fail-closed 拒收，且错误文案不回显用户输入
         for dangerousInput in ["删除所有缓存", "DROP TABLE FileNode;"] {
@@ -186,7 +239,7 @@ struct StorageNLQueryBridgeTests {
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, scanID: scanID)
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: scanID))
         )
         await executor.setEnabled(true)
 
@@ -212,30 +265,84 @@ struct StorageNLQueryBridgeTests {
         try await storage.close()
     }
 
-    @Test("超过单次读取预算时立即截断并返回 indexBudgetExceeded")
-    func budgetExceededRejectsUnboundedSnapshot() async throws {
+    @Test("超过单次读取预算时立即截断且未遍历尾部不得标为 complete")
+    func budgetExceededNeverMarksTruncatedTailAsComplete() async throws {
         let context = try TempStorageContext()
         defer { context.cleanup() }
 
         let storage = try StorageActor(databaseURL: context.dbURL)
-        let scanID = try await seedCompletedScan(
+        let completeScanID = try await seedCompletedScan(
             storage: storage,
             referenceDate: context.referenceDate,
             inaccessibleCount: 0
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, scanID: scanID),
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: completeScanID)),
             maxSnapshotRecords: 3
         )
         await executor.setEnabled(true)
-
-        let result = await executor.execute(
-            query: "list caches",
-            evaluatedAt: context.referenceDate
+        #expect(
+            await executor.execute(query: "list caches", evaluatedAt: context.referenceDate)
+                == .failure(.indexBudgetExceeded(coverage: .unknown))
         )
-        #expect(result == .failure(.indexBudgetExceeded(coverage: .complete)))
+
+        let gapScanID = try await seedCompletedScan(
+            storage: storage,
+            referenceDate: context.referenceDate,
+            inaccessibleCount: 2
+        )
+        let gapExecutor = NLQueryReadOnlyExecutor(
+            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .fullFileNodeScan(scanID: gapScanID)),
+            maxSnapshotRecords: 3
+        )
+        await gapExecutor.setEnabled(true)
+        #expect(
+            await gapExecutor.execute(query: "list caches", evaluatedAt: context.referenceDate)
+                == .failure(.indexBudgetExceeded(coverage: .partialPermissionGap))
+        )
+
         try await storage.close()
+    }
+
+    private func assertStrictlyRedacted(_ records: [NLQueryIndexRecord]) {
+        let forbiddenTokens = ["alice", "example.com", "secret", "xcode-preview", "browser-shader", "unknown-mtime", "Demo"]
+        for record in records {
+            for token in forbiddenTokens {
+                #expect(!record.displayLabel.localizedCaseInsensitiveContains(token))
+            }
+        }
+    }
+
+    private func seedDirectoryOnlyCompletedScan(storage: StorageActor, referenceDate: Date) async throws -> Int64 {
+        let scanID = try await storage.beginScan(
+            rootPath: "/Synthetic/Users/alice",
+            volumeUUID: UUID(),
+            startedAt: referenceDate.addingTimeInterval(-90)
+        )
+        _ = try await storage.appendFileNodes(
+            [
+                FileNode(
+                    parentID: nil,
+                    name: "Caches",
+                    path: "/Synthetic/Users/alice/Library/Caches",
+                    identity: FileIdentity(volumeID: 1, fileID: 300),
+                    fileType: .directory,
+                    size: SizeMetrics(logicalBytes: 2_000_000_000, allocatedBytes: 2_000_000_000),
+                    timestamps: TimestampSet(modifiedAt: referenceDate.addingTimeInterval(-40 * 86_400), firstSeenAt: referenceDate),
+                    lastSeenAt: referenceDate,
+                    permissionState: .accessible
+                )
+            ],
+            scanID: scanID
+        )
+        try await storage.finishScan(
+            id: scanID,
+            status: .completed,
+            finishedAt: referenceDate,
+            inaccessibleCount: 0
+        )
+        return scanID
     }
 
     private func seedCompletedScan(
@@ -303,8 +410,8 @@ struct StorageNLQueryBridgeTests {
             [
                 FileNode(
                     parentID: cachesID,
-                    name: "com.example.xcode-preview",
-                    path: "/Synthetic/Users/alice/Library/Caches/com.example.xcode-preview",
+                    name: "alice@example.com-xcode-preview",
+                    path: "/Synthetic/Users/alice/Library/Caches/alice@example.com-xcode-preview",
                     identity: FileIdentity(volumeID: 1, fileID: 101),
                     fileType: .directory,
                     size: SizeMetrics(logicalBytes: 4_294_967_296, allocatedBytes: 4_294_967_296),
@@ -314,8 +421,8 @@ struct StorageNLQueryBridgeTests {
                 ),
                 FileNode(
                     parentID: cachesID,
-                    name: "com.example.browser-shader",
-                    path: "/Synthetic/Users/alice/Library/Caches/com.example.browser-shader",
+                    name: "alice-secret-browser-shader",
+                    path: "/Synthetic/Users/alice/Library/Caches/alice-secret-browser-shader",
                     identity: FileIdentity(volumeID: 1, fileID: 102),
                     fileType: .directory,
                     size: SizeMetrics(logicalBytes: 2_147_483_648, allocatedBytes: 2_147_483_648),
@@ -325,8 +432,8 @@ struct StorageNLQueryBridgeTests {
                 ),
                 FileNode(
                     parentID: cachesID,
-                    name: "com.example.unknown-mtime",
-                    path: "/Synthetic/Users/alice/Library/Caches/com.example.unknown-mtime",
+                    name: "secret-unknown-mtime",
+                    path: "/Synthetic/Users/alice/Library/Caches/secret-unknown-mtime",
                     identity: FileIdentity(volumeID: 1, fileID: 104),
                     fileType: .directory,
                     size: SizeMetrics(logicalBytes: 1_610_612_736, allocatedBytes: 1_610_612_736),
@@ -336,8 +443,8 @@ struct StorageNLQueryBridgeTests {
                 ),
                 FileNode(
                     parentID: cachesID,
-                    name: "recent-small.bin",
-                    path: "/Synthetic/Users/alice/Library/Caches/recent-small.bin",
+                    name: "alice-recent-small.bin",
+                    path: "/Synthetic/Users/alice/Library/Caches/alice-recent-small.bin",
                     identity: FileIdentity(volumeID: 1, fileID: 103),
                     fileType: .regularFile,
                     size: SizeMetrics(logicalBytes: 10_485_760, allocatedBytes: 10_485_760),

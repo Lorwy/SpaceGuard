@@ -3,28 +3,52 @@ import SpaceGuardAI
 import SpaceGuardCore
 import SpaceGuardStorage
 
+/// 明确声明只读索引的数据来源与覆盖契约（禁止将“未选定扫描”或“仅目录扫描”推导为完整空库）。
+enum StorageNLQueryIndexSource: Sendable, Equatable {
+    /// 未选定任何扫描（coverage 为 `.unknown`，绝不伪装为已知空库）
+    case unselected
+    /// 经调用方显式证实的空白存储（coverage 为 `.complete` 且记录为空）
+    case verifiedEmptyStore
+    /// 仅包含目录级节点的历史扫描（缺少普通文件级索引，coverage 绝不标为 `.complete`）
+    case directoryOnlyScan(scanID: Int64)
+    /// 声明包含普通文件级节点的完整扫描（仍须核验完成态、权限缺口、预算截断与实际文件节点存在性）
+    case fullFileNodeScan(scanID: Int64)
+}
+
 /// 将 `StorageActor` 只读扫描索引安全桥接为 `NLQueryReadOnlyIndexProviding`：
 /// - 仅调用 `StorageActor` 只读分页接口（`scan(id:)` 与 `fileNodes(scanID:parentID:afterID:limit:)`），绝不执行写操作或自由 SQL；
-/// - 严格遵守 `maxRecords` 单次读取预算，达到 `maxRecords + 1` 即刻截断并交由执行器触发 `.indexBudgetExceeded`；
-/// - 严格映射扫描终态、权限缺口、负字节与目录环（绝不伪造 `modifiedAt`、不截断负字节、不将未完成扫描伪装为空存储）；
-/// - 将所有存储路径脱敏为 `AIPathCategory` 与末段标签，扫描根目录名固定替换为 `<scan-root>`。
+/// - 严格遵守 `maxRecords` 单次读取预算，达到 `maxRecords + 1` 即刻截断，且未遍历尾部绝不标为 `.complete`；
+/// - 严格区分已知空库、未选定扫描、仅目录扫描、权限缺口与未知覆盖（绝不凭 `.completed` 推导 `.complete`）；
+/// - 彻底脱敏：只输出 `AIPathCategory` 与不含任何原始路径/文件名的合成标签（`[dir #id]` / `[file #id]`）。
 struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
     private static let storagePageLimit = 1_000
 
     private let storage: StorageActor
-    private let scanID: Int64?
+    private let source: StorageNLQueryIndexSource
 
-    init(storage: StorageActor, scanID: Int64?) {
+    init(storage: StorageActor, source: StorageNLQueryIndexSource) {
         self.storage = storage
-        self.scanID = scanID
+        self.source = source
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
         try Task.checkCancellation()
-        guard let scanID else {
-            // 显式无扫描记录的空白数据库：明确报告覆盖完整且无已存数据。
+
+        let scanID: Int64
+        let allowsCompleteFileCoverage: Bool
+        switch source {
+        case .unselected:
+            return NLQueryIndexSnapshot(coverage: .unknown, records: [])
+        case .verifiedEmptyStore:
             return NLQueryIndexSnapshot(coverage: .complete, records: [])
+        case let .directoryOnlyScan(id):
+            scanID = id
+            allowsCompleteFileCoverage = false
+        case let .fullFileNodeScan(id):
+            scanID = id
+            allowsCompleteFileCoverage = true
         }
+
         guard maxRecords > 0 else {
             return NLQueryIndexSnapshot(coverage: .unknown, records: [])
         }
@@ -38,15 +62,12 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
             throw NLQueryExecutionError.indexUnavailable
         }
 
-        guard let scan else {
-            return NLQueryIndexSnapshot(coverage: .unknown, records: [])
-        }
-        // 运行中、已取消或失败的扫描不可视为完整可用索引，绝不伪装为空数据。
-        guard scan.status == .completed else {
+        guard let scan, scan.status == .completed else {
             return NLQueryIndexSnapshot(coverage: .unknown, records: [])
         }
 
         var hasPermissionGap = scan.inaccessibleCount > 0
+        var sawRegularFile = false
         var records: [NLQueryIndexRecord] = []
         var visitedDirectoryIDs: Set<Int64> = []
         var parentQueue: [Int64?] = [nil]
@@ -95,11 +116,14 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
                             throw NLQueryExecutionError.corruptedIndex
                         }
                         parentQueue.append(indexed.id)
+                    } else if node.fileType == .regularFile {
+                        sawRegularFile = true
                     }
-                    records.append(try Self.makeRecord(from: indexed, scanRootPath: scan.rootPath))
+                    records.append(try Self.makeRedactedRecord(from: indexed))
                     if records.count >= budgetCutoff {
-                        let coverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .complete
-                        return NLQueryIndexSnapshot(coverage: coverage, records: records)
+                        // 超过预算时仍有未遍历尾部，绝不可标为 `.complete`；已知权限缺口保留。
+                        let truncatedCoverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .unknown
+                        return NLQueryIndexSnapshot(coverage: truncatedCoverage, records: records)
                     }
                 }
 
@@ -114,26 +138,35 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
             }
         }
 
-        let coverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .complete
+        // 仅当来源声明为全量文件扫描、非空、实际观测到普通文件节点且无权限缺口时，才可标为 `.complete`。
+        let coverage: NLQueryIndexCoverage
+        if hasPermissionGap {
+            coverage = .partialPermissionGap
+        } else if allowsCompleteFileCoverage, !records.isEmpty, sawRegularFile {
+            coverage = .complete
+        } else {
+            coverage = .unknown
+        }
         return NLQueryIndexSnapshot(coverage: coverage, records: records)
     }
 
-    private static func makeRecord(
-        from indexed: IndexedFileNode,
-        scanRootPath: String
-    ) throws -> NLQueryIndexRecord {
+    private static func makeRedactedRecord(from indexed: IndexedFileNode) throws -> NLQueryIndexRecord {
         let node = indexed.node
         guard node.size.allocatedBytes >= 0 else {
             throw NLQueryExecutionError.corruptedIndex
         }
         let category = classifyCategory(for: node.path)
-        let leafLabel: String
-        if node.path == scanRootPath {
-            leafLabel = "<scan-root>"
-        } else {
-            leafLabel = sanitizedLeafName(node.name, fallbackID: indexed.id)
+        let typeTag: String
+        switch node.fileType {
+        case .directory:
+            typeTag = "dir"
+        case .regularFile:
+            typeTag = "file"
+        default:
+            typeTag = node.fileType.rawValue
         }
-        let displayLabel = "\(category.rawValue)/\(leafLabel)"
+        // 仅使用脱敏路径类别与合成序号，绝不保留或拼接任何原始文件名或路径片段。
+        let displayLabel = "\(category.rawValue) [\(typeTag) #\(indexed.id)]"
 
         return NLQueryIndexRecord(
             id: deterministicUUID(scanID: indexed.scanID, rowID: indexed.id),
@@ -185,19 +218,6 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
             return true
         }
         return false
-    }
-
-    private static func sanitizedLeafName(_ rawName: String, fallbackID: Int64) -> String {
-        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains("/"),
-              !trimmed.contains("\0"),
-              trimmed != ".",
-              trimmed != ".."
-        else {
-            return "entry-\(fallbackID)"
-        }
-        return trimmed
     }
 
     private static func deterministicUUID(scanID: Int64, rowID: Int64) -> UUID {
