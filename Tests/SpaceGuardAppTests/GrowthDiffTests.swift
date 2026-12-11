@@ -2350,6 +2350,288 @@ extension GrowthDiffTests {
     }
 
     @MainActor
+    func testLeavingGrowthHistoryClearsSavedReadAndNoRecordSessions() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("next-selection", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) }
+        )
+
+        controller.select(other)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertTrue(controller.canUseSelection)
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        await controller.captureAndSave()
+        await controller.viewSavedHistory()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+
+        controller.select(f.root)
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .saved)
+        XCTAssertEqual(controller.selectedRootPath, f.root.path)
+        XCTAssertNotNil(controller.result)
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        XCTAssertNotNil(controller.result)
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        controller.select(other)
+        XCTAssertEqual(controller.selectedRootPath, other.path)
+        XCTAssertNil(controller.result)
+
+        let denied = GrowthHistoryController(openReadOnlyStore: { throw GrowthHistoryLocalStore.ReadFailure.permissionDenied })
+        denied.select(f.root)
+        await denied.viewSavedHistory()
+        XCTAssertEqual(denied.phase, .historyPermissionDenied)
+        denied.leaveHistory()
+        assertHistorySessionIsEmpty(denied)
+    }
+
+    @MainActor
+    func testLeavingGrowthHistoryDoesNotCancelCommittedWriteOrReleaseItsSingleFlightEarly() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("during-save", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let commit = HistoryTestHold("旧会话进入提交点")
+        let gate = GrowthHistoryCommitGate()
+        let controller = GrowthHistoryController(
+            openStore: {
+                try commit.hold()
+                return try GrowthHistoryLocalStore.open(in: f.support)
+            },
+            commitGate: gate
+        )
+        let remounted = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { XCTFail("旧提交完成前不能启动新读"); return nil },
+            commitGate: gate
+        )
+        controller.select(f.root)
+        let saving = Task { await controller.captureAndSave() }
+        let started = await XCTWaiter.fulfillment(of: [commit.reached], timeout: 3)
+        if started != .completed {
+            commit.release()
+            await saving.value
+            return XCTFail("旧正常采集未进入提交点")
+        }
+        XCTAssertEqual(controller.phase, .saving)
+        XCTAssertTrue(controller.isCommitInFlight)
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        XCTAssertTrue(controller.isCommitInFlight)
+        remounted.select(other)
+        XCTAssertEqual(remounted.phase, .selected)
+        XCTAssertTrue(remounted.isCommitInFlight)
+        XCTAssertFalse(remounted.canUseSelection)
+        await remounted.captureAndSave()
+        await remounted.viewSavedHistory()
+        XCTAssertEqual(remounted.phase, .selected)
+        XCTAssertNil(remounted.result)
+
+        commit.release()
+        await saving.value
+        XCTAssertFalse(remounted.isCommitInFlight)
+        assertHistorySessionIsEmpty(controller)
+        XCTAssertEqual(remounted.phase, .selected)
+        XCTAssertEqual(remounted.selectedRootPath, other.path)
+        XCTAssertNil(remounted.result)
+        XCTAssertTrue(remounted.canUseSelection)
+
+        let saved = try GrowthHistoryLocalStore.open(in: f.support)
+        guard case let .complete(batch) = try await saved.latestSnapshotBatch(rootPath: f.root.path) else {
+            try await saved.close()
+            return XCTFail("离页不应撤销已经合法提交的旧会话写入")
+        }
+        XCTAssertEqual(batch.scan.rootPath, f.root.path)
+        guard case .noScan = try await saved.latestSnapshotBatch(rootPath: other.path) else {
+            try await saved.close()
+            return XCTFail("旧提交尚在途时不应开始新写入")
+        }
+        try await saved.close()
+
+        let rejected = GrowthHistoryController(
+            openStore: { throw CocoaError(.fileWriteUnknown) }, commitGate: gate
+        )
+        rejected.select(other)
+        await rejected.captureAndSave()
+        XCTAssertEqual(rejected.phase, .failed)
+        XCTAssertFalse(remounted.isCommitInFlight)
+        XCTAssertTrue(remounted.canUseSelection)
+
+        await remounted.captureAndSave()
+        XCTAssertEqual(remounted.phase, .saved)
+        XCTAssertNotNil(remounted.result)
+        remounted.leaveHistory()
+        assertHistorySessionIsEmpty(remounted)
+    }
+
+    @MainActor
+    func testLeavingGrowthHistoryKeepsReplacementCaptureCancellableAfterLateOldCompletion() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("replacement-capture", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let oldGate = HistoryTestHold("旧会话已完成普通采集准备")
+        let nextGate = HistoryTestHold("替代会话已完成普通采集准备")
+        let controller = GrowthHistoryController(
+            openStore: { XCTFail("被取消的准备不得打开数据库"); throw CocoaError(.userCancelled) },
+            prepareCapture: { capture in
+                let result = await capture.prepare()
+                guard case let .ready(observation) = result else { return result }
+                let gate = observation.scope.rootPath == f.root.path ? oldGate : nextGate
+                // 模拟普通异步提供方迟到：门闩由独立任务持有，继续交回原本的准备结果。
+                do { try await Task.detached { try gate.hold() }.value }
+                catch { return .unavailable }
+                return result
+            }
+        )
+        controller.select(f.root)
+        let old = Task { await controller.captureAndSave() }
+        let oldStarted = await XCTWaiter.fulfillment(of: [oldGate.reached], timeout: 3)
+        if oldStarted != .completed {
+            oldGate.release()
+            await old.value
+            return XCTFail("旧准备未进入同步门")
+        }
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        controller.select(other)
+        let replacement = Task { await controller.captureAndSave() }
+        let newStarted = await XCTWaiter.fulfillment(of: [nextGate.reached], timeout: 3)
+        oldGate.release()
+        await old.value
+        if newStarted != .completed {
+            nextGate.release()
+            await replacement.value
+            return XCTFail("新准备未进入同步门")
+        }
+
+        XCTAssertEqual(controller.phase, .capturing)
+        controller.cancel()
+        XCTAssertEqual(controller.phase, .cancelling, "旧 worker 不得清掉新 worker 的取消能力")
+        nextGate.release()
+        await replacement.value
+        XCTAssertEqual(controller.phase, .cancelled)
+        XCTAssertNil(controller.result)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.support.path).isEmpty)
+    }
+
+    @MainActor
+    func testOldGrowthHistoryReadCannotRestoreRootAfterLeavingDuringOpen() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("after-history-open", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let open = HistoryTestHold("旧会话已进入只读打开")
+        let controller = GrowthHistoryController(openReadOnlyStore: {
+            try open.hold()
+            return nil
+        })
+        controller.select(f.root)
+        let late = Task { await controller.viewSavedHistory() }
+        let started = await XCTWaiter.fulfillment(of: [open.reached], timeout: 3)
+        if started != .completed {
+            open.release()
+            await late.value
+            return XCTFail("旧读取未进入同步门")
+        }
+        XCTAssertEqual(controller.phase, .readingSaved)
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        controller.select(other)
+        open.release()
+        await late.value
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertEqual(controller.selectedRootPath, other.path)
+        XCTAssertNil(controller.result)
+    }
+
+    @MainActor
+    func testOldGrowthHistoryWindowRefreshCannotRepopulateAfterLeavingAndSelectingAnotherRoot() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("after-refresh", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let writer = GrowthHistoryController(openStore: { try GrowthHistoryLocalStore.open(in: f.support) })
+        writer.select(f.root)
+        await writer.captureAndSave()
+        XCTAssertEqual(writer.phase, .saved)
+        writer.leaveHistory()
+
+        let refresh = HistoryTestHold("旧窗口已读取真实临时库结果")
+        let controller = GrowthHistoryController(
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+            readHistory: { store, root, seconds in
+                let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                if root == f.root.path, seconds == GrowthTimeWindow.twentyFourHours.timeInterval {
+                    try await Task.detached { try refresh.hold() }.value
+                }
+                return read
+            }
+        )
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        XCTAssertNotNil(controller.result)
+        controller.window = .twentyFourHours
+        let late = Task { await controller.refresh() }
+        let started = await XCTWaiter.fulfillment(of: [refresh.reached], timeout: 3)
+        if started != .completed {
+            refresh.release()
+            await late.value
+            return XCTFail("旧窗口查询未进入同步门")
+        }
+
+        controller.leaveHistory()
+        assertHistorySessionIsEmpty(controller)
+        controller.select(other)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        refresh.release()
+        await late.value
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertEqual(controller.selectedRootPath, other.path)
+        XCTAssertNil(controller.result)
+    }
+
+    @MainActor
+    private func assertHistorySessionIsEmpty(
+        _ controller: GrowthHistoryController, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(controller.phase, .idle, file: file, line: line)
+        XCTAssertNil(controller.selectedRootPath, file: file, line: line)
+        XCTAssertNil(controller.result, file: file, line: line)
+        XCTAssertFalse(controller.canUseSelection, file: file, line: line)
+        XCTAssertTrue(controller.canSelect, file: file, line: line)
+    }
+
+    private final class HistoryTestHold: Sendable {
+        let reached: XCTestExpectation
+        private let permit = DispatchSemaphore(value: 0)
+
+        init(_ description: String) { reached = XCTestExpectation(description: description) }
+
+        func hold() throws {
+            reached.fulfill()
+            guard permit.wait(timeout: .now() + .seconds(6)) == .success else {
+                throw CocoaError(.userCancelled)
+            }
+        }
+
+        func release() { permit.signal() }
+    }
+
+    @MainActor
     func testReadOnlyGrowthReopensCheckpointAndRefusesActiveWALAndOtherRoot() async throws {
         let f = try makeGrowthHistoryFixture()
         defer { try? FileManager.default.removeItem(at: f.home) }

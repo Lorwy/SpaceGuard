@@ -15,7 +15,7 @@ struct GrowthExamplePage: View {
     @State private var scenario: InsightExampleScenario = .standard
     @State private var viewModel: GrowthDiffViewModel
     @State private var showingHistory = false
-    @State private var history = GrowthHistoryController()
+    @State private var history = GrowthHistoryController(commitGate: .pageWrites)
     @State private var folderPanel: NSOpenPanel?
 
     init(
@@ -39,8 +39,11 @@ struct GrowthExamplePage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button(text("example")) { showingHistory = false }
-                    .disabled(!showingHistory || history.phase == .saving)
+                Button(text("example")) {
+                    dismissSelection()
+                    showingHistory = false
+                }
+                .disabled(!showingHistory)
                 Button(text("title")) { showingHistory = true }
                     .disabled(showingHistory)
             }
@@ -50,9 +53,6 @@ struct GrowthExamplePage: View {
             } else {
                 exampleContent
             }
-        }
-        .onChange(of: showingHistory) { _, showing in
-            if !showing { dismissSelection() }
         }
         .onDisappear { dismissSelection() }
     }
@@ -109,8 +109,14 @@ struct GrowthExamplePage: View {
                     Text(path).textSelection(.enabled).font(.callout.monospaced())
                 }
                 Text(text(history.phase.rawValue)).foregroundStyle(.secondary)
-                if history.phase == .capturing || history.phase == .cancelling || history.phase == .saving || history.phase == .readingSaved {
+                if history.phase == .capturing || history.phase == .cancelling || history.isCommitInFlight || history.phase == .readingSaved {
                     ProgressView().controlSize(.small)
+                }
+                if history.isCommitInFlight, history.phase != .saving {
+                    Text(localization.effectiveLocaleIdentifier.hasPrefix("en")
+                         ? "A previous save is finishing. New history operations are paused."
+                         : "上一笔保存正在收尾，暂不能开始新的历史操作。")
+                        .foregroundStyle(.secondary)
                 }
 
                 if history.phase == .saved || history.phase == .historyLoaded {
@@ -213,7 +219,7 @@ struct GrowthExamplePage: View {
         let presentedPanel = folderPanel
         folderPanel = nil
         presentedPanel?.cancel(nil)
-        history.cancel()
+        history.leaveHistory()
     }
 
     private func text(_ key: String) -> String { localization.text("growth.history." + key) }
@@ -270,6 +276,26 @@ struct GrowthHistoryUnavailableNotice: View {
     private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
 }
 
+/// 只协调真实增长历史页跨重挂载的单飞提交，不改变账本或其它宿主的权限。
+@MainActor @Observable
+final class GrowthHistoryCommitGate {
+    static let pageWrites = GrowthHistoryCommitGate()
+    private var owner: UUID?
+
+    var isInFlight: Bool { owner != nil }
+
+    func acquire() -> UUID? {
+        guard owner == nil else { return nil }
+        let token = UUID()
+        owner = token
+        return token
+    }
+
+    func release(_ token: UUID) {
+        if owner == token { owner = nil }
+    }
+}
+
 @MainActor @Observable
 final class GrowthHistoryController {
     enum Phase: String {
@@ -280,6 +306,7 @@ final class GrowthHistoryController {
     private(set) var phase: Phase = .idle
     private(set) var selectedRootPath: String?
     private(set) var result: ScanSnapshotHistoryRead?
+    var isCommitInFlight: Bool { commitGate.isInFlight }
     var window: GrowthTimeWindow = .oneHour {
         didSet {
             if oldValue != window { result = nil }
@@ -298,8 +325,11 @@ final class GrowthHistoryController {
     private let openStore: @Sendable () throws -> StorageActor
     private let openReadOnlyStore: @Sendable () throws -> StorageActor?
     private let prepareCapture: @Sendable (SelectedDirectoryHistoryCapture) async -> SelectedDirectoryHistoryCapture.Preparation
+    private let readHistory: @Sendable (StorageActor, String, TimeInterval) async throws -> ScanSnapshotHistoryRead
+    private let commitGate: GrowthHistoryCommitGate
     @ObservationIgnored private var selection: SelectedDirectoryHistoryCapture?
     @ObservationIgnored private var activeCapture: Task<SelectedDirectoryHistoryCapture.Preparation, Never>?
+    @ObservationIgnored private var activeCaptureID: UUID?
     @ObservationIgnored private var store: StorageActor?
     @ObservationIgnored private var savedScope: SelectedDirectoryVolumeIdentity?
     @ObservationIgnored private var historySampler: SelectedDirectorySampler?
@@ -313,11 +343,22 @@ final class GrowthHistoryController {
         openReadOnlyStore: @escaping @Sendable () throws -> StorageActor? = { try GrowthHistoryLocalStore.openReadOnly() },
         prepareCapture: @escaping @Sendable (SelectedDirectoryHistoryCapture) async -> SelectedDirectoryHistoryCapture.Preparation = {
             await $0.prepare()
-        }
+        },
+        readHistory: @escaping @Sendable (StorageActor, String, TimeInterval) async throws -> ScanSnapshotHistoryRead =
+            GrowthHistoryController.readSnapshotHistory,
+        commitGate: GrowthHistoryCommitGate = GrowthHistoryCommitGate()
     ) {
         self.openStore = openStore
         self.openReadOnlyStore = openReadOnlyStore
         self.prepareCapture = prepareCapture
+        self.readHistory = readHistory
+        self.commitGate = commitGate
+    }
+
+    private nonisolated static func readSnapshotHistory(
+        _ store: StorageActor, _ rootPath: String, _ windowSeconds: TimeInterval
+    ) async throws -> ScanSnapshotHistoryRead {
+        try await store.snapshotHistory(rootPath: rootPath, windowSeconds: windowSeconds)
     }
 
     var canSelect: Bool { phase != .opening && phase != .capturing && phase != .cancelling && phase != .saving }
@@ -325,7 +366,8 @@ final class GrowthHistoryController {
         phase == .opening || phase == .selected || phase == .capturing || phase == .readingSaved || phase == .historyLoaded
     }
     var canUseSelection: Bool {
-        selection != nil && [.selected, .historyLoaded, .historyNoRecords, .historyUnavailable, .historyPermissionDenied].contains(phase)
+        !isCommitInFlight && selection != nil
+            && [.selected, .historyLoaded, .historyNoRecords, .historyUnavailable, .historyPermissionDenied].contains(phase)
     }
 
     func select(_ url: URL?) {
@@ -363,6 +405,25 @@ final class GrowthHistoryController {
         savedScope = nil
         result = nil
         phase = activeCapture == nil ? .cancelled : .cancelling
+    }
+
+    /// 退场清除整段页面会话，比用户取消单次任务覆盖更多状态。
+    func leaveHistory() {
+        generation &+= 1
+        refreshGeneration &+= 1
+        activeCapture?.cancel()
+        activeCapture = nil
+        activeCaptureID = nil
+        activeHistoryRead?.cancel()
+        activeHistoryRead = nil
+        selection = nil
+        historySampler = nil
+        historyStore = nil
+        savedScope = nil
+        store = nil
+        result = nil
+        selectedRootPath = nil
+        phase = .idle
     }
 
     func viewSavedHistory() async {
@@ -420,13 +481,17 @@ final class GrowthHistoryController {
         self.selection = nil
         phase = .capturing
         let worker = Task { await prepareCapture(selection) }
+        let captureID = UUID()
         activeCapture = worker
+        activeCaptureID = captureID
         let preparation = await withTaskCancellationHandler {
             await worker.value
         } onCancel: {
             worker.cancel()
         }
+        guard activeCaptureID == captureID else { return }
         activeCapture = nil
+        activeCaptureID = nil
         guard generation == current else {
             if phase == .cancelling { phase = .cancelled }
             return
@@ -469,7 +534,10 @@ final class GrowthHistoryController {
         scope: SelectedDirectoryVolumeIdentity, ready: Bool,
         change: @escaping @Sendable (StorageActor) async throws -> Void
     ) async {
-        // 提交进入不可取消点后才允许创建数据库；切页不冒充已撤销。
+        // 提交进入不可取消点后才允许创建数据库；退场只撤销 UI 会话，锁仍守住这一笔写入。
+        // 另一个页面可能在本次准备期间拿到槽位；不排队重用已消费的目录令牌。
+        guard let token = commitGate.acquire() else { phase = .failed; return }
+        let session = generation
         phase = .saving
         let existing = self.store
         let open = openStore
@@ -479,12 +547,15 @@ final class GrowthHistoryController {
                 try await change(target)
                 return target
             }.value
+            commitGate.release(token)
+            guard session == generation, phase == .saving else { return }
             self.store = store
             self.savedScope = ready ? scope : nil
             phase = ready ? .saved : .failed
             if ready { await refresh() }
         } catch {
-            phase = .failed
+            commitGate.release(token)
+            if session == generation, phase == .saving { phase = .failed }
         }
     }
 
@@ -498,7 +569,7 @@ final class GrowthHistoryController {
         let requested = window
         result = nil
         do {
-            let read = try await store.snapshotHistory(rootPath: savedScope.rootPath, windowSeconds: requested.timeInterval)
+            let read = try await readHistory(store, savedScope.rootPath, requested.timeInterval)
             guard current == generation, reading == refreshGeneration, requested == window,
                   phase == expectedPhase, !Task.isCancelled else { return }
             if expectedPhase == .historyLoaded {
