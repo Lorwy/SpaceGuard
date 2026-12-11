@@ -586,17 +586,15 @@ package final class LeftoversReadOnlyHostViewModel {
 
 /// 主窗口 `.leftovers` 导航目标的纯只读残留治理宿主页（无扫描、无废纸篓读取、无勾选/删除按钮）。
 struct LeftoversReadOnlyHostPage: View {
-    let fdaChecker: FDAChecker
     let localization: LocalizationController
 
     @State private var viewModel: LeftoversReadOnlyHostViewModel
 
     init(
-        fdaChecker: FDAChecker,
+        fdaChecker _: FDAChecker, // 保留原入口兼容；离线残留页不读取或请求权限。
         localization: LocalizationController,
         viewModel: LeftoversReadOnlyHostViewModel = LeftoversReadOnlyHostViewModel()
     ) {
-        self.fdaChecker = fdaChecker
         self.localization = localization
         self._viewModel = State(initialValue: viewModel)
     }
@@ -609,10 +607,6 @@ struct LeftoversReadOnlyHostPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
-
-                if MainWindowView.shouldShowFDAGuide(for: .leftovers, fdaChecker: fdaChecker) {
-                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
-                }
 
                 readOnlyGuardBanner
                 contentSection
@@ -655,17 +649,27 @@ struct LeftoversReadOnlyHostPage: View {
         }
     }
 
+    var offlineScopeDisclosure: String {
+        isEnglish
+            ? "This page has not scanned your Mac for leftovers. The offline sample does not require Full Disk Access."
+            : "此页面未扫描本机残留。查看离线示例无需开启「完全磁盘访问权限」。"
+    }
+
     private var readOnlyGuardBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: "lock.shield")
                 .foregroundStyle(.secondary)
-            Text(
-                isEnglish
-                    ? "Read-only mode: does not read ~/.Trash, scan system directories, or provide deletion/selection controls. L1 only suggests review; L2–L4 are excluded from recommendations."
-                    : "只读模式：不访问 ~/.Trash、不扫描本机目录、不提供勾选或删除操作；L1 仅建议后续预览而非删除授权，L2–L4 不计入推荐量。"
-            )
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: offlineScopeDisclosure)
+                    .fontWeight(.medium)
+                Text(
+                    isEnglish
+                        ? "Read-only: no Trash or system directory scans and no delete or selection controls. L1 only suggests review; L2–L4 are excluded from recommendations."
+                        : "只读模式：不访问废纸篓、不扫描本机目录、不提供勾选或删除操作；L1 仅建议后续预览而非删除授权，L2–L4 不计入推荐量。"
+                )
+                .foregroundStyle(.secondary)
+            }
             .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -681,8 +685,8 @@ struct LeftoversReadOnlyHostPage: View {
                     .font(.headline)
                 Text(
                     isEnglish
-                        ? "This host waits for an explicit injected snapshot. Click \"Load Sample Leftovers\" to inspect L1–L4 classification using synthetic paths."
-                        : "当前宿主页不会自动扫描或推断残留。可点击右上角「加载离线示例残留快照」查看基于合成路径的 L1–L4 只读置信度分类示例。"
+                        ? "Your Mac’s leftovers are unknown. Click \"Load Sample Leftovers\" to inspect L1–L4 classification using synthetic paths."
+                        : "本机残留情况未知。可点击右上角「加载离线示例残留快照」查看基于合成路径的 L1–L4 只读置信度分类示例。"
                 )
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
