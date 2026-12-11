@@ -3245,77 +3245,115 @@ final class CleanFlowTests: XCTestCase {
         service.setSuspendNextRestore(false)
         let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
 
-        let targetPath = "\(Self.testHome)/Library/Caches/com.example.undo/reverify.cache"
-        env.fs.putFile(path: targetPath, fileID: 960, size: 2048, modifiedAt: Self.baseDate)
-        let candidate = DeletionCandidate(
-            identity: FileIdentity(volumeID: 10, fileID: 960),
-            canonicalPath: targetPath,
-            resolvedPath: targetPath,
-            fileType: .regularFile,
-            logicalBytes: 2048,
-            estimatedReclaimableBytes: 2048,
-            modifiedAt: Self.baseDate,
-            riskLevel: .r1,
-            ruleID: "cache.undo.reverify",
-            isSelected: true
-        )
-        let manifest = try ManifestBuilder.build(
-            from: [candidate],
-            operationType: .cleanup,
-            denylist: env.denylist,
-            createdAt: Self.baseDate
-        )
+        let targetPath1 = "\(Self.testHome)/Library/Caches/com.example.undo/reverify-1.cache"
+        let targetPath2 = "\(Self.testHome)/Library/Caches/com.example.undo/reverify-2.cache"
+        env.fs.putFile(path: targetPath1, fileID: 960, size: 2048, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: targetPath2, fileID: 961, size: 1024, modifiedAt: Self.baseDate)
 
-        _ = await opsVM.beginPreview(for: manifest)
+        func buildSingleManifest(path: String, fileID: UInt64, size: Int64) throws -> OperationManifest {
+            let candidate = DeletionCandidate(
+                identity: FileIdentity(volumeID: 10, fileID: fileID),
+                canonicalPath: path,
+                resolvedPath: path,
+                fileType: .regularFile,
+                logicalBytes: size,
+                estimatedReclaimableBytes: size,
+                modifiedAt: Self.baseDate,
+                riskLevel: .r1,
+                ruleID: "cache.undo.reverify",
+                isSelected: true
+            )
+            return try ManifestBuilder.build(
+                from: [candidate],
+                operationType: .cleanup,
+                denylist: env.denylist,
+                createdAt: Self.baseDate
+            )
+        }
+
+        let manifest1 = try buildSingleManifest(path: targetPath1, fileID: 960, size: 2048)
+        let manifest2 = try buildSingleManifest(path: targetPath2, fileID: 961, size: 1024)
+
+        _ = await opsVM.beginPreview(for: manifest1)
         opsVM.confirmationDraft.isR1Confirmed = true
-        let rawExecuted = await opsVM.confirmAndExecute()
-        let executed = try XCTUnwrap(rawExecuted)
-        let itemID = manifest.items[0].id
-        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+        let rawExecuted1 = await opsVM.confirmAndExecute()
+        let executed1 = try XCTUnwrap(rawExecuted1)
+        let itemID1 = manifest1.items[0].id
 
-        // 1. 撤销发生 storageError -> 立即失效本地核验缓存，未经重新核验绝不允许直接重试
+        _ = await opsVM.beginPreview(for: manifest2)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let rawExecuted2 = await opsVM.confirmAndExecute()
+        let executed2 = try XCTUnwrap(rawExecuted2)
+        let itemID2 = manifest2.items[0].id
+
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed1.id, itemID: itemID1))
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
+
+        // 0. 白名单明确“未发生还原”的前置拦截（restoreConflict）：提示「撤销已拒绝」且不锁定其他已核验事务
         service.setInjectedRestoreOutcome(
-            .failure(SpaceGuardError.storageError(reason: "模拟写入未决对账记录 unresolvedUndo"))
+            .failure(SpaceGuardError.restoreConflict(originalPath: targetPath1, trashPath: "/virtual-trash/conflict"))
         )
-        let failedUndo = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        let conflictUndo = await opsVM.undoItem(operationID: executed1.id, itemID: itemID1)
+        XCTAssertFalse(conflictUndo)
+        XCTAssertFalse(opsVM.isHistoryBlockedByError)
+        XCTAssertTrue(opsVM.errorMessage?.contains("撤销已拒绝") == true)
+        XCTAssertFalse(opsVM.errorMessage?.contains("结果待确认") == true)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
+
+        // 1. 非 storageError 的对账/结算失败（如 systemCallFailed）：无法确认底层是否已发生还原，
+        // 必须区分提示为「结果待确认」，并失效全部本地核验（连带锁定另一笔事务的后续撤销）
+        service.setInjectedRestoreOutcome(
+            .failure(SpaceGuardError.systemCallFailed(operation: "unlink", path: env.databaseURL.path, errnoCode: EIO))
+        )
+        let failedUndo = await opsVM.undoItem(operationID: executed1.id, itemID: itemID1)
         XCTAssertFalse(failedUndo)
         XCTAssertFalse(opsVM.isUndoing)
-        XCTAssertEqual(service.restoreCallCount, 1)
-        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+        XCTAssertEqual(service.restoreCallCount, 2)
+        XCTAssertTrue(opsVM.isHistoryBlockedByError)
+        XCTAssertTrue(opsVM.errorMessage?.contains("结果待确认") == true)
+        XCTAssertFalse(opsVM.errorMessage?.contains("撤销已拒绝") == true)
+        XCTAssertTrue(opsVM.history.first(where: { $0.id == executed1.id })?.undoErrorByItemID[itemID1]?.contains("结果待确认") == true)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed1.id, itemID: itemID1))
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
 
-        let retryBeforeReverify = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
-        XCTAssertFalse(retryBeforeReverify)
-        XCTAssertEqual(service.restoreCallCount, 1)
+        let retryOp1BeforeReverify = await opsVM.undoItem(operationID: executed1.id, itemID: itemID1)
+        let retryOp2BeforeReverify = await opsVM.undoItem(operationID: executed2.id, itemID: itemID2)
+        XCTAssertFalse(retryOp1BeforeReverify)
+        XCTAssertFalse(retryOp2BeforeReverify)
+        XCTAssertEqual(service.restoreCallCount, 2)
 
         // 2. 真实对账日志存在未决对账记录时刷新历史 -> 仍锁定撤销且零调用 restore
         let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
         let journal = ReconciliationJournal(journalURL: journalURL)
         try journal.markPendingReconciliation(
-            operationID: executed.id,
-            itemID: itemID,
-            originalPath: targetPath,
+            operationID: executed1.id,
+            itemID: itemID1,
+            originalPath: targetPath1,
             state: .unresolvedUndo,
-            trashPath: executed.outcomes.first?.trashPath,
+            trashPath: executed1.outcomes.first?.trashPath,
             errorReason: "模拟未决对账记录",
             at: Self.baseDate
         )
         await opsVM.loadPersistedHistory()
-        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+        XCTAssertFalse(opsVM.isHistoryBlockedByError)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed1.id, itemID: itemID1))
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
 
-        let retryWhilePending = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        let retryWhilePending = await opsVM.undoItem(operationID: executed1.id, itemID: itemID1)
         XCTAssertFalse(retryWhilePending)
-        XCTAssertEqual(service.restoreCallCount, 1)
+        XCTAssertEqual(service.restoreCallCount, 2)
 
         // 3. 清除未决对账并由真实账本重新核验通过后，才恢复安全撤销能力
         try? FileManager.default.removeItem(at: journalURL)
         service.setInjectedRestoreOutcome(nil)
         await opsVM.loadPersistedHistory()
-        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed1.id, itemID: itemID1))
 
-        let recoveredUndo = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        let recoveredUndo = await opsVM.undoItem(operationID: executed1.id, itemID: itemID1)
         XCTAssertTrue(recoveredUndo)
-        XCTAssertEqual(service.restoreCallCount, 2)
-        XCTAssertEqual(opsVM.history.first?.outcomes.first?.status, .restored)
+        XCTAssertNil(opsVM.errorMessage)
+        XCTAssertEqual(service.restoreCallCount, 3)
+        XCTAssertEqual(opsVM.history.first(where: { $0.id == executed1.id })?.outcomes.first?.status, .restored)
 
         try await env.close()
     }

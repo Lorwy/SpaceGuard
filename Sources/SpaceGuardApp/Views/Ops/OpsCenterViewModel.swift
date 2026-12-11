@@ -494,13 +494,35 @@ public final class OpsCenterViewModel {
             return true
         } catch {
             invalidateInFlightHistoryLoad()
-            if case SpaceGuardError.storageError = error {
-                // 底层存储或对账状态可能已发生变更（如写入 unresolvedUndo / restoredPendingLedger），撤销本地核验缓存强制刷新重验
-                verifiedOperationIDs.remove(operationID)
+            if Self.isDefinitelyPreRestoreRejection(error) {
+                let reason = "撤销已拒绝（未覆盖任何文件）：\(error.localizedDescription)"
+                setUndoError(reason, forOperationID: operationID, itemID: itemID)
+                setErrorMessage(reason, source: .operation)
+            } else {
+                // 非白名单错误（含对账结算失败如 systemCallFailed/permissionDenied/storageError 或未知错误）无法确认底层结果，
+                // 必须失效全部本地核验并锁定所有后续撤销，直至重新加载核验账本与对账日志。
+                let reason = "撤销结果待确认（账本或对账状态可能已变更，已暂停全部撤销直至重新核验）：\(error.localizedDescription)"
+                let failureID = UUID()
+                verifiedOperationIDs.removeAll()
+                currentHistoryFailureID = failureID
+                historyVerificationState = .failed(reason)
+                setUndoError(reason, forOperationID: operationID, itemID: itemID)
+                setErrorMessage(reason, source: .historyVerificationFailure(failureID))
             }
-            let reason = "撤销已拒绝（未覆盖任何文件）：\(error.localizedDescription)"
-            setUndoError(reason, forOperationID: operationID, itemID: itemID)
-            setErrorMessage(reason, source: .operation)
+            return false
+        }
+    }
+
+    /// 仅对明确发生在底层还原动作之前的安全拦截错误继续信任旧核验；
+    /// 任何可能发生在还原后或账本/对账阶段的错误一律视为结果待确认。
+    private static func isDefinitelyPreRestoreRejection(_ error: Error) -> Bool {
+        guard let spaceGuardError = error as? SpaceGuardError else {
+            return false
+        }
+        switch spaceGuardError {
+        case .restoreConflict, .denylistBlocked, .riskLevelBlocked, .toctouMismatch, .invalidPath:
+            return true
+        case .permissionDenied, .systemCallFailed, .storageError, .signatureVerificationFailed, .invalidRulePack, .aiProtocolError, .cancelled:
             return false
         }
     }
