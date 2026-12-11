@@ -109,6 +109,8 @@ public actor UndoExecutorActor {
     private let clock: @Sendable () -> Date
     private var activeOperations: Set<UUID> = []
     private let beforeLedgerCommitHook: (@Sendable () throws -> Void)?
+    private let afterClaimBeforeReloadHook: (@Sendable () async throws -> Void)?
+    private let beforeRestoreAdapterHook: (@Sendable () -> Void)?
 
     /// 创建撤销执行器实例。
     public init(
@@ -129,6 +131,8 @@ public actor UndoExecutorActor {
         self.denylist = denylist
         self.clock = clock
         self.beforeLedgerCommitHook = nil
+        self.afterClaimBeforeReloadHook = nil
+        self.beforeRestoreAdapterHook = nil
     }
 
     init(
@@ -139,7 +143,9 @@ public actor UndoExecutorActor {
         reconciliationJournal: ReconciliationJournal,
         denylist: HardcodedDenylist,
         clock: @escaping @Sendable () -> Date,
-        beforeLedgerCommitHook: (@Sendable () throws -> Void)?
+        beforeLedgerCommitHook: (@Sendable () throws -> Void)? = nil,
+        afterClaimBeforeReloadHook: (@Sendable () async throws -> Void)? = nil,
+        beforeRestoreAdapterHook: (@Sendable () -> Void)? = nil
     ) throws {
         self.ledger = try FeatureLedger(databaseURL: databaseURL)
         self.restoreAdapter = restoreAdapter
@@ -149,6 +155,8 @@ public actor UndoExecutorActor {
         self.denylist = denylist
         self.clock = clock
         self.beforeLedgerCommitHook = beforeLedgerCommitHook
+        self.afterClaimBeforeReloadHook = afterClaimBeforeReloadHook
+        self.beforeRestoreAdapterHook = beforeRestoreAdapterHook
     }
 
     /// 关闭底层账本数据库连接。
@@ -169,6 +177,9 @@ public actor UndoExecutorActor {
         }
         defer { activeOperations.remove(operationID) }
 
+        // 检查点 1：入口预取消绝不触碰对账日志或数据库
+        try Task.checkCancellation()
+
         // 1. 存在未决对账记录时禁止重做或撤销
         let pendingReconciliations = try reconciliationJournal.records(forOperationID: operationID)
         guard pendingReconciliations.isEmpty else {
@@ -180,6 +191,9 @@ public actor UndoExecutorActor {
         guard let operation = try await activeLedger.operation(id: operationID) else {
             throw SpaceGuardError.storageError(reason: "未找到操作记录: \(operationID.uuidString)")
         }
+
+        // 检查点 2：首次读账本挂起恢复后校验取消
+        try Task.checkCancellation()
 
         guard operation.status != .pending else {
             throw SpaceGuardError.storageError(reason: "操作仍处于 pending 状态，不允许执行撤销还原")
@@ -229,8 +243,20 @@ public actor UndoExecutorActor {
             at: clock()
         )
 
-        // 5.1 取得独占领取后必须重新读取权威账本；若已被其他实例还原记账，立即释放领取并幂等返回
-        guard let latestOperation = try await activeLedger.operation(id: operationID),
+        // 5.1 取得独占领取后必须重新读取权威账本；若尚未调用适配器前发生任何异常或取消，必须安全结清领取，防止遗留幽灵 undoInFlight
+        let reloadedOperation = try await {
+            do {
+                if let afterClaimBeforeReloadHook {
+                    try await afterClaimBeforeReloadHook()
+                }
+                return try await activeLedger.operation(id: operationID)
+            } catch {
+                try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+                throw error
+            }
+        }()
+
+        guard let latestOperation = reloadedOperation,
               let latestOutcome = latestOperation.outcomes.first(where: { $0.itemID == itemID }) else {
             try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
             throw SpaceGuardError.storageError(reason: "重读权威账本失败，操作或条目不存在: \(itemID.uuidString)")
@@ -244,6 +270,13 @@ public actor UndoExecutorActor {
               latestOutcome.trashPath != nil else {
             try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
             throw SpaceGuardError.storageError(reason: "条目当前已不再处于可还原的 completed 状态，拒绝执行还原")
+        }
+
+        // 检查点 4：调用还原适配器前最终取消复核，取消时先结清尚未执行的领取
+        beforeRestoreAdapterHook?()
+        if Task.isCancelled {
+            try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
+            throw CancellationError()
         }
 
         do {
