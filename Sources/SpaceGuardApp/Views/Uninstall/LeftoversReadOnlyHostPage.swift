@@ -1,0 +1,948 @@
+import Foundation
+import Observation
+import SpaceGuardCore
+import SpaceGuardStorage
+import SpaceGuardUninstaller
+import SwiftUI
+
+/// 残留治理只读宿主页数据来源类型。
+package enum LeftoversSnapshotSourceKind: Sendable, Equatable {
+    /// 纯内存合成离线示例，不代表本机真实应用或残留文件。
+    case example
+    /// 外部注入的只读观测快照，未经本机实时全盘复核，禁止参与高置信推荐。
+    case injectedUnverified
+}
+
+/// 主窗口 `.leftovers` 只读残留展示条目。
+package struct LeftoversReadOnlyEntry: Identifiable, Sendable, Equatable {
+    package let id: UUID
+    package let displayName: String
+    package let path: String
+    package let targetKind: CandidateTargetKind
+    package let decision: LeftoverDecision
+    package let estimatedBytes: Int64?
+    package let isExampleSample: Bool
+    package let evidenceSummary: String
+
+    package init(
+        id: UUID,
+        displayName: String,
+        path: String,
+        targetKind: CandidateTargetKind,
+        decision: LeftoverDecision,
+        estimatedBytes: Int64?,
+        isExampleSample: Bool,
+        evidenceSummary: String
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.path = path
+        self.targetKind = targetKind
+        self.decision = decision
+        self.estimatedBytes = estimatedBytes
+        self.isExampleSample = isExampleSample
+        self.evidenceSummary = evidenceSummary
+    }
+
+    /// 使用真实 `LeftoverClassifier` 对注入候选与历史账本执行只读分类并构造展示条目。
+    package static func classified(
+        id: UUID = UUID(),
+        displayName: String,
+        candidate: LeftoverCandidate,
+        using classifier: LeftoverClassifier,
+        history: LeftoverTrashHistory,
+        estimatedBytes: Int64?,
+        isExampleSample: Bool,
+        evidenceSummary: String
+    ) -> LeftoversReadOnlyEntry {
+        let decision = classifier.classify(candidate, against: history)
+        return LeftoversReadOnlyEntry(
+            id: id,
+            displayName: displayName,
+            path: candidate.target.path,
+            targetKind: candidate.target.kind,
+            decision: decision,
+            estimatedBytes: estimatedBytes,
+            isExampleSample: isExampleSample,
+            evidenceSummary: evidenceSummary
+        )
+    }
+}
+
+/// 主窗口 `.leftovers` 只读证据快照。
+package struct LeftoversReadOnlySnapshot: Sendable, Equatable {
+    package let sourceKind: LeftoversSnapshotSourceKind
+    package let sourceLabel: String
+    package let entries: [LeftoversReadOnlyEntry]
+    package let hasHistoryOverflow: Bool
+    package let hasGraphCoverageGap: Bool
+
+    package init(
+        sourceKind: LeftoversSnapshotSourceKind,
+        sourceLabel: String,
+        entries: [LeftoversReadOnlyEntry],
+        hasHistoryOverflow: Bool = false,
+        hasGraphCoverageGap: Bool = false
+    ) {
+        self.sourceKind = sourceKind
+        self.sourceLabel = sourceLabel
+        self.entries = entries
+        self.hasHistoryOverflow = hasHistoryOverflow
+        self.hasGraphCoverageGap = hasGraphCoverageGap
+    }
+}
+
+/// 主窗口 `.leftovers` 只读快照数据源协议（禁止扫描目录、访问 `~/.Trash` 或打开磁盘 SQLite）。
+package protocol LeftoversReadOnlySnapshotProviding: Sendable {
+    var sourceLabel: String { get }
+    func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot
+}
+
+/// 纯内存注入式只读残留证据数据源。
+package struct InjectedLeftoversReadOnlySnapshotProvider: LeftoversReadOnlySnapshotProviding, Sendable {
+    package let sourceLabel: String
+    private let loader: @Sendable () async throws -> LeftoversReadOnlySnapshot
+
+    package init(snapshot: LeftoversReadOnlySnapshot) {
+        self.sourceLabel = snapshot.sourceLabel
+        self.loader = { snapshot }
+    }
+
+    package init(
+        sourceLabel: String,
+        loader: @escaping @Sendable () async throws -> LeftoversReadOnlySnapshot
+    ) {
+        self.sourceLabel = sourceLabel
+        self.loader = loader
+    }
+
+    package func loadReadOnlySnapshot() async throws -> LeftoversReadOnlySnapshot {
+        try await loader()
+    }
+
+    /// 构造基于真实 `LeftoverClassifier` 与合成路径（`/Synthetic/Users/preview/...`）的确定性离线示例快照。
+    package static func samplePreviewProvider() -> InjectedLeftoversReadOnlySnapshotProvider {
+        let label = "合成只读示例快照（非本机真实记录）"
+        return InjectedLeftoversReadOnlySnapshotProvider(sourceLabel: label) {
+            let syntheticHome = "/Synthetic/Users/preview"
+            let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
+            let streamGeneration = UUID(uuidString: "00000000-0000-0000-0000-000000000178") ?? UUID()
+            let volumeGeneration = UUID(uuidString: "00000000-0000-0000-0000-000000000179") ?? UUID()
+
+            let trashedApp = try InstalledAppRecord(
+                installation: FileIdentity(volumeID: 17, fileID: 401),
+                bundlePath: "/SyntheticApps/PreviewNote.app",
+                bundleInfo: AppBundleInfoSignal(
+                    bundleID: "com.example.previewnote",
+                    displayName: "PreviewNote"
+                ),
+                codeSignature: AppCodeSignatureSignal(
+                    teamID: "TEAMSYNTH1",
+                    signatureState: .signed
+                ),
+                observedAt: baseDate
+            )
+
+            let activeAlpha = try InstalledAppRecord(
+                installation: FileIdentity(volumeID: 17, fileID: 501),
+                bundlePath: "/SyntheticApps/SuiteAlpha.app",
+                bundleInfo: AppBundleInfoSignal(
+                    bundleID: "com.example.suite.alpha",
+                    displayName: "Suite Alpha"
+                ),
+                codeSignature: AppCodeSignatureSignal(
+                    teamID: "TEAMSUITE1",
+                    signatureState: .signed,
+                    applicationGroups: ["group.example.sharedsuite"]
+                ),
+                observedAt: baseDate
+            )
+            let activeBeta = try InstalledAppRecord(
+                installation: FileIdentity(volumeID: 17, fileID: 502),
+                bundlePath: "/SyntheticApps/SuiteBeta.app",
+                bundleInfo: AppBundleInfoSignal(
+                    bundleID: "com.example.suite.beta",
+                    displayName: "Suite Beta"
+                ),
+                codeSignature: AppCodeSignatureSignal(
+                    teamID: "TEAMSUITE1",
+                    signatureState: .signed,
+                    applicationGroups: ["group.example.sharedsuite"]
+                ),
+                observedAt: baseDate
+            )
+
+            var history = LeftoverTrashHistory()
+            let trashEventID = LeftoverTrashEvent.ID(sourceGeneration: streamGeneration, sequence: 1)
+            history.reportCoverage(.verified, for: streamGeneration)
+            _ = history.ingest(
+                LeftoverTrashEvent(
+                    id: trashEventID,
+                    installation: trashedApp,
+                    observedAt: baseDate.addingTimeInterval(60)
+                )
+            )
+
+            var builder = OwnershipGraphBuilder(
+                discoveryCoverage: .complete,
+                denylist: HardcodedDenylist(homeDirectory: syntheticHome)
+            )
+            builder.addApps([activeAlpha, activeBeta])
+            let graph = builder.build()
+            let classifier = LeftoverClassifier(graph: graph)
+
+            let l1Path = "\(syntheticHome)/Library/Caches/com.example.previewnote"
+            let l1Object = LeftoverObjectSnapshot(
+                identity: FileIdentity(volumeID: 17, fileID: 901),
+                volumeGeneration: volumeGeneration,
+                createdAt: baseDate.addingTimeInterval(-300),
+                entryType: .directory,
+                isDataless: false
+            )
+            let l1Candidate = LeftoverCandidate(
+                target: CandidateTargetInput(
+                    path: l1Path,
+                    kind: .caches,
+                    associatedBundleID: "com.example.previewnote"
+                ),
+                current: l1Object,
+                observedAt: baseDate.addingTimeInterval(120),
+                ownership: .verified(
+                    LeftoverHistoricalBinding(
+                        trashEventID: trashEventID,
+                        owner: trashedApp.installationKey,
+                        exactPath: l1Path,
+                        object: l1Object
+                    )
+                ),
+                references: LeftoverNegativeEvidence(
+                    runningProcess: .absent,
+                    startupItem: .absent,
+                    otherProductReference: .absent
+                )
+            )
+
+            let l2Path = "\(syntheticHome)/Library/Preferences/com.example.legacytool.plist"
+            let l2Candidate = LeftoverCandidate(
+                target: CandidateTargetInput(
+                    path: l2Path,
+                    isDirectory: false,
+                    kind: .preferences
+                ),
+                current: LeftoverObjectSnapshot(
+                    identity: FileIdentity(volumeID: 17, fileID: 902),
+                    volumeGeneration: volumeGeneration,
+                    createdAt: baseDate.addingTimeInterval(-300),
+                    entryType: .regularFile,
+                    isDataless: false
+                ),
+                observedAt: baseDate.addingTimeInterval(120),
+                ownership: .nameOrPath,
+                references: LeftoverNegativeEvidence(
+                    runningProcess: .absent,
+                    startupItem: .absent,
+                    otherProductReference: .absent
+                )
+            )
+
+            let l3Path = "\(syntheticHome)/Library/Application Support/SyntheticUncertain"
+            let l3Candidate = LeftoverCandidate(
+                target: CandidateTargetInput(
+                    path: l3Path,
+                    kind: .applicationSupport
+                ),
+                current: LeftoverObjectSnapshot(
+                    identity: FileIdentity(volumeID: 17, fileID: 903),
+                    volumeGeneration: volumeGeneration,
+                    createdAt: baseDate.addingTimeInterval(-300),
+                    entryType: .directory,
+                    isDataless: false
+                ),
+                observedAt: baseDate.addingTimeInterval(120),
+                ownership: .nameOrPath,
+                references: LeftoverNegativeEvidence(
+                    runningProcess: .absent,
+                    startupItem: .unknown,
+                    otherProductReference: .absent
+                )
+            )
+
+            let l4ToolchainPath = "\(syntheticHome)/.cargo/bin/cargo"
+            let l4ToolchainCandidate = LeftoverCandidate(
+                target: CandidateTargetInput(
+                    path: l4ToolchainPath,
+                    isDirectory: false,
+                    kind: .other
+                ),
+                executableName: "cargo",
+                references: LeftoverNegativeEvidence(
+                    runningProcess: .absent,
+                    startupItem: .absent,
+                    otherProductReference: .absent
+                )
+            )
+
+            let l4SharedPath = "\(syntheticHome)/Library/Group Containers/group.example.sharedsuite"
+            let l4SharedCandidate = LeftoverCandidate(
+                target: CandidateTargetInput(
+                    path: l4SharedPath,
+                    kind: .groupContainer,
+                    associatedAppGroupID: "group.example.sharedsuite"
+                ),
+                references: LeftoverNegativeEvidence(
+                    runningProcess: .absent,
+                    startupItem: .absent,
+                    otherProductReference: .absent
+                )
+            )
+
+            let entries = [
+                LeftoversReadOnlyEntry.classified(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000001001") ?? UUID(),
+                    displayName: "PreviewNote 缓存目录",
+                    candidate: l1Candidate,
+                    using: classifier,
+                    history: history,
+                    estimatedBytes: 12_582_912,
+                    isExampleSample: true,
+                    evidenceSummary: "已绑定合成移入废纸篓事件、卷世代及对象标识一致，且无进程/启动项占用。"
+                ),
+                LeftoversReadOnlyEntry.classified(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000001002") ?? UUID(),
+                    displayName: "LegacyTool 偏好设置",
+                    candidate: l2Candidate,
+                    using: classifier,
+                    history: history,
+                    estimatedBytes: 65_536,
+                    isExampleSample: true,
+                    evidenceSummary: "仅有名称/路径线索，缺少同世代历史归属绑定，仅作低置信信息展示。"
+                ),
+                LeftoversReadOnlyEntry.classified(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000001003") ?? UUID(),
+                    displayName: "UncertainApp 支持目录",
+                    candidate: l3Candidate,
+                    using: classifier,
+                    history: history,
+                    estimatedBytes: 4_194_304,
+                    isExampleSample: true,
+                    evidenceSummary: "启动项反证状态未知（incompleteCoverage），保守降级为 L3 不可推荐。"
+                ),
+                LeftoversReadOnlyEntry.classified(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000001004") ?? UUID(),
+                    displayName: "Rust Cargo CLI 工具链",
+                    candidate: l4ToolchainCandidate,
+                    using: classifier,
+                    history: history,
+                    estimatedBytes: 18_874_368,
+                    isExampleSample: true,
+                    evidenceSummary: "命中开发/CLI 工具链白名单护栏（L4 强制保护），严禁推荐。"
+                ),
+                LeftoversReadOnlyEntry.classified(
+                    id: UUID(uuidString: "00000000-0000-0000-0000-000000001005") ?? UUID(),
+                    displayName: "Suite 共享 Group Container",
+                    candidate: l4SharedCandidate,
+                    using: classifier,
+                    history: history,
+                    estimatedBytes: 8_388_608,
+                    isExampleSample: true,
+                    evidenceSummary: "多个已安装应用共享该 App Group，存在共享冲突（L4 强制阻断）。"
+                )
+            ]
+
+            return LeftoversReadOnlySnapshot(
+                sourceKind: .example,
+                sourceLabel: label,
+                entries: entries,
+                hasHistoryOverflow: history.hasOverflow,
+                hasGraphCoverageGap: graph.hasCoverageGap
+            )
+        }
+    }
+}
+
+/// L1 体积汇总状态：显式区分未加载/已拦截、有界字节合计、未知体积、溢出不可用与未核验来源不统计。
+package enum L1BytesTotalState: Sendable, Equatable {
+    case noVerifiedSnapshot
+    case notApplicableForUnverifiedSource
+    case unknownOnly
+    case bounded(bytes: Int64, hasUnknown: Bool)
+    case overflowUnavailable
+}
+
+/// 主窗口 `.leftovers` 只读加载状态。
+package enum LeftoversReadOnlyLoadState: Sendable, Equatable {
+    case unselected
+    case loading(sourceLabel: String)
+    case verified(LeftoversReadOnlySnapshot)
+    case failed(sourceLabel: String, message: String)
+}
+
+/// 主窗口 `.leftovers` 只读状态机与统计 ViewModel（严禁执行目录扫描、废纸篓读取或文件删除）。
+@MainActor
+@Observable
+package final class LeftoversReadOnlyHostViewModel {
+    package private(set) var loadState: LeftoversReadOnlyLoadState = .unselected
+    package var confidenceFilter: LeftoverConfidence?
+    package var selectedEntryID: UUID?
+
+    @ObservationIgnored private var loadEpoch: UInt64 = 0
+
+    package init() {}
+
+    /// 从显式注入数据源异步加载只读证据，并以递增代次丢弃过期异步结果。
+    package func load(from provider: any LeftoversReadOnlySnapshotProviding) async {
+        loadEpoch &+= 1
+        let capturedEpoch = loadEpoch
+        confidenceFilter = nil
+        selectedEntryID = nil
+        loadState = .loading(sourceLabel: provider.sourceLabel)
+
+        do {
+            let snapshot = try await provider.loadReadOnlySnapshot()
+            guard capturedEpoch == loadEpoch else { return }
+            if let failureReason = Self.validateFailClosed(snapshot) {
+                loadState = .failed(sourceLabel: provider.sourceLabel, message: failureReason)
+                return
+            }
+            loadState = .verified(snapshot)
+        } catch {
+            guard capturedEpoch == loadEpoch else { return }
+            loadState = .failed(
+                sourceLabel: provider.sourceLabel,
+                message: "只读残留证据加载失败，已中止展示：\(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// 加载合成只读示例快照。
+    package func loadSamplePreview() async {
+        await load(from: InjectedLeftoversReadOnlySnapshotProvider.samplePreviewProvider())
+    }
+
+    /// 清除当前预览并使任何在途加载立即失效，避免旧证据跨状态残留。
+    package func clearSelection() {
+        loadEpoch &+= 1
+        confidenceFilter = nil
+        selectedEntryID = nil
+        loadState = .unselected
+    }
+
+    /// 当前已核验的只读快照（未加载或 fail-closed 失败时返回 `nil`）。
+    package var currentSnapshot: LeftoversReadOnlySnapshot? {
+        guard case let .verified(snapshot) = loadState else { return nil }
+        return snapshot
+    }
+
+    /// 按 `L1 -> L2 -> L3 -> L4` 排序并应用当前置信度筛选后的条目列表。
+    package var filteredEntries: [LeftoversReadOnlyEntry] {
+        guard let snapshot = currentSnapshot else { return [] }
+        let sorted = snapshot.entries.sorted { lhs, rhs in
+            let leftRank = Self.confidenceSortOrder(lhs.decision.confidence)
+            let rightRank = Self.confidenceSortOrder(rhs.decision.confidence)
+            if leftRank != rightRank {
+                return leftRank < rightRank
+            }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+        guard let confidenceFilter else { return sorted }
+        return sorted.filter { $0.decision.confidence == confidenceFilter }
+    }
+
+    /// 指定置信度级别下的条目数量。
+    package func count(for confidence: LeftoverConfidence) -> Int {
+        guard let snapshot = currentSnapshot else { return 0 }
+        return snapshot.entries.filter { $0.decision.confidence == confidence }.count
+    }
+
+    /// 仅统计独立示例来源中 `L1` 且建议预览的候选条数；`.injectedUnverified` 与 `L2–L4` 永不计入推荐。
+    package var l1PreviewCandidateCount: Int {
+        guard let snapshot = currentSnapshot, snapshot.sourceKind == .example else { return 0 }
+        return snapshot.entries.filter {
+            $0.decision.confidence == .l1 && $0.decision.suggestsPreview
+        }.count
+    }
+
+    /// L1 体积统计状态：有界累加，绝不溢出崩溃，也不把未知、溢出或未核验/失败状态显示为 0。
+    package var l1BytesTotalState: L1BytesTotalState {
+        guard let snapshot = currentSnapshot else { return .noVerifiedSnapshot }
+        guard snapshot.sourceKind == .example else {
+            return .notApplicableForUnverifiedSource
+        }
+
+        let l1Entries = snapshot.entries.filter {
+            $0.decision.confidence == .l1 && $0.decision.suggestsPreview
+        }
+        guard !l1Entries.isEmpty else {
+            return .bounded(bytes: 0, hasUnknown: false)
+        }
+
+        var sum: Int64 = 0
+        var hasKnown = false
+        var hasUnknown = false
+        for entry in l1Entries {
+            guard let bytes = entry.estimatedBytes else {
+                hasUnknown = true
+                continue
+            }
+            hasKnown = true
+            let (nextSum, overflow) = sum.addingReportingOverflow(bytes)
+            if overflow {
+                return .overflowUnavailable
+            }
+            sum = nextSum
+        }
+
+        if !hasKnown && hasUnknown {
+            return .unknownOnly
+        }
+        return .bounded(bytes: sum, hasUnknown: hasUnknown)
+    }
+
+    /// 仅在存在有界 L1 合计字节数时返回非空值；溢出、全未知或未核验来源均返回 `nil`。
+    package var l1KnownBytes: Int64? {
+        guard case let .bounded(bytes, _) = l1BytesTotalState else { return nil }
+        return bytes
+    }
+
+    /// 是否存在缺少字节统计的独立示例 `L1` 条目。
+    package var l1HasUnknownBytes: Bool {
+        switch l1BytesTotalState {
+        case .unknownOnly:
+            return true
+        case let .bounded(_, hasUnknown):
+            return hasUnknown
+        case .noVerifiedSnapshot, .notApplicableForUnverifiedSource, .overflowUnavailable:
+            return false
+        }
+    }
+
+    private static func confidenceSortOrder(_ confidence: LeftoverConfidence) -> Int {
+        switch confidence {
+        case .l1: return 0
+        case .l2: return 1
+        case .l3: return 2
+        case .l4: return 3
+        }
+    }
+
+    private static func validateFailClosed(_ snapshot: LeftoversReadOnlySnapshot) -> String? {
+        var seenIDs = Set<UUID>()
+        for entry in snapshot.entries {
+            if !seenIDs.insert(entry.id).inserted {
+                return "检测到重复条目标识，已拒绝展示存在冲突的快照。"
+            }
+            if let bytes = entry.estimatedBytes, bytes < 0 {
+                return "检测到非法负体积统计，已拒绝展示损坏的快照。"
+            }
+            if entry.decision.defaultSelected {
+                return "检测到非法默认勾选标记，已触发 fail-closed 拦截。"
+            }
+            if entry.decision.confidence == .l1 && entry.decision.reason != .verifiedHistoricalOwner {
+                return "L1 置信度必须对应已核验历史归属，当前快照存在矛盾判定。"
+            }
+            if snapshot.sourceKind == .example && !entry.isExampleSample {
+                return "示例快照中包含非示例标记条目，已拒绝混合展示。"
+            }
+            if snapshot.sourceKind != .example && entry.isExampleSample {
+                return "非示例快照中包含示例标记条目，已拒绝混合展示。"
+            }
+        }
+        if (snapshot.hasHistoryOverflow || snapshot.hasGraphCoverageGap)
+            && snapshot.entries.contains(where: { $0.decision.confidence == .l1 }) {
+            return "历史账本溢出或归属图存在覆盖缺口时禁止出现 L1 推荐，快照已 fail-closed 拒绝。"
+        }
+        return nil
+    }
+}
+
+/// 主窗口 `.leftovers` 导航目标的纯只读残留治理宿主页（无扫描、无废纸篓读取、无勾选/删除按钮）。
+struct LeftoversReadOnlyHostPage: View {
+    let fdaChecker: FDAChecker
+    let localization: LocalizationController
+
+    @State private var viewModel: LeftoversReadOnlyHostViewModel
+
+    init(
+        fdaChecker: FDAChecker,
+        localization: LocalizationController,
+        viewModel: LeftoversReadOnlyHostViewModel = LeftoversReadOnlyHostViewModel()
+    ) {
+        self.fdaChecker = fdaChecker
+        self.localization = localization
+        self._viewModel = State(initialValue: viewModel)
+    }
+
+    private var isEnglish: Bool {
+        localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                headerSection
+
+                if MainWindowView.shouldShowFDAGuide(for: .leftovers, fdaChecker: fdaChecker) {
+                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
+                }
+
+                readOnlyGuardBanner
+                contentSection
+            }
+            .padding(24)
+        }
+    }
+
+    private var headerSection: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: AppDestination.leftovers.symbolName)
+                .font(.title2)
+                .foregroundStyle(.tint)
+                .frame(width: 36, height: 36)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(localization.text(AppDestination.leftovers.titleKey))
+                    .font(.title2.bold())
+                Text(localization.text(AppDestination.leftovers.subtitleKey))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button(isEnglish ? "Load Sample Leftovers" : "加载离线示例残留快照") {
+                Task { await viewModel.loadSamplePreview() }
+            }
+            .buttonStyle(.borderedProminent)
+
+            if case .unselected = viewModel.loadState {
+                EmptyView()
+            } else {
+                Button(isEnglish ? "Clear" : "清除预览") {
+                    viewModel.clearSelection()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private var readOnlyGuardBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield")
+                .foregroundStyle(.secondary)
+            Text(
+                isEnglish
+                    ? "Read-only mode: does not read ~/.Trash, scan system directories, or provide deletion/selection controls. L1 only suggests review; L2–L4 are excluded from recommendations."
+                    : "只读模式：不访问 ~/.Trash、不扫描本机目录、不提供勾选或删除操作；L1 仅建议后续预览而非删除授权，L2–L4 不计入推荐量。"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var contentSection: some View {
+        switch viewModel.loadState {
+        case .unselected:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(isEnglish ? "No leftover snapshot loaded" : "尚未加载残留证据快照")
+                    .font(.headline)
+                Text(
+                    isEnglish
+                        ? "This host waits for an explicit injected snapshot. Click \"Load Sample Leftovers\" to inspect L1–L4 classification using synthetic paths."
+                        : "当前宿主页不会自动扫描或推断残留。可点击右上角「加载离线示例残留快照」查看基于合成路径的 L1–L4 只读置信度分类示例。"
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 12))
+
+        case let .loading(sourceLabel):
+            HStack(spacing: 10) {
+                ProgressView()
+                Text((isEnglish ? "Verifying read-only snapshot: " : "正在核验只读残留快照：") + sourceLabel)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.22), in: RoundedRectangle(cornerRadius: 12))
+
+        case let .failed(sourceLabel, message):
+            VStack(alignment: .leading, spacing: 6) {
+                Label(
+                    isEnglish ? "Snapshot verification failed (fail-closed)" : "残留快照核验失败（已 fail-closed 拦截）",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.headline)
+                .foregroundStyle(.red)
+                Text(sourceLabel)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Text(message)
+                    .font(.subheadline)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+
+        case let .verified(snapshot):
+            verifiedContent(snapshot)
+        }
+    }
+
+    private func verifiedContent(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sourceBanner(snapshot)
+
+            if snapshot.hasHistoryOverflow || snapshot.hasGraphCoverageGap {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text(
+                        isEnglish
+                            ? "Coverage gap or ledger overflow reported: uncertain items remain conservative (L3/L4)."
+                            : "存在覆盖缺口或账本溢出：不确定条目已保持保守降级（L3/L4）。"
+                    )
+                    .font(.caption)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            summaryAndFilters(snapshot)
+
+            if viewModel.filteredEntries.isEmpty {
+                Text(isEnglish ? "No entries match the active confidence filter." : "当前筛选条件下没有可展示条目。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(viewModel.filteredEntries) { entry in
+                        entryRow(entry, sourceKind: snapshot.sourceKind)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceBanner(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
+        let isExample = snapshot.sourceKind == .example
+        return HStack(spacing: 8) {
+            Image(systemName: isExample ? "sparkles.rectangle.stack" : "doc.text.magnifyingglass")
+                .foregroundStyle(isExample ? .blue : .orange)
+            Text(
+                isExample
+                    ? (isEnglish
+                        ? "Synthetic offline example only — not real files or trash events on this Mac."
+                        : "仅供离线结构示例预览 —— 非本机真实文件或废纸篓事件。")
+                    : (isEnglish
+                        ? "Injected external observations — unverified against live disk state."
+                        : "外部注入观测快照 —— 未经本机实时磁盘核验。")
+            )
+            .font(.caption.weight(.medium))
+            Spacer()
+            Text(snapshot.sourceLabel)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background((isExample ? Color.blue : Color.orange).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func summaryAndFilters(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 16) {
+                if snapshot.sourceKind == .example {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Sample L1 Preview Candidates" : "示例 L1 建议预览数（非删除授权）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("\(viewModel.l1PreviewCandidateCount)")
+                            .font(.title3.bold().monospacedDigit())
+                    }
+
+                    Divider().frame(height: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Sample L1 Known Bytes (L2–L4 Excluded)" : "示例 L1 已知体积（不含 L2–L4）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(formattedL1Bytes)
+                            .font(.title3.bold().monospacedDigit())
+                    }
+                } else {
+                    Text(
+                        isEnglish
+                            ? "Unverified source: observations are display-only and excluded from L1 recommendations."
+                            : "未核验外部来源：仅只读展示观测条目，不参与高置信（L1）推荐汇总。"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                }
+
+                Spacer()
+
+                Text(
+                    isEnglish
+                        ? "Total entries: \(snapshot.entries.count)"
+                        : "总观测条目：\(snapshot.entries.count)"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                filterButton(confidence: nil, title: isEnglish ? "All" : "全部")
+                ForEach(LeftoverConfidence.allCases, id: \.self) { level in
+                    filterButton(
+                        confidence: level,
+                        title: "\(level.rawValue.uppercased()) (\(viewModel.count(for: level)))"
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var formattedL1Bytes: String {
+        switch viewModel.l1BytesTotalState {
+        case .noVerifiedSnapshot:
+            return isEnglish ? "Unavailable" : "暂无"
+        case .notApplicableForUnverifiedSource:
+            return isEnglish ? "Excluded (unverified source)" : "不计入（未核验来源）"
+        case .unknownOnly:
+            return isEnglish ? "Unknown" : "体积未知"
+        case .overflowUnavailable:
+            return isEnglish ? "Total unavailable" : "合计不可用"
+        case let .bounded(bytes, hasUnknown):
+            let base = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            if hasUnknown {
+                return isEnglish ? "\(base) + unknown" : "\(base)（含未知体积）"
+            }
+            return base
+        }
+    }
+
+    private func filterButton(confidence: LeftoverConfidence?, title: String) -> some View {
+        let isSelected = viewModel.confidenceFilter == confidence
+        return Button(title) {
+            viewModel.confidenceFilter = confidence
+        }
+        .buttonStyle(.bordered)
+        .tint(isSelected ? .accentColor : .secondary)
+    }
+
+    private func entryRow(_ entry: LeftoversReadOnlyEntry, sourceKind: LeftoversSnapshotSourceKind) -> some View {
+        let isSelected = viewModel.selectedEntryID == entry.id
+        let recommendationLabel: String = {
+            if sourceKind == .injectedUnverified {
+                return isEnglish
+                    ? "Unverified source · Excluded from recommendation · Unchecked"
+                    : "来源未经核验 · 不参与高置信推荐 · 默认未勾选"
+            }
+            return isEnglish
+                ? (entry.decision.suggestsPreview ? "Sample preview · Unchecked" : "Not recommended · Unchecked")
+                : (entry.decision.suggestsPreview ? "示例建议预览 · 默认未勾选" : "不计入推荐 · 默认未勾选")
+        }()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(entry.decision.confidence.rawValue.uppercased())
+                    .font(.caption.bold().monospaced())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(badgeColor(for: entry.decision.confidence).opacity(0.18), in: Capsule())
+                    .foregroundStyle(badgeColor(for: entry.decision.confidence))
+
+                Text(entry.displayName)
+                    .font(.headline)
+
+                Spacer()
+
+                if let bytes = entry.estimatedBytes {
+                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(isEnglish ? "Unknown size" : "体积未知")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(entry.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            HStack(spacing: 8) {
+                Text(localizedReason(entry.decision.reason))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("·")
+                    .foregroundStyle(.secondary)
+                Text(recommendationLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(entry.evidenceSummary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .onTapGesture {
+            viewModel.selectedEntryID = isSelected ? nil : entry.id
+        }
+    }
+
+    private func badgeColor(for confidence: LeftoverConfidence) -> Color {
+        switch confidence {
+        case .l1: return .green
+        case .l2: return .blue
+        case .l3: return .orange
+        case .l4: return .red
+        }
+    }
+
+    private func localizedReason(_ reason: LeftoverReason) -> String {
+        switch reason {
+        case .verifiedHistoricalOwner:
+            return isEnglish ? "Verified historical owner" : "已核验历史归属"
+        case .nameOrPathOnly:
+            return isEnglish ? "Name or path clue only" : "仅名称或路径线索"
+        case .insufficientEvidence:
+            return isEnglish ? "Insufficient evidence" : "证据不足"
+        case .ambiguousOwnership:
+            return isEnglish ? "Ambiguous ownership" : "归属关系不明确"
+        case .incompleteCoverage:
+            return isEnglish ? "Incomplete coverage" : "扫描或反证覆盖不完整"
+        case .outsideAppDataScope:
+            return isEnglish ? "Outside app data scope" : "超出受限应用数据范围"
+        case .cliToolchain:
+            return isEnglish ? "CLI toolchain protection" : "CLI 工具链白名单保护"
+        case .protectedTarget:
+            return isEnglish ? "Protected target / Denylist" : "受保护目标 / Denylist 阻断"
+        case .installedApp:
+            return isEnglish ? "Installed app present" : "存在已安装应用副本"
+        case .activeReference:
+            return isEnglish ? "Active runtime reference" : "存在运行或引用占用"
+        case .sharingConflict:
+            return isEnglish ? "Shared app group or component" : "共享应用组或组件冲突"
+        }
+    }
+}
