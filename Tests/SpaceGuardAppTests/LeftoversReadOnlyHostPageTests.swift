@@ -236,18 +236,51 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertEqual(slowProvider3.cancellationCount, 1)
         XCTAssertEqual(viewModel.loadState, .unselected)
 
-        // 对已取消的外层任务直接调用 load(from:) 也必须立刻回到 .unselected，不卡在 .loading
+        // 4. 已取消的新调用（进入 MainActor 前已被取消）绝不能抢占仍有效的在途加载
+        let activeSnapshot = LeftoversReadOnlySnapshot(
+            sourceKind: .injectedUnverified,
+            sourceLabel: "active-source",
+            entries: slowSnapshot.entries
+        )
+        let activeProvider = SuspendingLeftoversSnapshotProvider(sourceLabel: "active-source", snapshot: activeSnapshot)
+        let activeTask = Task { @MainActor in
+            await viewModel.load(from: activeProvider)
+        }
+        try await activeProvider.waitUntilLoadEntered()
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "active-source"))
+
+        let preCancelledPreemptAttempt = Task { @MainActor in
+            await viewModel.load(from: fastProvider)
+        }
+        preCancelledPreemptAttempt.cancel()
+        await preCancelledPreemptAttempt.value
+
+        // 原加载必须继续保持 .loading 且零取消，放行后正常发布结果
+        XCTAssertEqual(activeProvider.cancellationCount, 0)
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "active-source"))
+        activeProvider.resumeLoad()
+        await activeTask.value
+
+        guard case let .verified(publishedActive) = viewModel.loadState else {
+            return XCTFail("未被已取消调用抢占的原有有效加载应正常发布 .verified 状态")
+        }
+        XCTAssertEqual(publishedActive.sourceLabel, "active-source")
+
+        // 5. 对已取消的外层任务直接调用 load(from:)（即使已有 .verified 结果）也必须无副作用保持原状态
         let preCancelledTask = Task { @MainActor in
             withUnsafeCurrentTask { $0?.cancel() }
             await viewModel.load(from: fastProvider)
         }
         await preCancelledTask.value
-        XCTAssertEqual(viewModel.loadState, .unselected)
+        guard case let .verified(stillPublished) = viewModel.loadState else {
+            return XCTFail("已取消的调用绝不能清空已有已核验状态")
+        }
+        XCTAssertEqual(stillPublished.sourceLabel, "active-source")
 
-        // 取消后重新发起正常加载 -> 必须恢复展示新快照
+        // 正常发起新加载 -> 切换到 fast-source
         await viewModel.load(from: fastProvider)
         guard case let .verified(recovered) = viewModel.loadState else {
-            return XCTFail("取消后重新加载应正常进入 .verified 状态")
+            return XCTFail("正常加载应进入 .verified 状态")
         }
         XCTAssertEqual(recovered.sourceLabel, "fast-source")
     }
