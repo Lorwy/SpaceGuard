@@ -418,6 +418,9 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     }
 
     func cancelPending() {
+        heldPreflightManifestIDs.removeAll()
+        shouldHoldAuthorization = false
+        shouldHoldExecution = false
         waiterLatch.cancelAllWaiters()
 
         let pConts = preflightContinuations.values
@@ -450,6 +453,7 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
         preflightCounts[manifest.id, default: 0] += 1
         if heldPreflightManifestIDs.remove(manifest.id) != nil {
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 preflightContinuations[manifest.id] = continuation
                 waiterLatch.signal(key: Self.preflightKey(for: manifest.id))
@@ -466,6 +470,7 @@ private actor ControlledTransactionService: CleanTransactionServicing {
     func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
         if shouldHoldAuthorization {
             shouldHoldAuthorization = false
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 authContinuation = continuation
                 waiterLatch.signal(key: "auth")
@@ -497,6 +502,7 @@ private actor ControlledTransactionService: CleanTransactionServicing {
         latestCancellationCheck = cancellationCheck
         if shouldHoldExecution {
             shouldHoldExecution = false
+            try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 execContinuation = continuation
                 waiterLatch.signal(key: "exec")
@@ -2466,8 +2472,9 @@ final class CleanFlowTests: XCTestCase {
 
         final class SuspendingOTAController: OTARulePackControlling, @unchecked Sendable {
             private let lock = NSLock()
-            private var pendingContinuation: CheckedContinuation<Void, Never>?
+            private var pendingContinuation: CheckedContinuation<Void, Error>?
             private var entered = false
+            private var isCancelled = false
             private var enteredWaiters: [(id: UUID, gate: BoundedWaiterGate)] = []
             private var rawSyncCallCount = 0
 
@@ -2488,16 +2495,27 @@ final class CleanFlowTests: XCTestCase {
             }
 
             func checkForUpdatesManually() async throws -> CleanOTAStatusSnapshot {
-                await withCheckedContinuation { continuation in
-                    let waitersToResume = lock.withLock { () -> [BoundedWaiterGate] in
+                try Task.checkCancellation()
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let outcome: (waiters: [BoundedWaiterGate], cancelled: Bool) = lock.withLock {
+                        if isCancelled {
+                            let waiters = enteredWaiters.map(\.gate)
+                            enteredWaiters.removeAll()
+                            return (waiters, true)
+                        }
                         rawSyncCallCount += 1
                         pendingContinuation = continuation
                         entered = true
                         let waiters = enteredWaiters.map(\.gate)
                         enteredWaiters.removeAll()
-                        return waiters
+                        return (waiters, false)
                     }
-                    waitersToResume.forEach { $0.complete(with: .success(())) }
+                    if outcome.cancelled {
+                        outcome.waiters.forEach { $0.complete(with: .failure(CancellationError())) }
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    outcome.waiters.forEach { $0.complete(with: .success(())) }
                 }
                 return CleanOTAStatusSnapshot(activeVersion: "1.0.1", supportsManualSync: true)
             }
@@ -2508,6 +2526,10 @@ final class CleanFlowTests: XCTestCase {
                     timeoutSeconds: timeoutSeconds,
                     enqueue: { [self] waiterID, gate in
                         lock.withLock {
+                            if isCancelled {
+                                gate.complete(with: .failure(CancellationError()))
+                                return false
+                            }
                             if entered { return true }
                             enteredWaiters.append((id: waiterID, gate: gate))
                             return false
@@ -2523,7 +2545,7 @@ final class CleanFlowTests: XCTestCase {
             }
 
             func resume() {
-                let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
                     let current = pendingContinuation
                     pendingContinuation = nil
                     return current
@@ -2532,14 +2554,15 @@ final class CleanFlowTests: XCTestCase {
             }
 
             func cancelPending() {
-                let pending = lock.withLock { () -> (CheckedContinuation<Void, Never>?, [BoundedWaiterGate]) in
+                let pending = lock.withLock { () -> (CheckedContinuation<Void, Error>?, [BoundedWaiterGate]) in
+                    isCancelled = true
                     let cont = pendingContinuation
                     pendingContinuation = nil
                     let waiters = enteredWaiters.map(\.gate)
                     enteredWaiters.removeAll()
                     return (cont, waiters)
                 }
-                pending.0?.resume()
+                pending.0?.resume(throwing: CancellationError())
                 pending.1.forEach { $0.complete(with: .failure(CancellationError())) }
             }
         }
@@ -2566,6 +2589,13 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertFalse(concurrentVM.isPerformingOTAOperation)
         XCTAssertEqual(concurrentVM.otaStatus.activeVersion, "1.0.1")
         XCTAssertNil(concurrentVM.lastErrorMessage)
+
+        // 清理先于晚到请求进入：cancelPending 后晚到的 checkForUpdatesManually 绝不建立新挂起
+        suspendingController.cancelPending()
+        do {
+            _ = try await suspendingController.checkForUpdatesManually()
+            XCTFail("已清理的 OTA 替身不应挂起或成功返回")
+        } catch is CancellationError {}
     }
 
     @MainActor
@@ -3685,5 +3715,17 @@ final class CleanFlowTests: XCTestCase {
         await controller.cancelPending()
         let outcome = await execTask.value
         XCTAssertNil(outcome)
+
+        // 清理先于晚到请求进入：预置 hold 后先调用 cancelPending，随后进入的预检/授权/执行绝不消费旧 hold 或挂起
+        await controller.holdNextPreflight(for: manifest.id)
+        await controller.holdNextAuthorization()
+        await controller.holdNextExecution()
+        await controller.cancelPending()
+
+        let latePreflightOK = await opsVM.beginPreview(for: manifest)
+        XCTAssertTrue(latePreflightOK)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let lateExecResult = await opsVM.confirmAndExecute()
+        XCTAssertNil(lateExecResult)
     }
 }
