@@ -601,10 +601,10 @@ struct OwnershipGraphTests {
         #expect(receiptBatch.receipts.count == 2)
         #expect(receiptBatch.readFailures.isEmpty)
 
-        let copy1ID = try sandbox.root.inspectDirectoryIdentity(at: copy1URL)
-        let copy2ID = try sandbox.root.inspectDirectoryIdentity(at: copy2URL)
-        let toolAID = try sandbox.root.inspectDirectoryIdentity(at: toolAURL)
-        let toolBID = try sandbox.root.inspectDirectoryIdentity(at: toolBURL)
+        let copy1ID = try sandbox.root.inspectDirectoryIdentity(at: copy1URL).identity
+        let copy2ID = try sandbox.root.inspectDirectoryIdentity(at: copy2URL).identity
+        let toolAID = try sandbox.root.inspectDirectoryIdentity(at: toolAURL).identity
+        let toolBID = try sandbox.root.inspectDirectoryIdentity(at: toolBURL).identity
 
         let copy1Result = try collector.collectAppRecord(
             installation: copy1ID,
@@ -701,8 +701,8 @@ struct OwnershipGraphTests {
         ).conflictState == .denylistProtected)
 
         // 4. 临时 SQLite FileNode -> persist -> 关闭重开跨连接复核
-        let sharedIdentity = try sandbox.root.inspectDirectoryIdentity(at: sharedComponentURL)
-        let containerIdentity = try sandbox.root.inspectDirectoryIdentity(at: toolAContainerURL)
+        let sharedIdentity = try sandbox.root.inspectDirectoryIdentity(at: sharedComponentURL).identity
+        let containerIdentity = try sandbox.root.inspectDirectoryIdentity(at: toolAContainerURL).identity
 
         let pathToNodeID = try await sandbox.seedFileNodes([
             (copy1Result.record.bundlePath, "Editor.app", copy1ID),
@@ -787,8 +787,8 @@ struct OwnershipGraphTests {
             ])
         )
 
-        let writerID = try sandbox.root.inspectDirectoryIdentity(at: writerURL)
-        let readerID = try sandbox.root.inspectDirectoryIdentity(at: readerURL)
+        let writerID = try sandbox.root.inspectDirectoryIdentity(at: writerURL).identity
+        let readerID = try sandbox.root.inspectDirectoryIdentity(at: readerURL).identity
         let writerResult = try collector.collectAppRecord(
             installation: writerID,
             atAppURL: URL(fileURLWithPath: canonicalWriterPath),
@@ -833,7 +833,7 @@ struct OwnershipGraphTests {
             #expect(assessment.effectiveRisk == .r4)
         }
 
-        let groupIdentity = try sandbox.root.inspectDirectoryIdentity(at: groupContainerURL)
+        let groupIdentity = try sandbox.root.inspectDirectoryIdentity(at: groupContainerURL).identity
         let pathToNodeID = try await sandbox.seedFileNodes(
             [(canonicalGroupPath, groupID, groupIdentity)],
             observedAt: fixedDate
@@ -850,7 +850,7 @@ struct OwnershipGraphTests {
 
     @Test func tempDirectoryCorruptAndEscapingFixturesDegradeCoverageToIncomplete() throws {
         #expect(throws: SpaceGuardError.self) {
-            _ = try FixtureTempRoot(rootURL: URL(fileURLWithPath: "/"))
+            _ = try PosixScopedSignalRoot(rootURL: URL(fileURLWithPath: "/"))
         }
 
         let sandbox = try TempFixtureSandbox()
@@ -896,7 +896,7 @@ struct OwnershipGraphTests {
         #expect(receiptBatch.receipts.count == 1)
         #expect(receiptBatch.readFailures.count == 2)
 
-        let validID = try sandbox.root.inspectDirectoryIdentity(at: validAppURL)
+        let validID = try sandbox.root.inspectDirectoryIdentity(at: validAppURL).identity
         let validResult = try collector.collectAppRecord(
             installation: validID,
             atAppURL: validAppURL,
@@ -929,272 +929,110 @@ struct OwnershipGraphTests {
         #expect(assessment.ownershipClassification == .uncertainDueToCoverageGap)
         #expect(!assessment.defaultSelected)
     }
-}
 
-// MARK: - 测试文件私有：隔离临时目录 Plist 读取器与沙盒辅助（绝不调 Security 或扫描系统目录）
+    @Test func posixScopedSignalReadersRejectRootSwapOversizedPlistSymlinkAndDirectoryCap() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardScopedReaders-\(UUID().uuidString)", isDirectory: true)
+        let scopedRootURL = base.appendingPathComponent("ScopeRoot", isDirectory: true)
+        let outsideDirURL = base.appendingPathComponent("Outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: scopedRootURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDirURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
 
-private struct FixtureTempRoot {
-    let canonicalPath: String
-    let declaredPath: String
-    let identity: FileIdentity
+        // 1. ConservativeUnknownCodeSignatureReader 始终保守返回 .unknown 且可信字段为空
+        let conservativeSig = ConservativeUnknownCodeSignatureReader().readCodeSignature(atAppURL: scopedRootURL)
+        #expect(conservativeSig.signatureState == .unknown)
+        #expect(conservativeSig.trustedTeamID == nil)
+        #expect(conservativeSig.trustedApplicationGroups.isEmpty)
 
-    init(rootURL: URL) throws {
-        let rawPath = Self.trimTrailingSlash(rootURL.path)
-        guard rawPath.hasPrefix("/"), !rawPath.utf8.contains(0), rawPath != "/" else {
-            throw SpaceGuardError.invalidPath(path: rawPath, reason: "测试临时根路径非法或拒绝 '/'")
-        }
-        guard let resolvedPtr = Darwin.realpath(rawPath, nil) else {
-            throw SpaceGuardError.systemCallFailed(operation: "realpath", path: rawPath, errnoCode: errno)
-        }
-        defer { free(resolvedPtr) }
-        let resolvedPath = Self.trimTrailingSlash(String(cString: resolvedPtr))
-        guard resolvedPath != "/" else {
-            throw SpaceGuardError.invalidPath(path: resolvedPath, reason: "测试临时根不允许解析为 '/'")
-        }
-
-        let fd = Darwin.open(resolvedPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        if fd < 0 {
-            throw SpaceGuardError.systemCallFailed(operation: "open", path: resolvedPath, errnoCode: errno)
-        }
-        defer { _ = Darwin.close(fd) }
-
-        self.canonicalPath = resolvedPath
-        self.declaredPath = rawPath
-        self.identity = try Self.statIdentity(fd: fd, path: resolvedPath, expectDirectory: true)
-    }
-
-    func resolveRelativeComponents(for targetURL: URL) throws -> (canonicalTargetPath: String, components: [String]) {
-        let rawPath = Self.trimTrailingSlash(targetURL.path)
-        let parts = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard rawPath.hasPrefix("/"), !rawPath.utf8.contains(0), !parts.contains("."), !parts.contains("..") else {
-            throw SpaceGuardError.invalidPath(path: rawPath, reason: "测试目标路径非法")
+        // 2. 超过 maxPlistBytes (1024) 的 Info.plist 必须被 FD 有界读取熔断拒绝
+        let boundedScope = try PosixScopedSignalRoot(rootURL: scopedRootURL, maxPlistBytes: 1024, maxDirectoryEntries: 2)
+        let oversizedAppURL = scopedRootURL.appendingPathComponent("Apps/Huge.app", isDirectory: true)
+        let oversizedContentsURL = oversizedAppURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: oversizedContentsURL, withIntermediateDirectories: true)
+        let oversizedPlistData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "com.example.huge",
+                "CFBundleDisplayName": String(repeating: "A", count: 2048)
+            ],
+            format: .xml,
+            options: 0
+        )
+        try oversizedPlistData.write(to: oversizedContentsURL.appendingPathComponent("Info.plist"))
+        let bundleReader = PosixScopedBundleInfoReader(scope: boundedScope)
+        #expect(throws: SpaceGuardError.self) {
+            _ = try bundleReader.readBundleInfo(atAppURL: oversizedAppURL)
         }
 
-        let suffix: String?
-        if rawPath == canonicalPath || rawPath == declaredPath {
-            suffix = ""
-        } else if rawPath.hasPrefix(canonicalPath + "/") {
-            suffix = String(rawPath.dropFirst(canonicalPath.count + 1))
-        } else if rawPath.hasPrefix(declaredPath + "/") {
-            suffix = String(rawPath.dropFirst(declaredPath.count + 1))
-        } else {
-            suffix = nil
+        // 3. 中间目录符号链接逃逸与 .. 越界必须被 O_NOFOLLOW 拒绝
+        let outsideAppURL = outsideDirURL.appendingPathComponent("Secret.app", isDirectory: true)
+        let outsideContents = outsideAppURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideContents, withIntermediateDirectories: true)
+        let validInfoData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.example.secret"],
+            format: .xml,
+            options: 0
+        )
+        try validInfoData.write(to: outsideContents.appendingPathComponent("Info.plist"))
+        let symlinkParent = scopedRootURL.appendingPathComponent("EscapeApps")
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: outsideDirURL)
+        #expect(throws: SpaceGuardError.self) {
+            _ = try bundleReader.readBundleInfo(atAppURL: symlinkParent.appendingPathComponent("Secret.app"))
+        }
+        #expect(throws: SpaceGuardError.self) {
+            _ = try bundleReader.readBundleInfo(atAppURL: scopedRootURL.appendingPathComponent("../Outside/Secret.app"))
         }
 
-        guard let suffix else {
-            throw SpaceGuardError.invalidPath(path: rawPath, reason: "目标不在测试临时根内")
+        // 4. 收据目录条目超过 maxDirectoryEntries (2) 时必须截断并显式记入 readFailures
+        let receiptsDir = scopedRootURL.appendingPathComponent("Receipts", isDirectory: true)
+        try FileManager.default.createDirectory(at: receiptsDir, withIntermediateDirectories: true)
+        for index in 1...3 {
+            let receiptData = try PropertyListSerialization.data(
+                fromPropertyList: [
+                    "PackageIdentifier": "com.example.pkg.\(index)",
+                    "InstallPrefixPath": scopedRootURL.path,
+                    "OwnedPaths": ["Library/Caches/pkg\(index)"]
+                ],
+                format: .xml,
+                options: 0
+            )
+            try receiptData.write(to: receiptsDir.appendingPathComponent("pkg-\(index).plist"))
         }
-        let components = suffix.isEmpty ? [] : suffix.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        let canonical = components.isEmpty ? canonicalPath : canonicalPath + "/" + components.joined(separator: "/")
-        return (canonical, components)
-    }
+        let receiptReader = PosixScopedPackageReceiptReader(scope: boundedScope)
+        let batch = try receiptReader.readReceipts(fromDirectoryURL: receiptsDir)
+        #expect(batch.receipts.count == 2)
+        #expect(batch.readFailures.count == 1)
 
-    func canonicalizePathIfInside(_ rawPath: String) -> String {
-        guard let normalized = InstalledAppRecord.normalizeLexicalAbsolutePath(rawPath) else { return rawPath }
-        if normalized == declaredPath { return canonicalPath }
-        if normalized.hasPrefix(declaredPath + "/") {
-            return canonicalPath + String(normalized.dropFirst(declaredPath.count))
-        }
-        return normalized
-    }
+        // 5. 锚定根目录被重命名替换为同路径新目录（新 inode）时，读取器必须以 toctouMismatch 拦截
+        let validAppURL = scopedRootURL.appendingPathComponent("Apps/Small.app", isDirectory: true)
+        let validContents = validAppURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: validContents, withIntermediateDirectories: true)
+        try validInfoData.write(to: validContents.appendingPathComponent("Info.plist"))
+        let beforeSwap = try bundleReader.readBundleInfo(atAppURL: validAppURL)
+        #expect(beforeSwap.bundleID == "com.example.secret")
 
-    func inspectDirectoryIdentity(at directoryURL: URL) throws -> FileIdentity {
-        let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
-        _ = Darwin.close(opened.fd)
-        return opened.identity
-    }
-
-    func readPlistDictionary(at fileURL: URL) throws -> (dictionary: [String: Any], canonicalPath: String) {
-        let opened = try openAnchoredDescriptor(for: fileURL, expectDirectory: false)
-        defer { _ = Darwin.close(opened.fd) }
-
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while true {
-            let count = buffer.withUnsafeMutableBytes { raw -> ssize_t in
-                guard let base = raw.baseAddress else { return 0 }
-                return Darwin.read(opened.fd, base, raw.count)
-            }
-            if count == 0 { break }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw SpaceGuardError.systemCallFailed(operation: "read", path: opened.canonicalPath, errnoCode: errno)
-            }
-            data.append(buffer, count: count)
-        }
-
-        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
-        guard let dict = obj as? [String: Any] else {
-            throw SpaceGuardError.invalidPath(path: opened.canonicalPath, reason: "plist 根节点必须为字典")
-        }
-        return (dict, opened.canonicalPath)
-    }
-
-    func listDirectoryEntryNames(at directoryURL: URL) throws -> (names: [String], canonicalPath: String) {
-        let opened = try openAnchoredDescriptor(for: directoryURL, expectDirectory: true)
-        guard let dirPtr = Darwin.fdopendir(opened.fd) else {
-            let code = errno
-            _ = Darwin.close(opened.fd)
-            throw SpaceGuardError.systemCallFailed(operation: "fdopendir", path: opened.canonicalPath, errnoCode: code)
-        }
-        defer { _ = Darwin.closedir(dirPtr) }
-
-        var names: [String] = []
-        while let entry = Darwin.readdir(dirPtr) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-            }
-            if name != "." && name != ".." {
-                names.append(name)
-            }
-        }
-        return (names.sorted(), opened.canonicalPath)
-    }
-
-    private func openAnchoredDescriptor(
-        for targetURL: URL,
-        expectDirectory: Bool
-    ) throws -> (fd: Int32, identity: FileIdentity, canonicalPath: String) {
-        let resolved = try resolveRelativeComponents(for: targetURL)
-        var currentFD = Darwin.open(canonicalPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        if currentFD < 0 {
-            throw SpaceGuardError.systemCallFailed(operation: "open", path: canonicalPath, errnoCode: errno)
-        }
+        let swappedAsideURL = base.appendingPathComponent("ScopeRootOld", isDirectory: true)
+        try FileManager.default.moveItem(at: scopedRootURL, to: swappedAsideURL)
+        try FileManager.default.createDirectory(at: validContents, withIntermediateDirectories: true)
+        try validInfoData.write(to: validContents.appendingPathComponent("Info.plist"))
 
         do {
-            let rootStat = try Self.statIdentity(fd: currentFD, path: canonicalPath, expectDirectory: true)
-            if resolved.components.isEmpty {
-                guard expectDirectory else {
-                    throw SpaceGuardError.invalidPath(path: canonicalPath, reason: "期望文件但目标是根目录")
-                }
-                return (currentFD, rootStat, resolved.canonicalTargetPath)
-            }
-
-            var currentPath = canonicalPath
-            for (index, part) in resolved.components.enumerated() {
-                let isLast = (index == resolved.components.count - 1)
-                let dirFlag = isLast ? expectDirectory : true
-                let flags: Int32 = dirFlag ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW) : (O_RDONLY | O_NOFOLLOW)
-                currentPath += "/" + part
-                let nextFD = Darwin.openat(currentFD, part, flags)
-                if nextFD < 0 {
-                    throw SpaceGuardError.systemCallFailed(operation: "openat", path: currentPath, errnoCode: errno)
-                }
-                _ = Darwin.close(currentFD)
-                currentFD = nextFD
-                let id = try Self.statIdentity(fd: currentFD, path: currentPath, expectDirectory: dirFlag)
-                if isLast {
-                    return (currentFD, id, resolved.canonicalTargetPath)
-                }
-            }
-            throw SpaceGuardError.invalidPath(path: resolved.canonicalTargetPath, reason: "空遍历状态")
-        } catch {
-            _ = Darwin.close(currentFD)
-            throw error
-        }
-    }
-
-    private static func statIdentity(fd: Int32, path: String, expectDirectory: Bool) throws -> FileIdentity {
-        var st = stat()
-        if Darwin.fstat(fd, &st) != 0 {
-            throw SpaceGuardError.systemCallFailed(operation: "fstat", path: path, errnoCode: errno)
-        }
-        let kind = st.st_mode & S_IFMT
-        if kind == S_IFLNK || (expectDirectory && kind != S_IFDIR) || (!expectDirectory && kind != S_IFREG) {
-            throw SpaceGuardError.invalidPath(path: path, reason: "文件类型不符合预期或命中符号链接")
-        }
-        return FileIdentity(volumeID: UInt64(UInt32(bitPattern: st.st_dev)), fileID: UInt64(st.st_ino))
-    }
-
-    private static func trimTrailingSlash(_ path: String) -> String {
-        var result = path
-        while result.count > 1 && result.hasSuffix("/") { result.removeLast() }
-        return result
-    }
-}
-
-private struct FixtureTempBundleInfoReader: BundleInfoReading {
-    let root: FixtureTempRoot
-
-    func readBundleInfo(atAppURL appURL: URL) throws -> AppBundleInfoSignal {
-        _ = try root.inspectDirectoryIdentity(at: appURL)
-        let infoURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-        let parsed = try root.readPlistDictionary(at: infoURL)
-        guard let bundleID = parsed.dictionary["CFBundleIdentifier"] as? String, !bundleID.isEmpty else {
-            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: "缺少 CFBundleIdentifier")
-        }
-        return AppBundleInfoSignal(
-            bundleID: bundleID,
-            displayName: parsed.dictionary["CFBundleDisplayName"] as? String,
-            shortVersion: parsed.dictionary["CFBundleShortVersionString"] as? String
-        )
-    }
-}
-
-private struct FixtureTempSandboxContainerReader: SandboxContainerReading {
-    let root: FixtureTempRoot
-
-    func readContainerMetadata(atContainerURL containerURL: URL) throws -> SandboxContainerSignal {
-        _ = try root.inspectDirectoryIdentity(at: containerURL)
-        let canonicalContainer = try root.resolveRelativeComponents(for: containerURL).canonicalTargetPath
-        let metaURL = containerURL.appendingPathComponent(".com.apple.containermanagerd.metadata.plist", isDirectory: false)
-        let parsed = try root.readPlistDictionary(at: metaURL)
-        guard let metadataID = parsed.dictionary["MCMMetadataIdentifier"] as? String, !metadataID.isEmpty else {
-            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: "缺少 MCMMetadataIdentifier")
-        }
-        let contentClass = (parsed.dictionary["MCMMetadataContentClass"] as? NSNumber)?.intValue
-        let isGroup = (contentClass == 7)
-            || URL(fileURLWithPath: canonicalContainer).deletingLastPathComponent().lastPathComponent == "Group Containers"
-        return SandboxContainerSignal(
-            metadataIdentifier: metadataID,
-            containerPath: canonicalContainer,
-            isGroupContainer: isGroup
-        )
-    }
-}
-
-private struct FixtureTempPackageReceiptReader: PackageReceiptReading {
-    let root: FixtureTempRoot
-
-    func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal {
-        let parsed = try root.readPlistDictionary(at: receiptURL)
-        guard let packageID = parsed.dictionary["PackageIdentifier"] as? String, !packageID.isEmpty else {
-            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: "缺少 PackageIdentifier")
-        }
-        let prefix = root.canonicalizePathIfInside((parsed.dictionary["InstallPrefixPath"] as? String) ?? "/")
-        let rawPaths = (parsed.dictionary["OwnedPaths"] as? [String]) ?? []
-        let owned = rawPaths.compactMap { entry -> String? in
-            let full = entry.hasPrefix("/") ? entry : (prefix == "/" ? "/\(entry)" : "\(prefix)/\(entry)")
-            return InstalledAppRecord.normalizeLexicalAbsolutePath(root.canonicalizePathIfInside(full))
-        }
-        return PackageReceiptSignal(
-            packageID: packageID,
-            installPrefixPath: prefix,
-            ownedPaths: owned,
-            receiptPath: parsed.canonicalPath
-        )
-    }
-
-    func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
-        let listing = try root.listDirectoryEntryNames(at: directoryURL)
-        var receipts: [PackageReceiptSignal] = []
-        var failures: [SignalReadFailure] = []
-        for name in listing.names where name.hasSuffix(".plist") {
-            let entryURL = URL(fileURLWithPath: listing.canonicalPath, isDirectory: true)
-                .appendingPathComponent(name, isDirectory: false)
-            do {
-                receipts.append(try readReceipt(atURL: entryURL))
-            } catch {
-                failures.append(SignalReadFailure(path: entryURL.path, kind: .packageReceipt, reason: error.localizedDescription))
+            _ = try bundleReader.readBundleInfo(atAppURL: validAppURL)
+            Issue.record("根目录被替换后必须抛 toctouMismatch")
+        } catch let error as SpaceGuardError {
+            guard case .toctouMismatch = error else {
+                Issue.record("期望 toctouMismatch，实际为: \(error)")
+                return
             }
         }
-        return PackageReceiptBatchResult(receipts: receipts, readFailures: failures)
     }
 }
+
+// MARK: - 隔离临时目录测试沙盒辅助（直接复用生产级 PosixScopedSignalRoot 与信号读取器）
 
 private struct TempFixtureSandbox {
     let baseURL: URL
-    let root: FixtureTempRoot
+    let root: PosixScopedSignalRoot
     let databaseURL: URL
 
     init() throws {
@@ -1203,7 +1041,7 @@ private struct TempFixtureSandbox {
         let rootDir = base.appendingPathComponent("Root", isDirectory: true)
         try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         self.baseURL = base
-        self.root = try FixtureTempRoot(rootURL: rootDir)
+        self.root = try PosixScopedSignalRoot(rootURL: rootDir)
         self.databaseURL = base.appendingPathComponent("ledger.sqlite", isDirectory: false)
     }
 
@@ -1260,10 +1098,10 @@ private struct TempFixtureSandbox {
         codeSignatureReader: (any CodeSignatureReading)? = nil
     ) -> AppIdentitySignalCollector {
         AppIdentitySignalCollector(
-            bundleInfoReader: FixtureTempBundleInfoReader(root: root),
+            bundleInfoReader: PosixScopedBundleInfoReader(scope: root),
             codeSignatureReader: codeSignatureReader ?? StubCodeSignatureReader(entries: [:]),
-            containerReader: FixtureTempSandboxContainerReader(root: root),
-            receiptReader: FixtureTempPackageReceiptReader(root: root)
+            containerReader: PosixScopedSandboxContainerReader(scope: root),
+            receiptReader: PosixScopedPackageReceiptReader(scope: root)
         )
     }
 
