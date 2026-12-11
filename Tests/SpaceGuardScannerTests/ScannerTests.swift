@@ -458,18 +458,36 @@ struct ScannerTests {
             try Data(repeating: UInt8(idx), count: 4096).write(to: sub.appendingPathComponent("f.dat"))
         }
 
-        let slowSampler = SlowDirectorySampler(delayNanoseconds: 25_000_000)
-        let scanner = ScannerActor(sampler: slowSampler)
+        let firstProgressEntered = BoundedScannerGate<Void>(label: "scanner.firstProgressEntered")
+        let releaseFirstProgress = BoundedScannerGate<Void>(label: "scanner.releaseFirstProgress")
+        let pauseWaiterRegistered = BoundedScannerGate<Void>(label: "scanner.pauseWaiterRegistered")
+        let scanner = ScannerActor(
+            onPauseWaiterRegistered: {
+                pauseWaiterRegistered.finish(.success(()))
+            }
+        )
 
         let scanTask = Task {
             try await scanner.scan(
                 rootURL: root,
                 configuration: ScanConfiguration(yieldIntervalDirectories: 1)
-            )
+            ) { _ in
+                if firstProgressEntered.finish(.success(())) {
+                    _ = try? await releaseFirstProgress.wait(timeoutSeconds: 2.0)
+                }
+            }
+        }
+        defer {
+            releaseFirstProgress.finish(.success(()))
+            scanTask.cancel()
         }
 
-        try await Task.sleep(nanoseconds: 10_000_000)
+        try await firstProgressEntered.wait(timeoutSeconds: 2.0)
         await scanner.pause()
+        #expect(await scanner.state == .paused)
+
+        releaseFirstProgress.finish(.success(()))
+        try await pauseWaiterRegistered.wait(timeoutSeconds: 2.0)
 
         // 通过外层 Task.cancel() 中止处于暂停等待中的扫描
         scanTask.cancel()
@@ -504,22 +522,32 @@ struct ScannerTests {
         defer { Task { try? await storage.close() } }
 
         let scanner = ScannerActor()
-        let taskBox = TaskCancelBox()
+        let finalProgressEntered = BoundedScannerGate<Void>(label: "scanner.finalProgressEntered")
+        let releaseAfterCancel = BoundedScannerGate<Void>(label: "scanner.releaseAfterCancel")
+        let progressCallbackCount = AtomicCounter()
 
         let scanTask = Task {
             try await scanner.scan(
                 rootURL: root,
-                configuration: ScanConfiguration(yieldIntervalDirectories: 1),
+                configuration: ScanConfiguration(yieldIntervalDirectories: 10),
                 storage: storage
             ) { _ in
-                // 在最后一轮进度回调挂起点取消外层 Task
-                taskBox.cancelHeldTask()
-                await Task.yield()
+                progressCallbackCount.increment()
+                finalProgressEntered.finish(.success(()))
+                _ = try? await releaseAfterCancel.wait(timeoutSeconds: 2.0)
             }
         }
-        taskBox.hold(scanTask)
+        defer {
+            releaseAfterCancel.finish(.success(()))
+            scanTask.cancel()
+        }
+
+        try await finalProgressEntered.wait(timeoutSeconds: 2.0)
+        scanTask.cancel()
+        releaseAfterCancel.finish(.success(()))
 
         let result = try await scanTask.value
+        #expect(progressCallbackCount.value == 1)
         #expect(result.status == .cancelled)
         #expect(result.coverageScope == .partialCancelled)
         #expect(result.isBaselineSnapshotEligible == false)
@@ -532,6 +560,86 @@ struct ScannerTests {
         let rootID = try sampleIdentityForTest(at: root.path)
         let storedSnapshots = try await storage.snapshots(for: rootID)
         #expect(storedSnapshots.isEmpty)
+    }
+
+    @Test("受锁单终态同步门在超时、取消与重复终结场景下均确定性收敛")
+    func boundedScannerGateCleansUpOnTimeoutCancelAndDuplicateFinish() async throws {
+        // 1. 有限超时收敛为 ScannerTestGateError.timedOut，后续异类与同类 finish 均返回 false
+        let timedOutGate = BoundedScannerGate<Void>(label: "scannerSelfTest.timeout")
+        do {
+            try await timedOutGate.wait(timeoutSeconds: 0.03)
+            Issue.record("超时门控应当抛出 ScannerTestGateError.timedOut")
+        } catch let error as ScannerTestGateError {
+            #expect(error == .timedOut("scannerSelfTest.timeout"))
+        }
+        #expect(timedOutGate.isCompleted)
+        #expect(!timedOutGate.finish(.success(())))
+        #expect(!timedOutGate.finish(.failure(ScannerTestGateError.timedOut("scannerSelfTest.timeout"))))
+
+        // 2. 挂起中取消收敛为 CancellationError，后续 .success 与 CancellationError 均返回 false
+        let cancelledGate = BoundedScannerGate<Void>(label: "scannerSelfTest.cancelInFlight")
+        let startedGate = BoundedScannerGate<Void>(label: "scannerSelfTest.cancelStarted")
+        let waitingTask = Task {
+            startedGate.finish(.success(()))
+            try await cancelledGate.wait(timeoutSeconds: 2.0)
+        }
+        defer { waitingTask.cancel() }
+        try await startedGate.wait(timeoutSeconds: 2.0)
+        waitingTask.cancel()
+        do {
+            try await waitingTask.value
+            Issue.record("取消门控应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        #expect(cancelledGate.isCompleted)
+        #expect(!cancelledGate.finish(.success(())))
+        #expect(!cancelledGate.finish(.failure(CancellationError())))
+
+        // 3. 先终结后登记：立即可得终态不挂起
+        let preTimedOutGate = BoundedScannerGate<Void>(label: "scannerSelfTest.preTimeout")
+        #expect(preTimedOutGate.finish(.failure(ScannerTestGateError.timedOut("scannerSelfTest.preTimeout"))))
+        #expect(!preTimedOutGate.finish(.failure(ScannerTestGateError.timedOut("scannerSelfTest.preTimeout"))))
+        do {
+            try await preTimedOutGate.wait(timeoutSeconds: 2.0)
+            Issue.record("先超时后登记应当立即抛出 ScannerTestGateError.timedOut")
+        } catch let error as ScannerTestGateError {
+            #expect(error == .timedOut("scannerSelfTest.preTimeout"))
+        }
+
+        // 4. 提前已取消的 Task 调用 wait 立即抛出 CancellationError 并收敛
+        let preCancelledGate = BoundedScannerGate<Void>(label: "scannerSelfTest.preCancelled")
+        let preCancelReady = BoundedScannerGate<Void>(label: "scannerSelfTest.preCancelReady")
+        let preCancelGo = BoundedScannerGate<Void>(label: "scannerSelfTest.preCancelGo")
+        defer { preCancelGo.finish(.success(())) }
+        let preCancelledTask = Task {
+            preCancelReady.finish(.success(()))
+            _ = try? await preCancelGo.wait(timeoutSeconds: 2.0)
+            try await preCancelledGate.wait(timeoutSeconds: 2.0)
+        }
+        defer { preCancelledTask.cancel() }
+        try await preCancelReady.wait(timeoutSeconds: 2.0)
+        preCancelledTask.cancel()
+        preCancelGo.finish(.success(()))
+        do {
+            try await preCancelledTask.value
+            Issue.record("提前取消的 Task 等待门控应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        #expect(preCancelledGate.isCompleted)
+
+        // 5. 同类重复信号：仅首次赢得单终态迁移返回 true
+        let valueRaceGate = BoundedScannerGate<Int>(label: "scannerSelfTest.valueRace")
+        #expect(valueRaceGate.finish(.success(1)))
+        #expect(!valueRaceGate.finish(.success(2)))
+        #expect(!valueRaceGate.finish(.failure(CancellationError())))
+        #expect(try await valueRaceGate.wait(timeoutSeconds: 2.0) == 1)
+
+        let cancelRaceGate = BoundedScannerGate<Void>(label: "scannerSelfTest.cancelRace")
+        #expect(cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.failure(CancellationError())))
+        #expect(!cancelRaceGate.finish(.success(())))
     }
     @Test("终态事务失败不会提前公开扫描快照", arguments: [false, true])
     func snapshotPublicationRollsBackWithTerminalState(bulk: Bool) async throws {
@@ -709,21 +817,107 @@ struct ScannerTests {
 
 // MARK: - 测试辅助工具与注入适配器
 
-private final class TaskCancelBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var task: Task<ScanResult, Error>?
+private enum ScannerTestGateError: Error, Equatable, Sendable {
+    case timedOut(String)
+}
 
-    func hold(_ task: Task<ScanResult, Error>) {
-        lock.lock()
-        self.task = task
-        lock.unlock()
+/// 受锁保护的单终态同步门：仅首次赢得终态迁移的调用返回 `true`，并严格在锁外唤醒 continuation。
+private final class BoundedScannerGate<Value: Sendable>: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
     }
 
-    func cancelHeldTask() {
-        lock.lock()
-        let target = task
-        lock.unlock()
-        target?.cancel()
+    let label: String
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    init(label: String) {
+        self.label = label
+    }
+
+    var isCompleted: Bool {
+        lock.withLock {
+            if case .completed = state {
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func finish(_ result: Result<Value, Error>) -> Bool {
+        let outcome: (didFinish: Bool, waiterToResume: CheckedContinuation<Value, Error>?) = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return (true, nil)
+            case let .waiting(continuation):
+                state = .completed(result)
+                return (true, continuation)
+            case .completed:
+                return (false, nil)
+            }
+        }
+        outcome.waiterToResume?.resume(with: result)
+        return outcome.didFinish
+    }
+
+    func register(_ continuation: CheckedContinuation<Value, Error>) -> Result<Value, Error>? {
+        lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return .failure(ScannerTestGateError.timedOut("\(label): duplicate waiter"))
+            case let .completed(result):
+                return result
+            }
+        }
+    }
+
+    func wait(timeoutSeconds: Double = 2.0) async throws -> Value {
+        try await awaitBoundedScannerGate(self, timeoutSeconds: timeoutSeconds)
+    }
+}
+
+private func awaitBoundedScannerGate<Value: Sendable>(
+    _ gate: BoundedScannerGate<Value>,
+    timeoutSeconds: Double = 2.0
+) async throws -> Value {
+    let timeoutTask = Task {
+        try? await Task.sleep(for: .seconds(timeoutSeconds))
+        guard !Task.isCancelled else { return }
+        gate.finish(.failure(ScannerTestGateError.timedOut(gate.label)))
+    }
+    defer { timeoutTask.cancel() }
+
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            if Task.isCancelled {
+                gate.finish(.failure(CancellationError()))
+            }
+            if let immediate = gate.register(continuation) {
+                continuation.resume(with: immediate)
+            }
+        }
+    } onCancel: {
+        gate.finish(.failure(CancellationError()))
+    }
+}
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock { count += 1 }
     }
 }
 
@@ -784,27 +978,5 @@ private final class MockFileSystemSampler: FileSystemSampling, @unchecked Sendab
 
     func volumeUUID(for path: String) -> UUID? {
         nil
-    }
-}
-
-private struct SlowDirectorySampler: FileSystemSampling {
-    let delayNanoseconds: UInt64
-    private let inner = LocalPosixFileSystemSampler()
-
-    func canonicalizeRootPath(_ path: String) -> String {
-        inner.canonicalizeRootPath(path)
-    }
-
-    func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
-        inner.sampleMetadata(at: path, observedAt: observedAt)
-    }
-
-    func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
-        usleep(useconds_t(delayNanoseconds / 1000))
-        return inner.listDirectory(at: path, observedAt: observedAt)
-    }
-
-    func volumeUUID(for path: String) -> UUID? {
-        inner.volumeUUID(for: path)
     }
 }

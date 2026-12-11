@@ -83,6 +83,7 @@ public actor ScannerActor {
     public typealias ProgressHandler = @Sendable (ScanProgress) async -> Void
 
     private let sampler: any FileSystemSampling
+    private let onPauseWaiterRegistered: (@Sendable () -> Void)?
 
     /// 当前运行状态
     public private(set) var state: ScannerRunState = .idle
@@ -97,6 +98,15 @@ public actor ScannerActor {
     /// - Parameter sampler: 文件系统只读采样器，默认使用 `LocalPosixFileSystemSampler`。
     public init(sampler: any FileSystemSampling = LocalPosixFileSystemSampler()) {
         self.sampler = sampler
+        self.onPauseWaiterRegistered = nil
+    }
+
+    internal init(
+        sampler: any FileSystemSampling = LocalPosixFileSystemSampler(),
+        onPauseWaiterRegistered: (@Sendable () -> Void)?
+    ) {
+        self.sampler = sampler
+        self.onPauseWaiterRegistered = onPauseWaiterRegistered
     }
 
     /// 暂停正在进行的扫描（在下一个目录检查点生效，不跨越未恢复的线程 I/O 策略）。
@@ -483,6 +493,7 @@ public actor ScannerActor {
             return
         }
         resumeContinuations[id] = (generation: generation, continuation: continuation)
+        onPauseWaiterRegistered?()
     }
 
     private func cancelPauseWaiter(id: UUID, generation: UInt64) {
