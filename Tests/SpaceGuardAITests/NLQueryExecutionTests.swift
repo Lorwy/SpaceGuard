@@ -3,57 +3,193 @@ import Foundation
 import SpaceGuardCore
 import Testing
 
-private actor CountingIndexProvider: NLQueryReadOnlyIndexProviding {
-    private(set) var loadCount: Int = 0
-    private(set) var lastRequestedMaxRecords: Int?
-    private let delayNanoseconds: UInt64
-    private let snapshot: NLQueryIndexSnapshot
+private struct NLQueryExecutionWaitTimeoutError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
 
-    init(snapshot: NLQueryIndexSnapshot, delayNanoseconds: UInt64 = 0) {
-        self.snapshot = snapshot
-        self.delayNanoseconds = delayNanoseconds
+/// 受锁单终态等待门：保证无论“信号 / 超时 / 取消”与“continuation 登记”谁先发生，
+/// 均恰好以单一终态完成一次 `CheckedContinuation`。
+private final class BoundedAIGate<Value: Sendable>: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Value, Error>)
+        case completed(Result<Value, Error>)
     }
 
-    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
-        loadCount += 1
-        lastRequestedMaxRecords = maxRecords
-        if delayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: delayNanoseconds)
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    func register(_ continuation: CheckedContinuation<Value, Error>) {
+        let immediate: Result<Value, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return nil
+            case .completed(let result):
+                return result
+            }
         }
-        try Task.checkCancellation()
-        return snapshot
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func complete(with result: Result<Value, Error>) {
+        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return nil
+            case .waiting(let cont):
+                state = .completed(result)
+                return cont
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
     }
 }
 
-private actor SuspendableIndexProvider: NLQueryReadOnlyIndexProviding {
-    private var snapshot: NLQueryIndexSnapshot
-    private var waiter: CheckedContinuation<Void, Never>?
-    private var resumedEarly = false
-    private(set) var isSuspended = false
+private func awaitBoundedAIGate<Value: Sendable>(
+    gate: BoundedAIGate<Value>,
+    timeoutMessage: String,
+    timeoutSeconds: TimeInterval,
+    onTerminate: @escaping @Sendable () -> BoundedAIGate<Value>?
+) async throws -> Value {
+    try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { cont in
+                    gate.register(cont)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                let error = NLQueryExecutionWaitTimeoutError(message: "\(timeoutMessage)（\(timeoutSeconds)s）")
+                let target = onTerminate() ?? gate
+                target.complete(with: .failure(error))
+                throw error
+            }
+            guard let first = try await group.next() else {
+                throw NLQueryExecutionWaitTimeoutError(message: timeoutMessage)
+            }
+            group.cancelAll()
+            return first
+        }
+    } onCancel: {
+        let target = onTerminate() ?? gate
+        target.complete(with: .failure(CancellationError()))
+    }
+}
+
+private actor CountingIndexProvider: NLQueryReadOnlyIndexProviding {
+    private(set) var loadCount: Int = 0
+    private(set) var lastRequestedMaxRecords: Int?
+    private let snapshot: NLQueryIndexSnapshot
 
     init(snapshot: NLQueryIndexSnapshot) {
         self.snapshot = snapshot
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
-        _ = maxRecords
-        if !resumedEarly {
-            isSuspended = true
-            await withCheckedContinuation { continuation in
-                waiter = continuation
-            }
-        }
+        loadCount += 1
+        lastRequestedMaxRecords = maxRecords
+        try Task.checkCancellation()
         return snapshot
+    }
+}
+
+private final class SuspendableIndexProvider: NLQueryReadOnlyIndexProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let snapshot: NLQueryIndexSnapshot
+    private let loadTimeoutSeconds: TimeInterval
+    private var resumedEarly = false
+    private var rawIsSuspended = false
+    private var loadGate: (id: UUID, gate: BoundedAIGate<NLQueryIndexSnapshot>)?
+    private var suspendedWaiters: [(id: UUID, gate: BoundedAIGate<Void>)] = []
+
+    init(snapshot: NLQueryIndexSnapshot, loadTimeoutSeconds: TimeInterval = 2.0) {
+        self.snapshot = snapshot
+        self.loadTimeoutSeconds = loadTimeoutSeconds
+    }
+
+    var isSuspended: Bool {
+        lock.withLock { rawIsSuspended }
+    }
+
+    func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
+        _ = maxRecords
+        let gateID = UUID()
+        let gate = BoundedAIGate<NLQueryIndexSnapshot>()
+        let (shouldReturnImmediately, waiters) = lock.withLock { () -> (Bool, [BoundedAIGate<Void>]) in
+            if resumedEarly {
+                return (true, [])
+            }
+            rawIsSuspended = true
+            loadGate = (id: gateID, gate: gate)
+            let ready = suspendedWaiters.map(\.gate)
+            suspendedWaiters.removeAll()
+            return (false, ready)
+        }
+        waiters.forEach { $0.complete(with: .success(())) }
+        if shouldReturnImmediately {
+            return snapshot
+        }
+
+        return try await awaitBoundedAIGate(
+            gate: gate,
+            timeoutMessage: "等待 NLQuery 挂起加载恢复超时",
+            timeoutSeconds: loadTimeoutSeconds,
+            onTerminate: { [self] in
+                lock.withLock {
+                    rawIsSuspended = false
+                    guard loadGate?.id == gateID else { return nil }
+                    let current = loadGate?.gate
+                    loadGate = nil
+                    return current
+                }
+            }
+        )
+    }
+
+    func waitUntilSuspended(timeoutSeconds: TimeInterval = 2.0) async throws {
+        let waiterID = UUID()
+        let gate = BoundedAIGate<Void>()
+        let alreadySuspended = lock.withLock { () -> Bool in
+            if rawIsSuspended { return true }
+            suspendedWaiters.append((id: waiterID, gate: gate))
+            return false
+        }
+        if alreadySuspended { return }
+
+        try await awaitBoundedAIGate(
+            gate: gate,
+            timeoutMessage: "等待 SuspendableIndexProvider 进入挂起超时",
+            timeoutSeconds: timeoutSeconds,
+            onTerminate: { [self] in
+                lock.withLock {
+                    guard let idx = suspendedWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    return suspendedWaiters.remove(at: idx).gate
+                }
+            }
+        )
     }
 
     func resume() {
-        isSuspended = false
-        if let continuation = waiter {
-            waiter = nil
-            continuation.resume()
-        } else {
+        let gate = lock.withLock { () -> BoundedAIGate<NLQueryIndexSnapshot>? in
+            rawIsSuspended = false
+            if let current = loadGate?.gate {
+                loadGate = nil
+                return current
+            }
             resumedEarly = true
+            return nil
         }
+        gate?.complete(with: .success(snapshot))
     }
 }
 
@@ -266,7 +402,7 @@ struct NLQueryExecutionTests {
         #expect(coverage == .partialPermissionGap)
     }
 
-    @Test func rejectsCorruptedIndexInvalidClockMutatingQueriesAndRespectsCancellation() async {
+    @Test func rejectsCorruptedIndexInvalidClockMutatingQueriesAndRespectsCancellation() async throws {
         let duplicateID = UUID()
         let corruptedExecutor = NLQueryReadOnlyExecutor(
             indexProvider: InMemoryNLQueryIndexProvider(
@@ -313,21 +449,20 @@ struct NLQueryExecutionTests {
         #expect(!error.message(locale: .zhHans).contains("secret"))
         #expect(!error.message(locale: .en).contains("secret"))
 
-        let slowProvider = CountingIndexProvider(
-            snapshot: NLQueryIndexSnapshot(coverage: .complete, records: []),
-            delayNanoseconds: 500_000_000
+        let cancellingProvider = SuspendableIndexProvider(
+            snapshot: NLQueryIndexSnapshot(coverage: .complete, records: [])
         )
-        let cancellingExecutor = NLQueryReadOnlyExecutor(indexProvider: slowProvider, isEnabled: true)
+        let cancellingExecutor = NLQueryReadOnlyExecutor(indexProvider: cancellingProvider, isEnabled: true)
         let task = Task {
             await cancellingExecutor.execute(query: "list files", evaluatedAt: evaluatedAt)
         }
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        try await cancellingProvider.waitUntilSuspended()
         task.cancel()
         let cancelOutcome = await task.value
         #expect(cancelOutcome == .failure(.cancelled))
     }
 
-    @Test func disablingWhileSuspendedPreventsStaleResultEvenAfterReenabling() async {
+    @Test func disablingWhileSuspendedPreventsStaleResultEvenAfterReenabling() async throws {
         let provider = SuspendableIndexProvider(
             snapshot: NLQueryIndexSnapshot(
                 coverage: .complete,
@@ -341,15 +476,13 @@ struct NLQueryExecutionTests {
         let queryTask = Task {
             await executor.execute(query: "list caches", evaluatedAt: evaluatedAt)
         }
-        for _ in 0..<50 where await !provider.isSuspended {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(await provider.isSuspended)
+        try await provider.waitUntilSuspended()
+        #expect(provider.isSuspended)
 
         // 挂起期间先关闭再重新开启：上一代挂起请求绝不能复活返回数据
         await executor.setEnabled(false)
         await executor.setEnabled(true)
-        await provider.resume()
+        provider.resume()
 
         let outcome = await queryTask.value
         #expect(outcome == .failure(.featureDisabled))
@@ -393,5 +526,29 @@ struct NLQueryExecutionTests {
         let overResult = await overExecutor.execute(query: "list caches", evaluatedAt: evaluatedAt)
         #expect(overResult == .failure(.indexBudgetExceeded(coverage: .partialPermissionGap)))
         #expect(await overProvider.lastRequestedMaxRecords == budget)
+    }
+
+    @Test func boundedProviderGateCleansUpOnTimeoutCancelAndPreCompletedRegistration() async throws {
+        let sample = NLQueryIndexSnapshot(coverage: .complete, records: [])
+        let timedOutProvider = SuspendableIndexProvider(snapshot: sample, loadTimeoutSeconds: 0.05)
+        do {
+            _ = try await timedOutProvider.loadReadOnlySnapshot(maxRecords: 10)
+            Issue.record("未获 resume 时挂起加载必须在有限超时后抛出错误")
+        } catch is NLQueryExecutionWaitTimeoutError {
+            // 期望快速超时退出
+        }
+        timedOutProvider.resume()
+
+        let preCancelledGate = BoundedAIGate<Void>()
+        preCancelledGate.complete(with: .failure(CancellationError()))
+        do {
+            try await withCheckedThrowingContinuation { cont in
+                preCancelledGate.register(cont)
+            }
+            Issue.record("取消先于登记时晚到 register 必须立即抛出 CancellationError")
+        } catch is CancellationError {
+            // 期望立即返回终态
+        }
+        preCancelledGate.complete(with: .success(()))
     }
 }
