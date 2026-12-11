@@ -88,24 +88,81 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
             URL(fileURLWithPath: "/synthetic-dedupe-two")
         ]
         for transition in 0..<3 {
-            let (signals, sender) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let probe = HeldAnalysis(started: sender)
+            let probe = HeldAnalysis(ignoreCancellationWhileHeld: true)
             let controller = SelectedDirectoryDedupeController { url in await probe.analyze(url) }
             controller.select(alternatives[0])
             controller.requestConfirmation()
             let run = try XCTUnwrap(controller.confirm(try XCTUnwrap(controller.confirmation)))
-            var iterator = signals.makeAsyncIterator()
-            let started: Void? = await iterator.next()
-            XCTAssertNotNil(started)
+            defer {
+                probe.release()
+                run.cancel()
+            }
+            try await probe.waitUntilStarted(timeoutSeconds: 2.0)
             switch transition {
             case 0: controller.cancel()
             case 1: controller.select(alternatives[1])
             default: controller.leave()
             }
-            await probe.release()
+            probe.release()
             await run.value
+            XCTAssertEqual(probe.lastReturnedResult, .complete([["stale-a", "stale-b"]]))
             XCTAssertEqual(controller.result, transition == 0 ? .cancelled : nil)
             XCTAssertFalse(controller.isRunning)
+        }
+    }
+
+    func testHeldAnalysisBoundedGatesCleanUpOnTimeoutPreCancelAndLateArrival() async throws {
+        // 1. 未启动时短超时抛出带准确标签的超时错误，且后续 release 不崩溃
+        let timedOutProbe = HeldAnalysis()
+        do {
+            try await timedOutProbe.waitUntilStarted(timeoutSeconds: 0.05)
+            XCTFail("未启动的分析同步门应当按时超时")
+        } catch let error as DedupeFlowGateTimeoutError {
+            XCTAssertEqual(error.label, "dedupe.started")
+        }
+        timedOutProbe.release()
+
+        // 2. 先确认任务已取消，再调用 waitUntilStarted 绝不登记 waiter 且立即抛出 CancellationError
+        let preCancelProbe = HeldAnalysis()
+        let entered = BoundedDedupeFlowGate(label: "dedupe.precancel.entered")
+        let allowWait = BoundedDedupeFlowGate(label: "dedupe.precancel.allow")
+        defer {
+            entered.finish(.success(()))
+            allowWait.finish(.success(()))
+        }
+        let preCancelTask = Task {
+            entered.finish(.success(()))
+            try await allowWait.wait(timeoutSeconds: 1.0, ignoreTaskCancellation: true)
+            XCTAssertTrue(Task.isCancelled)
+            try await preCancelProbe.waitUntilStarted(timeoutSeconds: 1.0)
+        }
+        defer { preCancelTask.cancel() }
+        try await entered.wait(timeoutSeconds: 1.0)
+        preCancelTask.cancel()
+        allowWait.finish(.success(()))
+        do {
+            try await preCancelTask.value
+            XCTFail("预先取消的等待应当抛出 CancellationError")
+        } catch is CancellationError {}
+        XCTAssertFalse(preCancelProbe.didRegisterStartedWaiter)
+
+        // 3. 清理（release）先于晚到 analyze 进入：通过有界门验证立即返回而不挂起
+        let releasedProbe = HeldAnalysis()
+        releasedProbe.release()
+        let lateDone = BoundedDedupeFlowGate(label: "dedupe.late.done")
+        let lateTask = Task {
+            defer { lateDone.finish(.success(())) }
+            return await releasedProbe.analyze(URL(fileURLWithPath: "/synthetic-late"))
+        }
+        do {
+            try await lateDone.wait(timeoutSeconds: 1.0)
+            let outcome = await lateTask.value
+            XCTAssertEqual(outcome, .cancelled)
+        } catch {
+            releasedProbe.release()
+            lateTask.cancel()
+            _ = await lateTask.value
+            throw error
         }
     }
 
@@ -140,24 +197,136 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
         }
     }
 
-    private actor HeldAnalysis {
-        let started: AsyncStream<Void>.Continuation
-        private var wait: CheckedContinuation<Void, Never>?
+    private struct DedupeFlowGateTimeoutError: Error, Equatable, Sendable {
+        let label: String
+    }
 
-        init(started: AsyncStream<Void>.Continuation) { self.started = started }
+    /// 受锁单终态有界同步门：严格锁外唤醒，支持有限超时、外部取消清理与 waiter 登记观测。
+    private final class BoundedDedupeFlowGate: @unchecked Sendable {
+        private enum State {
+            case pending
+            case waiting(CheckedContinuation<Void, Error>)
+            case completed(Result<Void, Error>)
+        }
+
+        let label: String
+        private let lock = NSLock()
+        private var state: State = .pending
+        private var waiterRegistered = false
+
+        init(label: String) {
+            self.label = label
+        }
+
+        var didRegisterWaiter: Bool { lock.withLock { waiterRegistered } }
+
+        @discardableResult
+        func finish(_ result: Result<Void, Error>) -> Bool {
+            let outcome: (Bool, CheckedContinuation<Void, Error>?) = lock.withLock {
+                switch state {
+                case .pending:
+                    state = .completed(result)
+                    return (true, nil)
+                case let .waiting(cont):
+                    state = .completed(result)
+                    return (true, cont)
+                case .completed:
+                    return (false, nil)
+                }
+            }
+            outcome.1?.resume(with: result)
+            return outcome.0
+        }
+
+        func wait(timeoutSeconds: TimeInterval = 2.0, ignoreTaskCancellation: Bool = false) async throws {
+            let timer = Task.detached { [weak self] in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                guard !Task.isCancelled, let self else { return }
+                self.finish(.failure(DedupeFlowGateTimeoutError(label: self.label)))
+            }
+            defer { timer.cancel() }
+
+            let body: () async throws -> Void = {
+                try await withCheckedThrowingContinuation { cont in
+                    if !ignoreTaskCancellation, Task.isCancelled {
+                        self.finish(.failure(CancellationError()))
+                    }
+                    let immediate: Result<Void, Error>? = self.lock.withLock {
+                        switch self.state {
+                        case .pending:
+                            self.state = .waiting(cont)
+                            self.waiterRegistered = true
+                            return nil
+                        case .waiting:
+                            return .failure(DedupeFlowGateTimeoutError(label: "\(self.label):duplicate"))
+                        case let .completed(result):
+                            return result
+                        }
+                    }
+                    if let immediate {
+                        cont.resume(with: immediate)
+                    }
+                }
+            }
+
+            if ignoreTaskCancellation {
+                try await body()
+            } else {
+                try await withTaskCancellationHandler {
+                    try await body()
+                } onCancel: {
+                    self.finish(.failure(CancellationError()))
+                }
+            }
+        }
+    }
+
+    private final class HeldAnalysis: @unchecked Sendable {
+        private let lock = NSLock()
+        private var released = false
+        private var recordedResult: SelectedDirectoryDedupeResult?
+        private let ignoreCancellationWhileHeld: Bool
+        private let startedGate = BoundedDedupeFlowGate(label: "dedupe.started")
+        private let releaseGate = BoundedDedupeFlowGate(label: "dedupe.release")
+
+        init(ignoreCancellationWhileHeld: Bool = false) {
+            self.ignoreCancellationWhileHeld = ignoreCancellationWhileHeld
+        }
+
+        var didRegisterStartedWaiter: Bool { startedGate.didRegisterWaiter }
+        var lastReturnedResult: SelectedDirectoryDedupeResult? { lock.withLock { recordedResult } }
+
+        func waitUntilStarted(timeoutSeconds: TimeInterval = 2.0) async throws {
+            try await startedGate.wait(timeoutSeconds: timeoutSeconds)
+        }
 
         func analyze(_ url: URL) async -> SelectedDirectoryDedupeResult {
-            await withCheckedContinuation { continuation in
-                wait = continuation
-                started.yield(())
-                started.finish()
+            _ = url
+            let alreadyReleased = lock.withLock { released }
+            if alreadyReleased || (!ignoreCancellationWhileHeld && Task.isCancelled) {
+                startedGate.finish(.failure(CancellationError()))
+                lock.withLock { recordedResult = .cancelled }
+                return .cancelled
             }
-            return .complete([["stale-a", "stale-b"]])
+            startedGate.finish(.success(()))
+            do {
+                try await releaseGate.wait(
+                    timeoutSeconds: 2.0,
+                    ignoreTaskCancellation: ignoreCancellationWhileHeld
+                )
+            } catch {
+                lock.withLock { recordedResult = .cancelled }
+                return .cancelled
+            }
+            let result: SelectedDirectoryDedupeResult = .complete([["stale-a", "stale-b"]])
+            lock.withLock { recordedResult = result }
+            return result
         }
 
         func release() {
-            wait?.resume()
-            wait = nil
+            lock.withLock { released = true }
+            releaseGate.finish(.success(()))
+            startedGate.finish(.failure(CancellationError()))
         }
     }
 }
