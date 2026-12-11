@@ -63,33 +63,88 @@ private struct DeterministicSignalTimeoutError: Error, LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// 共享受锁单终态等待门：保证无论“信号 / 超时 / 取消”与“continuation 登记”谁先发生，
+/// 均恰好以单一终态完成一次 `CheckedContinuation`，绝不遗漏唤醒或二次恢复。
+private final class BoundedSignalGate: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Void, Error>)
+        case completed(Result<Void, Error>)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .pending
+
+    func register(_ continuation: CheckedContinuation<Void, Error>) {
+        let immediate: Result<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .waiting(continuation)
+                return nil
+            case .waiting:
+                return nil
+            case .completed(let result):
+                return result
+            }
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func complete(with result: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return nil
+            case .waiting(let cont):
+                state = .completed(result)
+                return cont
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
+}
+
 private func awaitSignalWithTimeout(
     description: String,
     timeoutSeconds: TimeInterval = 2.0,
-    register: @escaping @Sendable (_ waiterID: UUID, _ continuation: CheckedContinuation<Void, Error>) -> Void,
-    cancelWaiter: @escaping @Sendable (_ waiterID: UUID) -> CheckedContinuation<Void, Error>?
+    enqueue: @escaping @Sendable (_ waiterID: UUID, _ gate: BoundedSignalGate) -> Bool,
+    removeWaiter: @escaping @Sendable (_ waiterID: UUID) -> BoundedSignalGate?
 ) async throws {
     let waiterID = UUID()
+    let gate = BoundedSignalGate()
+    if enqueue(waiterID, gate) {
+        return
+    }
     try await withTaskCancellationHandler {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await withCheckedThrowingContinuation { cont in
-                    register(waiterID, cont)
+                    gate.register(cont)
                 }
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(timeoutSeconds))
-                if let cont = cancelWaiter(waiterID) {
-                    cont.resume(throwing: DeterministicSignalTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）"))
+                let error = DeterministicSignalTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
+                if let pendingGate = removeWaiter(waiterID) {
+                    pendingGate.complete(with: .failure(error))
+                } else {
+                    gate.complete(with: .failure(error))
                 }
-                throw DeterministicSignalTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
+                throw error
             }
             _ = try await group.next()
             group.cancelAll()
         }
     } onCancel: {
-        if let cont = cancelWaiter(waiterID) {
-            cont.resume(throwing: CancellationError())
+        if let pendingGate = removeWaiter(waiterID) {
+            pendingGate.complete(with: .failure(CancellationError()))
+        } else {
+            gate.complete(with: .failure(CancellationError()))
         }
     }
 }
@@ -98,7 +153,7 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
     private let lock = NSLock()
     private var pendingCompletion: (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?
     private var lastRequestURL: URL?
-    private var startedWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var startedWaiters: [(id: UUID, gate: BoundedSignalGate)] = []
     private(set) var startCount: Int = 0
     private(set) var cancellationCount: Int = 0
 
@@ -114,15 +169,15 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
         _ = timeoutSeconds
         _ = mode
         _ = allowedHosts
-        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+        let waiters = lock.withLock { () -> [BoundedSignalGate] in
             startCount += 1
             lastRequestURL = request.url
             pendingCompletion = completion
-            let currentWaiters = startedWaiters.map(\.continuation)
+            let currentWaiters = startedWaiters.map(\.gate)
             startedWaiters.removeAll()
             return currentWaiters
         }
-        waiters.forEach { $0.resume() }
+        waiters.forEach { $0.complete(with: .success(())) }
         return { [weak self] in
             guard let self else { return }
             let callback = self.lock.withLock { () -> (@Sendable (Result<AIHTTPResponse, Error>) -> Void)? in
@@ -139,22 +194,19 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
         try await awaitSignalWithTimeout(
             description: "等待 AIHTTPTransport 启动请求",
             timeoutSeconds: timeoutSeconds,
-            register: { [self] waiterID, cont in
-                let shouldResume = lock.withLock { () -> Bool in
+            enqueue: { [self] waiterID, gate in
+                lock.withLock {
                     if startCount > 0 {
                         return true
                     }
-                    startedWaiters.append((id: waiterID, continuation: cont))
+                    startedWaiters.append((id: waiterID, gate: gate))
                     return false
                 }
-                if shouldResume {
-                    cont.resume()
-                }
             },
-            cancelWaiter: { [self] waiterID in
+            removeWaiter: { [self] waiterID in
                 lock.withLock {
                     guard let idx = startedWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
-                    return startedWaiters.remove(at: idx).continuation
+                    return startedWaiters.remove(at: idx).gate
                 }
             }
         )
@@ -520,7 +572,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         final class SuspendingOfflineSimulator: AIOfflineSimulationProviding, @unchecked Sendable {
             private let lock = NSLock()
             private var continuations: [CheckedContinuation<Data, Error>] = []
-            private var pendingWaiters: [(id: UUID, targetCount: Int, continuation: CheckedContinuation<Void, Error>)] = []
+            private var pendingWaiters: [(id: UUID, targetCount: Int, gate: BoundedSignalGate)] = []
 
             var pendingCount: Int {
                 lock.withLock { continuations.count }
@@ -530,14 +582,14 @@ final class AIInterpreterFlowTests: XCTestCase {
                 _ = requestData
                 _ = configuration
                 return try await withCheckedThrowingContinuation { cont in
-                    let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+                    let readyWaiters = lock.withLock { () -> [BoundedSignalGate] in
                         continuations.append(cont)
                         let currentCount = continuations.count
-                        let matched = pendingWaiters.filter { currentCount >= $0.targetCount }.map(\.continuation)
+                        let matched = pendingWaiters.filter { currentCount >= $0.targetCount }.map(\.gate)
                         pendingWaiters.removeAll { currentCount >= $0.targetCount }
                         return matched
                     }
-                    readyWaiters.forEach { $0.resume() }
+                    readyWaiters.forEach { $0.complete(with: .success(())) }
                 }
             }
 
@@ -545,22 +597,19 @@ final class AIInterpreterFlowTests: XCTestCase {
                 try await awaitSignalWithTimeout(
                     description: "等待离线模拟器挂起数量 >= \(targetCount)",
                     timeoutSeconds: timeoutSeconds,
-                    register: { [self] waiterID, cont in
-                        let shouldResume = lock.withLock { () -> Bool in
+                    enqueue: { [self] waiterID, gate in
+                        lock.withLock {
                             if continuations.count >= targetCount {
                                 return true
                             }
-                            pendingWaiters.append((id: waiterID, targetCount: targetCount, continuation: cont))
+                            pendingWaiters.append((id: waiterID, targetCount: targetCount, gate: gate))
                             return false
                         }
-                        if shouldResume {
-                            cont.resume()
-                        }
                     },
-                    cancelWaiter: { [self] waiterID in
+                    removeWaiter: { [self] waiterID in
                         lock.withLock {
                             guard let idx = pendingWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
-                            return pendingWaiters.remove(at: idx).continuation
+                            return pendingWaiters.remove(at: idx).gate
                         }
                     }
                 )
@@ -713,6 +762,30 @@ final class AIInterpreterFlowTests: XCTestCase {
             completion: { _ in }
         )
         try await waiterTask.value
+
+        // 取消/超时先于 continuation 登记的确定性回归：晚登记必须立即收到终态错误，绝不挂起；后续信号不二次恢复
+        let preCancelledGate = BoundedSignalGate()
+        preCancelledGate.complete(with: .failure(CancellationError()))
+        do {
+            try await withCheckedThrowingContinuation { cont in
+                preCancelledGate.register(cont)
+            }
+            XCTFail("取消先于登记时晚到的 register 必须立即抛出 CancellationError")
+        } catch is CancellationError {
+            // 期望立即完成并清理
+        }
+        preCancelledGate.complete(with: .success(()))
+
+        let preTimedOutGate = BoundedSignalGate()
+        preTimedOutGate.complete(with: .failure(DeterministicSignalTimeoutError(message: "先超时后登记")))
+        do {
+            try await withCheckedThrowingContinuation { cont in
+                preTimedOutGate.register(cont)
+            }
+            XCTFail("超时先于登记时晚到的 register 必须立即抛出 DeterministicSignalTimeoutError")
+        } catch is DeterministicSignalTimeoutError {
+            // 期望立即完成并清理
+        }
     }
 
     @MainActor
