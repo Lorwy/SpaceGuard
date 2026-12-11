@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SpaceGuardCore
 import SpaceGuardDedupe
 import SwiftUI
 import XCTest
@@ -45,6 +46,9 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
         nonmatching[8_192] = 0x62
         try matching.write(to: root.appendingPathComponent("one.bin"))
         try matching.write(to: root.appendingPathComponent("two.bin"))
+        try FileManager.default.linkItem(
+            at: root.appendingPathComponent("one.bin"), to: root.appendingPathComponent("one-alias.bin")
+        )
         try nonmatching.write(to: root.appendingPathComponent("different.bin"))
         let controller = SelectedDirectoryDedupeController()
         controller.select(root)
@@ -53,11 +57,15 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
         controller.requestConfirmation()
         let run = try XCTUnwrap(controller.confirm(try XCTUnwrap(controller.confirmation)))
         await run.value
-        guard case let .complete(groups) = controller.result else {
-            return XCTFail("应完成普通目录的真实只读查重：\(String(describing: controller.result))")
+        guard case let .completeWithPhysicalCopies(groups) = controller.result else {
+            return XCTFail("应完成普通目录查重并保留物理副本：\(String(describing: controller.result))")
         }
+        let group = try XCTUnwrap(groups.first)
         XCTAssertEqual(groups.count, 1)
-        XCTAssertEqual(Set(groups.flatMap { $0 }), ["one.bin", "two.bin"])
+        XCTAssertEqual(Set(controller.result?.groups.flatMap { $0 } ?? []), ["one.bin", "one-alias.bin", "two.bin"])
+        XCTAssertEqual(Set(group.copies.map { Set($0.aliases) }), Set([["one.bin", "one-alias.bin"], ["two.bin"]]))
+        XCTAssertEqual(controller.retainedCount(in: group), 2)
+        XCTAssertTrue(group.copies.allSatisfy { controller.isRetained($0.id, in: group.id) })
 
         let limited = await SelectedDirectoryDedupeAnalyzer.run(root, budget: .init(logicalByteLimit: 16_384))
         XCTAssertEqual(limited, .overBudget)
@@ -164,6 +172,169 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
             _ = await lateTask.value
             throw error
         }
+    }
+
+    func testProjectionKeepsIncompleteGroupsReadOnlyAndAliasesDoNotCountAsCopies() throws {
+        let source = duplicateGroupFixture()
+        let root = Array("/Synthetic/Root/".utf8)
+        let verified = try XCTUnwrap(SelectedDirectoryDedupeAnalyzer.project(
+            [source], prefix: root, volume: 1, allowsPreview: true
+        ))
+        guard case let .completeWithPhysicalCopies(groups) = verified else {
+            return XCTFail("完整的同卷物理副本应提供预览")
+        }
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups.first?.copies.map(\.aliases), [["a", "a-alias"], ["b"]])
+        XCTAssertEqual(verified.groups, [["a", "a-alias", "b"]])
+
+        let onlyOneCopy = DuplicateGroup(
+            sha256Hex: source.sha256Hex, logicalBytes: source.logicalBytes, clusters: Array(source.clusters.prefix(1)),
+            observedDuplicateAllocatedBytes: 0, estimatedReclaimableBytes: nil
+        )
+        XCTAssertEqual(SelectedDirectoryDedupeAnalyzer.project(
+            [onlyOneCopy], prefix: root, volume: 1, allowsPreview: true
+        ), .complete([["a", "a-alias"]]))
+        XCTAssertEqual(SelectedDirectoryDedupeAnalyzer.project(
+            [source], prefix: root, volume: 1, allowsPreview: false
+        ), .partial([["a", "a-alias", "b"]]))
+        let unverifiedCopy = HardLinkCluster(
+            identity: FileIdentity(volumeID: 1, fileID: 3), paths: ["/Synthetic/Root/c"],
+            resolvedPaths: [], logicalBytes: 1, allocatedBytes: 1, modifiedAt: nil
+        )
+        let missingProof = DuplicateGroup(
+            sha256Hex: source.sha256Hex, logicalBytes: source.logicalBytes,
+            clusters: source.clusters + [unverifiedCopy],
+            observedDuplicateAllocatedBytes: 0, estimatedReclaimableBytes: nil
+        )
+        XCTAssertEqual(SelectedDirectoryDedupeAnalyzer.project(
+            [missingProof], prefix: root, volume: 1, allowsPreview: true
+        ), .complete([["a", "a-alias", "b", "c"]]))
+    }
+
+    func testProductionRetentionControlsClickOffscreenAndKeepOnePhysicalCopy() async throws {
+        _ = NSApplication.shared
+        let full = try XCTUnwrap(SelectedDirectoryDedupeAnalyzer.project(
+            [duplicateGroupFixture()], prefix: Array("/Synthetic/Root/".utf8), volume: 1, allowsPreview: true
+        ))
+        guard case let .completeWithPhysicalCopies(groups) = full else { return XCTFail("预览夹具应有物理副本") }
+        let group = try XCTUnwrap(groups.first)
+        let first = try XCTUnwrap(group.copies.first)
+        let second = try XCTUnwrap(group.copies.last)
+        let original = URL(fileURLWithPath: "/Synthetic/Root", isDirectory: true)
+        let fallback = URL(fileURLWithPath: "/Synthetic/Partial", isDirectory: true)
+        let controller = SelectedDirectoryDedupeController { url in url == original ? full : .partial(full.groups) }
+        controller.select(original)
+        try await confirm(controller)
+        let oldRevision = try XCTUnwrap(controller.retentionRevision)
+
+        let view = SelectedDirectoryDedupeView(isEnglish: true, controller: controller)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 630),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: view)
+        window.contentView = host
+        await updateOffscreenLayout(host, until: {
+            self.retentionButton(in: host, identifier: view.retentionControlID(second.id)) != nil
+        })
+        let firstButton = try XCTUnwrap(retentionButton(in: host, identifier: view.retentionControlID(first.id)))
+        let secondButton = try XCTUnwrap(retentionButton(in: host, identifier: view.retentionControlID(second.id)))
+        XCTAssertEqual(firstButton.title, "Keep physical copy 1")
+        XCTAssertEqual(secondButton.title, "Keep physical copy 2")
+        XCTAssertEqual(firstButton.state, .on)
+        XCTAssertEqual(secondButton.state, .on)
+        XCTAssertTrue(firstButton.isEnabled)
+        XCTAssertTrue(secondButton.isEnabled)
+
+        // 直接触发正式页面原生复选框的目标/动作，而非调用另一个组件或在宿主桌面点按。
+        firstButton.performClick(nil)
+        XCTAssertFalse(controller.isRetained(first.id, in: group.id))
+        XCTAssertEqual(controller.retainedCount(in: group), 1)
+        await updateOffscreenLayout(host, until: { !secondButton.isEnabled })
+        XCTAssertFalse(secondButton.isEnabled)
+        secondButton.performClick(nil)
+        XCTAssertTrue(controller.isRetained(second.id, in: group.id))
+        XCTAssertEqual(controller.retainedCount(in: group), 1)
+        controller.setRetained(false, copyID: second.id, groupID: group.id, revision: oldRevision)
+        XCTAssertTrue(controller.isRetained(second.id, in: group.id), "Controller 也必须拒绝取消最后一份")
+
+        controller.requestConfirmation()
+        XCTAssertNil(controller.retentionRevision)
+        let next = try XCTUnwrap(controller.confirm(try XCTUnwrap(controller.confirmation)))
+        XCTAssertEqual(controller.retainedCount(in: group), 2)
+        await next.value
+        XCTAssertNotEqual(controller.retentionRevision, oldRevision)
+        controller.setRetained(false, copyID: first.id, groupID: group.id, revision: oldRevision)
+        XCTAssertEqual(controller.retainedCount(in: group), 2, "同一预览标识也不得复用旧代次回调")
+
+        controller.select(fallback)
+        XCTAssertNil(controller.result)
+        try await confirm(controller)
+        XCTAssertEqual(controller.result, .partial(full.groups))
+        XCTAssertNil(controller.retentionRevision)
+        await updateOffscreenLayout(host, until: {
+            self.retentionButton(in: host, identifier: view.retentionControlID(first.id)) == nil
+        })
+        XCTAssertNil(retentionButton(in: host, identifier: view.retentionControlID(first.id)))
+        XCTAssertNil(retentionButton(in: host, identifier: view.retentionControlID(second.id)))
+
+        // 移除旧宿主会触发其离页清理；另一语言宿主使用自己的合法会话。
+        let chineseController = SelectedDirectoryDedupeController { _ in full }
+        chineseController.select(original)
+        try await confirm(chineseController)
+        let chinese = SelectedDirectoryDedupeView(isEnglish: false, controller: chineseController)
+        let chineseHost = NSHostingView(rootView: chinese)
+        window.contentView = chineseHost
+        await updateOffscreenLayout(chineseHost, until: {
+            self.retentionButton(in: chineseHost, identifier: chinese.retentionControlID(first.id)) != nil
+        })
+        let chineseButton = try XCTUnwrap(retentionButton(in: chineseHost, identifier: chinese.retentionControlID(first.id)))
+        XCTAssertEqual(chineseButton.title, "保留物理副本 1")
+        XCTAssertEqual(chineseButton.state, .on)
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        chineseController.leave()
+        XCTAssertNil(chineseController.retentionRevision)
+        XCTAssertNil(chineseController.result)
+    }
+
+    private func confirm(_ controller: SelectedDirectoryDedupeController) async throws {
+        controller.requestConfirmation()
+        let token = try XCTUnwrap(controller.confirmation)
+        let run = try XCTUnwrap(controller.confirm(token))
+        await run.value
+    }
+
+    private func updateOffscreenLayout(_ host: NSView, until condition: () -> Bool) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if condition() { return }
+            await Task.yield()
+        } while clock.now < deadline
+    }
+
+    private func retentionButton(in view: NSView, identifier: NSUserInterfaceItemIdentifier) -> NSButton? {
+        if let button = view as? NSButton, button.identifier == identifier { return button }
+        for subview in view.subviews {
+            if let found = retentionButton(in: subview, identifier: identifier) { return found }
+        }
+        return nil
+    }
+
+    private func duplicateGroupFixture() -> DuplicateGroup {
+        func copy(_ id: UInt64, paths: [String]) -> HardLinkCluster {
+            HardLinkCluster(
+                identity: FileIdentity(volumeID: 1, fileID: id), paths: paths, resolvedPaths: paths,
+                logicalBytes: 1, allocatedBytes: 4096, modifiedAt: nil
+            )
+        }
+        return DuplicateGroup(
+            sha256Hex: String(repeating: "a", count: 64), logicalBytes: 1,
+            clusters: [copy(1, paths: ["/Synthetic/Root/a", "/Synthetic/Root/a-alias"]),
+                       copy(2, paths: ["/Synthetic/Root/b"])],
+            observedDuplicateAllocatedBytes: 4096, estimatedReclaimableBytes: nil
+        )
     }
 
     func testReadOnlySectionMountsWithoutShowingAWindowOrSelectingDirectory() {

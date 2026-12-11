@@ -7,9 +7,21 @@ import SpaceGuardDedupe
 import SpaceGuardScanner
 import SwiftUI
 
-/// 仅保留已核验分组的相对路径以供本页展示，不保存扫描清单、字节内容或读取凭据。
+/// 下游只拿到同批临时标识和相对显示标签，不获得文件身份或读取能力。
+struct SelectedDedupePhysicalCopy: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let aliases: [String]
+}
+
+struct SelectedDedupeDisplayGroup: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let paths: [String]
+    let copies: [SelectedDedupePhysicalCopy]
+}
+
 enum SelectedDirectoryDedupeResult: Equatable, Sendable {
     case complete([[String]])
+    case completeWithPhysicalCopies([SelectedDedupeDisplayGroup])
     case partial([[String]])
     case overBudget
     case unavailable
@@ -18,6 +30,7 @@ enum SelectedDirectoryDedupeResult: Equatable, Sendable {
     var groups: [[String]] {
         switch self {
         case .complete(let groups), .partial(let groups): groups
+        case .completeWithPhysicalCopies(let groups): groups.map(\.paths)
         default: []
         }
     }
@@ -31,6 +44,7 @@ final class SelectedDirectoryDedupeController {
     private(set) var confirmation: UUID?
     private(set) var isRunning = false
     private(set) var result: SelectedDirectoryDedupeResult?
+    private var excludedCopyIDs: [UUID: Set<UUID>] = [:]
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<SelectedDirectoryDedupeResult, Never>?
     @ObservationIgnored private let analyze: Analyzer
@@ -79,8 +93,41 @@ final class SelectedDirectoryDedupeController {
         selectedDirectory = nil
     }
 
+    var retentionRevision: UUID? {
+        guard !isRunning, confirmation == nil, selectedDirectory != nil,
+              case .completeWithPhysicalCopies = result else { return nil }
+        return generation
+    }
+
+    func isRetained(_ copyID: UUID, in groupID: UUID) -> Bool {
+        !(excludedCopyIDs[groupID]?.contains(copyID) ?? false)
+    }
+
+    func canChangeRetention(_ copyID: UUID, in group: SelectedDedupeDisplayGroup) -> Bool {
+        guard retentionRevision != nil else { return false }
+        return !isRetained(copyID, in: group.id) || retainedCount(in: group) > 1
+    }
+
+    func retainedCount(in group: SelectedDedupeDisplayGroup) -> Int {
+        group.copies.count - (excludedCopyIDs[group.id]?.count ?? 0)
+    }
+
+    /// 接受确切的新布尔值；即使视图显示或回调落后，也只能编辑当前完整结果里的副本。
+    func setRetained(_ retained: Bool, copyID: UUID, groupID: UUID, revision: UUID) {
+        guard retentionRevision == revision, case let .completeWithPhysicalCopies(groups) = result,
+              let group = groups.first(where: { $0.id == groupID }),
+              group.copies.count >= 2, group.copies.contains(where: { $0.id == copyID }),
+              retained != isRetained(copyID, in: groupID) else { return }
+        if retained {
+            excludedCopyIDs[groupID]?.remove(copyID)
+        } else if retainedCount(in: group) > 1 {
+            excludedCopyIDs[groupID, default: []].insert(copyID)
+        }
+    }
+
     private func invalidate() {
         generation = UUID()
+        excludedCopyIDs = [:]
         confirmation = nil
         worker?.cancel()
         worker = nil
@@ -138,20 +185,11 @@ enum SelectedDirectoryDedupeAnalyzer {
                 budget: budget
             )
             try Task.checkCancellation()
-            let groups: ([DuplicateGroup]) -> [[String]]? = { groups in
-                var report: [[String]] = []
-                for group in groups {
-                    let paths = group.clusters.flatMap(\.paths)
-                    guard paths.allSatisfy({ $0.utf8.starts(with: prefix) && $0.utf8.count > prefix.count }) else { return nil }
-                    report.append(paths.map { String(decoding: $0.utf8.dropFirst(prefix.count), as: UTF8.self) })
-                }
-                return report
-            }
             switch outcome {
             case .complete(let report):
-                guard let paths = groups(report.groups) else { return .partial([]) }
-                return .complete(paths)
-            case .partial(let confirmed, _): return .partial(groups(confirmed) ?? [])
+                return project(report.groups, prefix: prefix, volume: volume, allowsPreview: true) ?? .partial([])
+            case .partial(let confirmed, _):
+                return project(confirmed, prefix: prefix, volume: volume, allowsPreview: false) ?? .partial([])
             case .budgetExceeded: return .overBudget
             case .contentReaderUnavailable: return .unavailable
             case .cancelled: return .cancelled
@@ -159,6 +197,53 @@ enum SelectedDirectoryDedupeAnalyzer {
         } catch {
             return Task.isCancelled ? .cancelled : .unavailable
         }
+    }
+
+    /// 在路径展开前确认物理副本，完成后仅携带临时展示标识。覆盖不足时只保留路径。
+    static func project(
+        _ groups: [DuplicateGroup], prefix: [UInt8], volume: UInt64, allowsPreview: Bool
+    ) -> SelectedDirectoryDedupeResult? {
+        var occurrence: [FileIdentity: Int] = [:]
+        var pathOccurrence: [Data: Int] = [:]
+        if allowsPreview {
+            for group in groups {
+                for cluster in group.clusters {
+                    occurrence[cluster.identity, default: 0] += 1
+                    for path in cluster.paths { pathOccurrence[Data(path.utf8), default: 0] += 1 }
+                }
+            }
+        }
+        var displayed: [SelectedDedupeDisplayGroup] = []
+        for group in groups {
+            var paths: [String] = []
+            var copies: [SelectedDedupePhysicalCopy] = []
+            var eligible = allowsPreview && group.clusters.count >= 2
+            for cluster in group.clusters {
+                guard cluster.paths.allSatisfy({
+                    $0.utf8.starts(with: prefix) && $0.utf8.count > prefix.count
+                }) else { return nil }
+                let relative = cluster.paths.map {
+                    String(decoding: $0.utf8.dropFirst(prefix.count), as: UTF8.self)
+                }
+                paths.append(contentsOf: relative)
+                if eligible {
+                    let observed = Set(cluster.paths.map { Data($0.utf8) })
+                    let resolved = Set(cluster.resolvedPaths.map { Data($0.utf8) })
+                    eligible = cluster.identity.volumeID == volume && volume != 0
+                        && cluster.identity.fileID != 0 && occurrence[cluster.identity] == 1
+                        && !relative.isEmpty && observed == resolved
+                        && observed.allSatisfy { pathOccurrence[$0] == 1 }
+                    if eligible { copies.append(.init(aliases: relative)) }
+                }
+            }
+            displayed.append(.init(paths: paths, copies: eligible ? copies : []))
+        }
+        let paths = displayed.map(\.paths)
+        if !allowsPreview { return .partial(paths) }
+        if displayed.contains(where: { !$0.copies.isEmpty }) {
+            return .completeWithPhysicalCopies(displayed)
+        }
+        return .complete(paths)
     }
 
     /// 借用贯穿整个同步哈希；fd 和副本均不进入异步状态或返回给调用方。
@@ -190,8 +275,13 @@ enum SelectedDirectoryDedupeAnalyzer {
 
 struct SelectedDirectoryDedupeView: View {
     let isEnglish: Bool
-    @State private var controller = SelectedDirectoryDedupeController()
+    @State private var controller: SelectedDirectoryDedupeController
     @State private var picker: NSOpenPanel?
+
+    init(isEnglish: Bool, controller: SelectedDirectoryDedupeController = SelectedDirectoryDedupeController()) {
+        self.isEnglish = isEnglish
+        _controller = State(initialValue: controller)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -226,13 +316,24 @@ struct SelectedDirectoryDedupeView: View {
             }
             if let result = controller.result {
                 Text(resultStatus(result)).font(.subheadline.weight(.semibold))
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(result.groups.enumerated()), id: \.offset) { index, paths in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(word("已确认重复组 \(index + 1)", "Confirmed group \(index + 1)")).font(.caption.bold())
-                            ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
-                                Text(path).font(.caption.monospaced()).textSelection(.enabled)
+                if case let .completeWithPhysicalCopies(groups) = result {
+                    Text(word(
+                        "保留策略预览（仅本次分析）｜默认全保留，每组至少留一份，不移动、删除或生成清单。",
+                        "Retention preview for this analysis only. Keep all by default and at least one copy per group. No files are moved or deleted, and no plan is created."
+                    )).font(.caption).foregroundStyle(.secondary)
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                            if group.copies.isEmpty {
+                                groupWithPaths(index, paths: group.paths)
+                            } else {
+                                retentionGroup(index, group: group)
                             }
+                        }
+                    }
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(result.groups.enumerated()), id: \.offset) { index, paths in
+                            groupWithPaths(index, paths: paths)
                         }
                     }
                 }
@@ -246,10 +347,61 @@ struct SelectedDirectoryDedupeView: View {
         }
     }
 
+    private func groupWithPaths(_ index: Int, paths: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            groupHeading(index)
+            displayPaths(paths)
+        }
+    }
+
+    private func groupHeading(_ index: Int) -> some View {
+        Text(word("已确认重复组 \(index + 1)", "Confirmed group \(index + 1)")).font(.caption.bold())
+    }
+
+    private func displayPaths(_ paths: [String]) -> some View {
+        ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
+            Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
+        }
+    }
+
+    private func retentionGroup(_ index: Int, group: SelectedDedupeDisplayGroup) -> some View {
+        let revision = controller.retentionRevision
+        let retainedCount = controller.retainedCount(in: group)
+        return VStack(alignment: .leading, spacing: 5) {
+            groupHeading(index)
+            Text(word(
+                "保留 \(retainedCount)／\(group.copies.count) 份独立副本",
+                "Keeping \(retainedCount) of \(group.copies.count) physical copies"
+            )).font(.caption)
+            ForEach(Array(group.copies.enumerated()), id: \.element.id) { offset, copy in
+                DedupeRetentionCheckbox(
+                    identifier: retentionControlID(copy.id),
+                    title: word("保留物理副本 \(offset + 1)", "Keep physical copy \(offset + 1)"),
+                    isRetained: controller.isRetained(copy.id, in: group.id),
+                    isEnabled: controller.canChangeRetention(copy.id, in: group)
+                ) { retained in
+                    if let revision {
+                        controller.setRetained(retained, copyID: copy.id, groupID: group.id, revision: revision)
+                    }
+                    return controller.isRetained(copy.id, in: group.id)
+                }.fixedSize()
+                if copy.aliases.count > 1 {
+                    Text(word("下列路径指向同一副本", "These paths point to the same copy"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                displayPaths(copy.aliases)
+            }
+        }
+    }
+
+    func retentionControlID(_ copyID: UUID) -> NSUserInterfaceItemIdentifier {
+        NSUserInterfaceItemIdentifier("selected-dedupe-retention-\(copyID.uuidString)")
+    }
+
     func resultStatus(_ result: SelectedDirectoryDedupeResult) -> String {
         switch result {
-        case .complete(let groups):
-            if groups.isEmpty { return word("本次完整查重未发现重复组。", "No duplicate groups in this completed analysis.") }
+        case .complete, .completeWithPhysicalCopies:
+            if result.groups.isEmpty { return word("本次完整查重未发现重复组。", "No duplicate groups in this completed analysis.") }
             return word("本次查重已完成，仅涵盖所选目录中符合条件的文件。",
                         "Analysis complete for eligible files in the selected folder only.")
         case .partial:
@@ -282,4 +434,38 @@ struct SelectedDirectoryDedupeView: View {
     }
 
     private func word(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
+}
+
+
+/// 使用原生复选框承接预览动作；只把新布尔值交给同代 Controller，不提供任何文件能力。
+private struct DedupeRetentionCheckbox: NSViewRepresentable {
+    let identifier: NSUserInterfaceItemIdentifier
+    let title: String
+    let isRetained: Bool
+    let isEnabled: Bool
+    let updateRetention: @MainActor (Bool) -> Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(checkboxWithTitle: title, target: context.coordinator, action: #selector(Coordinator.activate(_:)))
+        button.identifier = identifier
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.updateRetention = updateRetention
+        button.title = title
+        button.state = isRetained ? .on : .off
+        button.isEnabled = isEnabled
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var updateRetention: (@MainActor (Bool) -> Bool)?
+
+        @objc func activate(_ button: NSButton) {
+            guard button.isEnabled, let updateRetention else { return }
+            button.state = updateRetention(button.state == .on) ? .on : .off
+        }
+    }
 }
