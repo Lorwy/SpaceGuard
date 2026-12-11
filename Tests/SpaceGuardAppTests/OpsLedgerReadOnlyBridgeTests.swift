@@ -304,17 +304,14 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             pendingRecord(operationID: operationID, item: pendingItem, at: date),
             pendingRecord(operationID: UUID(), item: historyItem, at: date)
         ]
-        let provider = InjectedOpsReadOnlyHistoryProvider(
-            sourceLabel: "合成测试快照（非本机记录）",
-            summaries: [OpsReadOnlyHistoryEntry(
-                manifest: manifest,
-                status: .completed,
-                outcomes: outcomes,
-                actualFreedBytes: nil,
-                observedVolumeDeltaBytes: nil,
-                pendingReconciliationRecords: pendingRecords
-            )]
-        )
+        let summaries = [OpsReadOnlyHistoryEntry(
+            manifest: manifest,
+            status: .completed,
+            outcomes: outcomes,
+            actualFreedBytes: nil,
+            observedVolumeDeltaBytes: nil,
+            pendingReconciliationRecords: pendingRecords
+        )]
         let localization = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: .zhHans),
             catalog: LocalizedCatalog.load()
@@ -327,6 +324,11 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
 
         for language in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(language)
+            let snapshotRequested = XCTestExpectation(description: "离屏页已请求合成事务快照")
+            let provider = InjectedOpsReadOnlyHistoryProvider(sourceLabel: "合成测试快照（非本机记录）") {
+                snapshotRequested.fulfill()
+                return summaries
+            }
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 980, height: 900),
                 styleMask: [.titled],
@@ -342,12 +344,20 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
                     provider: provider
                 )
                 .environment(\.locale, localization.locale)
+                // 离屏缓存没有窗口合成背景；固定高对比底色让 OCR 不受宿主外观影响。
+                .environment(\.colorScheme, .light)
+                .background(Color.white)
             )
             window.contentView = host
+            // Vision 首次初始化可能耗时，先等真实页面请求快照，再做 OCR。
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let requestResult = await XCTWaiter.fulfillment(of: [snapshotRequested], timeout: 3)
+            XCTAssertEqual(requestResult, .completed)
 
             let english = language == .en
             let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .seconds(3))
+            let deadline = clock.now.advanced(by: .seconds(20))
             var lines: [RenderedLine]
             repeat {
                 host.layoutSubtreeIfNeeded()
@@ -367,13 +377,21 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
                 (items[2], english ? "No recorded result" : "无已记录结果")
             ]
             for (item, expectedStatus) in expectations {
-                let path = try XCTUnwrap(lines.first { $0.contains(item.canonicalPath) })
-                let status = try XCTUnwrap(lines.first { $0.contains(expectedStatus) }, "条目未显示：\(expectedStatus)")
+                let path = try XCTUnwrap(lines.first { $0.contains(item.canonicalPath) }, "缺少合成行 \(item.canonicalPath)，识别到：\(lines.map(\.text))")
+                let status = try XCTUnwrap(lines.first { $0.contains(expectedStatus) }, "条目未显示：\(expectedStatus)，识别到：\(lines.map(\.text))")
                 XCTAssertEqual(status.midY, path.midY, accuracy: 0.015, item.canonicalPath)
             }
 
-            let pendingSummary = english ? "Pending reconciliation records: 1" : "存在 1 条未决对账记录"
-            XCTAssertTrue(lines.contains { $0.contains(pendingSummary) }, "外事务记录不应计入本事务")
+            // 英文 OCR 可能把较小字号的 reconciliation 拼错。仍要求真实待对账行精确显示 1 条，
+            // 并包含待对账标题首词与同一行的撤销/重试提示，不匹配一般事务记录文案。
+            let showsOnePending = lines.contains { line in
+                if !english { return line.contains("存在 1 条未决对账记录") }
+                return line.alternatives.contains { alternative in
+                    let text = RenderedLine.normalized(alternative)
+                    return text.hasPrefix("pending") && text.contains("records1undoandretry")
+                }
+            }
+            XCTAssertTrue(showsOnePending, "外事务记录不应计入本事务，识别到：\(lines.map(\.text))")
             let displayedText = Set(lines.map { RenderedLine.normalized($0.text) })
             let safeControls = english ? ["Reload", "Clear"] : ["刷新核验", "清除快照"]
             let forbidden = english ? ["Undo", "Retry", "Delete", "Restored", "Ledger recorded: Restored"]
@@ -398,28 +416,71 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
     private struct RenderedLine {
         let text: String
         let midY: CGFloat
+        let alternatives: [String]
 
         static func normalized(_ text: String) -> String {
-            text.lowercased().filter { $0.isLetter || $0.isNumber }
+            let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+            return simplified.lowercased().filter { $0.isLetter || $0.isNumber }
         }
 
         func contains(_ fragment: String) -> Bool {
-            Self.normalized(text).contains(Self.normalized(fragment))
+            let expected = Self.normalized(fragment)
+            return alternatives.contains { Self.normalized($0).contains(expected) }
         }
     }
 
     /// 只识别本测试合成窗口在内存中的画面，不请求系统无障碍或截屏权限，也不写图片文件。
     @MainActor
     private func renderedLines(in host: NSView, english: Bool) throws -> [RenderedLine] {
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
+        let size = host.bounds.size
+        guard size.width > 0, size.height > 0,
+              let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(ceil(size.width * 3)),
+                pixelsHigh: Int(ceil(size.height * 3)),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+              ) else { return [] }
+        // 测试用固定 3× 位图，避免离屏视图依赖实际显示器缩放。
+        bitmap.size = size
         host.cacheDisplay(in: host.bounds, to: bitmap)
         guard let image = bitmap.cgImage else { return [] }
         let request = VNRecognizeTextRequest()
         request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
         try VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).compactMap { line in
-            guard let text = line.topCandidates(1).first?.string else { return nil }
-            return RenderedLine(text: text, midY: line.boundingBox.midY)
+            let alternatives = line.topCandidates(5).map(\.string)
+            guard let text = alternatives.first else { return nil }
+            return RenderedLine(text: text, midY: line.boundingBox.midY, alternatives: alternatives)
+        }
+    }
+
+    @MainActor
+    func testDefaultOperationsRouteDisclosesOfflineScopeInBothLanguagesWithCoverageGap() {
+        _ = NSApplication.shared
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let fdaChecker = FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
+        XCTAssertTrue(fdaChecker.hasCoverageGap)
+        let page = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization)
+        let shellState = AppShellState(
+            selectedDestination: .operations,
+            localization: localization,
+            fdaChecker: fdaChecker
+        )
+
+        for pref in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(pref)
+            XCTAssertEqual(page.historySourceDisclosure, pref == .en
+                ? "The local operation ledger is not connected. The offline sample does not require Full Disk Access."
+                : "当前未接入本机事务账本。离线示例无需开启「完全磁盘访问权限」。")
+
+            let host = NSHostingView(rootView: MainWindowView(shellState: shellState))
+            host.frame = NSRect(x: 0, y: 0, width: 1_040, height: 680)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(host.window)
         }
     }
 
@@ -455,14 +516,11 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             window.isReleasedWhenClosed = false
             defer { window.close() }
 
-            let view = NSHostingView(
-                rootView: OpsReadOnlyHostPage(
-                    fdaChecker: fdaChecker,
-                    localization: localization,
-                    provider: provider
-                )
-                .environment(\.locale, localization.locale)
-            )
+            let page = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization, provider: provider)
+            XCTAssertEqual(page.historySourceDisclosure, pref == .en
+                ? "Only the supplied read-only snapshot is shown. It may not contain all operation records."
+                : "仅显示提供的只读快照，不代表全部事务记录。")
+            let view = NSHostingView(rootView: page.environment(\.locale, localization.locale))
             window.contentView = view
             view.layoutSubtreeIfNeeded()
             XCTAssertTrue(view.window === window)
