@@ -193,24 +193,26 @@ final class TransactionPreviewDrillViewModel {
         }
     }
 
-    /// 按钮入口：异步触发干跑授权签发与校验（在途撤销确认完成前按钮禁用，绝不并发重入）。
+    /// 按钮入口：异步触发干跑授权签发与校验（主 Actor 上原子防重入，且在途撤销完成前按钮禁用）。
     func triggerIssueDryRun() {
-        guard !hasPendingAuthorityWork, issuedAuthorization == nil else { return }
-        activeTask = Task { [weak self] in
+        guard activeTask == nil, !hasPendingAuthorityWork, issuedAuthorization == nil else { return }
+        activeTask = Task { @MainActor [weak self] in
+            defer { self?.activeTask = nil }
             await self?.issueDryRunAuthorization()
         }
     }
 
-    /// 按钮入口：异步触发授权权威撤销。
+    /// 按钮入口：异步触发授权权威撤销（主 Actor 上原子防重入）。
     func triggerRevokeDryRun() {
-        guard !hasPendingAuthorityWork, issuedAuthorization != nil else { return }
-        activeTask = Task { [weak self] in
+        guard activeTask == nil, !hasPendingAuthorityWork, issuedAuthorization != nil else { return }
+        activeTask = Task { @MainActor [weak self] in
+            defer { self?.activeTask = nil }
             await self?.revokeDryRunAuthorization()
         }
     }
 
     /// 调用真实 `AuthorizationAuthority` 签发并逐条核验干跑授权令牌：
-    /// 必须先等待所有在途撤销在权威容器中真正完成，且同一时刻仅允许一个有效令牌。
+    /// 先在主 Actor 上原子占位，再串行等待先前的权威撤销完成，恢复后重新核对全部前提条件。
     func issueDryRunAuthorization() async {
         lastErrorMessage = nil
         guard !isPerformingAuthorityCall else {
@@ -221,20 +223,32 @@ final class TransactionPreviewDrillViewModel {
             lastErrorMessage = "当前已有生效中的干跑令牌，请先撤销该令牌后再重新签发。"
             return
         }
-
-        // 串行等待所有先前的权威撤销真正完成，彻底保证单有效令牌不变式。
-        if let revokeTask = pendingRevocationTask {
-            await revokeTask.value
-        }
-
-        guard let manifest = builtManifest else {
+        guard let initialManifest = builtManifest else {
             lastErrorMessage = "请先勾选允许的候选并生成不可变事务清单。"
             return
         }
 
         let capturedEpoch = mutationEpoch
+        let capturedManifestID = initialManifest.id
+        let capturedManifestFingerprint = initialManifest.fingerprint
         isPerformingAuthorityCall = true
         defer { isPerformingAuthorityCall = false }
+
+        // 串行等待所有先前的权威撤销真正完成，彻底保证单有效令牌不变式。
+        while let revokeTask = pendingRevocationTask {
+            await revokeTask.value
+        }
+
+        // 挂起恢复后重新核对代次、取消态、待撤销态、既有令牌及绑定清单是否仍然一致。
+        guard capturedEpoch == mutationEpoch,
+              !Task.isCancelled,
+              !isRevokingPendingToken,
+              issuedAuthorization == nil,
+              let manifest = builtManifest,
+              manifest.id == capturedManifestID,
+              manifest.fingerprint == capturedManifestFingerprint else {
+            return
+        }
 
         let trimmedReason = r3ConfirmationReason.trimmingCharacters(in: .whitespacesAndNewlines)
         let confirmation = RiskConfirmation(
@@ -259,7 +273,7 @@ final class TransactionPreviewDrillViewModel {
             )
             candidateToken = token
 
-            guard capturedEpoch == mutationEpoch, !Task.isCancelled else {
+            guard capturedEpoch == mutationEpoch, !Task.isCancelled, issuedAuthorization == nil else {
                 await revokeOnAuthority(token, reason: "演练状态已变更，统一收尾过时令牌")
                 return
             }
@@ -273,7 +287,7 @@ final class TransactionPreviewDrillViewModel {
                 )
             }
 
-            guard capturedEpoch == mutationEpoch, !Task.isCancelled else {
+            guard capturedEpoch == mutationEpoch, !Task.isCancelled, issuedAuthorization == nil else {
                 await revokeOnAuthority(token, reason: "演练状态已变更，统一收尾过时令牌")
                 return
             }
@@ -290,18 +304,23 @@ final class TransactionPreviewDrillViewModel {
         }
     }
 
-    /// 在真实 `AuthorizationAuthority` 权威容器内串行撤销当前干跑授权令牌。
+    /// 在真实 `AuthorizationAuthority` 权威容器内串行撤销当前干跑授权令牌（主 Actor 先占位，恢复后复核）。
     func revokeDryRunAuthorization() async {
+        guard !isPerformingAuthorityCall else {
+            lastErrorMessage = "已有在途授权操作，请等待其完成后再试。"
+            return
+        }
         guard let token = issuedAuthorization else { return }
+
         let capturedEpoch = mutationEpoch
         isPerformingAuthorityCall = true
         defer { isPerformingAuthorityCall = false }
 
-        if let revokeTask = pendingRevocationTask {
+        while let revokeTask = pendingRevocationTask {
             await revokeTask.value
         }
         await revokeOnAuthority(token, reason: "用户在干跑演练中撤销授权")
-        guard capturedEpoch == mutationEpoch else { return }
+        guard capturedEpoch == mutationEpoch, issuedAuthorization?.id == token.id else { return }
         issuedAuthorization = nil
         lastErrorMessage = nil
         statusMessage = "已在 AuthorizationAuthority 中撤销干跑令牌，旧授权立即失效。"

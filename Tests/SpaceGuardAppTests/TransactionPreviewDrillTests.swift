@@ -252,6 +252,63 @@ final class TransactionPreviewDrillTests: XCTestCase {
     }
 
     @MainActor
+    func testConcurrentIssueReentryAndInflightMutationGuard() async {
+        let vm = TransactionPreviewDrillViewModel()
+        guard let r1 = vm.candidates.first(where: { $0.riskLevel == .r1 }),
+              let r2 = vm.candidates.first(where: { $0.riskLevel == .r2 }) else {
+            XCTFail("缺少合成 R1 / R2 候选")
+            return
+        }
+
+        vm.toggleSelection(id: r1.id)
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+
+        // 并发发起两次签发，主 Actor 原子占位必须确保只产生一个有效令牌且无残留忙态
+        async let firstIssue: Void = vm.issueDryRunAuthorization()
+        async let secondIssue: Void = vm.issueDryRunAuthorization()
+        _ = await (firstIssue, secondIssue)
+
+        guard let issuedToken = vm.issuedAuthorization else {
+            XCTFail("并发签发收敛后应存在且仅存在一个有效令牌")
+            return
+        }
+        XCTAssertFalse(vm.isPerformingAuthorityCall)
+        XCTAssertFalse(vm.hasPendingAuthorityWork)
+
+        // 并发发起两次撤销，入口守卫收敛并完成撤销
+        async let firstRevoke: Void = vm.revokeDryRunAuthorization()
+        async let secondRevoke: Void = vm.revokeDryRunAuthorization()
+        _ = await (firstRevoke, secondRevoke)
+
+        XCTAssertNil(vm.issuedAuthorization)
+        XCTAssertFalse(vm.isPerformingAuthorityCall)
+        let revokedFirst = await vm.authorityIsRevoked(issuedToken.id)
+        XCTAssertTrue(revokedFirst)
+
+        // 等待挂起撤销期间变更勾选：不得发布过时令牌且旧令牌必须已撤销
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        await vm.issueDryRunAuthorization()
+        guard let activeBeforeRebuild = vm.issuedAuthorization else {
+            XCTFail("重签发应成功")
+            return
+        }
+        vm.buildManifestPreview()
+        vm.isR1Confirmed = true
+        let pendingIssueTask = Task { @MainActor in
+            await vm.issueDryRunAuthorization()
+        }
+        vm.toggleSelection(id: r2.id)
+        await pendingIssueTask.value
+
+        XCTAssertNil(vm.issuedAuthorization)
+        XCTAssertFalse(vm.isPerformingAuthorityCall)
+        let oldRevoked = await vm.authorityIsRevoked(activeBeforeRebuild.id)
+        XCTAssertTrue(oldRevoked)
+    }
+
+    @MainActor
     func testCleanReadOnlyHostPageMountsTransactionPreviewDrillOffscreenInBothLanguages() {
         _ = NSApplication.shared
 
