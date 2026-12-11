@@ -2593,10 +2593,46 @@ final class CleanFlowTests: XCTestCase {
         try await emptyEnv.close()
     }
 
+    private struct DeterministicWaitTimeoutError: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private static func awaitWaiterWithTimeout(
+        description: String,
+        timeoutSeconds: TimeInterval = 2.0,
+        register: @escaping @Sendable (_ waiterID: UUID, _ continuation: CheckedContinuation<Void, Error>) -> Void,
+        cancelWaiter: @escaping @Sendable (_ waiterID: UUID) -> CheckedContinuation<Void, Error>?
+    ) async throws {
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try await withCheckedThrowingContinuation { cont in
+                        register(waiterID, cont)
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    if let cont = cancelWaiter(waiterID) {
+                        cont.resume(throwing: DeterministicWaitTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）"))
+                    }
+                    throw DeterministicWaitTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
+                }
+                _ = try await group.next()
+                group.cancelAll()
+            }
+        } onCancel: {
+            if let cont = cancelWaiter(waiterID) {
+                cont.resume(throwing: CancellationError())
+            }
+        }
+    }
+
     private final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
         private let lock = NSLock()
         private var continuations: [CheckedContinuation<[OperationExecutionSummary], Error>] = []
-        private var loadWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        private var loadWaiters: [(id: UUID, targetCount: Int, continuation: CheckedContinuation<Void, Error>)] = []
         private var startedLoadCount = 0
         private(set) var restoreCallCount = 0
         private let inner: DeletionTransactionService
@@ -2637,10 +2673,10 @@ final class CleanFlowTests: XCTestCase {
         func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
             _ = limit
             return try await withCheckedThrowingContinuation { cont in
-                let satisfiedWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                let satisfiedWaiters = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
                     startedLoadCount += 1
                     continuations.append(cont)
-                    var ready: [CheckedContinuation<Void, Never>] = []
+                    var ready: [CheckedContinuation<Void, Error>] = []
                     loadWaiters.removeAll { waiter in
                         if startedLoadCount >= waiter.targetCount {
                             ready.append(waiter.continuation)
@@ -2656,19 +2692,29 @@ final class CleanFlowTests: XCTestCase {
             }
         }
 
-        func waitUntilHistoryLoadCount(atLeast targetCount: Int) async {
-            await withCheckedContinuation { cont in
-                let alreadySatisfied = lock.withLock { () -> Bool in
-                    if startedLoadCount >= targetCount {
-                        return true
+        func waitUntilHistoryLoadCount(atLeast targetCount: Int, timeoutSeconds: TimeInterval = 2.0) async throws {
+            try await CleanFlowTests.awaitWaiterWithTimeout(
+                description: "等待历史加载进入次数 >= \(targetCount)",
+                timeoutSeconds: timeoutSeconds,
+                register: { [self] waiterID, cont in
+                    let alreadySatisfied = lock.withLock { () -> Bool in
+                        if startedLoadCount >= targetCount {
+                            return true
+                        }
+                        loadWaiters.append((id: waiterID, targetCount: targetCount, continuation: cont))
+                        return false
                     }
-                    loadWaiters.append((targetCount: targetCount, continuation: cont))
-                    return false
+                    if alreadySatisfied {
+                        cont.resume()
+                    }
+                },
+                cancelWaiter: { [self] waiterID in
+                    lock.withLock {
+                        guard let idx = loadWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                        return loadWaiters.remove(at: idx).continuation
+                    }
                 }
-                if alreadySatisfied {
-                    cont.resume()
-                }
-            }
+            )
         }
 
         func resumeHistoryLoad(with summaries: [OperationExecutionSummary]) {
@@ -2719,7 +2765,7 @@ final class CleanFlowTests: XCTestCase {
         let historyTask = Task {
             await opsVM.loadPersistedHistory()
         }
-        await service.waitUntilHistoryLoadCount(atLeast: 1)
+        try await service.waitUntilHistoryLoadCount(atLeast: 1)
         XCTAssertTrue(opsVM.isLoadingHistory)
 
         _ = await opsVM.beginPreview(for: manifest)
@@ -2734,7 +2780,7 @@ final class CleanFlowTests: XCTestCase {
         let secondHistoryTask = Task {
             await opsVM.loadPersistedHistory()
         }
-        await service.waitUntilHistoryLoadCount(atLeast: 2)
+        try await service.waitUntilHistoryLoadCount(atLeast: 2)
         XCTAssertTrue(opsVM.isLoadingHistory)
 
         // 第一次过期加载返回空列表，绝不能覆盖已执行的事务历史或清掉第二次加载的忙状态
@@ -2784,7 +2830,7 @@ final class CleanFlowTests: XCTestCase {
 
         // 1. 首次加载挂起期间：提示明确为「正在核验」，绝不显示「暂无已执行事务记录」
         let initialLoadTask = Task { await opsVM.loadPersistedHistory() }
-        await service.waitUntilHistoryLoadCount(atLeast: 1)
+        try await service.waitUntilHistoryLoadCount(atLeast: 1)
         XCTAssertTrue(opsVM.isLoadingHistory)
         XCTAssertTrue(opsVM.historyEmptyStateDescription.contains("正在核验"))
         service.resumeHistoryLoad(with: [])
@@ -2801,7 +2847,7 @@ final class CleanFlowTests: XCTestCase {
 
         // 3. 重新核验挂起期间：按钮许可条件与入口同步拦截撤销，且零调用 restore
         let reverifyTask = Task { await opsVM.loadPersistedHistory() }
-        await service.waitUntilHistoryLoadCount(atLeast: 2)
+        try await service.waitUntilHistoryLoadCount(atLeast: 2)
         XCTAssertTrue(opsVM.isLoadingHistory)
         XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
 
@@ -2852,7 +2898,7 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertTrue(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
 
         let failingReverifyTask = Task { await opsVM.loadPersistedHistory() }
-        await service.waitUntilHistoryLoadCount(atLeast: 3)
+        try await service.waitUntilHistoryLoadCount(atLeast: 3)
         XCTAssertFalse(opsVM.canUndoItem(operationID: executed2.id, itemID: itemID2))
         let blockedBeforeFail = await opsVM.undoItem(operationID: executed2.id, itemID: itemID2)
         XCTAssertFalse(blockedBeforeFail)

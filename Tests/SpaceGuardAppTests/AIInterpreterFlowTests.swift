@@ -58,11 +58,47 @@ private final class StubAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable
     }
 }
 
+private struct DeterministicSignalTimeoutError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private func awaitSignalWithTimeout(
+    description: String,
+    timeoutSeconds: TimeInterval = 2.0,
+    register: @escaping @Sendable (_ waiterID: UUID, _ continuation: CheckedContinuation<Void, Error>) -> Void,
+    cancelWaiter: @escaping @Sendable (_ waiterID: UUID) -> CheckedContinuation<Void, Error>?
+) async throws {
+    let waiterID = UUID()
+    try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { cont in
+                    register(waiterID, cont)
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeoutSeconds))
+                if let cont = cancelWaiter(waiterID) {
+                    cont.resume(throwing: DeterministicSignalTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）"))
+                }
+                throw DeterministicSignalTimeoutError(message: "\(description)（\(timeoutSeconds)s 超时）")
+            }
+            _ = try await group.next()
+            group.cancelAll()
+        }
+    } onCancel: {
+        if let cont = cancelWaiter(waiterID) {
+            cont.resume(throwing: CancellationError())
+        }
+    }
+}
+
 private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @unchecked Sendable {
     private let lock = NSLock()
     private var pendingCompletion: (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?
     private var lastRequestURL: URL?
-    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var startedWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private(set) var startCount: Int = 0
     private(set) var cancellationCount: Int = 0
 
@@ -78,11 +114,11 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
         _ = timeoutSeconds
         _ = mode
         _ = allowedHosts
-        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
             startCount += 1
             lastRequestURL = request.url
             pendingCompletion = completion
-            let currentWaiters = startedWaiters
+            let currentWaiters = startedWaiters.map(\.continuation)
             startedWaiters.removeAll()
             return currentWaiters
         }
@@ -99,19 +135,29 @@ private final class CancellableSuspendingAIHTTPTransport: AIHTTPTransporting, @u
         }
     }
 
-    func waitUntilStarted() async {
-        await withCheckedContinuation { cont in
-            let shouldResume = lock.withLock { () -> Bool in
-                if startCount > 0 {
-                    return true
+    func waitUntilStarted(timeoutSeconds: TimeInterval = 2.0) async throws {
+        try await awaitSignalWithTimeout(
+            description: "等待 AIHTTPTransport 启动请求",
+            timeoutSeconds: timeoutSeconds,
+            register: { [self] waiterID, cont in
+                let shouldResume = lock.withLock { () -> Bool in
+                    if startCount > 0 {
+                        return true
+                    }
+                    startedWaiters.append((id: waiterID, continuation: cont))
+                    return false
                 }
-                startedWaiters.append(cont)
-                return false
+                if shouldResume {
+                    cont.resume()
+                }
+            },
+            cancelWaiter: { [self] waiterID in
+                lock.withLock {
+                    guard let idx = startedWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    return startedWaiters.remove(at: idx).continuation
+                }
             }
-            if shouldResume {
-                cont.resume()
-            }
-        }
+        )
     }
 
     func resume(with result: Result<AIHTTPResponse, Error>) {
@@ -283,7 +329,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let execTask = Task {
             await vm.executeAuthorizedExplanation()
         }
-        await transport.waitUntilStarted()
+        try await transport.waitUntilStarted()
         XCTAssertEqual(transport.startCount, 1)
 
         // 在途一键撤回全部授权并关闭
@@ -455,7 +501,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let inFlightTask = Task {
             await liveVM.executeAuthorizedExplanation(for: targetA)
         }
-        await suspendingTransport.waitUntilStarted()
+        try await suspendingTransport.waitUntilStarted()
         XCTAssertEqual(suspendingTransport.startCount, 1)
         XCTAssertTrue(liveVM.isBusy)
 
@@ -474,7 +520,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         final class SuspendingOfflineSimulator: AIOfflineSimulationProviding, @unchecked Sendable {
             private let lock = NSLock()
             private var continuations: [CheckedContinuation<Data, Error>] = []
-            private var pendingWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
+            private var pendingWaiters: [(id: UUID, targetCount: Int, continuation: CheckedContinuation<Void, Error>)] = []
 
             var pendingCount: Int {
                 lock.withLock { continuations.count }
@@ -484,7 +530,7 @@ final class AIInterpreterFlowTests: XCTestCase {
                 _ = requestData
                 _ = configuration
                 return try await withCheckedThrowingContinuation { cont in
-                    let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
                         continuations.append(cont)
                         let currentCount = continuations.count
                         let matched = pendingWaiters.filter { currentCount >= $0.targetCount }.map(\.continuation)
@@ -495,19 +541,29 @@ final class AIInterpreterFlowTests: XCTestCase {
                 }
             }
 
-            func waitUntilPendingCount(atLeast targetCount: Int) async {
-                await withCheckedContinuation { cont in
-                    let shouldResume = lock.withLock { () -> Bool in
-                        if continuations.count >= targetCount {
-                            return true
+            func waitUntilPendingCount(atLeast targetCount: Int, timeoutSeconds: TimeInterval = 2.0) async throws {
+                try await awaitSignalWithTimeout(
+                    description: "等待离线模拟器挂起数量 >= \(targetCount)",
+                    timeoutSeconds: timeoutSeconds,
+                    register: { [self] waiterID, cont in
+                        let shouldResume = lock.withLock { () -> Bool in
+                            if continuations.count >= targetCount {
+                                return true
+                            }
+                            pendingWaiters.append((id: waiterID, targetCount: targetCount, continuation: cont))
+                            return false
                         }
-                        pendingWaiters.append((targetCount: targetCount, continuation: cont))
-                        return false
+                        if shouldResume {
+                            cont.resume()
+                        }
+                    },
+                    cancelWaiter: { [self] waiterID in
+                        lock.withLock {
+                            guard let idx = pendingWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                            return pendingWaiters.remove(at: idx).continuation
+                        }
                     }
-                    if shouldResume {
-                        cont.resume()
-                    }
-                }
+                )
             }
 
             func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
@@ -556,7 +612,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let taskA = Task {
             await vm.explainTargetOfflineSimulation(targetA)
         }
-        await simulator.waitUntilPendingCount(atLeast: 1)
+        try await simulator.waitUntilPendingCount(atLeast: 1)
         XCTAssertEqual(simulator.pendingCount, 1)
         XCTAssertTrue(vm.isBusy)
 
@@ -566,7 +622,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let taskB = Task {
             await vm.explainTargetOfflineSimulation(targetB)
         }
-        await simulator.waitUntilPendingCount(atLeast: 2)
+        try await simulator.waitUntilPendingCount(atLeast: 2)
         XCTAssertEqual(simulator.pendingCount, 2)
         XCTAssertTrue(vm.isBusy)
 
@@ -611,7 +667,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let inFlightTask = Task {
             await vm.executeAuthorizedExplanation(for: target)
         }
-        await transport.waitUntilStarted()
+        try await transport.waitUntilStarted()
         XCTAssertTrue(vm.isBusy)
 
         // 1. 在途受控传输期间触发连通性诊断 -> 必须被单飞互斥拒绝，不得冲掉 isBusy 或发布诊断
@@ -632,6 +688,31 @@ final class AIInterpreterFlowTests: XCTestCase {
         XCTAssertFalse(vm.isBusy)
         XCTAssertNotNil(vm.evaluation)
         XCTAssertNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testBoundedDeterministicWaitersFailFastOnTimeoutAndCleanUpWaiters() async throws {
+        let transport = CancellableSuspendingAIHTTPTransport()
+        do {
+            try await transport.waitUntilStarted(timeoutSeconds: 0.05)
+            XCTFail("未启动请求时有限超时等待必须抛出错误")
+        } catch is DeterministicSignalTimeoutError {
+            // 期望快速超时退出，绝不挂死
+        }
+
+        // 超时清理后后续真实启动仍可正常唤醒其他等待者
+        let waiterTask = Task {
+            try await transport.waitUntilStarted(timeoutSeconds: 1.0)
+        }
+        _ = transport.start(
+            URLRequest(url: URL(string: "http://127.0.0.1:11434")!),
+            maxBytes: 1024,
+            timeoutSeconds: 5,
+            mode: .local,
+            allowedHosts: ["127.0.0.1"],
+            completion: { _ in }
+        )
+        try await waiterTask.value
     }
 
     @MainActor
