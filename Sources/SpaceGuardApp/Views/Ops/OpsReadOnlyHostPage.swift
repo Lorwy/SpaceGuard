@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import SpaceGuardCore
@@ -133,38 +134,127 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
     }
 }
 
-/// 基于已打开同源 `FeatureLedger` 与 `ReconciliationJournal` 的纯只读事务历史数据源：
-/// - 绝不打开任意用户输入磁盘路径、绝不持有 `DeletionExecutorActor` 或 `UndoExecutorActor`；
-/// - 强制先核验对账日志 JSON 完整性，损坏立即 fail-closed 抛错；
+/// 纯只读对账快照读取协议：
+/// - 绝不创建目录、锁文件或写入磁盘；
+/// - 单次刷新只加载一次有界未决对账快照；无法核实或超出预算时必须抛出错误，绝不把未知当空。
+protocol OpsReadOnlyReconciliationSnapshotProviding: Sendable {
+    func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord]
+}
+
+/// 纯内存对账快照提供器（用于确定性测试或已验证内存快照注入）。
+struct InMemoryOpsReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnapshotProviding, Sendable {
+    private let records: [ReconciliationRecord]
+
+    init(records: [ReconciliationRecord]) {
+        self.records = records
+    }
+
+    func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord] {
+        try Task.checkCancellation()
+        guard (1...2_000).contains(maxRecords) else {
+            throw SpaceGuardError.storageError(reason: "对账快照加载上限超出安全范围 (1...2000)")
+        }
+        guard records.count <= maxRecords else {
+            throw SpaceGuardError.storageError(reason: "未决对账记录数超出单次只读加载上限 (\(maxRecords))，状态不可用")
+        }
+        return records
+    }
+}
+
+/// 基于对账文件 URL 的纯只读读取器（绝不创建父目录或 `.lock` 锁文件，只做有界字节只读解析）。
+struct ReadOnlyFileReconciliationSnapshotProvider: OpsReadOnlyReconciliationSnapshotProviding, Sendable {
+    private static let maximumJournalBytes = 1_048_576
+
+    private let journalURL: URL
+    private let allowMissingFileAsEmpty: Bool
+
+    init(journalURL: URL, allowMissingFileAsEmpty: Bool = false) {
+        self.journalURL = journalURL
+        self.allowMissingFileAsEmpty = allowMissingFileAsEmpty
+    }
+
+    func loadPendingReconciliationSnapshot(maxRecords: Int) async throws -> [ReconciliationRecord] {
+        try Task.checkCancellation()
+        guard (1...2_000).contains(maxRecords) else {
+            throw SpaceGuardError.storageError(reason: "对账快照加载上限超出安全范围 (1...2000)")
+        }
+
+        errno = 0
+        let fd = open(journalURL.path, O_RDONLY | O_NOFOLLOW)
+        if fd < 0 {
+            if allowMissingFileAsEmpty, errno == ENOENT {
+                return []
+            }
+            throw SpaceGuardError.storageError(reason: "只读对账文件不可访问或不可核实，绝不按空对账处理")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+
+        let data: Data
+        do {
+            data = try handle.read(upToCount: Self.maximumJournalBytes + 1) ?? Data()
+        } catch {
+            throw SpaceGuardError.storageError(reason: "读取只读对账文件失败: \(error.localizedDescription)")
+        }
+        guard data.count <= Self.maximumJournalBytes else {
+            throw SpaceGuardError.storageError(reason: "对账文件体积超出单次只读上限，状态不可用")
+        }
+        if data.isEmpty {
+            throw SpaceGuardError.storageError(reason: "对账文件为空字节流，无法核实 JSON 完整性")
+        }
+
+        let decoder = JSONDecoder()
+        let decoded: [ReconciliationRecord]
+        do {
+            decoded = try decoder.decode([ReconciliationRecord].self, from: data)
+        } catch {
+            throw SpaceGuardError.storageError(reason: "对账文件 JSON 损坏，已 fail-closed 拦截")
+        }
+
+        guard decoded.count <= maxRecords else {
+            throw SpaceGuardError.storageError(reason: "未决对账记录数超出单次只读加载上限 (\(maxRecords))，状态不可用")
+        }
+        return decoded
+    }
+}
+
+/// 基于已打开同源 `FeatureLedger` 与纯只读对账快照提供器的事务历史数据源：
+/// - 绝不打开任意用户输入磁盘路径、绝不创建目录或 `.lock` 锁文件、绝不持有删除/撤销执行器；
+/// - 每次刷新仅加载并解析**一次**有界对账快照后按事务分组，同一次展示使用同一份对账视图；
 /// - 跨重启无法可靠获取实测卷变化，统一将 `observedVolumeDeltaBytes` 保持 `nil`（绝不伪造）。
 struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sendable {
     let sourceLabel: String
     private let ledger: FeatureLedger
-    private let reconciliationJournal: ReconciliationJournal
-    private let limit: Int
+    private let reconciliationProvider: any OpsReadOnlyReconciliationSnapshotProviding
+    private let operationLimit: Int
+    private let reconciliationLimit: Int
 
     init(
         sourceLabel: String,
         ledger: FeatureLedger,
-        reconciliationJournal: ReconciliationJournal,
-        limit: Int = 50
+        reconciliationProvider: any OpsReadOnlyReconciliationSnapshotProviding,
+        operationLimit: Int = 50,
+        reconciliationLimit: Int = 500
     ) {
         self.sourceLabel = sourceLabel
         self.ledger = ledger
-        self.reconciliationJournal = reconciliationJournal
-        self.limit = limit
+        self.reconciliationProvider = reconciliationProvider
+        self.operationLimit = operationLimit
+        self.reconciliationLimit = reconciliationLimit
     }
 
     func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
         try Task.checkCancellation()
-        guard (1...500).contains(limit) else {
+        guard (1...500).contains(operationLimit) else {
             throw SpaceGuardError.storageError(reason: "只读事务历史加载上限超出安全范围 (1...500)")
         }
 
-        // 无论账本是否为空，均先行核验对账日志可读性与 JSON 完整性，绝不静默吞错。
-        _ = try reconciliationJournal.records(forOperationID: UUID())
+        // 单次刷新仅加载一次有界对账快照并按 operationID 分组，避免重复解析并保证视图一致。
+        let pendingSnapshot = try await reconciliationProvider.loadPendingReconciliationSnapshot(
+            maxRecords: reconciliationLimit
+        )
+        let pendingByOperationID = Dictionary(grouping: pendingSnapshot, by: \.operationID)
 
-        let operations = try await ledger.recentOperations(limit: limit)
+        let operations = try await ledger.recentOperations(limit: operationLimit)
         var seenOperationIDs = Set<UUID>()
         var entries: [OpsReadOnlyHistoryEntry] = []
         entries.reserveCapacity(operations.count)
@@ -182,7 +272,6 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
                 throw SpaceGuardError.storageError(reason: "检测到非法负估算可回收字节数，已 fail-closed 中止展示")
             }
 
-            let pendingRecords = try reconciliationJournal.records(forOperationID: opID)
             entries.append(
                 OpsReadOnlyHistoryEntry(
                     manifest: operation.manifest,
@@ -190,7 +279,7 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
                     outcomes: operation.outcomes,
                     actualFreedBytes: operation.actualFreedBytes,
                     observedVolumeDeltaBytes: nil,
-                    pendingReconciliationRecords: pendingRecords
+                    pendingReconciliationRecords: pendingByOperationID[opID] ?? []
                 )
             )
         }
