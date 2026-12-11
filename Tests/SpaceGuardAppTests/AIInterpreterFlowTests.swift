@@ -431,4 +431,106 @@ final class AIInterpreterFlowTests: XCTestCase {
         XCTAssertFalse(liveVM.isBusy)
         XCTAssertNil(liveVM.evaluation)
     }
+
+    @MainActor
+    func testOfflineExplanationStaleTaskCannotRebindTargetOrClearNewerBusy() async throws {
+        final class SuspendingOfflineSimulator: AIOfflineSimulationProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuations: [CheckedContinuation<Data, Error>] = []
+
+            var pendingCount: Int {
+                lock.withLock { continuations.count }
+            }
+
+            func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
+                _ = requestData
+                _ = configuration
+                return try await withCheckedThrowingContinuation { cont in
+                    lock.withLock {
+                        continuations.append(cont)
+                    }
+                }
+            }
+
+            func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
+                _ = configuration
+            }
+
+            func resumeNext(with result: Result<Data, Error>) {
+                let cont = lock.withLock { () -> CheckedContinuation<Data, Error>? in
+                    guard !continuations.isEmpty else { return nil }
+                    return continuations.removeFirst()
+                }
+                cont?.resume(with: result)
+            }
+        }
+
+        let simulator = SuspendingOfflineSimulator()
+        let actor = AIInterpreterActor(
+            offlineSimulator: simulator,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome)
+        )
+        let vm = AIInterpreterViewModel(
+            interpreter: actor,
+            denylist: HardcodedDenylist(homeDirectory: Self.testHome),
+            homeDirectory: Self.testHome
+        )
+        let targetA = makeSSHKeyTarget()
+        let observed = Date(timeIntervalSince1970: 1_700_000_000)
+        let targetB = AITargetSafetyContext(
+            rawPath: "\(Self.testHome)/Library/Caches/com.example.newer",
+            isDirectory: true,
+            nodeType: .directory,
+            allocatedBytes: 4096,
+            logicalBytes: 2048,
+            fileCount: 2,
+            timestamps: TimestampSet(modifiedAt: observed, firstSeenAt: observed),
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+
+        vm.mode = .local
+        vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+        vm.modelName = "qwen2.5"
+
+        // 1. 启动 targetA 离线解释并等待其挂起
+        let taskA = Task {
+            await vm.explainTargetOfflineSimulation(targetA)
+        }
+        for _ in 0..<40 where simulator.pendingCount < 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(simulator.pendingCount, 1)
+        XCTAssertTrue(vm.isBusy)
+
+        // 2. 切换目标至 targetB 并启动较新的 targetB 离线解释
+        vm.syncTargetContext(targetB)
+        XCTAssertFalse(vm.isBusy)
+        let taskB = Task {
+            await vm.explainTargetOfflineSimulation(targetB)
+        }
+        for _ in 0..<40 where simulator.pendingCount < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(simulator.pendingCount, 2)
+        XCTAssertTrue(vm.isBusy)
+
+        // 3. 让旧任务 targetA 先返回 -> 绝不覆盖 targetB 绑定、绝不发布结果、绝不冲掉 targetB 的 isBusy
+        let responseA = try makeResponseJSON(suggestedRisk: .r0)
+        simulator.resumeNext(with: .success(responseA))
+        await taskA.value
+        XCTAssertEqual(vm.boundTargetContext, targetB)
+        XCTAssertTrue(vm.isBusy)
+        XCTAssertNil(vm.evaluation)
+
+        // 4. 让较新任务 targetB 返回 -> 正常发布结果并结束 isBusy
+        let responseB = try makeResponseJSON(suggestedRisk: .r1)
+        simulator.resumeNext(with: .success(responseB))
+        await taskB.value
+        XCTAssertFalse(vm.isBusy)
+        XCTAssertEqual(vm.boundTargetContext, targetB)
+        XCTAssertEqual(vm.evaluation?.effectiveRisk, .r1)
+        XCTAssertNil(vm.errorMessage)
+    }
 }

@@ -93,6 +93,7 @@ public final class AIInterpreterViewModel {
     private var pendingAuthorizedApproval: PendingAuthorizedApproval?
     @ObservationIgnored private var activeAuthorizedTask: Task<AIRiskGateEvaluation, Error>?
     @ObservationIgnored private var activeAuthorizedTaskID: UUID?
+    @ObservationIgnored private var activeOfflineOperationID: UUID?
 
     /// 是否已启用由单一权威派生的逐次授权受控传输
     public var isAuthorizedTransportEnabled: Bool {
@@ -199,6 +200,7 @@ public final class AIInterpreterViewModel {
         activeAuthorizedTask?.cancel()
         activeAuthorizedTask = nil
         activeAuthorizedTaskID = nil
+        activeOfflineOperationID = nil
         isBusy = false
     }
 
@@ -439,39 +441,63 @@ public final class AIInterpreterViewModel {
         errorMessage = nil
     }
 
-    /// 执行纯本地离线模拟解释（绑定当前配置代次与预览内容，不触发外部网络请求）。
+    private func isCurrentOfflineOperation(
+        _ operationID: UUID,
+        epoch: UInt64,
+        target: AITargetSafetyContext
+    ) -> Bool {
+        activeOfflineOperationID == operationID
+            && epoch == draftMutationEpoch
+            && boundTargetContext == target
+    }
+
+    /// 执行纯本地离线模拟解释（仅在开始时绑定当前目标，跨挂起严格核对操作身份、代次与目标所有权）。
     public func explainTargetOfflineSimulation(_ target: AITargetSafetyContext) async {
+        guard !isBusy else {
+            errorMessage = AIInterpreterError.policyBlocked(reason: "当前有正在进行的 AI 请求，请等待完成或取消").localizedDescription
+            return
+        }
         syncTargetContext(target)
+        let operationID = UUID()
         let capturedEpoch = draftMutationEpoch
+        activeOfflineOperationID = operationID
         isBusy = true
         errorMessage = nil
         clearEvaluationAndDrafts()
-        defer { isBusy = false }
+        defer {
+            if activeOfflineOperationID == operationID {
+                activeOfflineOperationID = nil
+                isBusy = false
+            }
+        }
 
         let generation = await applyConfiguration()
-        await prepareEnvelopePreview(for: target)
-
-        guard capturedEpoch == draftMutationEpoch || boundTargetContext == target else {
-            return
-        }
-        guard let preview = preparedPreview else {
-            if errorMessage == nil {
-                errorMessage = AIInterpreterError.invalidInputPath(reason: "无法生成脱敏预览").localizedDescription
-            }
+        guard isCurrentOfflineOperation(operationID, epoch: capturedEpoch, target: target) else {
             return
         }
 
         do {
+            let preview = try await interpreter.previewRequestEnvelope(
+                for: target,
+                locale: locale,
+                homeDirectory: homeDirectory
+            )
+            guard isCurrentOfflineOperation(operationID, epoch: capturedEpoch, target: target) else {
+                return
+            }
+            preparedPreview = preview
+
             let result = try await interpreter.explainOfflineSimulation(
                 preparedPreview: preview,
                 expectedGeneration: generation,
                 homeDirectory: homeDirectory
             )
-            if boundTargetContext == target {
-                evaluation = result
+            guard isCurrentOfflineOperation(operationID, epoch: capturedEpoch, target: target) else {
+                return
             }
+            evaluation = result
         } catch {
-            if boundTargetContext == target {
+            if isCurrentOfflineOperation(operationID, epoch: capturedEpoch, target: target) {
                 errorMessage = error.localizedDescription
             }
         }
