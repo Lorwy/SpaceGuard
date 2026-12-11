@@ -6,6 +6,7 @@ import SpaceGuardCore
 import SpaceGuardScanner
 @testable import SpaceGuardStorage
 import SwiftUI
+import Vision
 import XCTest
 @testable import SpaceGuardApp
 
@@ -1187,6 +1188,9 @@ final class GrowthDiffTests: XCTestCase {
         )
         let shellState = AppShellState(
             selectedDestination: .overview,
+            localization: LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: .zhHans), catalog: LocalizedCatalog.load()
+            ),
             fdaChecker: checker
         )
         let windowTitle = "SpaceGuard-Test-Interactive-\(UUID().uuidString)"
@@ -1229,6 +1233,12 @@ final class GrowthDiffTests: XCTestCase {
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 3)
 
+        // 保留非默认场景离开总览，才能验证回到总览时确有重置。
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("当前为示例空数据场景（无合成快照），未读取本机扫描结果。"))
+
         // 3. 通过真实 AXButton 点击「查看完整增长追踪」跳转到增长页
         XCTAssertTrue(pressAXButton(in: axWindow, matching: OverviewGuideDestination.growth.actionTitle))
         pumpWindow(window, hostingView: hostingView)
@@ -1264,10 +1274,19 @@ final class GrowthDiffTests: XCTestCase {
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 2)
 
-        // 5. 离开切换到其他侧栏入口（雷达、清理）再缩至最小尺寸切回增长与总览，确认场景恢复默认「标准示例」
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
+        XCTAssertTrue(collectAXTexts(in: axWindow).contains("快照不可比：已拦截潜在误报"))
+
+        // 5. 正式雷达先等待选择，不加载独立 Demo Disk 样例，也不打开选择器。
         shellState.navigate(to: .radar)
         pumpWindow(window, hostingView: hostingView)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("Demo Disk"))
+        XCTAssertEqual(shellState.selectedDestination, .radar)
+        let radarTexts = collectAXTexts(in: axWindow)
+        XCTAssertTrue(radarTexts.contains("尚未加载空间扫描结果"))
+        XCTAssertTrue(radarTexts.contains("选择一个本地目录查看空间地图。确认前不会扫描任何内容。"))
+        XCTAssertFalse(radarTexts.contains("Demo Disk"))
 
         shellState.navigate(to: .clean)
         pumpWindow(window, hostingView: hostingView)
@@ -1280,11 +1299,122 @@ final class GrowthDiffTests: XCTestCase {
         shellState.navigate(to: .growth)
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
 
         shellState.navigate(to: .overview)
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
         XCTAssertTrue(collectAXTexts(in: axWindow).contains("DerivedData"))
+    }
+
+    @MainActor
+    func testOffscreenMainRouteOpensIdleRadarAndResetsNondefaultInsightControlsOnReturn() async throws {
+        _ = NSApplication.shared
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .en), catalog: LocalizedCatalog.load()
+        )
+        let checker = FDAChecker(
+            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            observableScope: .verifiedComplete,
+            openURLHandler: { _ in XCTFail("离屏测试不得尝试打开系统设置") }
+        )
+        let state = AppShellState(selectedDestination: .overview, localization: localization, fdaChecker: checker)
+        let frame = NSRect(x: 0, y: 0, width: 1260, height: 1120)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: MainWindowView(shellState: state)
+            .environment(\.colorScheme, .light).background(Color.white))
+        host.frame = frame
+        window.contentView = host
+
+        let scenarios = ["标准示例", "未知覆盖", "空数据"]
+        let windows = ["1h", "24h", "7d", "30d"]
+        let tabs = ["目录暴涨排行", "近期新增文件"]
+        func selected(_ labels: [String]) -> Int? {
+            selectedSegmentIndex(in: host, groupLabels: labels)
+        }
+        func wait(_ condition: () -> Bool) async {
+            let clock = ContinuousClock()
+            let limit = clock.now.advanced(by: .seconds(2))
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                if condition() { return }
+                await Task.yield()
+            } while clock.now < limit
+        }
+        func act(_ labels: [String], _ label: String, index: Int) async {
+            await wait { selected(labels) != nil }
+            XCTAssertTrue(selectSegment(in: host, groupLabels: labels, targetLabel: label, requireAction: true))
+            await wait { selected(labels) == index }
+            XCTAssertEqual(selected(labels), index)
+        }
+        func renderedContains(_ token: String) throws -> Bool {
+            try renderedOffscreenRouteText(host).contains(Self.renderedRouteToken(token))
+        }
+
+        await wait { selected(scenarios) == 0 && selected(windows) == 1 }
+        XCTAssertEqual(selected(scenarios), 0)
+        XCTAssertEqual(selected(windows), 1)
+        XCTAssertTrue(try renderedContains("DerivedData"), "总览默认确实显示标准样例")
+        await act(windows, "30d", index: 3)
+        await act(scenarios, "空数据", index: 2)
+        XCTAssertFalse(try renderedContains("DerivedData"), "原生场景控件须实际更新页面，而不是只更改控件索引")
+
+        state.navigate(to: .growth)
+        await wait { selected(tabs) == 0 }
+        XCTAssertEqual(selected(tabs), 0)
+        await act(scenarios, "未知覆盖", index: 1)
+        await act(windows, "7d", index: 2)
+        await act(tabs, "近期新增文件", index: 1)
+        await wait { selected(windows) == nil }
+        XCTAssertNil(selected(windows), "分栏实际生效时应移除窗口控件")
+
+        state.navigate(to: .radar)
+        await wait { selected(scenarios) == nil && selected(tabs) == nil }
+        let radarText = try renderedOffscreenRouteText(host)
+        XCTAssertEqual(state.selectedDestination, .radar)
+        XCTAssertTrue(radarText.contains(Self.renderedRouteToken("No Scan Loaded")), "真实雷达应在等待目录，而非显示旧示例")
+        XCTAssertTrue(radarText.contains(Self.renderedRouteToken("Choose a local directory")))
+        XCTAssertFalse(radarText.contains(Self.renderedRouteToken("Demo Disk")))
+
+        state.navigate(to: .growth)
+        await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == 0 }
+        XCTAssertEqual(selected(scenarios), 0)
+        XCTAssertEqual(selected(windows), 1)
+        XCTAssertEqual(selected(tabs), 0)
+        state.navigate(to: .overview)
+        await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == nil }
+        XCTAssertEqual(selected(scenarios), 0)
+        XCTAssertEqual(selected(windows), 1)
+        XCTAssertNil(selected(tabs))
+        XCTAssertTrue(try renderedContains("DerivedData"), "返回实际恢复标准内容，而不仅更新控件索引")
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+    }
+
+    private static func renderedRouteToken(_ value: String) -> String {
+        value.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// 仅识别测试自建隐藏视图的本进程位图，不使用系统 AX 或桌面截屏。
+    @MainActor
+    private func renderedOffscreenRouteText(_ host: NSView) throws -> String {
+        let size = host.bounds.size
+        let image = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        image.size = size
+        host.layoutSubtreeIfNeeded()
+        host.cacheDisplay(in: host.bounds, to: image)
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US", "zh-Hans"]
+        try VNImageRequestHandler(cgImage: try XCTUnwrap(image.cgImage)).perform([request])
+        return Self.renderedRouteToken((request.results ?? []).compactMap {
+            $0.topCandidates(1).first?.string
+        }.joined(separator: " "))
     }
 
     // MARK: - 实时窗口与进程内 AX / AppKit 控件遍历辅助
@@ -1400,19 +1530,22 @@ final class GrowthDiffTests: XCTestCase {
     }
 
     @MainActor
-    private func selectSegment(in view: NSView, groupLabels: [String], targetLabel: String) -> Bool {
+    private func selectSegment(
+        in view: NSView, groupLabels: [String], targetLabel: String, requireAction: Bool = false
+    ) -> Bool {
         if let segmented = view as? NSSegmentedControl {
             let labels = (0..<segmented.segmentCount).map { segmented.label(forSegment: $0) ?? "" }
             if labels == groupLabels, let index = labels.firstIndex(of: targetLabel) {
                 segmented.selectedSegment = index
                 if let action = segmented.action {
-                    NSApp.sendAction(action, to: segmented.target, from: segmented)
+                    let sent = NSApp.sendAction(action, to: segmented.target, from: segmented)
+                    return sent || !requireAction
                 }
-                return true
+                return !requireAction
             }
         }
         for subview in view.subviews {
-            if selectSegment(in: subview, groupLabels: groupLabels, targetLabel: targetLabel) {
+            if selectSegment(in: subview, groupLabels: groupLabels, targetLabel: targetLabel, requireAction: requireAction) {
                 return true
             }
         }
