@@ -2980,4 +2980,343 @@ final class CleanFlowTests: XCTestCase {
         pageHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(pageHost.fittingSize.height, 0)
     }
+
+    // MARK: - 12. OpsCenterViewModel 撤销单飞互斥与 storageError 重新核验
+
+    private final class SuspendingRestoreService: CleanTransactionServicing, @unchecked Sendable {
+        private let lock = NSLock()
+        private let inner: DeletionTransactionService
+        private var suspendNextRestore = true
+        private var restoreContinuation: CheckedContinuation<Void, Never>?
+        private var restoreEntered = false
+        private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var queuedHistoryResult: Result<[OperationExecutionSummary], Error>?
+        private var injectedRestoreOutcome: Result<OperationItemOutcome, Error>?
+
+        private var rawPreflightCallCount = 0
+        private var rawIssueAuthorizationCallCount = 0
+        private var rawExecuteCallCount = 0
+        private var rawRestoreCallCount = 0
+        private var rawHistoryLoadCallCount = 0
+
+        init(inner: DeletionTransactionService) {
+            self.inner = inner
+        }
+
+        var preflightCallCount: Int { lock.withLock { rawPreflightCallCount } }
+        var issueAuthorizationCallCount: Int { lock.withLock { rawIssueAuthorizationCallCount } }
+        var executeCallCount: Int { lock.withLock { rawExecuteCallCount } }
+        var restoreCallCount: Int { lock.withLock { rawRestoreCallCount } }
+        var historyLoadCallCount: Int { lock.withLock { rawHistoryLoadCallCount } }
+
+        func resetCallCounters() {
+            lock.withLock {
+                rawPreflightCallCount = 0
+                rawIssueAuthorizationCallCount = 0
+                rawExecuteCallCount = 0
+                rawRestoreCallCount = 0
+                rawHistoryLoadCallCount = 0
+            }
+        }
+
+        func setSuspendNextRestore(_ suspend: Bool) {
+            lock.withLock {
+                suspendNextRestore = suspend
+                restoreEntered = false
+            }
+        }
+
+        func setInjectedRestoreOutcome(_ result: Result<OperationItemOutcome, Error>?) {
+            lock.withLock { injectedRestoreOutcome = result }
+        }
+
+        func setQueuedHistoryResult(_ result: Result<[OperationExecutionSummary], Error>?) {
+            lock.withLock { queuedHistoryResult = result }
+        }
+
+        func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
+            lock.withLock { rawPreflightCallCount += 1 }
+            return try await inner.staticPreflight(manifest: manifest)
+        }
+
+        func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
+            lock.withLock { rawIssueAuthorizationCallCount += 1 }
+            return try await inner.issueAuthorization(manifest: manifest, confirmation: confirmation)
+        }
+
+        func revokeAuthorization(authorizationID: UUID, reason: String) async {
+            await inner.revokeAuthorization(authorizationID: authorizationID, reason: reason)
+        }
+
+        func execute(
+            manifest: OperationManifest,
+            authorization: DeletionAuthorization,
+            cancellationCheck: (@Sendable () -> Bool)?
+        ) async throws -> DeletionExecutionResult {
+            lock.withLock { rawExecuteCallCount += 1 }
+            return try await inner.execute(
+                manifest: manifest,
+                authorization: authorization,
+                cancellationCheck: cancellationCheck
+            )
+        }
+
+        func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+            let shouldSuspend = lock.withLock { () -> Bool in
+                rawRestoreCallCount += 1
+                return suspendNextRestore
+            }
+            if shouldSuspend {
+                await withCheckedContinuation { cont in
+                    let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                        restoreContinuation = cont
+                        restoreEntered = true
+                        let pending = enteredWaiters
+                        enteredWaiters.removeAll()
+                        return pending
+                    }
+                    waiters.forEach { $0.resume() }
+                }
+            }
+            if let injected = lock.withLock({ injectedRestoreOutcome }) {
+                return try injected.get()
+            }
+            return try await inner.restore(operationID: operationID, itemID: itemID)
+        }
+
+        func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+            let queued = lock.withLock { () -> Result<[OperationExecutionSummary], Error>? in
+                rawHistoryLoadCallCount += 1
+                return queuedHistoryResult
+            }
+            if let queued {
+                return try queued.get()
+            }
+            return try await inner.loadRecentHistory(limit: limit)
+        }
+
+        func waitUntilRestoreEntered() async {
+            await withCheckedContinuation { cont in
+                let shouldResume = lock.withLock { () -> Bool in
+                    if restoreEntered {
+                        return true
+                    }
+                    enteredWaiters.append(cont)
+                    return false
+                }
+                if shouldResume {
+                    cont.resume()
+                }
+            }
+        }
+
+        func resumeRestore() {
+            let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                let c = restoreContinuation
+                restoreContinuation = nil
+                return c
+            }
+            cont?.resume()
+        }
+    }
+
+    @MainActor
+    func testUndoInFlightBlocksConcurrentUndoHistoryLoadPreviewAndExecutionDeterministically() async throws {
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
+        let service = SuspendingRestoreService(inner: env.service)
+        let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+
+        let path1 = "\(Self.testHome)/Library/Caches/com.example.undo/item1.cache"
+        let path2 = "\(Self.testHome)/Library/Caches/com.example.undo/item2.cache"
+        let path3 = "\(Self.testHome)/Library/Caches/com.example.undo/item3.cache"
+        let path4 = "\(Self.testHome)/Library/Caches/com.example.undo/item4.cache"
+        env.fs.putFile(path: path1, fileID: 951, size: 1024, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: path2, fileID: 952, size: 1024, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: path3, fileID: 953, size: 512, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: path4, fileID: 954, size: 512, modifiedAt: Self.baseDate)
+
+        func makeCandidate(path: String, fileID: UInt64, size: Int64) -> DeletionCandidate {
+            DeletionCandidate(
+                identity: FileIdentity(volumeID: 10, fileID: fileID),
+                canonicalPath: path,
+                resolvedPath: path,
+                fileType: .regularFile,
+                logicalBytes: size,
+                estimatedReclaimableBytes: size,
+                modifiedAt: Self.baseDate,
+                riskLevel: .r1,
+                ruleID: "cache.undo.singleflight",
+                isSelected: true
+            )
+        }
+
+        let manifest1 = try ManifestBuilder.build(
+            from: [
+                makeCandidate(path: path1, fileID: 951, size: 1024),
+                makeCandidate(path: path2, fileID: 952, size: 1024)
+            ],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+        let manifest2 = try ManifestBuilder.build(
+            from: [makeCandidate(path: path3, fileID: 953, size: 512)],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+        let manifest3 = try ManifestBuilder.build(
+            from: [makeCandidate(path: path4, fileID: 954, size: 512)],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+
+        // 先执行第 1 笔事务（包含 2 个可撤销条目），并准备好第 2 份预览清单确认状态
+        _ = await opsVM.beginPreview(for: manifest1)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let rawExecuted = await opsVM.confirmAndExecute()
+        let executed = try XCTUnwrap(rawExecuted)
+        let item1ID = manifest1.items[0].id
+        let item2ID = manifest1.items[1].id
+
+        _ = await opsVM.beginPreview(for: manifest2)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        XCTAssertTrue(opsVM.canConfirmAndExecute)
+
+        service.resetCallCounters()
+        service.setSuspendNextRestore(true)
+
+        let firstUndoTask = Task {
+            await opsVM.undoItem(operationID: executed.id, itemID: item1ID)
+        }
+        await service.waitUntilRestoreEntered()
+
+        // 撤销挂起期间：单飞互斥态为 true，并发撤销、历史刷新、新预检与事务执行全部被阻断
+        XCTAssertTrue(opsVM.isUndoing)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: item1ID))
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: item2ID))
+        XCTAssertFalse(opsVM.canConfirmAndExecute)
+
+        let reentrantSame = await opsVM.undoItem(operationID: executed.id, itemID: item1ID)
+        let reentrantSibling = await opsVM.undoItem(operationID: executed.id, itemID: item2ID)
+        XCTAssertFalse(reentrantSame)
+        XCTAssertFalse(reentrantSibling)
+        XCTAssertEqual(service.restoreCallCount, 1)
+        XCTAssertNil(opsVM.history.first?.undoErrorByItemID[item1ID])
+        XCTAssertNil(opsVM.history.first?.undoErrorByItemID[item2ID])
+
+        await opsVM.loadPersistedHistory()
+        XCTAssertEqual(service.historyLoadCallCount, 0)
+        XCTAssertFalse(opsVM.isLoadingHistory)
+
+        let previewBlocked = await opsVM.beginPreview(for: manifest3)
+        XCTAssertFalse(previewBlocked)
+        XCTAssertEqual(service.preflightCallCount, 0)
+        if case let .previewing(activeManifest, _) = opsVM.phase {
+            XCTAssertEqual(activeManifest.id, manifest2.id)
+        } else {
+            XCTFail("撤销进行中拒绝新预检时不得破坏既有预览阶段")
+        }
+
+        let executeBlocked = await opsVM.confirmAndExecute()
+        XCTAssertNil(executeBlocked)
+        XCTAssertEqual(service.issueAuthorizationCallCount, 0)
+        XCTAssertEqual(service.executeCallCount, 0)
+        XCTAssertTrue(opsVM.confirmationDraft.isR1Confirmed)
+
+        // 放行首次撤销 -> 正常完成并解除所有互斥锁
+        service.resumeRestore()
+        let firstUndoResult = await firstUndoTask.value
+        XCTAssertTrue(firstUndoResult)
+        XCTAssertFalse(opsVM.isUndoing)
+        XCTAssertNil(opsVM.errorMessage)
+        XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == item1ID })?.status, .restored)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: item2ID))
+        XCTAssertTrue(opsVM.canConfirmAndExecute)
+
+        try await env.close()
+    }
+
+    @MainActor
+    func testUndoStorageErrorInvalidatesLocalVerificationFailClosedUntilHistoryReverified() async throws {
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
+        let service = SuspendingRestoreService(inner: env.service)
+        service.setSuspendNextRestore(false)
+        let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+
+        let targetPath = "\(Self.testHome)/Library/Caches/com.example.undo/reverify.cache"
+        env.fs.putFile(path: targetPath, fileID: 960, size: 2048, modifiedAt: Self.baseDate)
+        let candidate = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 960),
+            canonicalPath: targetPath,
+            resolvedPath: targetPath,
+            fileType: .regularFile,
+            logicalBytes: 2048,
+            estimatedReclaimableBytes: 2048,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.undo.reverify",
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(
+            from: [candidate],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+
+        _ = await opsVM.beginPreview(for: manifest)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let rawExecuted = await opsVM.confirmAndExecute()
+        let executed = try XCTUnwrap(rawExecuted)
+        let itemID = manifest.items[0].id
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        // 1. 撤销发生 storageError -> 立即失效本地核验缓存，未经重新核验绝不允许直接重试
+        service.setInjectedRestoreOutcome(
+            .failure(SpaceGuardError.storageError(reason: "模拟写入未决对账记录 unresolvedUndo"))
+        )
+        let failedUndo = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertFalse(failedUndo)
+        XCTAssertFalse(opsVM.isUndoing)
+        XCTAssertEqual(service.restoreCallCount, 1)
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        let retryBeforeReverify = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertFalse(retryBeforeReverify)
+        XCTAssertEqual(service.restoreCallCount, 1)
+
+        // 2. 真实对账日志存在未决对账记录时刷新历史 -> 仍锁定撤销且零调用 restore
+        let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
+        let journal = ReconciliationJournal(journalURL: journalURL)
+        try journal.markPendingReconciliation(
+            operationID: executed.id,
+            itemID: itemID,
+            originalPath: targetPath,
+            state: .unresolvedUndo,
+            trashPath: executed.outcomes.first?.trashPath,
+            errorReason: "模拟未决对账记录",
+            at: Self.baseDate
+        )
+        await opsVM.loadPersistedHistory()
+        XCTAssertFalse(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        let retryWhilePending = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertFalse(retryWhilePending)
+        XCTAssertEqual(service.restoreCallCount, 1)
+
+        // 3. 清除未决对账并由真实账本重新核验通过后，才恢复安全撤销能力
+        try? FileManager.default.removeItem(at: journalURL)
+        service.setInjectedRestoreOutcome(nil)
+        await opsVM.loadPersistedHistory()
+        XCTAssertTrue(opsVM.canUndoItem(operationID: executed.id, itemID: itemID))
+
+        let recoveredUndo = await opsVM.undoItem(operationID: executed.id, itemID: itemID)
+        XCTAssertTrue(recoveredUndo)
+        XCTAssertEqual(service.restoreCallCount, 2)
+        XCTAssertEqual(opsVM.history.first?.outcomes.first?.status, .restored)
+
+        try await env.close()
+    }
 }
