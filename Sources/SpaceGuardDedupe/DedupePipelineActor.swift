@@ -106,6 +106,10 @@ public actor DedupePipelineActor {
     /// - Parameter entries: 待分析的候选条目列表。
     /// - Returns: 只读流水线分析报告（含确认重复组、各阶段计数与跳过审计记录）。
     public func runPipeline(entries: [DedupeCandidateEntry]) async -> DedupePipelineReport {
+        if Task.isCancelled {
+            return Self.makeCancelledReport(skippedEntries: [])
+        }
+
         var skippedEntries: [DedupeSkippedEntry] = []
 
         // Stage 1: 安全与特殊项过滤（绝不打开未本地驻留、权限未知、零身份、未确认路径或 Denylist 项）
@@ -113,18 +117,46 @@ public actor DedupePipelineActor {
 
         // Stage 2: Size 分桶与 (volumeID, fileID) 硬链接消重
         let stage2Result = clusterStage2(entries: stage1Passed)
+        if Task.isCancelled {
+            return Self.makeCancelledReport(
+                skippedEntries: skippedEntries,
+                stage1CandidateCount: stage1Passed.count,
+                stage2BucketCount: stage2Result.rawSizeBucketCount,
+                stage2ClusterCount: stage2Result.multiClusterBuckets.count,
+                hardLinkOnlyCollapsedCount: stage2Result.hardLinkOnlyCollapsedCount
+            )
+        }
 
         // Stage 3: 首尾采样预哈希（带读取前后身份防漂移复核）
         let stage3Buckets = await filterStage3PreHash(
             buckets: stage2Result.multiClusterBuckets,
             skippedEntries: &skippedEntries
         )
+        if Task.isCancelled {
+            return Self.makeCancelledReport(
+                skippedEntries: skippedEntries,
+                stage1CandidateCount: stage1Passed.count,
+                stage2BucketCount: stage2Result.rawSizeBucketCount,
+                stage2ClusterCount: stage2Result.multiClusterBuckets.count,
+                hardLinkOnlyCollapsedCount: stage2Result.hardLinkOnlyCollapsedCount
+            )
+        }
 
         // Stage 4: 完整流式 SHA-256（带读取前后身份防漂移复核）
         let finalGroups = await confirmStage4FullHash(
             buckets: stage3Buckets,
             skippedEntries: &skippedEntries
         )
+        if Task.isCancelled {
+            return Self.makeCancelledReport(
+                skippedEntries: skippedEntries,
+                stage1CandidateCount: stage1Passed.count,
+                stage2BucketCount: stage2Result.rawSizeBucketCount,
+                stage2ClusterCount: stage2Result.multiClusterBuckets.count,
+                stage3PreHashBucketCount: stage3Buckets.count,
+                hardLinkOnlyCollapsedCount: stage2Result.hardLinkOnlyCollapsedCount
+            )
+        }
 
         let sortedGroups = finalGroups.sorted { lhs, rhs in
             if lhs.observedDuplicateAllocatedBytes != rhs.observedDuplicateAllocatedBytes {
@@ -308,6 +340,29 @@ public actor DedupePipelineActor {
         return .unknown
     }
 
+    private static func makeCancelledReport(
+        skippedEntries: [DedupeSkippedEntry],
+        stage1CandidateCount: Int = 0,
+        stage2BucketCount: Int = 0,
+        stage2ClusterCount: Int = 0,
+        stage3PreHashBucketCount: Int = 0,
+        hardLinkOnlyCollapsedCount: Int = 0
+    ) -> DedupePipelineReport {
+        // 取消时绝不吐出残缺重复组，且因覆盖不完整保守将可释放量置为 nil（未知）。
+        DedupePipelineReport(
+            groups: [],
+            skippedEntries: skippedEntries,
+            stage1CandidateCount: stage1CandidateCount,
+            stage2BucketCount: stage2BucketCount,
+            stage2ClusterCount: stage2ClusterCount,
+            stage3PreHashBucketCount: stage3PreHashBucketCount,
+            stage4ConfirmedGroupCount: 0,
+            hardLinkOnlyCollapsedCount: hardLinkOnlyCollapsedCount,
+            totalObservedDuplicateAllocatedBytes: 0,
+            totalEstimatedReclaimableBytes: nil
+        )
+    }
+
     // MARK: - Stage 3: 首尾采样预哈希
 
     private func filterStage3PreHash(
@@ -318,17 +373,18 @@ public actor DedupePipelineActor {
 
         for bucket in buckets {
             if Task.isCancelled {
-                break
+                return []
             }
             var byPreHash: [String: [ClusteredCandidate]] = [:]
 
             for item in bucket {
-                if Task.isCancelled { break }
+                if Task.isCancelled { return [] }
                 do {
                     let preHash = try contentReader.readPreHash(
                         entry: item.representative,
                         sampleByteCount: sampleByteCount
                     )
+                    if Task.isCancelled { return [] }
                     byPreHash[preHash, default: []].append(item)
                 } catch {
                     skippedEntries.append(makeReadSkipRecord(path: item.representative.path, error: error))
@@ -341,7 +397,7 @@ public actor DedupePipelineActor {
             await Task.yield()
         }
 
-        return nextBuckets
+        return Task.isCancelled ? [] : nextBuckets
     }
 
     // MARK: - Stage 4: 完整流式 SHA-256
@@ -354,17 +410,18 @@ public actor DedupePipelineActor {
 
         for bucket in buckets {
             if Task.isCancelled {
-                break
+                return []
             }
             var byFullHash: [String: [HardLinkCluster]] = [:]
 
             for item in bucket {
-                if Task.isCancelled { break }
+                if Task.isCancelled { return [] }
                 do {
                     let fullHash = try contentReader.readFullSHA256(
                         entry: item.representative,
                         chunkSize: streamChunkSize
                     )
+                    if Task.isCancelled { return [] }
                     byFullHash[fullHash, default: []].append(item.cluster)
                 } catch {
                     skippedEntries.append(makeReadSkipRecord(path: item.representative.path, error: error))
@@ -398,7 +455,7 @@ public actor DedupePipelineActor {
             await Task.yield()
         }
 
-        return confirmedGroups
+        return Task.isCancelled ? [] : confirmedGroups
     }
 
     private func makeReadSkipRecord(path: String, error: Error) -> DedupeSkippedEntry {
