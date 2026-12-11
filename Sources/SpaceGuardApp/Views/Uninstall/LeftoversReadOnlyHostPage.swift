@@ -462,9 +462,10 @@ package final class LeftoversReadOnlyHostViewModel {
         return snapshot
     }
 
-    /// 按 `L1 -> L2 -> L3 -> L4` 排序并应用当前置信度筛选后的条目列表。
+    /// 仅示例按分级展示。对未核验来源保留观测顺序，不让分级或历史筛选暗示优先级。
     package var filteredEntries: [LeftoversReadOnlyEntry] {
         guard let snapshot = currentSnapshot else { return [] }
+        guard snapshot.sourceKind == .example else { return snapshot.entries }
         let sorted = snapshot.entries.sorted { lhs, rhs in
             let leftRank = Self.confidenceSortOrder(lhs.decision.confidence)
             let rightRank = Self.confidenceSortOrder(rhs.decision.confidence)
@@ -477,9 +478,9 @@ package final class LeftoversReadOnlyHostViewModel {
         return sorted.filter { $0.decision.confidence == confidenceFilter }
     }
 
-    /// 指定置信度级别下的条目数量。
+    /// 仅统计示例的分级条目，未核验外部数据不按供应方置信度计数。
     package func count(for confidence: LeftoverConfidence) -> Int {
-        guard let snapshot = currentSnapshot else { return 0 }
+        guard let snapshot = currentSnapshot, snapshot.sourceKind == .example else { return 0 }
         return snapshot.entries.filter { $0.decision.confidence == confidence }.count
     }
 
@@ -585,6 +586,30 @@ package final class LeftoversReadOnlyHostViewModel {
 }
 
 /// 主窗口 `.leftovers` 导航目标的纯只读残留治理宿主页（无扫描、无废纸篓读取、无勾选/删除按钮）。
+/// 只将允许展示的观测投影到界面；外部行无法携带供应方归属详情。
+struct LeftoversReadOnlyRowPresentation: Identifiable, Equatable {
+    struct ExampleEvidence: Equatable {
+        let decision: LeftoverDecision
+        let summary: String
+    }
+
+    let id: UUID
+    let displayName: String
+    let path: String
+    let reportedBytes: Int64?
+    let exampleEvidence: ExampleEvidence?
+
+    init(entry: LeftoversReadOnlyEntry, sourceKind: LeftoversSnapshotSourceKind) {
+        id = entry.id
+        displayName = entry.displayName
+        path = entry.path
+        reportedBytes = entry.estimatedBytes
+        exampleEvidence = sourceKind == .example
+            ? ExampleEvidence(decision: entry.decision, summary: entry.evidenceSummary)
+            : nil
+    }
+}
+
 struct LeftoversReadOnlyHostPage: View {
     let localization: LocalizationController
 
@@ -601,6 +626,28 @@ struct LeftoversReadOnlyHostPage: View {
 
     private var isEnglish: Bool {
         localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
+    var showsConfidenceFilters: Bool {
+        viewModel.currentSnapshot?.sourceKind == .example
+    }
+
+    var visibleRows: [LeftoversReadOnlyRowPresentation] {
+        guard let snapshot = viewModel.currentSnapshot else { return [] }
+        return viewModel.filteredEntries.map { .init(entry: $0, sourceKind: snapshot.sourceKind) }
+    }
+
+    var externalOwnershipDisclosure: String {
+        isEnglish ? "File ownership not verified." : "文件归属未经核验。"
+    }
+
+    var emptyEntriesMessage: String {
+        if showsConfidenceFilters {
+            return isEnglish ? "No entries match the active confidence filter." : "当前筛选条件下没有可展示条目。"
+        }
+        return isEnglish
+            ? "The external snapshot reports no entries. Leftovers on this Mac are unknown."
+            : "外部快照未报告条目。本机是否有残留仍未知。"
     }
 
     var body: some View {
@@ -730,7 +777,8 @@ struct LeftoversReadOnlyHostPage: View {
     }
 
     private func verifiedContent(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let rows = visibleRows
+        return VStack(alignment: .leading, spacing: 14) {
             sourceBanner(snapshot)
 
             if snapshot.hasHistoryOverflow || snapshot.hasGraphCoverageGap {
@@ -738,9 +786,7 @@ struct LeftoversReadOnlyHostPage: View {
                     Image(systemName: "exclamationmark.circle.fill")
                         .foregroundStyle(.orange)
                     Text(
-                        isEnglish
-                            ? "Coverage gap or ledger overflow reported: uncertain items remain conservative (L3/L4)."
-                            : "存在覆盖缺口或账本溢出：不确定条目已保持保守降级（L3/L4）。"
+                        coverageGapMessage(isExample: snapshot.sourceKind == .example)
                     )
                     .font(.caption)
                 }
@@ -751,19 +797,30 @@ struct LeftoversReadOnlyHostPage: View {
 
             summaryAndFilters(snapshot)
 
-            if viewModel.filteredEntries.isEmpty {
-                Text(isEnglish ? "No entries match the active confidence filter." : "当前筛选条件下没有可展示条目。")
+            if rows.isEmpty {
+                Text(verbatim: emptyEntriesMessage)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(12)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(viewModel.filteredEntries) { entry in
-                        entryRow(entry, sourceKind: snapshot.sourceKind)
+                    ForEach(rows) { row in
+                        entryRow(row)
                     }
                 }
             }
         }
+    }
+
+    private func coverageGapMessage(isExample: Bool) -> String {
+        if isExample {
+            return isEnglish
+                ? "Coverage gap or ledger overflow reported: uncertain items remain conservative (L3/L4)."
+                : "存在覆盖缺口或账本溢出：不确定条目已保持保守降级（L3/L4）。"
+        }
+        return isEnglish
+            ? "The external source reports missing coverage or ledger overflow; ownership remains unverified."
+            : "外部来源报告覆盖缺口或账本溢出；文件归属仍未经核验。"
     }
 
     private func sourceBanner(_ snapshot: LeftoversReadOnlySnapshot) -> some View {
@@ -782,7 +839,7 @@ struct LeftoversReadOnlyHostPage: View {
             )
             .font(.caption.weight(.medium))
             Spacer()
-            Text(snapshot.sourceLabel)
+            Text(verbatim: snapshot.sourceLabel)
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
         }
@@ -814,8 +871,8 @@ struct LeftoversReadOnlyHostPage: View {
                 } else {
                     Text(
                         isEnglish
-                            ? "Unverified source: observations are display-only and excluded from L1 recommendations."
-                            : "未核验外部来源：仅只读展示观测条目，不参与高置信（L1）推荐汇总。"
+                            ? "Unverified source: observations only, with no ownership ratings or recommendations."
+                            : "外部来源未经核验：仅展示观测记录，不提供归属分级或推荐。"
                     )
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
@@ -832,13 +889,15 @@ struct LeftoversReadOnlyHostPage: View {
                 .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 8) {
-                filterButton(confidence: nil, title: isEnglish ? "All" : "全部")
-                ForEach(LeftoverConfidence.allCases, id: \.self) { level in
-                    filterButton(
-                        confidence: level,
-                        title: "\(level.rawValue.uppercased()) (\(viewModel.count(for: level)))"
-                    )
+            if showsConfidenceFilters {
+                HStack(spacing: 8) {
+                    filterButton(confidence: nil, title: isEnglish ? "All" : "全部")
+                    ForEach(LeftoverConfidence.allCases, id: \.self) { level in
+                        filterButton(
+                            confidence: level,
+                            title: "\(level.rawValue.uppercased()) (\(viewModel.count(for: level)))"
+                        )
+                    }
                 }
             }
         }
@@ -874,73 +933,80 @@ struct LeftoversReadOnlyHostPage: View {
         .tint(isSelected ? .accentColor : .secondary)
     }
 
-    private func entryRow(_ entry: LeftoversReadOnlyEntry, sourceKind: LeftoversSnapshotSourceKind) -> some View {
-        let isSelected = viewModel.selectedEntryID == entry.id
-        let recommendationLabel: String = {
-            if sourceKind == .injectedUnverified {
-                return isEnglish
-                    ? "Unverified source · Excluded from recommendation · Unchecked"
-                    : "来源未经核验 · 不参与高置信推荐 · 默认未勾选"
-            }
-            return isEnglish
-                ? (entry.decision.suggestsPreview ? "Sample preview · Unchecked" : "Not recommended · Unchecked")
-                : (entry.decision.suggestsPreview ? "示例建议预览 · 默认未勾选" : "不计入推荐 · 默认未勾选")
-        }()
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(entry.decision.confidence.rawValue.uppercased())
-                    .font(.caption.bold().monospaced())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(badgeColor(for: entry.decision.confidence).opacity(0.18), in: Capsule())
-                    .foregroundStyle(badgeColor(for: entry.decision.confidence))
-
-                Text(entry.displayName)
-                    .font(.headline)
-
-                Spacer()
-
-                if let bytes = entry.estimatedBytes {
-                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(isEnglish ? "Unknown size" : "体积未知")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    @ViewBuilder
+    private func entryRow(_ row: LeftoversReadOnlyRowPresentation) -> some View {
+        if row.exampleEvidence != nil {
+            let isSelected = viewModel.selectedEntryID == row.id
+            rowContent(row)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .onTapGesture {
+                    viewModel.selectedEntryID = isSelected ? nil : row.id
                 }
+        } else {
+            rowContent(row)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func rowContent(_ row: LeftoversReadOnlyRowPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                if let example = row.exampleEvidence {
+                    let confidence = example.decision.confidence
+                    Text(confidence.rawValue.uppercased())
+                        .font(.caption.bold().monospaced())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(badgeColor(for: confidence).opacity(0.18), in: Capsule())
+                        .foregroundStyle(badgeColor(for: confidence))
+                }
+
+                Text(verbatim: row.displayName).font(.headline)
+                Spacer()
+                Text(verbatim: displayedSize(for: row))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
 
-            Text(entry.path)
+            Text(verbatim: row.path)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
 
-            HStack(spacing: 8) {
-                Text(localizedReason(entry.decision.reason))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text("·")
-                    .foregroundStyle(.secondary)
-                Text(recommendationLabel)
+            if let example = row.exampleEvidence {
+                HStack(spacing: 8) {
+                    Text(localizedReason(example.decision.reason))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text("·").foregroundStyle(.secondary)
+                    Text(example.decision.suggestsPreview
+                         ? (isEnglish ? "Sample preview · Unchecked" : "示例建议预览 · 默认未勾选")
+                         : (isEnglish ? "Not recommended · Unchecked" : "不计入推荐 · 默认未勾选"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(verbatim: example.summary).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: externalOwnershipDisclosure)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
 
-            Text(entry.evidenceSummary)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            isSelected ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 10)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onTapGesture {
-            viewModel.selectedEntryID = isSelected ? nil : entry.id
-        }
+    private func displayedSize(for row: LeftoversReadOnlyRowPresentation) -> String {
+        guard let bytes = row.reportedBytes else { return isEnglish ? "Unknown size" : "体积未知" }
+        let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if row.exampleEvidence != nil { return formatted }
+        return isEnglish ? "Reported size: \(formatted)" : "来源报告体积：\(formatted)"
     }
 
     private func badgeColor(for confidence: LeftoverConfidence) -> Color {
