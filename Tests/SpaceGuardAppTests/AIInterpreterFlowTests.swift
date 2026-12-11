@@ -283,9 +283,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let execTask = Task {
             await vm.executeAuthorizedExplanation()
         }
-        for _ in 0..<20 where transport.startCount == 0 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await transport.waitUntilStarted()
         XCTAssertEqual(transport.startCount, 1)
 
         // 在途一键撤回全部授权并关闭
@@ -457,9 +455,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let inFlightTask = Task {
             await liveVM.executeAuthorizedExplanation(for: targetA)
         }
-        for _ in 0..<20 where suspendingTransport.startCount == 0 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await suspendingTransport.waitUntilStarted()
         XCTAssertEqual(suspendingTransport.startCount, 1)
         XCTAssertTrue(liveVM.isBusy)
 
@@ -478,6 +474,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         final class SuspendingOfflineSimulator: AIOfflineSimulationProviding, @unchecked Sendable {
             private let lock = NSLock()
             private var continuations: [CheckedContinuation<Data, Error>] = []
+            private var pendingWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
             var pendingCount: Int {
                 lock.withLock { continuations.count }
@@ -487,8 +484,28 @@ final class AIInterpreterFlowTests: XCTestCase {
                 _ = requestData
                 _ = configuration
                 return try await withCheckedThrowingContinuation { cont in
-                    lock.withLock {
+                    let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
                         continuations.append(cont)
+                        let currentCount = continuations.count
+                        let matched = pendingWaiters.filter { currentCount >= $0.targetCount }.map(\.continuation)
+                        pendingWaiters.removeAll { currentCount >= $0.targetCount }
+                        return matched
+                    }
+                    readyWaiters.forEach { $0.resume() }
+                }
+            }
+
+            func waitUntilPendingCount(atLeast targetCount: Int) async {
+                await withCheckedContinuation { cont in
+                    let shouldResume = lock.withLock { () -> Bool in
+                        if continuations.count >= targetCount {
+                            return true
+                        }
+                        pendingWaiters.append((targetCount: targetCount, continuation: cont))
+                        return false
+                    }
+                    if shouldResume {
+                        cont.resume()
                     }
                 }
             }
@@ -539,9 +556,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let taskA = Task {
             await vm.explainTargetOfflineSimulation(targetA)
         }
-        for _ in 0..<40 where simulator.pendingCount < 1 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await simulator.waitUntilPendingCount(atLeast: 1)
         XCTAssertEqual(simulator.pendingCount, 1)
         XCTAssertTrue(vm.isBusy)
 
@@ -551,9 +566,7 @@ final class AIInterpreterFlowTests: XCTestCase {
         let taskB = Task {
             await vm.explainTargetOfflineSimulation(targetB)
         }
-        for _ in 0..<40 where simulator.pendingCount < 2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await simulator.waitUntilPendingCount(atLeast: 2)
         XCTAssertEqual(simulator.pendingCount, 2)
         XCTAssertTrue(vm.isBusy)
 

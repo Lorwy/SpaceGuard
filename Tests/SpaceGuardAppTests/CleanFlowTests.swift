@@ -2719,7 +2719,7 @@ final class CleanFlowTests: XCTestCase {
         let historyTask = Task {
             await opsVM.loadPersistedHistory()
         }
-        await Task.yield()
+        await service.waitUntilHistoryLoadCount(atLeast: 1)
         XCTAssertTrue(opsVM.isLoadingHistory)
 
         _ = await opsVM.beginPreview(for: manifest)
@@ -2734,7 +2734,7 @@ final class CleanFlowTests: XCTestCase {
         let secondHistoryTask = Task {
             await opsVM.loadPersistedHistory()
         }
-        await Task.yield()
+        await service.waitUntilHistoryLoadCount(atLeast: 2)
         XCTAssertTrue(opsVM.isLoadingHistory)
 
         // 第一次过期加载返回空列表，绝不能覆盖已执行的事务历史或清掉第二次加载的忙状态
