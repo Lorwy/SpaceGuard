@@ -587,7 +587,8 @@ final class AIProtocolV1Tests: XCTestCase {
                 homeDirectory: "/Users/alice"
             )
         }
-        await hangingTransport.waitUntilStarted()
+        defer { inFlightTask.cancel() }
+        try await hangingTransport.waitUntilStarted()
         authority.revokeAllAndDisable()
         do {
             _ = try await inFlightTask.value
@@ -905,7 +906,8 @@ final class AIProtocolV1Tests: XCTestCase {
                 homeDirectory: "/Users/alice"
             )
         }
-        await hangingTransport.waitUntilStarted()
+        defer { inFlightTask.cancel() }
+        try await hangingTransport.waitUntilStarted()
         inFlightTask.cancel()
         do {
             _ = try await inFlightTask.value
@@ -922,6 +924,77 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
         authority.revokeAllAndDisable()
         XCTAssertEqual(hangingTransport.cancelCount, 1)
+    }
+
+    func testHangingMockAITransportBoundedStartGate() async throws {
+        // 1. start 先于 waitUntilStarted 完成时立即返回
+        let preStarted = HangingMockAITransport(label: "ai-prestarted")
+        let dummyRequest = URLRequest(url: try XCTUnwrap(URL(string: "https://ai.spaceguard.test/v1/chat/completions")))
+        _ = preStarted.start(
+            dummyRequest,
+            maxBytes: 1024,
+            timeoutSeconds: 1,
+            mode: .remote,
+            allowedHosts: ["ai.spaceguard.test"]
+        ) { _ in }
+        try await preStarted.waitUntilStarted(timeoutSeconds: 0.2)
+
+        // 2. 未启动时短超时抛出带准确标签的超时错误，且后续 start 不会二次唤醒或崩溃
+        let timedOutTransport = HangingMockAITransport(label: "ai-timeout-gate")
+        do {
+            try await timedOutTransport.waitUntilStarted(timeoutSeconds: 0.05)
+            XCTFail("未启动的同步门应当按时抛出超时错误")
+        } catch let error as AIProtocolGateTimeoutError {
+            XCTAssertEqual(error.label, "ai-timeout-gate")
+        }
+        XCTAssertFalse(timedOutTransport.finishStart(.success(())))
+
+        // 3. 已预先取消的任务：先确认任务取消再允许调用 waitUntilStarted，绝不登记 waiter 且立即抛出 CancellationError
+        let preCancelledTransport = HangingMockAITransport(label: "ai-precancelled")
+        let preCancelEntered = BoundedAIProtocolGate(label: "ai-precancel-entered")
+        let allowPreCancelCall = BoundedAIProtocolGate(label: "ai-precancel-allow")
+        defer {
+            preCancelEntered.finish(.success(()))
+            allowPreCancelCall.finish(.success(()))
+        }
+        let preCancelledTask = Task {
+            preCancelEntered.finish(.success(()))
+            try await allowPreCancelCall.wait(timeoutSeconds: 1.0, cancelOnTaskCancellation: false)
+            XCTAssertTrue(Task.isCancelled)
+            try await preCancelledTransport.waitUntilStarted(timeoutSeconds: 1.0)
+        }
+        defer { preCancelledTask.cancel() }
+        try await preCancelEntered.wait(timeoutSeconds: 1.0)
+        preCancelledTask.cancel()
+        allowPreCancelCall.finish(.success(()))
+        do {
+            try await preCancelledTask.value
+            XCTFail("预先取消的等待应当抛出 CancellationError")
+        } catch is CancellationError {}
+        XCTAssertFalse(preCancelledTransport.didRegisterWaiter)
+
+        // 4. 等待途中外部取消：等真实 waiter 已登记后触发取消，立即唤醒并抛出 CancellationError
+        let midCancelTransport = HangingMockAITransport(label: "ai-midcancel")
+        let midWaiterRegistered = BoundedAIProtocolGate(label: "ai-midcancel-registered")
+        defer { midWaiterRegistered.finish(.success(())) }
+        let waitTask = Task {
+            try await midCancelTransport.waitUntilStarted(timeoutSeconds: 1.0) {
+                midWaiterRegistered.finish(.success(()))
+            }
+        }
+        defer { waitTask.cancel() }
+        try await midWaiterRegistered.wait(timeoutSeconds: 1.0)
+        waitTask.cancel()
+        do {
+            try await waitTask.value
+            XCTFail("外部取消等待任务应当抛出 CancellationError")
+        } catch is CancellationError {}
+        XCTAssertTrue(midCancelTransport.didRegisterWaiter)
+
+        // 5. 同步门重复终结仅首次胜出返回 true，后续返回 false
+        let singleOutcome = HangingMockAITransport(label: "ai-single-outcome")
+        XCTAssertTrue(singleOutcome.finishStart(.success(())))
+        XCTAssertFalse(singleOutcome.finishStart(.failure(AIProtocolGateTimeoutError(label: "duplicate"))))
     }
 }
 
@@ -998,26 +1071,125 @@ private final class CountingMockAITransport: AIHTTPTransporting, @unchecked Send
     }
 }
 
-private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Sendable {
+private struct AIProtocolGateTimeoutError: Error, Equatable, Sendable {
+    let label: String
+}
+
+/// 受锁保护的单终态有界同步门：严格锁外唤醒，支持有界超时、任务取消清理及 waiter 登记观测。
+private final class BoundedAIProtocolGate: @unchecked Sendable {
+    private enum State {
+        case pending
+        case waiting(CheckedContinuation<Void, Error>)
+        case completed(Result<Void, Error>)
+    }
+
+    private let label: String
     private let lock = NSLock()
-    private var started = false
+    private var state: State = .pending
+    private var registeredWaiter = false
+
+    init(label: String) {
+        self.label = label
+    }
+
+    var didRegisterWaiter: Bool {
+        lock.withLock { registeredWaiter }
+    }
+
+    @discardableResult
+    func finish(_ result: Result<Void, Error>) -> Bool {
+        let outcome: (didTransition: Bool, continuation: CheckedContinuation<Void, Error>?) = lock.withLock {
+            switch state {
+            case .pending:
+                state = .completed(result)
+                return (true, nil)
+            case let .waiting(continuation):
+                state = .completed(result)
+                return (true, continuation)
+            case .completed:
+                return (false, nil)
+            }
+        }
+        outcome.continuation?.resume(with: result)
+        return outcome.didTransition
+    }
+
+    func wait(
+        timeoutSeconds: TimeInterval = 2.0,
+        cancelOnTaskCancellation: Bool = true,
+        onWaiterRegistered: (@Sendable () -> Void)? = nil
+    ) async throws {
+        let timeoutTask = Task.detached { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled, let self else { return }
+            self.finish(.failure(AIProtocolGateTimeoutError(label: self.label)))
+        }
+        defer { timeoutTask.cancel() }
+
+        let registerAndAwait: () async throws -> Void = {
+            try await withCheckedThrowingContinuation { continuation in
+                if cancelOnTaskCancellation, Task.isCancelled {
+                    self.finish(.failure(CancellationError()))
+                }
+                let outcome: (immediate: Result<Void, Error>?, didWait: Bool) = self.lock.withLock {
+                    switch self.state {
+                    case .pending:
+                        self.state = .waiting(continuation)
+                        self.registeredWaiter = true
+                        return (nil, true)
+                    case .waiting:
+                        return (.failure(AIProtocolGateTimeoutError(label: "\(self.label):duplicate-waiter")), false)
+                    case let .completed(result):
+                        return (result, false)
+                    }
+                }
+                if outcome.didWait {
+                    onWaiterRegistered?()
+                }
+                if let immediate = outcome.immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        }
+
+        if cancelOnTaskCancellation {
+            try await withTaskCancellationHandler {
+                try await registerAndAwait()
+            } onCancel: {
+                self.finish(.failure(CancellationError()))
+            }
+        } else {
+            try await registerAndAwait()
+        }
+    }
+}
+
+private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Sendable {
+    private let startGate: BoundedAIProtocolGate
+    private let lock = NSLock()
     private var _cancelCount = 0
-    private var waiter: CheckedContinuation<Void, Never>?
+
+    init(label: String = "HangingMockAITransport.start") {
+        self.startGate = BoundedAIProtocolGate(label: label)
+    }
 
     var wasCancelled: Bool { lock.withLock { _cancelCount > 0 } }
     var cancelCount: Int { lock.withLock { _cancelCount } }
+    var didRegisterWaiter: Bool { startGate.didRegisterWaiter }
 
-    func waitUntilStarted() async {
-        await withCheckedContinuation { continuation in
-            let alreadyStarted = lock.withLock { () -> Bool in
-                if started { return true }
-                waiter = continuation
-                return false
-            }
-            if alreadyStarted {
-                continuation.resume()
-            }
-        }
+    @discardableResult
+    func finishStart(_ result: Result<Void, Error>) -> Bool {
+        startGate.finish(result)
+    }
+
+    func waitUntilStarted(
+        timeoutSeconds: TimeInterval = 2.0,
+        onWaiterRegistered: (@Sendable () -> Void)? = nil
+    ) async throws {
+        try await startGate.wait(
+            timeoutSeconds: timeoutSeconds,
+            onWaiterRegistered: onWaiterRegistered
+        )
     }
 
     func start(
@@ -1028,13 +1200,7 @@ private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Senda
         allowedHosts: Set<String>,
         completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
     ) -> @Sendable () -> Void {
-        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            started = true
-            let w = waiter
-            waiter = nil
-            return w
-        }
-        cont?.resume()
+        finishStart(.success(()))
 
         return { [weak self] in
             self?.lock.withLock {
