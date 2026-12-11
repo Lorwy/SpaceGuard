@@ -137,4 +137,90 @@ extension FeatureLedger {
         )
         guard count == 1 else { throw invalid("no restorable operation item to record") }
     }
+
+    /// 通过单条读语句按创建时间倒序批量加载最近事务及其明细（绝不跨连接撕裂读）。
+    public func recentOperations(limit: Int = 50) throws -> [StoredOperation] {
+        guard limit > 0 else { throw invalid("recentOperations limit must be positive") }
+
+        let rows = try database.query(
+            """
+            SELECT o.id, o.created_at, o.type, o.status, o.estimated_freed_bytes, o.actual_freed_bytes,
+                i.id, i.volume_id, i.file_id, i.original_path, i.file_type, i.size,
+                i.modified_at, i.risk_level, i.rule_id, i.status, i.trash_path, i.error
+            FROM (
+                SELECT id, created_at, type, status, estimated_freed_bytes, actual_freed_bytes, rowid
+                FROM Operation
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            ) AS o
+            JOIN OperationItem AS i ON i.operation_id = o.id
+            ORDER BY o.created_at DESC, o.rowid DESC, i.position ASC
+            """,
+            [.integer(Int64(limit))]
+        ) { row in
+            let opID = try row.ledgerUUID(0)
+            let itemID = try row.ledgerUUID(6)
+            return try (
+                opID: opID,
+                at: row.ledgerTime(1),
+                type: row.ledgerCode(2, as: OperationType.self),
+                status: row.ledgerCode(3, as: OperationStatus.self),
+                estimated: row.optionalInteger(4),
+                freed: row.optionalInteger(5),
+                item: OperationManifestItem(
+                    id: itemID,
+                    identity: row.fileIdentity(7),
+                    canonicalPath: row.text(9),
+                    fileType: row.ledgerCode(10),
+                    logicalBytes: row.integer(11),
+                    modifiedAt: row.optionalLedgerTime(12),
+                    riskLevel: row.ledgerCode(13),
+                    ruleID: row.optionalText(14)
+                ),
+                outcome: OperationItemOutcome(
+                    itemID: itemID,
+                    status: row.ledgerCode(15),
+                    trashPath: row.optionalText(16),
+                    error: row.optionalText(17)
+                )
+            )
+        }
+
+        var orderedIDs: [UUID] = []
+        var groupedRows: [UUID: [ (
+            opID: UUID,
+            at: Date,
+            type: OperationType,
+            status: OperationStatus,
+            estimated: Int64?,
+            freed: Int64?,
+            item: OperationManifestItem,
+            outcome: OperationItemOutcome
+        ) ]] = [:]
+
+        for row in rows {
+            if groupedRows[row.opID] == nil {
+                orderedIDs.append(row.opID)
+                groupedRows[row.opID] = [row]
+            } else {
+                groupedRows[row.opID]?.append(row)
+            }
+        }
+
+        return orderedIDs.compactMap { opID in
+            guard let group = groupedRows[opID], let header = group.first else { return nil }
+            return StoredOperation(
+                manifest: OperationManifest(
+                    id: opID,
+                    createdAt: header.at,
+                    operationType: header.type,
+                    items: group.map(\.item),
+                    estimatedReclaimableBytes: header.estimated
+                ),
+                status: header.status,
+                actualFreedBytes: header.freed,
+                outcomes: group.map(\.outcome)
+            )
+        }
+    }
 }

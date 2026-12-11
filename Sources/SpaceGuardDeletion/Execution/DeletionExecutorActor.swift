@@ -548,4 +548,21 @@ public actor DeletionExecutorActor {
         }
         return afterAvailableBytes - beforeAvailableBytes
     }
+
+    /// 同源只读加载最近已持久化的操作历史及其对应 `ReconciliationJournal` 未决对账记录。
+    /// 若数据库已关闭或对账日志损坏/不可读，立即抛出错误（绝不静默返回空对账列表）；跨重启 `observedVolumeDeltaBytes` 保持 `nil`。
+    public func recentOperationsWithReconciliation(limit: Int = 50) async throws -> [DeletionExecutionResult] {
+        guard let ledger else {
+            throw SpaceGuardError.storageError(reason: "执行器数据库已关闭，无法读取操作历史")
+        }
+        let operations = try await ledger.recentOperations(limit: limit)
+        return try operations.map { operation in
+            let pendingRecords = try reconciliationJournal.records(forOperationID: operation.manifest.id)
+            return DeletionExecutionResult(
+                operation: operation,
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: pendingRecords
+            )
+        }
+    }
 }

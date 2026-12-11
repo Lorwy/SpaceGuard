@@ -164,8 +164,26 @@ public struct OpsCenterView: View {
 
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("事务历史与撤销中心（共 \(viewModel.history.count) 条）")
-                .font(.headline)
+            HStack {
+                Text("事务历史与撤销中心（共 \(viewModel.history.count) 条）")
+                    .font(.headline)
+                Spacer()
+                Button("刷新历史记录") {
+                    Task {
+                        await viewModel.loadPersistedHistory()
+                    }
+                }
+                .disabled(viewModel.isLoadingHistory || viewModel.isExecuting)
+            }
+
+            if let historyError = viewModel.historyLoadError {
+                Text(historyError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             if viewModel.history.isEmpty {
                 Text("暂无已执行事务记录")
@@ -220,6 +238,7 @@ public struct OpsCenterView: View {
                                 }
                             }
                             .buttonStyle(.bordered)
+                            .disabled(viewModel.isHistoryBlockedByError || viewModel.isExecuting)
                         }
                     }
 

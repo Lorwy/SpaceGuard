@@ -73,10 +73,26 @@ public final class OpsCenterViewModel {
     /// 最近一次预检、授权、执行或撤销失败的可读错误提示
     public private(set) var errorMessage: String?
 
+    /// 是否正在加载持久化操作历史
+    public private(set) var isLoadingHistory: Bool = false
+
+    /// 最近一次持久化历史或对账日志加载失败的可读错误提示（非空时锁定撤销）
+    public private(set) var historyLoadError: String?
+
+    /// 是否因账本或对账日志核验失败而锁定全部撤销操作（fail-closed）
+    public private(set) var isHistoryBlockedByError: Bool = false
+
+    /// 当前是否有事务正在执行
+    public var isExecuting: Bool {
+        activeExecution != nil
+    }
+
     private let service: any CleanTransactionServicing
     private let clock: @Sendable () -> Date
     private var activePreviewRequestID: UUID?
     private var activeExecution: ActiveExecutionContext?
+    @ObservationIgnored private var historyLoadEpoch: UInt64 = 0
+    @ObservationIgnored private var activeHistoryLoadID: UUID?
 
     public init(
         service: any CleanTransactionServicing,
@@ -92,6 +108,57 @@ public final class OpsCenterViewModel {
             return false
         }
         return confirmationDraft.isSatisfied(for: manifest)
+    }
+
+    /// 从持久化账本与对账日志加载最近事务历史（跨重启只读恢复；日志损坏或读取失败时锁定撤销）。
+    public func loadPersistedHistory(limit: Int = 50) async {
+        guard activeExecution == nil, !isLoadingHistory else {
+            return
+        }
+        historyLoadEpoch &+= 1
+        let capturedEpoch = historyLoadEpoch
+        let loadID = UUID()
+        activeHistoryLoadID = loadID
+        isLoadingHistory = true
+        defer {
+            if activeHistoryLoadID == loadID {
+                activeHistoryLoadID = nil
+                isLoadingHistory = false
+            }
+        }
+
+        do {
+            let loaded = try await service.loadRecentHistory(limit: limit)
+            guard activeHistoryLoadID == loadID,
+                  capturedEpoch == historyLoadEpoch,
+                  activeExecution == nil else {
+                return
+            }
+            let existingByID = Dictionary(uniqueKeysWithValues: history.map { ($0.id, $0) })
+            let merged = loaded.map { persisted -> OperationExecutionSummary in
+                guard let existing = existingByID[persisted.id] else {
+                    return persisted
+                }
+                return persisted.mergingSessionMetadata(from: existing)
+            }
+            history = merged
+            historyLoadError = nil
+            isHistoryBlockedByError = false
+
+            if case let .finished(activeSummary) = phase,
+               let refreshed = merged.first(where: { $0.id == activeSummary.id }) {
+                phase = .finished(refreshed)
+            }
+        } catch {
+            guard activeHistoryLoadID == loadID,
+                  capturedEpoch == historyLoadEpoch else {
+                return
+            }
+            let reason = "加载持久化历史或对账日志失败，已锁定撤销：\(error.localizedDescription)"
+            historyLoadError = reason
+            isHistoryBlockedByError = true
+            errorMessage = reason
+        }
     }
 
     /// 载入不可变清单并运行 `#7` 只读静态预检，进入事务预览阶段。
@@ -163,6 +230,8 @@ public final class OpsCenterViewModel {
             return nil
         }
 
+        historyLoadEpoch &+= 1
+        activeHistoryLoadID = nil
         activePreviewRequestID = nil
         errorMessage = nil
         let confirmation = confirmationDraft.makeConfirmation(
@@ -203,6 +272,8 @@ public final class OpsCenterViewModel {
                 observedVolumeDeltaBytes: result.observedVolumeDeltaBytes,
                 pendingReconciliationRecords: result.pendingReconciliationRecords
             )
+            historyLoadEpoch &+= 1
+            activeHistoryLoadID = nil
             upsertHistory(summary)
             phase = .finished(summary)
             return summary
@@ -240,9 +311,27 @@ public final class OpsCenterViewModel {
     /// 若目的地存在冲突文件或底层拒绝还原，必须保留原条目 `.completed` 状态并展示中文冲突说明，绝不覆盖。
     @discardableResult
     public func undoItem(operationID: UUID, itemID: UUID) async -> Bool {
+        guard activeExecution == nil else {
+            errorMessage = "当前已有事务正在执行，暂不能发起撤销"
+            return false
+        }
+        guard !isHistoryBlockedByError else {
+            let reason = historyLoadError ?? "持久化历史或对账日志核验失败，已锁定全部撤销"
+            errorMessage = reason
+            return false
+        }
+        if let summary = history.first(where: { $0.id == operationID }),
+           !summary.pendingReconciliationRecords.isEmpty {
+            let reason = "撤销已拒绝：存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录"
+            setUndoError(reason, forOperationID: operationID, itemID: itemID)
+            errorMessage = reason
+            return false
+        }
         errorMessage = nil
         do {
             let updatedOutcome = try await service.restore(operationID: operationID, itemID: itemID)
+            historyLoadEpoch &+= 1
+            activeHistoryLoadID = nil
             applyUpdatedOutcome(updatedOutcome, forOperationID: operationID)
             return true
         } catch {

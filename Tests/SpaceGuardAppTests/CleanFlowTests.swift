@@ -1722,7 +1722,7 @@ final class CleanFlowTests: XCTestCase {
         pumpCleanWindow(opsWindow)
 
         guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 3, label: "分层确认 Checkbox"),
-              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "预览确认 PushButton") else {
+              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "预览确认 PushButton") else {
             try await env.close()
             return
         }
@@ -1789,11 +1789,13 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(persistedPartial?.status, .partiallyCompleted)
         XCTAssertEqual(persistedPartial?.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
 
-        // 实窗中仅 R1/R2 展示「安全撤销」按钮（2 个），R3 不展示
-        guard let undoButtonsBefore = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "初始安全撤销 PushButton") else {
+        // 实窗中除顶部「刷新历史记录」（索引 0）外，仅 R1/R2 展示「安全撤销」按钮（索引 1、2），R3 不展示
+        guard let allButtonsBefore = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "初始历史与安全撤销 PushButton") else {
             try await env.close()
             return
         }
+        let undoButtonsBefore = Array(allButtonsBefore.dropFirst())
+        XCTAssertEqual(undoButtonsBefore.count, 2)
 
         // 原路径放置占坑冲突文件，真实点击第一个「安全撤销」按钮：必须拒绝且保留占坑文件
         env.fs.putFile(path: r1Path, fileID: 8888, size: 64, modifiedAt: Self.baseDate)
@@ -1804,14 +1806,16 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertTrue(conflictErrorShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 8888)
         XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .completed)
-        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 2)
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 3)
 
-        // 移走占坑文件后再次真实点击第一个「安全撤销」按钮：还原原始 R1，撤销按钮数量降为 1，且 SQLite 状态更新为 .restored
+        // 移走占坑文件后再次真实点击第一个「安全撤销」按钮：还原原始 R1，总按钮数降为 2，且 SQLite 状态更新为 .restored
         _ = try env.fs.moveToTrash(verifiedPath: r1Path)
-        guard let undoButtonsRetry = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "重试安全撤销 PushButton") else {
+        guard let allButtonsRetry = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "重试历史与安全撤销 PushButton") else {
             try await env.close()
             return
         }
+        let undoButtonsRetry = Array(allButtonsRetry.dropFirst())
+        XCTAssertEqual(undoButtonsRetry.count, 2)
         try clickControl(undoButtonsRetry[0], in: opsWindow)
         let restoredShown = await pumpUntil(window: opsWindow) {
             opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status == .restored
@@ -1819,7 +1823,7 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertTrue(restoredShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 601)
         XCTAssertNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
-        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 1)
+        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 2)
 
         let persistedRestored = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
         XCTAssertEqual(persistedRestored?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .restored)
@@ -1843,7 +1847,7 @@ final class CleanFlowTests: XCTestCase {
         pumpCleanWindow(opsWindow)
 
         guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 1, label: "R1 确认 Checkbox"),
-              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 2, label: "预览确认 PushButton") else {
+              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "预览确认 PushButton") else {
             return
         }
         try clickControl(checkboxes[0], in: opsWindow)
@@ -2345,5 +2349,268 @@ final class CleanFlowTests: XCTestCase {
         await vm.recoverLockedOTAArchiveToBaseline()
         XCTAssertEqual(spy.recoveryWatermarks.count, 1)
         XCTAssertNotNil(vm.lastErrorMessage)
+    }
+
+    // MARK: - 10. 事务中心跨重启持久化历史加载与对账故障 fail-closed 撤销锁
+
+    @MainActor
+    func testOpsCenterLoadsPersistedHistoryAcrossRelaunchAndPreservesUnknownVolumeDelta() async throws {
+        let env1 = try makeOpsEnvironment(capacitySequence: [10_000, 14_096])
+        let targetPath = "\(Self.testHome)/Library/Caches/com.example.relaunch/a.cache"
+        env1.fs.putFile(path: targetPath, fileID: 901, size: 4096, modifiedAt: Self.baseDate)
+
+        let item = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 901),
+            canonicalPath: targetPath,
+            resolvedPath: targetPath,
+            fileType: .regularFile,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.relaunch",
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(
+            from: [item],
+            operationType: .cleanup,
+            denylist: env1.denylist,
+            createdAt: Self.baseDate
+        )
+
+        let opsVM1 = OpsCenterViewModel(service: env1.service, clock: { Self.baseDate })
+        let previewOK = await opsVM1.beginPreview(for: manifest)
+        XCTAssertTrue(previewOK)
+        opsVM1.confirmationDraft.isR1Confirmed = true
+        let summary1 = await opsVM1.confirmAndExecute()
+        XCTAssertNil(opsVM1.errorMessage)
+        XCTAssertEqual(summary1?.status, .completed)
+        XCTAssertEqual(summary1?.observedVolumeDeltaBytes, 4096)
+        try await env1.close()
+
+        // 模拟应用重启：用同一临时 dbURL 与同一内存文件系统重建全新的 Executor / Service / ViewModel
+        let authority2 = AuthorizationAuthority()
+        let probe2 = InMemoryProbe(fs: env1.fs)
+        let clock2: @Sendable () -> Date = { Self.baseDate.addingTimeInterval(60) }
+        let executor2 = try DeletionExecutorActor(
+            databaseURL: env1.databaseURL,
+            authority: authority2,
+            preflightVerifier: PreflightVerifier(clock: clock2),
+            probe: probe2,
+            trashAdapter: InMemoryTrashAdapter(fs: env1.fs),
+            capacityMeasurer: SequenceCapacityMeasurer(values: []),
+            denylist: env1.denylist,
+            clock: clock2
+        )
+        let undoExecutor2 = try UndoExecutorActor(
+            databaseURL: env1.databaseURL,
+            restoreAdapter: InMemoryUndoRestoreAdapter(fs: env1.fs),
+            probe: probe2,
+            destinationChecker: InMemoryUndoDestinationChecker(fs: env1.fs),
+            denylist: env1.denylist,
+            clock: clock2
+        )
+        let service2 = DeletionTransactionService(
+            authority: authority2,
+            preflightVerifier: PreflightVerifier(clock: clock2),
+            executor: executor2,
+            undoExecutor: undoExecutor2,
+            denylist: env1.denylist,
+            clock: clock2
+        )
+        let opsVM2 = OpsCenterViewModel(service: service2, clock: clock2)
+        await opsVM2.loadPersistedHistory()
+
+        XCTAssertFalse(opsVM2.isHistoryBlockedByError)
+        XCTAssertNil(opsVM2.historyLoadError)
+        XCTAssertEqual(opsVM2.history.count, 1)
+        let loaded = try XCTUnwrap(opsVM2.history.first)
+        XCTAssertEqual(loaded.id, manifest.id)
+        XCTAssertEqual(loaded.status, .completed)
+        // 跨重启未知整卷容量变化必须保持 nil，绝不显示为 0
+        XCTAssertNil(loaded.observedVolumeDeltaBytes)
+        XCTAssertTrue(loaded.canUndo(itemID: manifest.items[0].id))
+
+        // 跨重启后仍可执行不覆盖安全撤销
+        let undoOK = await opsVM2.undoItem(operationID: loaded.id, itemID: manifest.items[0].id)
+        XCTAssertTrue(undoOK)
+        XCTAssertEqual(env1.fs.entry(at: targetPath)?.identity.fileID, 901)
+        XCTAssertEqual(opsVM2.history.first?.outcomes.first?.status, .restored)
+
+        try await executor2.close()
+        try await undoExecutor2.close()
+    }
+
+    @MainActor
+    func testOpsCenterLocksUndoFailClosedWhenReconciliationJournalCorruptedOrPending() async throws {
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
+        let targetPath = "\(Self.testHome)/Library/Caches/com.example.reconcile/b.cache"
+        env.fs.putFile(path: targetPath, fileID: 902, size: 2048, modifiedAt: Self.baseDate)
+
+        let item = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 902),
+            canonicalPath: targetPath,
+            resolvedPath: targetPath,
+            fileType: .regularFile,
+            logicalBytes: 2048,
+            estimatedReclaimableBytes: 2048,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.reconcile",
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(
+            from: [item],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+
+        let opsVM = OpsCenterViewModel(service: env.service, clock: { Self.baseDate })
+        _ = await opsVM.beginPreview(for: manifest)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let summary = await opsVM.confirmAndExecute()
+        XCTAssertNil(opsVM.errorMessage)
+        XCTAssertEqual(summary?.status, .completed)
+
+        // 1. 对账日志损坏 -> loadPersistedHistory 报错且锁定全部撤销（零调用 restore）
+        let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
+        try Data("{corrupted-reconciliation".utf8).write(to: journalURL)
+        await opsVM.loadPersistedHistory()
+
+        XCTAssertTrue(opsVM.isHistoryBlockedByError)
+        XCTAssertNotNil(opsVM.historyLoadError)
+        let blockedUndo = await opsVM.undoItem(operationID: manifest.id, itemID: manifest.items[0].id)
+        XCTAssertFalse(blockedUndo)
+        XCTAssertEqual(env.fs.restoreCallCount, 0)
+
+        // 2. 清理损坏日志并写入一条真实未决记录 -> loadPersistedHistory 解锁读取但暴露未决对账，拒绝该操作撤销
+        try? FileManager.default.removeItem(at: journalURL)
+        let journal = ReconciliationJournal(journalURL: journalURL)
+        try journal.markPendingReconciliation(
+            operationID: manifest.id,
+            itemID: manifest.items[0].id,
+            originalPath: targetPath,
+            state: .unresolvedDestination,
+            trashPath: summary?.outcomes.first?.trashPath,
+            errorReason: "模拟崩溃遗留未决对账",
+            at: Self.baseDate
+        )
+        await opsVM.loadPersistedHistory()
+
+        XCTAssertFalse(opsVM.isHistoryBlockedByError)
+        XCTAssertNil(opsVM.historyLoadError)
+        let refreshed = try XCTUnwrap(opsVM.history.first)
+        XCTAssertEqual(refreshed.pendingReconciliationRecords.count, 1)
+        XCTAssertFalse(refreshed.canUndo(itemID: manifest.items[0].id))
+
+        let pendingUndo = await opsVM.undoItem(operationID: manifest.id, itemID: manifest.items[0].id)
+        XCTAssertFalse(pendingUndo)
+        XCTAssertEqual(env.fs.restoreCallCount, 0)
+
+        try await env.close()
+    }
+
+    @MainActor
+    func testStaleHistoryLoadCannotOverwriteNewerExecutionOrClearNewerState() async throws {
+        final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<[OperationExecutionSummary], Error>?
+            private let inner: DeletionTransactionService
+
+            init(inner: DeletionTransactionService) {
+                self.inner = inner
+            }
+
+            func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
+                try await inner.staticPreflight(manifest: manifest)
+            }
+
+            func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
+                try await inner.issueAuthorization(manifest: manifest, confirmation: confirmation)
+            }
+
+            func revokeAuthorization(authorizationID: UUID, reason: String) async {
+                await inner.revokeAuthorization(authorizationID: authorizationID, reason: reason)
+            }
+
+            func execute(
+                manifest: OperationManifest,
+                authorization: DeletionAuthorization,
+                cancellationCheck: (@Sendable () -> Bool)?
+            ) async throws -> DeletionExecutionResult {
+                try await inner.execute(
+                    manifest: manifest,
+                    authorization: authorization,
+                    cancellationCheck: cancellationCheck
+                )
+            }
+
+            func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+                try await inner.restore(operationID: operationID, itemID: itemID)
+            }
+
+            func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+                _ = limit
+                return try await withCheckedThrowingContinuation { cont in
+                    lock.withLock { continuation = cont }
+                }
+            }
+
+            func resumeHistoryLoad(with summaries: [OperationExecutionSummary]) {
+                let cont = lock.withLock { () -> CheckedContinuation<[OperationExecutionSummary], Error>? in
+                    let current = continuation
+                    continuation = nil
+                    return current
+                }
+                cont?.resume(returning: summaries)
+            }
+        }
+
+        let env = try makeOpsEnvironment(capacitySequence: [10_000, 11_024])
+        let stalePath = "\(Self.testHome)/Library/Caches/com.example.stale/c.cache"
+        env.fs.putFile(path: stalePath, fileID: 903, size: 1024, modifiedAt: Self.baseDate)
+
+        let service = SuspendingHistoryService(inner: env.service)
+        let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+        let candidate = DeletionCandidate(
+            identity: FileIdentity(volumeID: 10, fileID: 903),
+            canonicalPath: stalePath,
+            resolvedPath: stalePath,
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1,
+            ruleID: "cache.stale",
+            isSelected: true
+        )
+        let manifest = try ManifestBuilder.build(
+            from: [candidate],
+            operationType: .cleanup,
+            denylist: env.denylist,
+            createdAt: Self.baseDate
+        )
+
+        let historyTask = Task {
+            await opsVM.loadPersistedHistory()
+        }
+        await Task.yield()
+        XCTAssertTrue(opsVM.isLoadingHistory)
+
+        _ = await opsVM.beginPreview(for: manifest)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let executed = await opsVM.confirmAndExecute()
+        XCTAssertEqual(executed?.id, manifest.id)
+        XCTAssertEqual(opsVM.history.count, 1)
+
+        // 迟到的旧历史读取返回空列表，绝不能覆盖已执行的事务历史
+        service.resumeHistoryLoad(with: [])
+        await historyTask.value
+
+        XCTAssertEqual(opsVM.history.count, 1)
+        XCTAssertEqual(opsVM.history.first?.id, manifest.id)
+
+        try await env.close()
     }
 }
