@@ -127,6 +127,37 @@ public struct OperationExecutionSummary: Sendable, Identifiable, Equatable {
         self.undoErrorByItemID = undoErrorByItemID
     }
 
+    private init(
+        manifest: OperationManifest,
+        status: OperationStatus,
+        actualFreedBytes: Int64?,
+        outcomes: [OperationItemOutcome],
+        observedVolumeDeltaBytes: Int64?,
+        pendingReconciliationRecords: [ReconciliationRecord],
+        undoErrorByItemID: [UUID: String]
+    ) {
+        self.manifest = manifest
+        self.status = status
+        self.actualFreedBytes = actualFreedBytes
+        self.outcomes = outcomes
+        self.observedVolumeDeltaBytes = observedVolumeDeltaBytes
+        self.pendingReconciliationRecords = pendingReconciliationRecords
+        self.undoErrorByItemID = undoErrorByItemID
+    }
+
+    /// 保留同一会话已观测的整卷容量差值与撤销冲突提示，其余状态以持久化账本与对账记录为准。
+    public func mergingSessionMetadata(from existing: OperationExecutionSummary) -> OperationExecutionSummary {
+        OperationExecutionSummary(
+            manifest: manifest,
+            status: status,
+            actualFreedBytes: actualFreedBytes,
+            outcomes: outcomes,
+            observedVolumeDeltaBytes: existing.observedVolumeDeltaBytes ?? observedVolumeDeltaBytes,
+            pendingReconciliationRecords: pendingReconciliationRecords,
+            undoErrorByItemID: existing.undoErrorByItemID
+        )
+    }
+
     /// 清单估算可回收字节数（未知为 `nil`，与实测卷容量变化独立）。
     public var estimatedReclaimableBytes: Int64? {
         manifest.estimatedReclaimableBytes
@@ -153,6 +184,15 @@ public protocol CleanTransactionServicing: Sendable {
         cancellationCheck: (@Sendable () -> Bool)?
     ) async throws -> DeletionExecutionResult
     func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome
+    func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary]
+}
+
+public extension CleanTransactionServicing {
+    /// Fail-closed 默认实现：未实现历史账本读取的替身或服务显式报错，绝不静默返回空列表。
+    func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+        _ = limit
+        throw SpaceGuardError.storageError(reason: "当前事务服务未配置历史账本读取能力")
+    }
 }
 
 /// 基于真实 `PreflightVerifier`、`AuthorizationAuthority`、`DeletionExecutorActor` 与 `UndoExecutorActor` 的安全事务服务。
@@ -212,5 +252,16 @@ public struct DeletionTransactionService: CleanTransactionServicing, Sendable {
 
     public func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
         try await undoExecutor.restore(operationID: operationID, itemID: itemID)
+    }
+
+    public func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+        let results = try await executor.recentOperationsWithReconciliation(limit: limit)
+        return results.map { result in
+            OperationExecutionSummary(
+                operation: result.operation,
+                observedVolumeDeltaBytes: result.observedVolumeDeltaBytes,
+                pendingReconciliationRecords: result.pendingReconciliationRecords
+            )
+        }
     }
 }
