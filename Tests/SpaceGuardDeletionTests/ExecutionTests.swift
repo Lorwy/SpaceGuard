@@ -1626,6 +1626,185 @@ final class ExecutionTests: XCTestCase {
         }
     }
 
+    func testUndoPreCancelAndPreAdapterCancelReleaseClaimWithoutInvokingAdapterAndAllowRetry() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/undo-pre-cancel.bin"
+        env.fs.putFile(path: filePath, fileID: 960, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        let executionResult = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        let trashPath = try XCTUnwrap(executionResult.operation.outcomes.first?.trashPath)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let countingAdapter = CountingUndoRestoreAdapter(inner: env.undoAdapter)
+
+        // 场景 A：入口预取消子任务 -> 抛出 CancellationError，不调用适配器且对账日志为空
+        let preCancelUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let preCancelTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await preCancelUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        do {
+            _ = try await preCancelTask.value
+            XCTFail("预取消任务调用 restore 应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        try await preCancelUndo.close()
+        XCTAssertEqual(countingAdapter.restoreCount, 0)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+        XCTAssertTrue(env.fs.exists(at: trashPath))
+        XCTAssertFalse(env.fs.exists(at: filePath))
+
+        // 场景 B：独占领取 undoInFlight 后在重读权威账本前同步取消当前子任务 -> 安全结清领取且抛出 CancellationError
+        let claimCancelUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            afterClaimBeforeReloadHook: {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        )
+        let claimCancelTask = Task {
+            try await claimCancelUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        do {
+            _ = try await claimCancelTask.value
+            XCTFail("领取后重读期间取消应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        try await claimCancelUndo.close()
+        XCTAssertEqual(countingAdapter.restoreCount, 0)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 场景 C：独占领取 undoInFlight 后重读权威账本失败 -> 安全结清领取，不遗留幽灵 undoInFlight
+        let reloadFailUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            afterClaimBeforeReloadHook: {
+                throw SpaceGuardError.storageError(reason: "模拟重读权威账本异常")
+            }
+        )
+        await assertThrowsStorageError {
+            _ = try await reloadFailUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        try await reloadFailUndo.close()
+        XCTAssertEqual(countingAdapter.restoreCount, 0)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 场景 D：重读权威账本通过后、调用还原适配器前取消当前子任务 -> 安全结清领取且绝不调用适配器
+        let preAdapterCancelUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            beforeRestoreAdapterHook: {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        )
+        let preAdapterCancelTask = Task {
+            try await preAdapterCancelUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        do {
+            _ = try await preAdapterCancelTask.value
+            XCTFail("调用还原适配器前取消应当抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        try await preAdapterCancelUndo.close()
+        XCTAssertEqual(countingAdapter.restoreCount, 0)
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+
+        // 场景 E：正常重试可顺利还原且结清对账记录
+        let retryUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+        let restoredOutcome = try await retryUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        try await retryUndo.close()
+        XCTAssertEqual(restoredOutcome.status, .restored)
+        XCTAssertEqual(countingAdapter.restoreCount, 1)
+        XCTAssertTrue(env.fs.exists(at: filePath))
+        XCTAssertFalse(env.fs.exists(at: trashPath))
+        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+    }
+
+    func testUndoCancellationAfterRestoreAdapterRetainsRestoredPendingLedgerFailClosed() async throws {
+        let env = try makeTestEnvironment()
+        let filePath = "/Users/alice/Library/Caches/com.example/undo-post-adapter-cancel.bin"
+        env.fs.putFile(path: filePath, fileID: 961, size: 512, modifiedAt: Self.baseDate)
+
+        let manifest = try buildManifest(from: env.fs, paths: [filePath], estimatedBytes: [512])
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
+
+        let executor = try makeExecutor(env: env, authority: authority)
+        _ = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        let countingAdapter = CountingUndoRestoreAdapter(inner: env.undoAdapter)
+
+        let postAdapterCancelUndo = try UndoExecutorActor(
+            databaseURL: env.databaseURL,
+            restoreAdapter: countingAdapter,
+            probe: env.probe,
+            destinationChecker: env.destinationChecker,
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate },
+            beforeLedgerCommitHook: {
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw SpaceGuardError.storageError(reason: "模拟还原后取消导致记账中止")
+            }
+        )
+
+        let cancelAfterRestoreTask = Task {
+            try await postAdapterCancelUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        await assertThrowsStorageError {
+            _ = try await cancelAfterRestoreTask.value
+        }
+
+        XCTAssertEqual(countingAdapter.restoreCount, 1)
+        XCTAssertEqual(try journal.records(forOperationID: manifest.id).first?.state, .restoredPendingLedger)
+        await assertThrowsStorageError {
+            _ = try await postAdapterCancelUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        }
+        try await postAdapterCancelUndo.close()
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
