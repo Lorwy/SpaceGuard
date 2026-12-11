@@ -39,89 +39,190 @@ public struct AIPerRequestConsentToken: Sendable, Hashable {
     }
 }
 
-/// 逐次显式授权门禁：在内部有界存储已签发凭证并原子核销，彻底拦截未签发伪造凭证、重放、过期、篡改与配置漂移。
-public actor AIConsentGate {
+/// 共享可信配置与逐次授权边界（单一 `NSLock` 全序排序「配置更新/撤回」与「核销并提交启动传输」）。
+///
+/// 在同一临界区内完成：
+/// 1. 有界签发与一次性原子核销 `AIPerRequestConsentToken`（拦截未签发、重放、过期、容量淘汰与配置漂移）；
+/// 2. 原子校验最新配置、核销凭证并同步启动传输（记录在 `inFlightCancellers`）：
+///    - 若撤回先取得锁：配置变为 `.off` 且清空签发表，后续提交立即拒绝（`consentRequired`），零传输启动；
+///    - 若提交先取得锁：已同步启动的传输会立即被后续撤回通过取消句柄明确中止。
+public final class AIConsentAndConfigurationAuthority: @unchecked Sendable {
+    private let lock = NSLock()
+    private var configuration: AIProviderConfiguration
+    private var configurationGeneration: UInt64
     private var issuedTokens: [UUID: AIPerRequestConsentToken] = [:]
     private var issuanceOrder: [UUID] = []
+    private var inFlightCancellers: [UUID: @Sendable () -> Void] = [:]
     private let maxOutstandingConsents: Int
     private let clock: @Sendable () -> Date
 
-    /// 创建逐次授权门禁（默认最多保留 64 条未核销签发记录）。
+    /// 创建共享授权边界（默认配置为 `.disabled`，确保未接入配置时 Fail-Closed 拒发）。
     public init(
+        configuration: AIProviderConfiguration = .disabled,
         maxOutstandingConsents: Int = 64,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.configuration = configuration
+        self.configurationGeneration = 1
         self.maxOutstandingConsents = max(1, maxOutstandingConsents)
         self.clock = clock
     }
 
-    /// 为已生成的脱敏请求预览签发一次性授权凭证（默认有效期 120 秒），并登记至内部可信签发表。
+    /// 读取当前权威配置与代次。
+    public func currentConfigurationState() -> (configuration: AIProviderConfiguration, generation: UInt64) {
+        lock.withLock { (configuration, configurationGeneration) }
+    }
+
+    /// 更新配置并递增代次；同时作废所有未核销授权凭证，并取消所有已提交但未完成的在途传输。
+    @discardableResult
+    public func updateConfiguration(_ newConfiguration: AIProviderConfiguration) -> UInt64 {
+        let (nextGen, cancellers): (UInt64, [@Sendable () -> Void]) = lock.withLock {
+            configuration = newConfiguration
+            configurationGeneration &+= 1
+            issuedTokens.removeAll()
+            issuanceOrder.removeAll()
+            let active = Array(inFlightCancellers.values)
+            inFlightCancellers.removeAll()
+            return (configurationGeneration, active)
+        }
+        for cancel in cancellers {
+            cancel()
+        }
+        return nextGen
+    }
+
+    /// 显式撤回全部授权并将配置置为 `.disabled`（同一全序边界内生效）。
+    @discardableResult
+    public func revokeAllAndDisable() -> UInt64 {
+        updateConfiguration(.disabled)
+    }
+
+    /// 为脱敏请求预览签发一次性授权凭证（强绑定当前权威配置与代次）。
     public func issueConsent(
         for preview: AIPreparedRequestPreview,
         ttl: TimeInterval = 120
     ) throws -> AIPerRequestConsentToken {
-        guard preview.mode != .off, let endpointURL = preview.endpointURL else {
-            throw AIInterpreterError.disabledOrUnconfigured(reason: "AI 处于关闭状态或缺少端点，无法签发授权")
-        }
         guard ttl.isFinite, ttl > 0, ttl <= 600 else {
             throw AIInterpreterError.policyBlocked(reason: "逐次授权有效期必须在 1...600 秒范围内")
         }
-        let now = clock()
-        pruneExpiredAndEnforceCapacity(at: now)
 
-        let token = AIPerRequestConsentToken(
-            tokenID: UUID(),
-            envelopeSHA256: preview.envelopeSHA256,
-            configurationGeneration: preview.configurationGeneration,
-            mode: preview.mode,
-            endpointURL: endpointURL,
-            issuedAt: now,
-            expiresAt: now.addingTimeInterval(ttl)
-        )
-        issuedTokens[token.tokenID] = token
-        issuanceOrder.append(token.tokenID)
-        return token
+        return try lock.withLock {
+            guard configuration.mode != .off,
+                  let currentEndpoint = configuration.endpointURL,
+                  preview.mode == configuration.mode,
+                  preview.endpointURL == currentEndpoint,
+                  preview.configurationGeneration == configurationGeneration else {
+                throw AIInterpreterError.disabledOrUnconfigured(reason: "AI 处于关闭状态或预览与当前权威配置不匹配")
+            }
+
+            let now = clock()
+            pruneExpiredAndEnforceCapacityLocked(at: now)
+
+            let token = AIPerRequestConsentToken(
+                tokenID: UUID(),
+                envelopeSHA256: preview.envelopeSHA256,
+                configurationGeneration: configurationGeneration,
+                mode: configuration.mode,
+                endpointURL: currentEndpoint,
+                issuedAt: now,
+                expiresAt: now.addingTimeInterval(ttl)
+            )
+            issuedTokens[token.tokenID] = token
+            issuanceOrder.append(token.tokenID)
+            return token
+        }
     }
 
-    /// 原子校验并核销已由本门禁签发的授权凭证；任何未签发、重放、过期、摘要不一致、端点或配置代次漂移均抛出 `AIInterpreterError.consentRequired`。
-    public func consumeConsent(
-        _ token: AIPerRequestConsentToken,
-        for preview: AIPreparedRequestPreview,
+    /// 在同一授权锁内原子校验配置、核销一次性凭证并同步启动传输；若撤回为先则直接拒绝且绝不启动传输。
+    internal func commitAndStartDispatch(
+        preview: AIPreparedRequestPreview,
+        consent: AIPerRequestConsentToken,
         recomputedEnvelopeSHA256: String,
-        currentConfiguration: AIProviderConfiguration,
-        currentGeneration: UInt64
-    ) throws {
-        // 先验证该 tokenID 确由本门禁签发并原子移除（同时防止重放）
-        guard let authoritativeToken = issuedTokens.removeValue(forKey: token.tokenID) else {
-            throw AIInterpreterError.consentRequired
-        }
-        issuanceOrder.removeAll { $0 == token.tokenID }
+        expectedInitialGeneration: UInt64,
+        expectedInitialConfiguration: AIProviderConfiguration,
+        startTransport: (_ committedConfiguration: AIProviderConfiguration, _ onFinish: @escaping @Sendable () -> Void) -> @Sendable () -> Void
+    ) throws -> UUID {
+        let dispatchID = UUID()
+        try lock.withLock {
+            guard configuration.mode != .off,
+                  let currentEndpoint = configuration.endpointURL,
+                  configurationGeneration == expectedInitialGeneration,
+                  configuration == expectedInitialConfiguration else {
+                throw AIInterpreterError.consentRequired
+            }
 
-        guard authoritativeToken == token else {
-            throw AIInterpreterError.consentRequired
+            guard let authoritativeToken = issuedTokens.removeValue(forKey: consent.tokenID) else {
+                throw AIInterpreterError.consentRequired
+            }
+            issuanceOrder.removeAll { $0 == consent.tokenID }
+
+            guard authoritativeToken == consent,
+                  let previewEndpoint = preview.endpointURL,
+                  configurationGeneration == authoritativeToken.configurationGeneration,
+                  preview.configurationGeneration == authoritativeToken.configurationGeneration,
+                  configuration.mode == authoritativeToken.mode,
+                  preview.mode == authoritativeToken.mode,
+                  currentEndpoint == authoritativeToken.endpointURL,
+                  previewEndpoint == authoritativeToken.endpointURL,
+                  preview.envelopeSHA256 == authoritativeToken.envelopeSHA256,
+                  recomputedEnvelopeSHA256 == authoritativeToken.envelopeSHA256 else {
+                throw AIInterpreterError.consentRequired
+            }
+
+            let now = clock()
+            guard now >= authoritativeToken.issuedAt, now < authoritativeToken.expiresAt else {
+                throw AIInterpreterError.consentRequired
+            }
+
+            let finishRelay = FinishRelay()
+            let cancelHandle = startTransport(configuration) {
+                finishRelay.markFinished()
+            }
+            if !finishRelay.bindLateCleanup({ [weak self] in
+                self?.removeInFlightCanceller(dispatchID)
+            }) {
+                inFlightCancellers[dispatchID] = cancelHandle
+            }
         }
-        guard currentConfiguration.mode != .off,
-              let currentEndpoint = currentConfiguration.endpointURL,
-              let previewEndpoint = preview.endpointURL else {
-            throw AIInterpreterError.consentRequired
-        }
-        guard currentGeneration == authoritativeToken.configurationGeneration,
-              preview.configurationGeneration == authoritativeToken.configurationGeneration,
-              currentConfiguration.mode == authoritativeToken.mode,
-              preview.mode == authoritativeToken.mode,
-              currentEndpoint == authoritativeToken.endpointURL,
-              previewEndpoint == authoritativeToken.endpointURL,
-              preview.envelopeSHA256 == authoritativeToken.envelopeSHA256,
-              recomputedEnvelopeSHA256 == authoritativeToken.envelopeSHA256 else {
-            throw AIInterpreterError.consentRequired
-        }
-        let now = clock()
-        guard now >= authoritativeToken.issuedAt, now < authoritativeToken.expiresAt else {
-            throw AIInterpreterError.consentRequired
+        return dispatchID
+    }
+
+    private func removeInFlightCanceller(_ dispatchID: UUID) {
+        lock.withLock {
+            _ = inFlightCancellers.removeValue(forKey: dispatchID)
         }
     }
 
-    private func pruneExpiredAndEnforceCapacity(at now: Date) {
+    /// 隔离同步完成回调与 `authority.lock`，防止 `startTransport` 同步触发 `onFinish` 时重入同一把非递归 `NSLock`。
+    private final class FinishRelay: @unchecked Sendable {
+        private let stateLock = NSLock()
+        private var finishedEarly = false
+        private var onLateFinish: (@Sendable () -> Void)?
+
+        func markFinished() {
+            let cleanup: (@Sendable () -> Void)? = stateLock.withLock {
+                if let late = onLateFinish {
+                    onLateFinish = nil
+                    return late
+                }
+                finishedEarly = true
+                return nil
+            }
+            cleanup?()
+        }
+
+        func bindLateCleanup(_ cleanup: @escaping @Sendable () -> Void) -> Bool {
+            stateLock.withLock {
+                if finishedEarly {
+                    return true
+                }
+                onLateFinish = cleanup
+                return false
+            }
+        }
+    }
+
+    private func pruneExpiredAndEnforceCapacityLocked(at now: Date) {
         let expiredIDs = Set(issuedTokens.values.filter { $0.expiresAt <= now }.map(\.tokenID))
         if !expiredIDs.isEmpty {
             for id in expiredIDs {
@@ -133,22 +234,6 @@ public actor AIConsentGate {
             issuanceOrder.removeFirst()
             issuedTokens.removeValue(forKey: oldestID)
         }
-    }
-}
-
-/// 可信 AI 配置状态只读提供协议（用于外发前向权威状态源核对当前配置与代次，防止配置被关闭或替换后继续发送）。
-public protocol AIConfigurationProviding: Sendable {
-    /// 读取当前权威配置及其单调递增代次。
-    func currentConfigurationState() async -> (configuration: AIProviderConfiguration, generation: UInt64)
-}
-
-extension AIInterpreterActor: AIConfigurationProviding {}
-
-/// 默认关闭的可信配置状态源（未显式接入权威配置时处于 `.off`，确保 Fail-Closed 拒发）。
-public actor DisabledAIConfigurationProvider: AIConfigurationProviding {
-    public init() {}
-    public func currentConfigurationState() async -> (configuration: AIProviderConfiguration, generation: UInt64) {
-        (.disabled, 0)
     }
 }
 
@@ -177,16 +262,17 @@ public struct AIHTTPResponse: Sendable, Equatable {
     }
 }
 
-/// 有界 AI HTTP 传输协议（支持加固 `URLSession` 与离线替身测试）。
+/// 有界 AI HTTP 传输协议（支持同步启动返回取消句柄，以便在同一授权边界内全序提交）。
 public protocol AIHTTPTransporting: Sendable {
-    /// 发送已授权的只读脱敏请求并强制限制响应字节上限与允许主机集合。
-    func send(
+    /// 在调用方持有的授权临界区内同步启动传输并返回立即取消句柄；完成时回调 `completion`。
+    func start(
         _ request: URLRequest,
         maxBytes: Int,
         timeoutSeconds: TimeInterval,
         mode: AIProviderMode,
-        allowedHosts: Set<String>
-    ) async throws -> AIHTTPResponse
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void
 }
 
 /// 顺序无关的一次性 AI 传输终态状态机，保证提前取消、途中取消或完成回调均只交付一次结果。
@@ -267,21 +353,29 @@ public final class URLSessionAIHTTPTransport: AIHTTPTransporting, @unchecked Sen
         return config
     }
 
-    /// 发送单次有界 AI 请求。
-    public func send(
+    /// 同步启动单次有界 AI 请求并返回取消句柄。
+    public func start(
         _ request: URLRequest,
         maxBytes: Int,
         timeoutSeconds: TimeInterval,
         mode: AIProviderMode,
-        allowedHosts: Set<String>
-    ) async throws -> AIHTTPResponse {
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void {
         guard maxBytes > 0 else {
-            throw AIInterpreterError.policyBlocked(reason: "AI 响应字节上限必须大于 0")
+            completion(.failure(AIInterpreterError.policyBlocked(reason: "AI 响应字节上限必须大于 0")))
+            return {}
         }
         guard let url = request.url else {
-            throw AIInterpreterError.disabledOrUnconfigured(reason: "AI 请求缺少端点 URL")
+            completion(.failure(AIInterpreterError.disabledOrUnconfigured(reason: "AI 请求缺少端点 URL")))
+            return {}
         }
-        _ = try AIEndpointPolicy.validateEndpointURL(url, mode: mode, allowedHosts: allowedHosts)
+        do {
+            _ = try AIEndpointPolicy.validateEndpointURL(url, mode: mode, allowedHosts: allowedHosts)
+        } catch {
+            completion(.failure(error))
+            return {}
+        }
 
         let config = Self.makeHardenedConfiguration(timeoutSeconds: timeoutSeconds)
         if let protocolClasses {
@@ -292,19 +386,78 @@ public final class URLSessionAIHTTPTransport: AIHTTPTransporting, @unchecked Sen
             maxBytes: maxBytes,
             timeoutSeconds: timeoutSeconds,
             mode: mode,
-            allowedHosts: allowedHosts
+            allowedHosts: allowedHosts,
+            completion: completion
         )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         let task = session.dataTask(with: request)
         delegate.bind(session: session, task: task)
+        task.resume()
+        return {
+            delegate.cancelFromCaller()
+        }
+    }
+
+    /// 异步便捷发送入口。
+    public func send(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>
+    ) async throws -> AIHTTPResponse {
+        let state = AIOneShotTransferState()
+        let cancelBox = TransportCancelBox()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.start(continuation: continuation)
+                let cancel = start(
+                    request,
+                    maxBytes: maxBytes,
+                    timeoutSeconds: timeoutSeconds,
+                    mode: mode,
+                    allowedHosts: allowedHosts
+                ) { result in
+                    if let pending = state.settle(result) {
+                        pending.continuation.resume(with: pending.result)
+                    }
+                }
+                cancelBox.set(cancel)
+                let attachment = state.attach(continuation: continuation)
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
             }
         } onCancel: {
-            delegate.cancelFromCaller()
+            cancelBox.cancel()
+            if let pending = state.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))) {
+                pending.continuation.resume(with: pending.result)
+            }
         }
+    }
+}
+
+private final class TransportCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelHandler: (@Sendable () -> Void)?
+    private var isCancelled = false
+
+    func set(_ handler: @escaping @Sendable () -> Void) {
+        let shouldCancelImmediately = lock.withLock { () -> Bool in
+            cancelHandler = handler
+            return isCancelled
+        }
+        if shouldCancelImmediately {
+            handler()
+        }
+    }
+
+    func cancel() {
+        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+            isCancelled = true
+            return cancelHandler
+        }
+        handler?()
     }
 }
 
@@ -365,17 +518,18 @@ internal enum AIEndpointPolicy {
 
 private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private let transferState = AIOneShotTransferState()
     private let maxBytes: Int
     private let timeoutSeconds: TimeInterval
     private let mode: AIProviderMode
     private let allowedHosts: Set<String>
+    private var completion: (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?
 
     private var buffer = Data()
     private var statusCode: Int?
     private var finalURL: URL?
     private var expectedContentLength: Int64?
     private var terminalError: Error?
+    private var isSettled = false
     private weak var session: URLSession?
     private weak var task: URLSessionDataTask?
 
@@ -383,12 +537,14 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
         maxBytes: Int,
         timeoutSeconds: TimeInterval,
         mode: AIProviderMode,
-        allowedHosts: Set<String>
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
     ) {
         self.maxBytes = maxBytes
         self.timeoutSeconds = timeoutSeconds
         self.mode = mode
         self.allowedHosts = allowedHosts
+        self.completion = completion
     }
 
     func bind(session: URLSession, task: URLSessionDataTask) {
@@ -398,40 +554,20 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
         }
     }
 
-    func start(continuation: CheckedContinuation<AIHTTPResponse, Error>) {
-        if Task.isCancelled {
-            _ = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
-        }
-        let attachment = transferState.attach(continuation: continuation)
-        if let immediate = attachment.immediateResult {
-            let targets = lock.withLock { (task, session) }
-            targets.0?.cancel()
-            targets.1?.invalidateAndCancel()
-            continuation.resume(with: immediate)
-            return
-        }
-        guard attachment.shouldStartTask else { return }
-        if Task.isCancelled {
-            cancelFromCaller()
-            return
-        }
-        let taskToResume = lock.withLock { self.task }
-        taskToResume?.resume()
-    }
-
     func cancelFromCaller() {
-        let targets: (URLSessionDataTask?, URLSession?) = lock.withLock {
+        let (targets, handler): ((URLSessionDataTask?, URLSession?), (@Sendable (Result<AIHTTPResponse, Error>) -> Void)?) = lock.withLock {
             if terminalError == nil {
                 terminalError = AIInterpreterError.networkFailure(reason: "请求已取消")
             }
-            return (task, session)
+            guard !isSettled else { return ((task, session), nil) }
+            isSettled = true
+            let cb = completion
+            completion = nil
+            return ((task, session), cb)
         }
-        let pending = transferState.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
         targets.0?.cancel()
         targets.1?.invalidateAndCancel()
-        if let pending {
-            pending.continuation.resume(with: pending.result)
-        }
+        handler?(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
     }
 
     func urlSession(
@@ -498,10 +634,9 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !transferState.isSettled else { return }
         var exceededError: AIInterpreterError?
         lock.withLock {
-            guard terminalError == nil else { return }
+            guard !isSettled, terminalError == nil else { return }
             let projected = buffer.count + data.count
             if projected > maxBytes {
                 exceededError = AIInterpreterError.policyBlocked(reason: "AI 响应流超过安全字节上限")
@@ -516,27 +651,33 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let outcome: (Result<AIHTTPResponse, Error>, URLSession?) = lock.withLock {
+        let outcome: ((@Sendable (Result<AIHTTPResponse, Error>) -> Void)?, Result<AIHTTPResponse, Error>, URLSession?) = lock.withLock {
+            guard !isSettled else { return (nil, .failure(AIInterpreterError.networkFailure(reason: "请求已取消")), nil) }
+            isSettled = true
+            let cb = completion
+            completion = nil
             let activeSession = self.session
+
             if let recorded = terminalError {
-                return (.failure(recorded), activeSession)
+                return (cb, .failure(recorded), activeSession)
             }
             if let error {
                 let nsError = error as NSError
                 if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
-                    return (.failure(AIInterpreterError.timeout(seconds: timeoutSeconds)), activeSession)
+                    return (cb, .failure(AIInterpreterError.timeout(seconds: timeoutSeconds)), activeSession)
                 }
-                return (.failure(AIInterpreterError.networkFailure(reason: "AI 传输失败")), activeSession)
+                return (cb, .failure(AIInterpreterError.networkFailure(reason: "AI 传输失败")), activeSession)
             }
             guard let verifiedStatus = statusCode,
                   verifiedStatus == 200,
                   let verifiedURL = finalURL else {
-                return (.failure(AIInterpreterError.networkFailure(reason: "AI 响应缺少已验证状态或最终 URL")), activeSession)
+                return (cb, .failure(AIInterpreterError.networkFailure(reason: "AI 响应缺少已验证状态或最终 URL")), activeSession)
             }
             guard !buffer.isEmpty else {
-                return (.failure(AIInterpreterError.invalidResponseJSON(reason: "AI 响应内容为空")), activeSession)
+                return (cb, .failure(AIInterpreterError.invalidResponseJSON(reason: "AI 响应内容为空")), activeSession)
             }
             return (
+                cb,
                 .success(
                     AIHTTPResponse(
                         statusCode: verifiedStatus,
@@ -549,11 +690,8 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
             )
         }
 
-        let pending = transferState.settle(outcome.0)
-        outcome.1?.invalidateAndCancel()
-        if let pending {
-            pending.continuation.resume(with: pending.result)
-        }
+        outcome.2?.invalidateAndCancel()
+        outcome.0?(outcome.1)
     }
 
     private func failBeforeFinish(
@@ -570,41 +708,37 @@ private final class BoundedAIDataTaskDelegate: NSObject, URLSessionDataDelegate,
 }
 
 /// 受控授权的端内 AI 协议传输协调器：
-/// - 必须持有由 `AIConsentGate` 实际签发的一次性 `AIPerRequestConsentToken` 才可触发外发传输；
-/// - 每次异步挂起后均向可信 `AIConfigurationProviding` 复核最新配置与代次，一旦被关闭或替换立即撤回拒发；
+/// - 共享同一个 `AIConsentAndConfigurationAuthority` 边界，在同一把锁内全序排序「配置撤回」与「核销并启动传输」；
 /// - 响应强制经过 `ProtocolV1Codec` 解码与 `AIRiskPolicyGate` 风险只升不降门禁。
 public actor AIAuthorizedTransportClient {
-    private let consentGate: AIConsentGate
-    private let configurationProvider: any AIConfigurationProviding
+    private let authority: AIConsentAndConfigurationAuthority
     private let keychain: any AIKeychainStoring
     private let transport: any AIHTTPTransporting
     private let denylist: HardcodedDenylist
     private let maxResponseBytes: Int
 
-    /// 创建受控授权的 AI 传输客户端（未显式传入 `configurationProvider` 时默认采用 `.disabled` 状态源）。
+    /// 创建受控授权的 AI 传输客户端（默认使用停用的 `AIConsentAndConfigurationAuthority()`）。
     public init(
-        consentGate: AIConsentGate,
-        configurationProvider: any AIConfigurationProviding = DisabledAIConfigurationProvider(),
+        authority: AIConsentAndConfigurationAuthority = AIConsentAndConfigurationAuthority(),
         keychain: any AIKeychainStoring = InMemoryAIKeychainStore(),
         transport: (any AIHTTPTransporting)? = nil,
         denylist: HardcodedDenylist = HardcodedDenylist(),
         maxResponseBytes: Int = 262_144
     ) {
-        self.consentGate = consentGate
-        self.configurationProvider = configurationProvider
+        self.authority = authority
         self.keychain = keychain
         self.transport = transport ?? URLSessionAIHTTPTransport()
         self.denylist = denylist
         self.maxResponseBytes = max(1024, maxResponseBytes)
     }
 
-    /// 校验可信配置与一次性授权后发送脱敏请求，最终返回经本地风险门禁收口后的评估结果。
+    /// 校验可信配置与一次性授权后在同一授权临界区内启动传输，最终返回经本地风险门禁收口后的评估结果。
     public func executeAuthorizedExplanation(
         preview: AIPreparedRequestPreview,
         consent: AIPerRequestConsentToken,
         homeDirectory: String? = nil
     ) async throws -> AIRiskGateEvaluation {
-        let initialState = await configurationProvider.currentConfigurationState()
+        let initialState = authority.currentConfigurationState()
         let initialConfig = initialState.configuration
         let initialGeneration = initialState.generation
 
@@ -618,7 +752,7 @@ public actor AIAuthorizedTransportClient {
 
         let normalizedHost = try AIEndpointPolicy.validateEndpointURL(endpointURL, mode: initialConfig.mode)
 
-        // 发送前重新生成脱敏信封与摘要，防止调用方伪造 canonicalRequestData 或 envelopeSHA256
+        // 发送前重新生成脱敏信封与摘要
         let resolvedHome = homeDirectory ?? denylist.homeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
         let recomputedEnvelope = try ProtocolV1Codec.buildRequestEnvelope(
             rawPath: preview.targetContext.rawPath,
@@ -636,7 +770,7 @@ public actor AIAuthorizedTransportClient {
         let recomputedData = try ProtocolV1Codec.encodeRequestEnvelope(recomputedEnvelope, prettyPrinted: true)
         let recomputedSHA256 = Self.sha256Hex(recomputedData)
 
-        // 远端模式必须先从 Keychain 获取非空凭证（仅在内存构造 Bearer 头，绝不记录或回显）
+        // 远端模式先从 Keychain 读取凭证
         var bearerToken: String?
         if initialConfig.mode == .remote {
             guard let account = initialConfig.keychainAccount, !account.isEmpty else {
@@ -654,47 +788,53 @@ public actor AIAuthorizedTransportClient {
             bearerToken = secret
         }
 
-        // 异步读取密钥返回后、提交外发前再次向可信状态源核对当前配置与代次，防止配置被关闭或替换后继续发送
-        let latestState = await configurationProvider.currentConfigurationState()
-        let latestConfig = latestState.configuration
-        let latestGeneration = latestState.generation
-        guard latestConfig.mode != .off,
-              latestGeneration == initialGeneration,
-              latestConfig == initialConfig else {
-            throw AIInterpreterError.consentRequired
-        }
-
-        // 原子核销已由本门禁签发的一次性逐次授权；任何未签发/不匹配/过期/重放均在此拦截，绝不发起传输
-        try await consentGate.consumeConsent(
-            consent,
-            for: preview,
-            recomputedEnvelopeSHA256: recomputedSHA256,
-            currentConfiguration: latestConfig,
-            currentGeneration: latestGeneration
-        )
-
-        var request = URLRequest(
-            url: endpointURL,
-            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-            timeoutInterval: latestConfig.timeoutSeconds
-        )
-        request.httpMethod = "POST"
-        request.httpShouldHandleCookies = false
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let bearerToken {
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
-        request.httpBody = recomputedData
-
         let allowedHosts: Set<String> = [normalizedHost]
-        let response = try await transport.send(
-            request,
-            maxBytes: maxResponseBytes,
-            timeoutSeconds: latestConfig.timeoutSeconds,
-            mode: latestConfig.mode,
-            allowedHosts: allowedHosts
-        )
+        let transferState = AIOneShotTransferState()
+
+        let response = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
+            do {
+                _ = try authority.commitAndStartDispatch(
+                    preview: preview,
+                    consent: consent,
+                    recomputedEnvelopeSHA256: recomputedSHA256,
+                    expectedInitialGeneration: initialGeneration,
+                    expectedInitialConfiguration: initialConfig
+                ) { committedConfig, onFinish in
+                    var request = URLRequest(
+                        url: endpointURL,
+                        cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+                        timeoutInterval: committedConfig.timeoutSeconds
+                    )
+                    request.httpMethod = "POST"
+                    request.httpShouldHandleCookies = false
+                    request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                    request.setValue("application/json", forHTTPHeaderField: "Accept")
+                    if let bearerToken {
+                        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+                    }
+                    request.httpBody = recomputedData
+
+                    return transport.start(
+                        request,
+                        maxBytes: maxResponseBytes,
+                        timeoutSeconds: committedConfig.timeoutSeconds,
+                        mode: committedConfig.mode,
+                        allowedHosts: allowedHosts
+                    ) { result in
+                        onFinish()
+                        if let pending = transferState.settle(result) {
+                            pending.continuation.resume(with: pending.result)
+                        }
+                    }
+                }
+                let attachment = transferState.attach(continuation: continuation)
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
 
         guard response.statusCode == 200 else {
             throw AIInterpreterError.networkFailure(reason: "AI 端点返回非 200 状态码")
@@ -702,7 +842,7 @@ public actor AIAuthorizedTransportClient {
         guard let finalURL = response.finalURL else {
             throw AIInterpreterError.networkFailure(reason: "AI 响应缺少最终 URL 证据")
         }
-        _ = try AIEndpointPolicy.validateEndpointURL(finalURL, mode: latestConfig.mode, allowedHosts: allowedHosts)
+        _ = try AIEndpointPolicy.validateEndpointURL(finalURL, mode: initialConfig.mode, allowedHosts: allowedHosts)
         guard !response.body.isEmpty, response.body.count <= maxResponseBytes else {
             throw AIInterpreterError.policyBlocked(reason: "AI 响应载荷为空或超过字节上限")
         }
