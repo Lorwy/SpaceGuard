@@ -169,7 +169,7 @@ public struct TreemapCanvasView: View {
     }
 
     /// 只报告 Canvas 实际绘制的同层条目，不外推到目录总量、整卷或可释放字节。
-    static func accessibleSummary(items: [TreemapRectItem], locale: Locale) -> String {
+    nonisolated static func accessibleSummary(items: [TreemapRectItem], locale: Locale) -> String {
         let isEnglish = locale.language.languageCode?.identifier == "en"
         let navigation = isEnglish
             ? "Use the directory tree below to select items or open a folder."
@@ -203,7 +203,7 @@ public struct TreemapCanvasView: View {
             : "当前地图所绘制条目的主要物理占用比例：\(entries)。\(navigation)"
     }
 
-    private static func drawnRect(_ item: TreemapRectItem) -> CGRect? {
+    private nonisolated static func drawnRect(_ item: TreemapRectItem) -> CGRect? {
         let inset = item.rect.insetBy(dx: 1.5, dy: 1.5)
         return inset.width > 1 && inset.height > 1 ? inset : nil
     }
