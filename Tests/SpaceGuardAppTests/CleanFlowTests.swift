@@ -2019,11 +2019,10 @@ final class CleanFlowTests: XCTestCase {
             fetcher: fetcher,
             clock: { Self.baseDate.addingTimeInterval(120) }
         )
-        let coordinator = OTASyncCoordinator(
+        let adapter = OTASyncCoordinatorAdapter(
             manager: manager,
             clock: { Self.baseDate.addingTimeInterval(120) }
         )
-        let adapter = OTASyncCoordinatorAdapter(coordinator: coordinator, manager: manager)
         let viewModel = CleanViewModel(otaController: adapter)
 
         // 默认关闭自动检查，支持手动检查
@@ -2087,13 +2086,11 @@ final class CleanFlowTests: XCTestCase {
             fetcher: fetcher,
             clock: { Self.baseDate.addingTimeInterval(360) }
         )
-        let coordinator = OTASyncCoordinator(
+        let adapter = OTASyncCoordinatorAdapter(
             manager: manager,
             clock: { Self.baseDate.addingTimeInterval(360) }
         )
-        let viewModel = CleanViewModel(
-            otaController: OTASyncCoordinatorAdapter(coordinator: coordinator, manager: manager)
-        )
+        let viewModel = CleanViewModel(otaController: adapter)
 
         // 损坏档案启动即锁定，禁止手动更新与恢复（缺失可信水位线时 fail-closed）
         await viewModel.refreshOTAStatus()
@@ -2113,6 +2110,18 @@ final class CleanFlowTests: XCTestCase {
         await viewModel.recoverLockedOTAArchiveToBaseline()
         XCTAssertNotNil(viewModel.lastErrorMessage)
         XCTAssertTrue(viewModel.otaStatus.isPausedForRecovery)
+
+        // 目标侧核对已确认的锁定状态：锁定态下传入不匹配的锁定原因，权威目标必须拒绝恢复
+        do {
+            _ = try await adapter.recoverLockedArchiveToBaseline(
+                trustedMinimumPublishedAt: Self.baseDate,
+                expectedLockReason: "不匹配的锁定原因"
+            )
+            XCTFail("目标侧锁定原因不匹配时必须拒绝恢复")
+        } catch {
+            let snap = await manager.currentStatusSnapshot()
+            XCTAssertTrue(snap.isArchiveLocked)
+        }
 
         // 注入可信防倒退水位线 -> 两步确认 -> 恢复基线并解锁
         viewModel.trustedRecoveryWatermark = Self.baseDate
@@ -2234,6 +2243,7 @@ final class CleanFlowTests: XCTestCase {
             private let lock = NSLock()
             private var status: CleanOTAStatusSnapshot
             private(set) var recoveryWatermarks: [Date?] = []
+            private(set) var expectedLockReasons: [String?] = []
 
             init(initialStatus: CleanOTAStatusSnapshot) {
                 self.status = initialStatus
@@ -2255,9 +2265,13 @@ final class CleanFlowTests: XCTestCase {
                 lock.withLock { status }
             }
 
-            func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> CleanOTAStatusSnapshot {
+            func recoverLockedArchiveToBaseline(
+                trustedMinimumPublishedAt: Date?,
+                expectedLockReason: String?
+            ) async throws -> CleanOTAStatusSnapshot {
                 lock.withLock {
                     recoveryWatermarks.append(trustedMinimumPublishedAt)
+                    expectedLockReasons.append(expectedLockReason)
                     status = CleanOTAStatusSnapshot(
                         activeVersion: nil,
                         rollbackVersions: [],
@@ -2323,6 +2337,7 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertTrue(vm.isConfirmingOTARecovery)
         await vm.recoverLockedOTAArchiveToBaseline()
         XCTAssertEqual(spy.recoveryWatermarks, [watermark2])
+        XCTAssertEqual(spy.expectedLockReasons, ["锁定原因已更新"])
         XCTAssertFalse(vm.isConfirmingOTARecovery)
         XCTAssertFalse(vm.otaStatus.isPausedForRecovery)
         XCTAssertNil(vm.lastErrorMessage)

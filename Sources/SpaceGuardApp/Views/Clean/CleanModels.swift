@@ -299,7 +299,10 @@ public protocol OTARulePackControlling: Sendable {
     func rollback(to version: String) async throws -> OTAStatusSnapshot
     func checkForUpdatesManually() async throws -> OTAStatusSnapshot
     func setAutomaticCheckEnabled(_ enabled: Bool) async throws -> OTAStatusSnapshot
-    func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot
+    func recoverLockedArchiveToBaseline(
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String?
+    ) async throws -> OTAStatusSnapshot
 }
 
 public extension OTARulePackControlling {
@@ -315,9 +318,26 @@ public extension OTARulePackControlling {
     }
 
     /// Fail-closed 默认实现：未接入可信恢复入口的控制器拒绝重置锁定档案。
-    func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+    func recoverLockedArchiveToBaseline(
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String?
+    ) async throws -> OTAStatusSnapshot {
         _ = trustedMinimumPublishedAt
+        _ = expectedLockReason
         throw SpaceGuardError.invalidRulePack(reason: "当前 OTA 控制器不支持受控档案恢复")
+    }
+}
+
+private func verifyAuthoritativeLockedArchive(
+    manager: OTAManagerActor,
+    expectedLockReason: String?
+) async throws {
+    let live = await manager.currentStatusSnapshot()
+    guard live.isArchiveLocked else {
+        throw SpaceGuardError.invalidRulePack(reason: "目标 OTA 档案当前未处于锁定状态，拒绝执行恢复")
+    }
+    if let expectedLockReason, live.lockReason != expectedLockReason {
+        throw SpaceGuardError.invalidRulePack(reason: "目标 OTA 档案锁定原因已发生变化，请刷新并重新确认")
     }
 }
 
@@ -343,7 +363,11 @@ public struct OTAManagerAdapter: OTARulePackControlling, Sendable {
         return await currentSnapshot()
     }
 
-    public func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+    public func recoverLockedArchiveToBaseline(
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String?
+    ) async throws -> OTAStatusSnapshot {
+        try await verifyAuthoritativeLockedArchive(manager: manager, expectedLockReason: expectedLockReason)
         _ = try await manager.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: trustedMinimumPublishedAt)
         return await currentSnapshot(lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线")
     }
@@ -362,15 +386,20 @@ public struct OTAManagerAdapter: OTARulePackControlling, Sendable {
     }
 }
 
-/// 基于 `OTASyncCoordinator` 与 `OTAManagerActor` 的完整控制适配器：
-/// 支持显式手动更新检查、自动检查策略切换、持久化回滚及携带可信水位的锁定档案恢复。
+/// 基于单一权威 `OTAManagerActor` 派生的完整控制适配器：
+/// 内部由同一 `manager` 构造 `OTASyncCoordinator`，确保状态展示、手动同步、回滚与锁定档案恢复作用于同一权威档案实例。
 public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
     private let coordinator: OTASyncCoordinator
     private let manager: OTAManagerActor
 
-    public init(coordinator: OTASyncCoordinator, manager: OTAManagerActor) {
-        self.coordinator = coordinator
+    /// 由单一 `OTAManagerActor` 派生同步协调器，杜绝展示对象与执行对象分叉。
+    public init(
+        manager: OTAManagerActor,
+        policy: OTASyncPolicy? = nil,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.manager = manager
+        self.coordinator = OTASyncCoordinator(manager: manager, policy: policy, clock: clock)
     }
 
     public func loadStatus() async -> OTAStatusSnapshot {
@@ -417,7 +446,11 @@ public struct OTASyncCoordinatorAdapter: OTARulePackControlling, Sendable {
         return await currentSnapshot(lastSyncOutcomeSummary: "已回滚至 OTA \(version)")
     }
 
-    public func recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: Date?) async throws -> OTAStatusSnapshot {
+    public func recoverLockedArchiveToBaseline(
+        trustedMinimumPublishedAt: Date?,
+        expectedLockReason: String?
+    ) async throws -> OTAStatusSnapshot {
+        try await verifyAuthoritativeLockedArchive(manager: manager, expectedLockReason: expectedLockReason)
         _ = try await manager.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: trustedMinimumPublishedAt)
         return await currentSnapshot(lastSyncOutcomeSummary: "已备份损坏档案并恢复至内置基线")
     }

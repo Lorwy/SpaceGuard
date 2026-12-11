@@ -257,7 +257,10 @@ public final class CleanViewModel {
         }
 
         await performOTATransition(actionLabel: "OTA 档案恢复") { controller in
-            try await controller.recoverLockedArchiveToBaseline(trustedMinimumPublishedAt: hostWatermark)
+            try await controller.recoverLockedArchiveToBaseline(
+                trustedMinimumPublishedAt: hostWatermark,
+                expectedLockReason: consumedConfirmation.status.lockReason
+            )
         }
     }
 
