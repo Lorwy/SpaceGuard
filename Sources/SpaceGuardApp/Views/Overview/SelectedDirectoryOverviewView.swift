@@ -10,7 +10,24 @@ final class SelectedDirectoryOverviewController {
     enum Comparison: Equatable {
         case noBaseline
         case insufficient
-        case measured(rows: [SelectedDirectoryGrowthRanking.Row], unmeasured: Int)
+        case measured(rows: [SelectedDirectoryGrowthRanking.Row], unmeasured: Int, period: ComparisonPeriod)
+    }
+
+    struct ComparisonPeriod: Equatable {
+        let baselineAt: Date
+        let actualSpan: TimeInterval
+        let isOlderThanWindow: Bool
+
+        func durationText(isEnglish: Bool) -> String {
+            let locale = Locale(identifier: isEnglish ? "en" : "zh-Hans")
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = locale
+            let formatter = DateComponentsFormatter()
+            formatter.calendar = calendar
+            formatter.allowedUnits = [.day, .hour, .minute, .second]
+            formatter.unitsStyle = .abbreviated
+            return formatter.string(from: actualSpan) ?? (isEnglish ? "Unknown" : "未知")
+        }
     }
 
     struct Summary: Equatable {
@@ -36,11 +53,21 @@ final class SelectedDirectoryOverviewController {
     var summary: Summary? {
         guard phase == .historyLoaded else { return nil }
         switch history.result {
-        case let .comparison(batch, _, _):
+        case let .comparison(batch, baseline, span):
             let comparison: Comparison
             switch history.directoryRanking {
             case let .measured(rows, _, unmeasured):
-                comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: unmeasured)
+                // 排行已确认两批的范围、覆盖与时间；不对未核验的比较展示跨度。
+                if let baselineAt = baseline.scan.finishedAt {
+                    let period = ComparisonPeriod(
+                        baselineAt: baselineAt,
+                        actualSpan: span,
+                        isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
+                    )
+                    comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: unmeasured, period: period)
+                } else {
+                    comparison = .insufficient
+                }
             case .insufficientEvidence, nil:
                 comparison = .insufficient
             }
@@ -190,7 +217,17 @@ struct SelectedDirectoryOverviewView: View {
                 Text(word("该比较窗口没有历史基线。", "No historical baseline for this window."))
             case .insufficient:
                 Text(word("历史范围、覆盖或时间证据不足，不能比较。", "The saved scope, coverage, or time evidence is insufficient for comparison."))
-            case let .measured(rows, unmeasured):
+            case let .measured(rows, unmeasured, period):
+                LabeledContent(word("基线观测时间", "Baseline observed")) {
+                    Text(period.baselineAt, format: .dateTime)
+                }
+                LabeledContent(word("实际比较跨度", "Actual comparison span"), value: period.durationText(isEnglish: isEnglish))
+                if period.isOlderThanWindow {
+                    Text(word(
+                        "基线较早，实际跨度超过所选窗口的 1.5 倍。",
+                        "The baseline is older: the actual span exceeds 1.5 times the selected window."
+                    )).foregroundStyle(.secondary)
+                }
                 if rows.isEmpty {
                     Text(word("已比较目录中没有正增长。", "No increase among comparable folders."))
                 } else {
