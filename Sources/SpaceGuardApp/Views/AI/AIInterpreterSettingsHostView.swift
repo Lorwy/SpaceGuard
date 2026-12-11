@@ -107,6 +107,54 @@ package enum AISyntheticPreviewTarget: String, CaseIterable, Identifiable, Senda
     }
 }
 
+/// 确定性内存离线样例模拟器：供设置页默认构造路径在用户显式启用后运行离线样例解释（零网络、零 Keychain、零磁盘）。
+struct SyntheticOfflineExampleSimulator: AIOfflineSimulationProviding {
+    private static let samplePrefix = "[离线样例·非真实模型] "
+
+    func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
+        let maskedCategory = Self.extractMaskedPath(from: requestData)
+        let purpose: String
+        let consequence: String
+        switch maskedCategory {
+        case AIPathCategory.userDevBuildArtifact.rawValue:
+            purpose = "\(Self.samplePrefix)合成开发构建产物目录（示例响应刻意返回 R0，以验证客户端只升不降门禁）"
+            consequence = "\(Self.samplePrefix)若工作区存在未提交更改，清理可能丢失构建上下文"
+        case AIPathCategory.systemOrRootLocation.rawValue, AIPathCategory.userSubdirectory.rawValue:
+            purpose = "\(Self.samplePrefix)合成敏感用户目录/密钥样例（示例响应刻意返回 R0，以验证 Denylist 强制升 R4）"
+            consequence = "\(Self.samplePrefix)受保护密钥或用户核心配置不可被 AI 放行清理"
+        default:
+            purpose = "\(Self.samplePrefix)合成应用缓存目录样例说明（仅用于演示 Protocol v1 与只读草稿预览）"
+            consequence = "\(Self.samplePrefix)无真实文件被访问或选中，仅展示脱敏后的数据流结构"
+        }
+
+        let payload: [String: Any] = [
+            "schemaVersion": "1.0",
+            "ownerApp": "SyntheticPreviewApp (\(configuration.modelName))",
+            "category": "cache",
+            "purpose": purpose,
+            "deleteConsequence": consequence,
+            "suggestedRisk": "R0",
+            "confidence": 0.9,
+            "recommendedAction": "inspect_manually",
+            "evidenceBasis": ["synthetic_offline_sample"]
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
+
+    func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
+        // `AIInterpreterActor` 已完成 mode != .off、端点 URL、模型名与 Keychain 账户引用校验，此处仅作离线样例确认。
+        _ = configuration
+    }
+
+    private static func extractMaskedPath(from requestData: Data) -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: requestData) as? [String: Any],
+              let masked = json["maskedPath"] as? String else {
+            return ""
+        }
+        return masked
+    }
+}
+
 /// 设置页端内 AI 解释器纯离线模拟宿主页（默认 `.off`、无受控传输、无删除能力）。
 struct AIInterpreterSettingsHostView: View {
     let localization: LocalizationController
@@ -135,10 +183,11 @@ struct AIInterpreterSettingsHostView: View {
     }
 
     /// 构造默认关闭、绑定合成家目录且不启用网络传输的纯离线 `AIInterpreterViewModel`。
+    /// 用户显式启用后仅运行已标注的确定性内存离线样例（`SyntheticOfflineExampleSimulator`），绝不触发真实网络或 Keychain。
     @MainActor
     static func makeOfflineViewModel(
         locale: AILocale = .zhHans,
-        simulator: any AIOfflineSimulationProviding = DisabledAIOfflineSimulator()
+        simulator: any AIOfflineSimulationProviding = SyntheticOfflineExampleSimulator()
     ) -> AIInterpreterViewModel {
         let syntheticDenylist = HardcodedDenylist(homeDirectory: AISyntheticPreviewTarget.syntheticHomeDirectory)
         let vm = AIInterpreterViewModel(
@@ -182,8 +231,8 @@ struct AIInterpreterSettingsHostView: View {
                 .foregroundStyle(.secondary)
             Text(
                 isEnglish
-                    ? "Default Off · Pure Local Offline Simulation & Synthetic Targets: never sends network requests, never reads Keychain, never reads real files, and holds zero delete capability."
-                    : "默认关闭 · 纯本地离线模拟与合成示例目标：绝不发起网络请求、绝不访问系统 Keychain、绝不读取真实文件内容、绝无任何删除权限。"
+                    ? "Default Off · Enabling runs deterministic in-memory synthetic samples only (not real inference): zero network, zero Keychain, zero real file reads, zero delete capability."
+                    : "默认关闭 · 显式启用后仅运行已标注的确定性内存离线样例（非真实模型推理）：绝不发起网络请求、绝不访问 Keychain、绝不读取真实文件、绝无删除权限。"
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -210,6 +259,17 @@ struct AIInterpreterSettingsHostView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if viewModel.mode != .off {
+                    Button(isEnglish ? "Fill Sample Endpoint" : "填入离线样例参数") {
+                        viewModel.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
+                        viewModel.modelName = "offline-sample-v1"
+                        if viewModel.mode == .remote && viewModel.keychainAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            viewModel.keychainAccount = "synthetic.keychain.ref"
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 Text(selectedTarget.safetyContext.rawPath)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)

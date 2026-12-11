@@ -6,30 +6,6 @@ import SpaceGuardCore
 import SwiftUI
 import XCTest
 
-/// 纯内存离线模拟替身（零真实网络、零 Keychain、零磁盘扫描）。
-private struct StubOfflineAISimulator: AIOfflineSimulationProviding {
-    func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
-        _ = requestData
-        _ = configuration
-        let payload: [String: Any] = [
-            "schemaVersion": "1.0",
-            "ownerApp": "SyntheticPreviewApp",
-            "category": "cache",
-            "purpose": "Synthetic offline simulation response",
-            "deleteConsequence": "No real files are targeted",
-            "suggestedRisk": "R0",
-            "confidence": 0.9,
-            "recommendedAction": "inspect_manually",
-            "evidenceBasis": ["synthetic_simulation"]
-        ]
-        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-    }
-
-    func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
-        _ = configuration
-    }
-}
-
 /// 设置页端内 AI 解释器离线模拟宿主页与合成安全上下文单元测试。
 final class AIInterpreterSettingsHostTests: XCTestCase {
     @MainActor
@@ -78,33 +54,35 @@ final class AIInterpreterSettingsHostTests: XCTestCase {
 
     @MainActor
     func testSyntheticTargetsEnforceClientRiskElevationAndReadOnlyRuleDraftInOfflineSimulation() async {
-        // 默认未注入模拟器时，即使切到 .local 也保持保守拒绝（DisabledAIOfflineSimulator）
-        let defaultVM = AIInterpreterSettingsHostView.makeOfflineViewModel(locale: .zhHans)
-        defaultVM.mode = .local
-        defaultVM.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
-        defaultVM.modelName = "offline-sim"
-        await defaultVM.explainTargetOfflineSimulation(AISyntheticPreviewTarget.dirtyGitWorktree.safetyContext)
-        XCTAssertNotNil(defaultVM.errorMessage)
-        XCTAssertNil(defaultVM.evaluation)
+        // 直接使用 SettingsView 默认构造路径对应的 makeOfflineViewModel()（不另行注入测试 stub）
+        let vm = AIInterpreterSettingsHostView.makeOfflineViewModel(locale: .zhHans)
+        XCTAssertEqual(vm.mode, .off)
 
-        // 注入返回 R0 的离线模拟替身：验证客户端风险只升不降（Worktree >= R3，SSH 密钥 == R4）
-        let vm = AIInterpreterSettingsHostView.makeOfflineViewModel(
-            locale: .zhHans,
-            simulator: StubOfflineAISimulator()
-        )
+        // 1. 默认关闭状态下不可运行解释
+        await vm.explainTargetOfflineSimulation(AISyntheticPreviewTarget.dirtyGitWorktree.safetyContext)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertNil(vm.evaluation)
+
+        // 2. 用户显式启用 .local 并填写样例配置后：连通性检查与离线样例模拟均通过默认构造路径跑通
         vm.mode = .local
         vm.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
-        vm.modelName = "offline-sim"
+        vm.modelName = "offline-sample-v1"
 
-        // 1. 脏 Git Worktree 在离线模拟下也应至少被客户端强升至 R3
+        await vm.testConnectivityOfflineSimulation()
+        guard case .connected = vm.connectivityDiagnostic else {
+            return XCTFail("显式启用后默认构造路径的离线连通性检查应通过，实际为：\(String(describing: vm.connectivityDiagnostic))")
+        }
+
+        // 3. 脏 Git Worktree 在离线样例刻意返回 R0 时仍被客户端强升至 >= R3，且带明确离线样例标注
         await vm.explainTargetOfflineSimulation(AISyntheticPreviewTarget.dirtyGitWorktree.safetyContext)
         XCTAssertNil(vm.errorMessage)
         guard let worktreeEval = vm.evaluation else {
             return XCTFail("离线模拟应对脏 Git Worktree 产出评估结果")
         }
         XCTAssertGreaterThanOrEqual(worktreeEval.effectiveRisk, .r3)
+        XCTAssertTrue(worktreeEval.response.purpose.contains("[离线样例·非真实模型]"))
 
-        // 2. 受保护 SSH 密钥应被 Denylist 强升至 R4，且安全护栏拒绝为其沉淀规则草稿
+        // 4. 受保护 SSH 密钥应被 Denylist 强升至 R4，且安全护栏拒绝为其沉淀规则草稿
         await vm.explainTargetOfflineSimulation(AISyntheticPreviewTarget.protectedSSHKey.safetyContext)
         XCTAssertNil(vm.errorMessage)
         guard let sshEval = vm.evaluation else {
@@ -115,7 +93,7 @@ final class AIInterpreterSettingsHostTests: XCTestCase {
         XCTAssertNil(vm.distilledDraft)
         XCTAssertNotNil(vm.errorMessage)
 
-        // 3. 合成应用缓存（R1）可生成只读规则草稿预览
+        // 5. 合成应用缓存（R1）可生成只读规则草稿预览
         await vm.explainTargetOfflineSimulation(AISyntheticPreviewTarget.appCache.safetyContext)
         XCTAssertNil(vm.errorMessage)
         XCTAssertEqual(vm.evaluation?.effectiveRisk, .r1)
