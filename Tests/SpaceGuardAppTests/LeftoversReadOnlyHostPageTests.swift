@@ -469,11 +469,27 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         )
         let fdaChecker = FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
 
+        XCTAssertTrue(fdaChecker.hasCoverageGap)
         let viewModel = LeftoversReadOnlyHostViewModel()
+        let offlinePage = LeftoversReadOnlyHostPage(
+            fdaChecker: fdaChecker,
+            localization: localization,
+            viewModel: viewModel
+        )
+        XCTAssertEqual(viewModel.loadState, .unselected)
+        XCTAssertEqual(offlinePage.offlineScopeDisclosure,
+                       "此页面未扫描本机残留。查看离线示例无需开启「完全磁盘访问权限」。")
         await viewModel.loadSamplePreview()
+        guard case let .verified(snapshot) = viewModel.loadState else {
+            return XCTFail("权限覆盖有缺口也应能查看离线示例")
+        }
+        XCTAssertEqual(snapshot.sourceKind, .example)
 
         for localePref in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(localePref)
+            XCTAssertEqual(offlinePage.offlineScopeDisclosure, localePref == .en
+                ? "This page has not scanned your Mac for leftovers. The offline sample does not require Full Disk Access."
+                : "此页面未扫描本机残留。查看离线示例无需开启「完全磁盘访问权限」。")
 
             let hostWindow = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
