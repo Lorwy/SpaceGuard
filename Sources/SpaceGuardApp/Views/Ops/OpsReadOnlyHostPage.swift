@@ -212,9 +212,12 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
         let pendingSnapshot = try await reconciliationProvider.loadPendingReconciliationSnapshot(
             maxRecords: reconciliationLimit
         )
-        let pendingByOperationID = Dictionary(grouping: pendingSnapshot, by: \.operationID)
-
         let operations = try await ledger.recentOperations(limit: operationLimit)
+        try Task.checkCancellation()
+        if operations.isEmpty, !pendingSnapshot.isEmpty {
+            throw OpsReadOnlyEvidenceMismatch.emptyHistoryWithPendingReconciliation
+        }
+        let pendingByOperationID = Dictionary(grouping: pendingSnapshot, by: \.operationID)
         var seenOperationIDs = Set<UUID>()
         var entries: [OpsReadOnlyHistoryEntry] = []
         entries.reserveCapacity(operations.count)
@@ -248,6 +251,22 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
     }
 }
 
+/// 两个只读来源不一致时不给出空历史结论，也不输出条目的路径和标识。
+enum OpsReadOnlyEvidenceMismatch: LocalizedError {
+    case emptyHistoryWithPendingReconciliation
+
+    var errorDescription: String? { message(isEnglish: false) }
+
+    func message(isEnglish: Bool) -> String {
+        switch self {
+        case .emptyHistoryWithPendingReconciliation:
+            return isEnglish
+                ? "Operation history is unavailable: the ledger returned no operations, but the reconciliation snapshot has pending records."
+                : "事务历史不可用：账本未返回事务，但对账快照仍有未决记录。"
+        }
+    }
+}
+
 /// 主窗口 `.operations` 只读宿主页状态。
 public enum OpsReadOnlyHostState: Sendable, Equatable {
     case unselected
@@ -262,6 +281,7 @@ public enum OpsReadOnlyHostState: Sendable, Equatable {
 public final class OpsReadOnlyHostViewModel {
     public private(set) var activeSourceLabel: String?
     public private(set) var state: OpsReadOnlyHostState = .unselected
+    private(set) var evidenceMismatch: OpsReadOnlyEvidenceMismatch?
 
     private var activeProvider: (any OpsReadOnlyHistoryProviding)?
     @ObservationIgnored private var loadEpoch: UInt64 = 0
@@ -279,6 +299,7 @@ public final class OpsReadOnlyHostViewModel {
     }
 
     public func reload() async {
+        evidenceMismatch = nil
         guard let provider = activeProvider else {
             invalidateInFlightLoads()
             state = .unselected
@@ -303,6 +324,7 @@ public final class OpsReadOnlyHostViewModel {
                 return
             }
             activeLoadID = nil
+            evidenceMismatch = error as? OpsReadOnlyEvidenceMismatch
             state = .failed("只读核验历史快照失败，已暂停展示：\(error.localizedDescription)")
         }
     }
@@ -311,6 +333,7 @@ public final class OpsReadOnlyHostViewModel {
         activeProvider = nil
         activeSourceLabel = nil
         invalidateInFlightLoads()
+        evidenceMismatch = nil
         state = .unselected
     }
 
@@ -332,11 +355,13 @@ struct OpsReadOnlyHostPage: View {
         localization: LocalizationController,
         provider: (any OpsReadOnlyHistoryProviding)? = nil
     ) {
+        self.init(localization: localization, viewModel: OpsReadOnlyHostViewModel(provider: provider))
+    }
+
+    init(localization: LocalizationController, viewModel: OpsReadOnlyHostViewModel) {
         self.localization = localization
-        self.hasSuppliedHistorySource = provider != nil
-        self._viewModel = State(
-            initialValue: OpsReadOnlyHostViewModel(provider: provider)
-        )
+        self.hasSuppliedHistorySource = viewModel.activeSourceLabel != nil
+        self._viewModel = State(initialValue: viewModel)
     }
 
     private var isEnglish: Bool {
@@ -419,6 +444,11 @@ struct OpsReadOnlyHostPage: View {
         .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    var failureDisclosure: String? {
+        guard case let .failed(reason) = viewModel.state else { return nil }
+        return viewModel.evidenceMismatch?.message(isEnglish: isEnglish) ?? reason
+    }
+
     @ViewBuilder
     private var contentSection: some View {
         switch viewModel.state {
@@ -445,7 +475,7 @@ struct OpsReadOnlyHostPage: View {
             .padding(16)
 
         case let .failed(reason):
-            Text(reason)
+            Text(verbatim: failureDisclosure ?? reason)
                 .font(.subheadline)
                 .foregroundStyle(.red)
                 .padding(14)

@@ -49,6 +49,68 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
     }
 
     @MainActor
+    func testEmptyLedgerWithPendingReconciliationDeclinesEmptyHistoryInTheRealBilingualHost() async throws {
+        _ = NSApplication.shared
+        let context = try TempOpsLedgerContext()
+        defer { context.cleanup() }
+        let ledger = try FeatureLedger(databaseURL: context.dbURL)
+        defer { Task { try? await ledger.close() } }
+        let directoryBefore = try context.directoryContents()
+        let observationPath = "/Synthetic/Unmatched.cache"
+        let pending = ReconciliationRecord(
+            operationID: UUID(),
+            itemID: UUID(),
+            originalPath: observationPath,
+            trashPath: nil,
+            state: .unresolvedUndo,
+            errorReason: nil,
+            updatedAt: Date(timeIntervalSince1970: 1_765_000_000)
+        )
+        let provider = FeatureLedgerOpsReadOnlyHistoryProvider(
+            sourceLabel: "临时只读测试账本",
+            ledger: ledger,
+            reconciliationProvider: InMemoryOpsReconciliationSnapshotProvider(records: [pending])
+        )
+        let model = OpsReadOnlyHostViewModel(provider: provider)
+        await model.reload()
+        guard case let .failed(reason) = model.state else {
+            return XCTFail("有未决证据但无历史不能显示已核验为空，实际：\(model.state)")
+        }
+        XCTAssertFalse(reason.contains(observationPath))
+        XCTAssertFalse(reason.contains(pending.operationID.uuidString))
+        XCTAssertFalse(reason.contains(pending.itemID.uuidString))
+        XCTAssertEqual(model.evidenceMismatch, .emptyHistoryWithPendingReconciliation)
+
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let page = OpsReadOnlyHostPage(localization: localization, viewModel: model)
+        for pref in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(pref)
+            XCTAssertEqual(page.failureDisclosure, pref == .en
+                ? "Operation history is unavailable: the ledger returned no operations, but the reconciliation snapshot has pending records."
+                : "事务历史不可用：账本未返回事务，但对账快照仍有未决记录。")
+            let host = NSHostingView(rootView: page)
+            host.frame = NSRect(x: 0, y: 0, width: 980, height: 800)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertNil(host.window)
+        }
+
+        let bothEmpty = FeatureLedgerOpsReadOnlyHistoryProvider(
+            sourceLabel: "临时只读测试账本",
+            ledger: ledger,
+            reconciliationProvider: InMemoryOpsReconciliationSnapshotProvider(records: [])
+        )
+        await model.load(provider: bothEmpty)
+        XCTAssertEqual(model.state, .verified([]))
+        XCTAssertNil(model.evidenceMismatch)
+        XCTAssertNil(page.failureDisclosure)
+        XCTAssertEqual(try context.directoryContents(), directoryBefore)
+    }
+
+    @MainActor
     func testCrossRestartPersistedOperationsLoadOncePerRefreshWithInjectedReconciliationSnapshot() async throws {
         let context = try TempOpsLedgerContext()
         defer { context.cleanup() }
