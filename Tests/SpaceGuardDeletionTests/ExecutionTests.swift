@@ -1625,6 +1625,358 @@ final class ExecutionTests: XCTestCase {
             denylist: denylist
         )
     }
+
+    // MARK: - 5. #96 显式作用域 POSIX 句柄绑定废纸篓与内核级不覆盖撤销临时目录集成测试
+
+    func testPosixScopedTrashAndNoOverwriteUndoEndToEndInTempDirectory() async throws {
+        let rawRoot = try XCTUnwrap(tempRootURL)
+        let rootPath = try XCTUnwrap(realpathString(rawRoot.path))
+        let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let sourceRoot = rootURL.appendingPathComponent("source", isDirectory: true)
+        let trashRoot = rootURL.appendingPathComponent("trash", isDirectory: true)
+        let parkingRoot = rootURL.appendingPathComponent("parking", isDirectory: true)
+        let nestedDir = sourceRoot.appendingPathComponent("nested-dir", isDirectory: true)
+        let dbURL = rootURL.appendingPathComponent("posix-scoped-ledger.sqlite")
+
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trashRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: parkingRoot, withIntermediateDirectories: true)
+
+        let regularFileURL = sourceRoot.appendingPathComponent("payload.txt")
+        let innerFileURL = nestedDir.appendingPathComponent("inner.bin")
+        let symlinkTargetURL = rootURL.appendingPathComponent("sym-target.txt")
+        let symlinkURL = sourceRoot.appendingPathComponent("valid.link")
+
+        let fileData = Data("spaceguard-posix-scoped-payload".utf8)
+        try fileData.write(to: regularFileURL)
+        try Data("inner-dir-data".utf8).write(to: innerFileURL)
+        try Data("target-preserved".utf8).write(to: symlinkTargetURL)
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkURL.path,
+            withDestinationPath: symlinkTargetURL.path
+        )
+
+        let initialRegularID = try fileIdentity(at: regularFileURL.path)
+        let initialDirID = try fileIdentity(at: nestedDir.path)
+        let initialSymlinkID = try fileIdentity(at: symlinkURL.path)
+
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let trashAdapter = try PosixScopedTrashAdapter(
+            allowedSourceRoot: sourceRoot,
+            trashRoot: trashRoot,
+            denylist: denylist
+        )
+        let restoreAdapter = try PosixNoOverwriteUndoRestoreAdapter(
+            trashRoot: trashRoot,
+            allowedRestoreRoot: sourceRoot,
+            denylist: denylist
+        )
+
+        // 旧入口（无 OperationManifestItem 源身份）必须 fail-closed 拒绝
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(at: regularFileURL.path)) { error in
+            guard case let .systemCallFailed(_, _, errnoCode) = error as? SpaceGuardError else {
+                XCTFail("期望 systemCallFailed，实际: \(error)")
+                return
+            }
+            XCTAssertEqual(errnoCode, ENOTSUP)
+        }
+        XCTAssertThrowsError(try restoreAdapter.restoreItem(from: trashRoot.path, to: regularFileURL.path)) { error in
+            guard case let .systemCallFailed(_, _, errnoCode) = error as? SpaceGuardError else {
+                XCTFail("期望 systemCallFailed，实际: \(error)")
+                return
+            }
+            XCTAssertEqual(errnoCode, ENOTSUP)
+        }
+
+        let probe = PosixReadOnlyTargetProbe()
+        let manifest = try buildManifestFromRealDisk(
+            paths: [regularFileURL.path, nestedDir.path, symlinkURL.path],
+            estimatedBytes: [Int64(fileData.count), nil, nil],
+            denylist: denylist
+        )
+        let authority = AuthorizationAuthority()
+        let auth = try await issueR1Authorization(authority: authority, manifest: manifest, denylist: denylist)
+
+        let executor = try DeletionExecutorActor(
+            databaseURL: dbURL,
+            authority: authority,
+            preflightVerifier: PreflightVerifier(clock: { Self.baseDate }),
+            probe: probe,
+            trashAdapter: trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            denylist: denylist,
+            clock: { Self.baseDate }
+        )
+        let result = try await executor.execute(manifest: manifest, authorization: auth)
+        try await executor.close()
+
+        XCTAssertEqual(result.operation.status, .completed)
+        XCTAssertTrue(result.pendingReconciliationRecords.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: regularFileURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nestedDir.path))
+        XCTAssertNil(lstatIdentity(at: symlinkURL.path))
+
+        let regularOutcome = try XCTUnwrap(result.operation.outcomes.first(where: { $0.itemID == manifest.items[0].id }))
+        let dirOutcome = try XCTUnwrap(result.operation.outcomes.first(where: { $0.itemID == manifest.items[1].id }))
+        let symlinkOutcome = try XCTUnwrap(result.operation.outcomes.first(where: { $0.itemID == manifest.items[2].id }))
+
+        let trashedRegularPath = try XCTUnwrap(regularOutcome.trashPath)
+        let trashedDirPath = try XCTUnwrap(dirOutcome.trashPath)
+        let trashedSymlinkPath = try XCTUnwrap(symlinkOutcome.trashPath)
+
+        XCTAssertEqual(try fileIdentity(at: trashedRegularPath), initialRegularID)
+        XCTAssertEqual(try fileIdentity(at: trashedDirPath), initialDirID)
+        XCTAssertEqual(try fileIdentity(at: trashedSymlinkPath), initialSymlinkID)
+
+        // 1. 普通文件占坑冲突：UndoExecutorActor 与直接调用适配器均拒绝且保留占坑文件
+        let occupierData = Data("occupier-do-not-overwrite".utf8)
+        try occupierData.write(to: regularFileURL)
+        let occupierID = try fileIdentity(at: regularFileURL.path)
+
+        XCTAssertThrowsError(
+            try restoreAdapter.restoreItem(
+                verifiedItem: manifest.items[0],
+                from: trashedRegularPath,
+                to: regularFileURL.path
+            )
+        ) { error in
+            guard case .restoreConflict = error as? SpaceGuardError else {
+                XCTFail("期望 restoreConflict，实际: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: regularFileURL), occupierData)
+        XCTAssertEqual(try fileIdentity(at: regularFileURL.path), occupierID)
+
+        let undoExecutor = try UndoExecutorActor(
+            databaseURL: dbURL,
+            restoreAdapter: restoreAdapter,
+            probe: probe,
+            destinationChecker: PosixUndoDestinationChecker(),
+            denylist: denylist,
+            clock: { Self.baseDate }
+        )
+        do {
+            _ = try await undoExecutor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+            XCTFail("存在占坑文件时必须拒绝还原")
+        } catch let error as SpaceGuardError {
+            guard case .restoreConflict = error else {
+                XCTFail("期望 restoreConflict，实际: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: regularFileURL), occupierData)
+
+        // 2. 悬空符号链接占坑冲突：直接调用适配器必须拦截（绝不跟随或覆盖）
+        try FileManager.default.createSymbolicLink(
+            atPath: symlinkURL.path,
+            withDestinationPath: rootURL.appendingPathComponent("other-missing").path
+        )
+        let symlinkOccupierID = try fileIdentity(at: symlinkURL.path)
+        XCTAssertThrowsError(
+            try restoreAdapter.restoreItem(
+                verifiedItem: manifest.items[2],
+                from: trashedSymlinkPath,
+                to: symlinkURL.path
+            )
+        ) { error in
+            guard case .restoreConflict = error as? SpaceGuardError else {
+                XCTFail("期望悬空软链占坑抛出 restoreConflict，实际: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(lstatIdentity(at: symlinkURL.path), symlinkOccupierID)
+
+        // 3. 将占坑对象移至隔离 parking/ 后执行安全还原，三类对象均恢复原身份与内容
+        try FileManager.default.moveItem(at: regularFileURL, to: parkingRoot.appendingPathComponent("occupied-reg"))
+        try FileManager.default.moveItem(at: symlinkURL, to: parkingRoot.appendingPathComponent("occupied-sym"))
+
+        let restoredRegular = try await undoExecutor.restore(operationID: manifest.id, itemID: manifest.items[0].id)
+        let restoredDir = try await undoExecutor.restore(operationID: manifest.id, itemID: manifest.items[1].id)
+        let restoredSymlink = try await undoExecutor.restore(operationID: manifest.id, itemID: manifest.items[2].id)
+
+        XCTAssertEqual(restoredRegular.status, .restored)
+        XCTAssertEqual(restoredDir.status, .restored)
+        XCTAssertEqual(restoredSymlink.status, .restored)
+        XCTAssertEqual(try fileIdentity(at: regularFileURL.path), initialRegularID)
+        XCTAssertEqual(try Data(contentsOf: regularFileURL), fileData)
+        XCTAssertEqual(try fileIdentity(at: nestedDir.path), initialDirID)
+        XCTAssertEqual(try Data(contentsOf: innerFileURL), Data("inner-dir-data".utf8))
+        XCTAssertEqual(lstatIdentity(at: symlinkURL.path), initialSymlinkID)
+
+        try await undoExecutor.close()
+    }
+
+    func testPosixScopedAdaptersRejectScopeEscapeSymlinkParentTamperedIdentityAndDisjointViolations() throws {
+        let rawRoot = try XCTUnwrap(tempRootURL)
+        let rootPath = try XCTUnwrap(realpathString(rawRoot.path))
+        let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let sourceRoot = rootURL.appendingPathComponent("source", isDirectory: true)
+        let trashRoot = rootURL.appendingPathComponent("trash", isDirectory: true)
+        let nestedTrash = sourceRoot.appendingPathComponent("nested-trash", isDirectory: true)
+        let outsideRoot = rootURL.appendingPathComponent("outside", isDirectory: true)
+        let realSubdir = sourceRoot.appendingPathComponent("real-sub", isDirectory: true)
+        let symlinkParent = sourceRoot.appendingPathComponent("sym-sub", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trashRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nestedTrash, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: realSubdir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: symlinkParent.path, withDestinationPath: realSubdir.path)
+
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+
+        // 1. 相同/嵌套根目录或 Denylist 根目录必须在构造时拒绝
+        XCTAssertThrowsError(try PosixScopedTrashAdapter(allowedSourceRoot: sourceRoot, trashRoot: sourceRoot, denylist: denylist))
+        XCTAssertThrowsError(try PosixScopedTrashAdapter(allowedSourceRoot: sourceRoot, trashRoot: nestedTrash, denylist: denylist))
+        XCTAssertThrowsError(try PosixNoOverwriteUndoRestoreAdapter(trashRoot: nestedTrash, allowedRestoreRoot: sourceRoot, denylist: denylist))
+        XCTAssertThrowsError(try PosixScopedTrashAdapter(allowedSourceRoot: URL(fileURLWithPath: "/System/Library"), trashRoot: trashRoot, denylist: denylist))
+
+        let trashAdapter = try PosixScopedTrashAdapter(
+            allowedSourceRoot: sourceRoot,
+            trashRoot: trashRoot,
+            denylist: denylist
+        )
+        let restoreAdapter = try PosixNoOverwriteUndoRestoreAdapter(
+            trashRoot: trashRoot,
+            allowedRestoreRoot: sourceRoot,
+            denylist: denylist
+        )
+
+        // 2. 越界路径与父路径包含符号链接必须被 openat(O_NOFOLLOW) 拦截
+        let outsideFile = outsideRoot.appendingPathComponent("escape.bin")
+        try Data("escape".utf8).write(to: outsideFile)
+        let outsideItem = try makeManifestItem(at: outsideFile.path)
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(verifiedItem: outsideItem, resolvedPath: outsideFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+
+        let targetInRealSub = realSubdir.appendingPathComponent("target.bin")
+        try Data("payload-1234".utf8).write(to: targetInRealSub)
+        let viaSymParentPath = symlinkParent.appendingPathComponent("target.bin").path
+        let realTargetItem = try makeManifestItem(at: targetInRealSub.path)
+        let viaSymItem = try makeManifestItem(at: viaSymParentPath)
+
+        // canonicalPath 与 resolvedPath 相对路径段不一致 -> 拒绝
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(verifiedItem: viaSymItem, resolvedPath: targetInRealSub.path))
+        // canonicalPath 与 resolvedPath 均经由符号链接父目录 -> openat(O_NOFOLLOW) 触发 ELOOP 拒绝
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(verifiedItem: viaSymItem, resolvedPath: viaSymParentPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetInRealSub.path))
+
+        // 3. 大小或 mtime 篡改必须拒绝搬移
+        let wrongSizeItem = OperationManifestItem(
+            id: realTargetItem.id,
+            identity: realTargetItem.identity,
+            canonicalPath: realTargetItem.canonicalPath,
+            fileType: realTargetItem.fileType,
+            logicalBytes: realTargetItem.logicalBytes + 1,
+            modifiedAt: realTargetItem.modifiedAt,
+            riskLevel: .r1
+        )
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(verifiedItem: wrongSizeItem, resolvedPath: targetInRealSub.path))
+
+        let wrongMtimeItem = OperationManifestItem(
+            id: realTargetItem.id,
+            identity: realTargetItem.identity,
+            canonicalPath: realTargetItem.canonicalPath,
+            fileType: realTargetItem.fileType,
+            logicalBytes: realTargetItem.logicalBytes,
+            modifiedAt: Self.baseDate.addingTimeInterval(-3600),
+            riskLevel: .r1
+        )
+        XCTAssertThrowsError(try trashAdapter.moveToTrash(verifiedItem: wrongMtimeItem, resolvedPath: targetInRealSub.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetInRealSub.path))
+
+        // 4. RENAME_EXCL 首选废纸篓名称已存在时绝不覆盖已有文件，自动重试下一个唯一名成功
+        let existingTrashName = "collide-target.bin"
+        let existingTrashFile = trashRoot.appendingPathComponent(existingTrashName)
+        let existingTrashData = Data("already-in-trash".utf8)
+        try existingTrashData.write(to: existingTrashFile)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.withLock {
+                    value += 1
+                    return value
+                }
+            }
+        }
+        let counter = Counter()
+        let retryingAdapter = try PosixScopedTrashAdapter(
+            allowedSourceRoot: sourceRoot,
+            trashRoot: trashRoot,
+            denylist: denylist,
+            uniqueNameGenerator: { _ in
+                counter.next() == 1 ? existingTrashName : "unique-\(UUID().uuidString).bin"
+            }
+        )
+        let movedPath = try retryingAdapter.moveToTrash(
+            verifiedItem: realTargetItem,
+            resolvedPath: targetInRealSub.path
+        )
+        XCTAssertNotEqual(movedPath, existingTrashFile.path)
+        XCTAssertEqual(try Data(contentsOf: existingTrashFile), existingTrashData)
+        XCTAssertEqual(try fileIdentity(at: movedPath), realTargetItem.identity)
+
+        // 5. 还原时废纸篓文件被替换为同大小不同 fileID 对象、或还原路径与原清单不一致、或含软链父目录均须拒绝
+        let fakeTrashFile = trashRoot.appendingPathComponent("fake-same-size.bin")
+        try Data("payload-XXXX".utf8).write(to: fakeTrashFile)
+        XCTAssertThrowsError(
+            try restoreAdapter.restoreItem(
+                verifiedItem: realTargetItem,
+                from: fakeTrashFile.path,
+                to: targetInRealSub.path
+            )
+        )
+        XCTAssertThrowsError(
+            try restoreAdapter.restoreItem(
+                verifiedItem: realTargetItem,
+                from: movedPath,
+                to: realSubdir.appendingPathComponent("other-name.bin").path
+            )
+        )
+        XCTAssertThrowsError(
+            try restoreAdapter.restoreItem(
+                verifiedItem: viaSymItem,
+                from: movedPath,
+                to: viaSymParentPath
+            )
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedPath))
+    }
+
+    private func realpathString(_ path: String) -> String? {
+        guard let cPtr = Darwin.realpath(path, nil) else { return nil }
+        defer { Darwin.free(cPtr) }
+        return String(cString: cPtr)
+    }
+
+    private func lstatIdentity(at path: String) -> FileIdentity? {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        return PosixReadOnlyTargetProbe.fileIdentity(from: st)
+    }
+
+    private func fileIdentity(at path: String) throws -> FileIdentity {
+        try XCTUnwrap(lstatIdentity(at: path))
+    }
+
+    private func makeManifestItem(at path: String) throws -> OperationManifestItem {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else {
+            throw SpaceGuardError.systemCallFailed(operation: "lstat", path: path, errnoCode: errno)
+        }
+        return OperationManifestItem(
+            identity: PosixReadOnlyTargetProbe.fileIdentity(from: st),
+            canonicalPath: path,
+            fileType: PosixReadOnlyTargetProbe.mapPosixFileType(st.st_mode),
+            logicalBytes: Int64(st.st_size),
+            modifiedAt: PosixReadOnlyTargetProbe.dateFromTimespec(st.st_mtimespec),
+            riskLevel: .r1
+        )
+    }
 }
 
 // MARK: - 无真实磁盘副作用的内存/注入替身
