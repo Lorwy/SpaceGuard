@@ -145,6 +145,7 @@ public final class OpsCenterViewModel {
     private let clock: @Sendable () -> Date
     private var activePreviewRequestID: UUID?
     private var activeExecution: ActiveExecutionContext?
+    private var cancellingExecutionID: UUID?
     private var activeUndoTarget: ActiveUndoTarget?
     private var verifiedOperationIDs: Set<UUID> = []
     @ObservationIgnored private var historyLoadEpoch: UInt64 = 0
@@ -155,6 +156,12 @@ public final class OpsCenterViewModel {
     /// 当前是否有安全撤销正在执行中（防止并发撤销以及与执行/历史刷新竞态）。
     var isUndoing: Bool {
         activeUndoTarget != nil
+    }
+
+    /// 当前活跃执行是否已收到中止请求（用于禁用重复点击与驱动“正在中止”状态提示）。
+    var isCancellingExecution: Bool {
+        guard let activeExecution else { return false }
+        return cancellingExecutionID == activeExecution.executionID
     }
 
     public init(
@@ -339,6 +346,7 @@ public final class OpsCenterViewModel {
         )
         let context = ActiveExecutionContext(manifestID: manifest.id)
         activeExecution = context
+        cancellingExecutionID = nil
         phase = .executing(manifestID: manifest.id, executionID: context.executionID)
 
         do {
@@ -400,6 +408,7 @@ public final class OpsCenterViewModel {
         if let executionID, executionID != context.executionID {
             return
         }
+        cancellingExecutionID = context.executionID
         context.markCancelled()
         if let authID = context.takeAuthorizationID() {
             await service.revokeAuthorization(authorizationID: authID, reason: "用户在执行过程中主动取消")
@@ -528,6 +537,9 @@ public final class OpsCenterViewModel {
     }
 
     private func finishExecutionContext(_ context: ActiveExecutionContext) {
+        if cancellingExecutionID == context.executionID {
+            cancellingExecutionID = nil
+        }
         if activeExecution?.executionID == context.executionID {
             activeExecution = nil
         }

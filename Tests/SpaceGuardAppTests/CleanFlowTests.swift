@@ -1087,6 +1087,78 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(revoked, [authA.id])
     }
 
+    @MainActor
+    func testCancelActiveExecutionTracksObservableCancellingStateAndIgnoresStaleExecutionID() async throws {
+        let controller = ControlledTransactionService()
+        let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
+        let manifestA = try makeSampleManifest(fileName: "auth-cancel-state-a.bin", fileID: 907)
+        let manifestB = try makeSampleManifest(fileName: "auth-cancel-state-b.bin", fileID: 908)
+
+        _ = await opsVM.beginPreview(for: manifestA)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let authA = DeletionAuthorization(
+            manifestID: manifestA.id,
+            manifestFingerprint: manifestA.fingerprint,
+            authorizedItemIDs: Set(manifestA.items.map(\.id)),
+            confirmation: RiskConfirmation(manifest: manifestA, isR1Confirmed: true),
+            issuedAt: Self.baseDate,
+            expiresAt: Self.baseDate.addingTimeInterval(300)
+        )
+        await controller.holdNextAuthorization()
+
+        let execTaskA = Task { await opsVM.confirmAndExecute() }
+        await controller.waitUntilAuthorizationStarted()
+
+        guard case let .executing(executingManifestID, activeExecutionID) = opsVM.phase else {
+            XCTFail("应处于 .executing 阶段，实际为：\(opsVM.phase)")
+            await controller.resumeHeldAuthorization(with: .success(authA))
+            _ = await execTaskA.value
+            return
+        }
+        XCTAssertEqual(executingManifestID, manifestA.id)
+        XCTAssertFalse(opsVM.isCancellingExecution)
+
+        // 过时或无关的 executionID 绝不能置位中止态
+        await opsVM.cancelActiveExecution(executionID: UUID())
+        XCTAssertFalse(opsVM.isCancellingExecution)
+
+        // 匹配当前 executionID 的中止请求立即置位可观测中止态
+        await opsVM.cancelActiveExecution(executionID: activeExecutionID)
+        XCTAssertTrue(opsVM.isCancellingExecution)
+
+        await controller.resumeHeldAuthorization(with: .success(authA))
+        let summaryA = await execTaskA.value
+        XCTAssertNil(summaryA)
+        XCTAssertEqual(opsVM.phase, .cancelled(manifestA.id))
+        XCTAssertFalse(opsVM.isCancellingExecution)
+
+        // 下一轮新执行不应继承上一轮的中止状态
+        _ = await opsVM.beginPreview(for: manifestB)
+        opsVM.confirmationDraft.isR1Confirmed = true
+        let authB = DeletionAuthorization(
+            manifestID: manifestB.id,
+            manifestFingerprint: manifestB.fingerprint,
+            authorizedItemIDs: Set(manifestB.items.map(\.id)),
+            confirmation: RiskConfirmation(manifest: manifestB, isR1Confirmed: true),
+            issuedAt: Self.baseDate,
+            expiresAt: Self.baseDate.addingTimeInterval(300)
+        )
+        await controller.holdNextAuthorization()
+
+        let execTaskB = Task { await opsVM.confirmAndExecute() }
+        await controller.waitUntilAuthorizationStarted()
+        XCTAssertFalse(opsVM.isCancellingExecution)
+        await controller.resumeHeldAuthorization(with: .success(authB))
+        let summaryB = await execTaskB.value
+        XCTAssertNil(summaryB)
+        if case .previewing(let previewedManifest, _) = opsVM.phase {
+            XCTAssertEqual(previewedManifest.id, manifestB.id)
+        } else {
+            XCTFail("未主动中止的执行失败后应回到 .previewing，实际为：\(opsVM.phase)")
+        }
+        XCTAssertFalse(opsVM.isCancellingExecution)
+    }
+
     private func makeSampleManifest(fileName: String, fileID: UInt64) throws -> OperationManifest {
         let path = "\(Self.testHome)/Library/Caches/com.example/\(fileName)"
         return try ManifestBuilder.build(
@@ -1888,14 +1960,20 @@ final class CleanFlowTests: XCTestCase {
         let abortButton = abortButtons[0]
         XCTAssertTrue(abortButton.isEnabled)
         try clickControl(abortButton, in: opsWindow)
-        try await Task.sleep(for: .milliseconds(50))
-        await Task.yield()
+        let cancelRequested = await pumpUntil(window: opsWindow) {
+            let destructiveButtons = self.collectPushButtons(in: opsWindow).filter(\.hasDestructiveAction)
+            return opsVM.isCancellingExecution
+                && destructiveButtons.count == 1
+                && !destructiveButtons[0].isEnabled
+        }
+        XCTAssertTrue(cancelRequested, "点击中止执行后应立即进入取消请求态并禁用中止按钮")
 
         await controller.resumeHeldAuthorization(with: .success(auth))
         let cancelledReached = await pumpUntil(window: opsWindow) {
             opsVM.phase == .cancelled(manifest.id)
         }
         XCTAssertTrue(cancelledReached, "phase=\(opsVM.phase) err=\(String(describing: opsVM.errorMessage))")
+        XCTAssertFalse(opsVM.isCancellingExecution)
         let execCount = await controller.executionCallCount()
         XCTAssertEqual(execCount, 0)
         let revoked = await controller.revokedAuthorizationIDs()
