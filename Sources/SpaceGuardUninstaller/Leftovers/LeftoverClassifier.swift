@@ -104,6 +104,10 @@ struct LeftoverTrashHistory: Sendable {
         case recorded, duplicate, conflict, invalid, capacityExceeded
     }
 
+    enum SourceCoverage: Sendable, Equatable {
+        case unknown, verified, interrupted
+    }
+
     private enum Admission: Sendable {
         case event(LeftoverTrashEvent)
         case conflict
@@ -111,10 +115,33 @@ struct LeftoverTrashHistory: Sendable {
 
     private let limit: Int
     private var admissions: [LeftoverTrashEvent.ID: Admission] = [:]
+    private var sourceCoverage: [UUID: SourceCoverage] = [:]
     private(set) var hasOverflow = false
 
     init(limit: Int = 1_024) {
         self.limit = max(0, limit)
+    }
+
+    /// 只接收注入来源的覆盖结论；事件自身或重复上报不能使已失效的同世代恢复可信。
+    mutating func reportCoverage(_ report: SourceCoverage, for generation: UUID) {
+        switch sourceCoverage[generation] {
+        case .interrupted:
+            return
+        case .unknown:
+            if report == .interrupted { sourceCoverage[generation] = .interrupted }
+        case .verified:
+            sourceCoverage[generation] = report
+        case nil:
+            guard sourceCoverage.count < min(limit, 1_024) else {
+                hasOverflow = true
+                return
+            }
+            sourceCoverage[generation] = report
+        }
+    }
+
+    func hasVerifiedCoverage(for id: LeftoverTrashEvent.ID) -> Bool {
+        !hasOverflow && sourceCoverage[id.sourceGeneration] == .verified
     }
 
     mutating func ingest(_ event: LeftoverTrashEvent) -> IngestResult {
@@ -214,6 +241,9 @@ struct LeftoverClassifier: Sendable {
         case .nameOrPath:
             return .init(confidence: .l2, reason: .nameOrPathOnly)
         case let .verified(binding):
+            guard history.hasVerifiedCoverage(for: binding.trashEventID) else {
+                return .init(confidence: .l3, reason: .incompleteCoverage)
+            }
             guard let current = candidate.current,
                   let observedAt = candidate.observedAt,
                   observedAt.timeIntervalSinceReferenceDate.isFinite,

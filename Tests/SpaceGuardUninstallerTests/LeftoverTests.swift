@@ -106,6 +106,7 @@ struct LeftoverTests {
         #expect(classifier.classify(candidate, against: LeftoverTrashHistory()).confidence == .l3)
 
         var unsignedHistory = LeftoverTrashHistory()
+        unsignedHistory.reportCoverage(.verified, for: eventID.sourceGeneration)
         let unsigned = LeftoverTrashEvent(id: eventID, installation: try app(signature: .unsigned), observedAt: date)
         #expect(unsignedHistory.ingest(unsigned) == .recorded)
         #expect(classifier.classify(candidate, against: unsignedHistory).confidence == .l3)
@@ -136,6 +137,7 @@ struct LeftoverTests {
         #expect(classifier.classify(stale, against: history).confidence == .l3)
 
         var unrelated = LeftoverTrashHistory()
+        unrelated.reportCoverage(.verified, for: eventID.sourceGeneration)
         let other = LeftoverTrashEvent(id: eventID, installation: try app(fileID: 54), observedAt: date)
         #expect(unrelated.ingest(other) == .recorded)
         #expect(classifier.classify(candidate, against: unrelated).confidence == .l3)
@@ -209,6 +211,7 @@ struct LeftoverTests {
         let (_, candidate) = try verifiedInput()
         let classifier = LeftoverClassifier(graph: graph())
         var history = LeftoverTrashHistory(limit: 2)
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
         #expect(history.ingest(trash) == .recorded)
         #expect(history.ingest(trash) == .duplicate)
         #expect(classifier.classify(candidate, against: history).confidence == .l1)
@@ -231,6 +234,7 @@ struct LeftoverTests {
 
     @Test func eventHistoryCapacityFailsClosedWithoutEvictingKnownEvents() throws {
         var history = LeftoverTrashHistory(limit: 1)
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
         let (_, candidate) = try verifiedInput()
         let trash = LeftoverTrashEvent(id: eventID, installation: try app(), observedAt: date)
         #expect(history.ingest(trash) == .recorded)
@@ -246,25 +250,77 @@ struct LeftoverTests {
             == LeftoverDecision(confidence: .l3, reason: .incompleteCoverage))
     }
 
+    @Test func historicalPreviewRequiresCoverageOfItsOwnGeneration() throws {
+        let classifier = LeftoverClassifier(graph: graph())
+        let (_, candidate) = try verifiedInput()
+        let event = LeftoverTrashEvent(id: eventID, installation: try app(), observedAt: date)
+        var history = LeftoverTrashHistory()
+        history.reportCoverage(.verified, for: UUID())
+        #expect(history.ingest(event) == .recorded)
+        let unknown = classifier.classify(candidate, against: history)
+        #expect(unknown == LeftoverDecision(confidence: .l3, reason: .incompleteCoverage))
+        #expect(!unknown.suggestsPreview && !unknown.defaultSelected)
+
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
+        #expect(classifier.classify(candidate, against: history).suggestsPreview)
+        history.reportCoverage(.interrupted, for: eventID.sourceGeneration)
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
+        #expect(history.ingest(event) == .duplicate)
+        #expect(classifier.classify(candidate, against: history) == unknown)
+
+        let nextID = LeftoverTrashEvent.ID(sourceGeneration: UUID(), sequence: 1)
+        let nextEvent = LeftoverTrashEvent(id: nextID, installation: event.installation, observedAt: date)
+        let (_, nextCandidate) = try verifiedInput(id: nextID)
+        history.reportCoverage(.verified, for: nextID.sourceGeneration)
+        #expect(history.ingest(nextEvent) == .recorded)
+        #expect(classifier.classify(nextCandidate, against: history).suggestsPreview)
+        #expect(classifier.classify(candidate, against: history) == unknown)
+    }
+
+    @Test func coverageDowngradeStaysUnknownAndProtectionKeepsPriority() throws {
+        var (history, candidate) = try verifiedInput()
+        let classifier = LeftoverClassifier(graph: graph())
+        history.reportCoverage(.unknown, for: eventID.sourceGeneration)
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
+        #expect(classifier.classify(candidate, against: history)
+            == LeftoverDecision(confidence: .l3, reason: .incompleteCoverage))
+        candidate.references.runningProcess = .present
+        let protected = classifier.classify(candidate, against: history)
+        #expect(protected == LeftoverDecision(confidence: .l4, reason: .activeReference))
+        #expect(!protected.suggestsPreview && !protected.defaultSelected)
+    }
+
+    @Test func coverageCapacityDoesNotDiscardEarlierInvalidation() throws {
+        var history = LeftoverTrashHistory(limit: 1)
+        history.reportCoverage(.interrupted, for: eventID.sourceGeneration)
+        history.reportCoverage(.verified, for: UUID())
+        #expect(history.hasOverflow)
+        history.reportCoverage(.verified, for: eventID.sourceGeneration)
+        #expect(!history.hasVerifiedCoverage(for: eventID))
+    }
+
     private var eventID: LeftoverTrashEvent.ID {
         .init(sourceGeneration: UUID(uuid: (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)), sequence: 1)
     }
 
     private func verifiedInput(
         path: String? = nil,
-        boundPath: String? = nil
+        boundPath: String? = nil,
+        id: LeftoverTrashEvent.ID? = nil
     ) throws -> (LeftoverTrashHistory, LeftoverCandidate) {
         let path = path ?? targetPath
         let application = try app()
         var history = LeftoverTrashHistory()
-        _ = history.ingest(LeftoverTrashEvent(id: eventID, installation: application, observedAt: date))
+        let id = id ?? eventID
+        history.reportCoverage(.verified, for: id.sourceGeneration)
+        _ = history.ingest(LeftoverTrashEvent(id: id, installation: application, observedAt: date))
         let snapshot = object()
         let candidate = LeftoverCandidate(
             target: CandidateTargetInput(path: path, kind: .caches, associatedBundleID: bundle),
             current: snapshot,
             observedAt: date.addingTimeInterval(1),
             ownership: .verified(LeftoverHistoricalBinding(
-                trashEventID: eventID, owner: application.installationKey,
+                trashEventID: id, owner: application.installationKey,
                 exactPath: boundPath ?? path, object: snapshot
             )),
             references: .init(runningProcess: .absent, startupItem: .absent, otherProductReference: .absent)
