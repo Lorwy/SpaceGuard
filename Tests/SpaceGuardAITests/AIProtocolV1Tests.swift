@@ -356,4 +356,776 @@ final class AIProtocolV1Tests: XCTestCase {
         )
         XCTAssertThrowsError(try LocalRuleDistiller.distillDraft(from: sshEval, denylist: denylist))
     }
+
+    func testConsentGateRejectsReplayExpiredTamperedPreviewAndGenerationDriftWithZeroTransportCalls() async throws {
+        final class MutableAITestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ date: Date) { self.current = date }
+            func now() -> Date { lock.withLock { current } }
+            func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+        }
+
+        let baseDate = Date(timeIntervalSince1970: 1_786_000_000)
+        let clock = MutableAITestClock(baseDate)
+        let keychain = InMemoryAIKeychainStore(initialSecrets: ["spaceguard-remote-key": "sk-offline-secret-123"])
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let remoteURL = try XCTUnwrap(URL(string: "https://ai.spaceguard.test/v1/chat/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: remoteURL,
+            modelName: "gpt-test",
+            keychainAccount: "spaceguard-remote-key",
+            timeoutSeconds: 15
+        )
+        let actor = AIInterpreterActor(
+            configuration: config,
+            keychain: keychain,
+            denylist: denylist
+        )
+
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/ExampleIDE",
+            isDirectory: true,
+            baselineClientRisk: .r3,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let responseJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "ExampleIDE",
+          "category": "cache",
+          "purpose": "缓存目录，可安全评估。",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R1",
+          "confidence": 0.92,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+
+        let transport = CountingMockAITransport(responseBody: responseJSON)
+        let authority = AIConsentAndConfigurationAuthority(
+            configuration: config,
+            maxOutstandingConsents: 2,
+            clock: { clock.now() }
+        )
+        let client = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist
+        )
+
+        func makePreviewForAuthority() async throws -> AIPreparedRequestPreview {
+            let base = try await actor.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+            let state = authority.currentConfigurationState()
+            return AIPreparedRequestPreview(
+                targetContext: base.targetContext,
+                locale: base.locale,
+                envelope: base.envelope,
+                canonicalRequestData: base.canonicalRequestData,
+                jsonPreview: base.jsonPreview,
+                envelopeSHA256: base.envelopeSHA256,
+                configurationGeneration: state.generation,
+                mode: state.configuration.mode,
+                endpointURL: state.configuration.endpointURL
+            )
+        }
+
+        // 0. 未接入有效配置的默认客户端直接拒发且零传输调用
+        let unconfiguredClient = AIAuthorizedTransportClient(transport: transport, denylist: denylist)
+        let initialPreview = try await makePreviewForAuthority()
+        let probeToken = try authority.issueConsent(for: initialPreview, ttl: 60)
+        do {
+            _ = try await unconfiguredClient.executeAuthorizedExplanation(
+                preview: initialPreview,
+                consent: probeToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("未接入有效配置应当拒发")
+        } catch let error as AIInterpreterError {
+            guard case .disabledOrUnconfigured = error else {
+                XCTFail("期望 disabledOrUnconfigured，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        // 0.1 未由 authority 签发的伪造凭证 -> consentRequired 且零传输调用
+        let forgedToken = AIPerRequestConsentToken(
+            tokenID: UUID(),
+            envelopeSHA256: initialPreview.envelopeSHA256,
+            configurationGeneration: initialPreview.configurationGeneration,
+            mode: initialPreview.mode,
+            endpointURL: remoteURL,
+            issuedAt: clock.now(),
+            expiresAt: clock.now().addingTimeInterval(60)
+        )
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: initialPreview,
+                consent: forgedToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("未由授权边界签发的伪造凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        // 0.2 签发容量有界：超出 maxOutstandingConsents=2 时淘汰最早未消耗的 probeToken
+        let fillerA = try authority.issueConsent(for: initialPreview, ttl: 60)
+        _ = try authority.issueConsent(for: initialPreview, ttl: 60)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: initialPreview,
+                consent: probeToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("被容量淘汰的旧凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        _ = fillerA
+
+        // 1. 配置代次漂移 -> consentRequired 且零传输调用
+        let token1 = try authority.issueConsent(for: initialPreview, ttl: 60)
+        authority.updateConfiguration(config)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: initialPreview,
+                consent: token1,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("配置代次漂移应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        let currentPreview = try await makePreviewForAuthority()
+        let token2 = try authority.issueConsent(for: currentPreview, ttl: 60)
+
+        // 2. 篡改预览摘要 -> consentRequired 且零传输调用
+        let tamperedPreview = AIPreparedRequestPreview(
+            targetContext: currentPreview.targetContext,
+            locale: currentPreview.locale,
+            envelope: currentPreview.envelope,
+            canonicalRequestData: Data("{\"tampered\":true}".utf8),
+            jsonPreview: "{\"tampered\":true}",
+            envelopeSHA256: "0000",
+            configurationGeneration: currentPreview.configurationGeneration,
+            mode: currentPreview.mode,
+            endpointURL: currentPreview.endpointURL
+        )
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: tamperedPreview,
+                consent: token2,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("篡改预览应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        // 3. 过期凭证 -> consentRequired 且零传输调用
+        clock.advance(by: 120)
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: currentPreview,
+                consent: token2,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("过期凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        // 3.1 全序状态 A（撤回先于提交）：在挂起读取 Keychain 期间调用 revokeAllAndDisable -> 拒绝且零传输启动
+        let revokeFirstPreview = try await makePreviewForAuthority()
+        let revokeFirstToken = try authority.issueConsent(for: revokeFirstPreview, ttl: 60)
+        let suspendingKeychain = SuspendingHookAIKeychainStore(secret: "sk-offline-secret-123") {
+            authority.revokeAllAndDisable()
+        }
+        let revokeFirstClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: suspendingKeychain,
+            transport: transport,
+            denylist: denylist
+        )
+        do {
+            _ = try await revokeFirstClient.executeAuthorizedExplanation(
+                preview: revokeFirstPreview,
+                consent: revokeFirstToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("撤回先于提交应当拒绝且零启动")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 0)
+
+        // 3.2 全序状态 B（提交先于撤回）：锁内同步启动在途传输后调用 revokeAllAndDisable -> 立即触发取消句柄中止返回
+        authority.updateConfiguration(config)
+        let dispatchFirstPreview = try await makePreviewForAuthority()
+        let dispatchFirstToken = try authority.issueConsent(for: dispatchFirstPreview, ttl: 60)
+        let hangingTransport = HangingMockAITransport()
+        let dispatchFirstClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: keychain,
+            transport: hangingTransport,
+            denylist: denylist
+        )
+        let inFlightTask = Task {
+            try await dispatchFirstClient.executeAuthorizedExplanation(
+                preview: dispatchFirstPreview,
+                consent: dispatchFirstToken,
+                homeDirectory: "/Users/alice"
+            )
+        }
+        await hangingTransport.waitUntilStarted()
+        authority.revokeAllAndDisable()
+        do {
+            _ = try await inFlightTask.value
+            XCTFail("提交先于撤回后被撤回取消的传输不应成功返回")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望取消错误 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertTrue(hangingTransport.wasCancelled)
+
+        // 4. 恢复配置并签发有效一次性凭证成功执行：附带 Bearer 头、无个人路径泄露、风险只升不降（R1 -> R3）
+        authority.updateConfiguration(config)
+        let activePreview = try await makePreviewForAuthority()
+        let freshToken = try authority.issueConsent(for: activePreview, ttl: 60)
+        let evaluation = try await client.executeAuthorizedExplanation(
+            preview: activePreview,
+            consent: freshToken,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(evaluation.effectiveRisk, .r3)
+        XCTAssertEqual(transport.sendCount, 1)
+        XCTAssertEqual(transport.lastAuthorizationHeader, "Bearer sk-offline-secret-123")
+        let bodyString = String(data: transport.lastRequestBody ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertFalse(bodyString.contains("/Users/alice"))
+
+        // 5. 同一凭证二次重放 -> consentRequired 且不再触发传输
+        do {
+            _ = try await client.executeAuthorizedExplanation(
+                preview: activePreview,
+                consent: freshToken,
+                homeDirectory: "/Users/alice"
+            )
+            XCTFail("重放同一凭证应当拒绝")
+        } catch let error as AIInterpreterError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(transport.sendCount, 1)
+    }
+
+    func testEndpointPolicyAndHardenedSessionRejectInsecureRemoteNonLoopbackLocalAndRedirects() async throws {
+        // 1. 端点安全策略：远端禁 HTTP/凭据/query，本地禁非回环
+        let insecureRemote = try XCTUnwrap(URL(string: "http://ai.spaceguard.test/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(insecureRemote, mode: .remote))
+        let credRemote = try XCTUnwrap(URL(string: "https://user:pass@ai.spaceguard.test/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(credRemote, mode: .remote))
+        let nonLoopbackLocal = try XCTUnwrap(URL(string: "http://192.168.1.20:11434/v1"))
+        XCTAssertThrowsError(try AIEndpointPolicy.validateEndpointURL(nonLoopbackLocal, mode: .local))
+        let validLoopback = try XCTUnwrap(URL(string: "http://127.0.0.1:11434/v1/chat/completions"))
+        XCTAssertEqual(try AIEndpointPolicy.validateEndpointURL(validLoopback, mode: .local), "127.0.0.1")
+
+        let hardened = URLSessionAIHTTPTransport.makeHardenedConfiguration(timeoutSeconds: 15)
+        XCTAssertEqual(hardened.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+        XCTAssertNil(hardened.urlCache)
+        XCTAssertFalse(hardened.httpShouldSetCookies)
+        XCTAssertNil(hardened.httpCookieStorage)
+        XCTAssertNil(hardened.urlCredentialStorage)
+        XCTAssertEqual(hardened.tlsMinimumSupportedProtocolVersion, .TLSv12)
+
+        // 2. 离线 URLProtocol 实测重定向拦截、分块超限熔断与端到端授权成功
+        let host = "ai-\(UUID().uuidString.lowercased()).spaceguard.test"
+        let redirectHost = "ai-redirect-\(UUID().uuidString.lowercased()).spaceguard.test"
+        defer {
+            StubAIURLProtocol.unregister(host: host)
+            StubAIURLProtocol.unregister(host: redirectHost)
+        }
+
+        let validJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "Tool",
+          "category": "cache",
+          "purpose": "离线协议响应。",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R2",
+          "confidence": 0.88,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+
+        StubAIURLProtocol.register(host: host) { req in
+            switch req.url?.lastPathComponent {
+            case "completions":
+                return .success(statusCode: 200, chunks: [validJSON])
+            case "redirect":
+                let target = URL(string: "https://\(redirectHost)/v1") ?? URL(fileURLWithPath: "/")
+                return .redirect(statusCode: 302, location: target)
+            default:
+                return .success(
+                    statusCode: 200,
+                    chunks: [Data(repeating: 0x41, count: 600), Data(repeating: 0x42, count: 600)]
+                )
+            }
+        }
+        StubAIURLProtocol.register(host: redirectHost) { _ in
+            .success(statusCode: 200, chunks: [validJSON])
+        }
+
+        let transport = URLSessionAIHTTPTransport(protocolClasses: [StubAIURLProtocol.self])
+        let redirectReq = URLRequest(url: try XCTUnwrap(URL(string: "https://\(host)/v1/redirect")))
+        do {
+            _ = try await transport.send(
+                redirectReq,
+                maxBytes: 2048,
+                timeoutSeconds: 10,
+                mode: .remote,
+                allowedHosts: [host, redirectHost]
+            )
+            XCTFail("302 重定向应当被拦截")
+        } catch let error as AIInterpreterError {
+            guard case .policyBlocked = error else {
+                XCTFail("期望 policyBlocked，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(StubAIURLProtocol.hitCount(forHost: redirectHost), 0)
+
+        let hugeReq = URLRequest(url: try XCTUnwrap(URL(string: "https://\(host)/v1/huge")))
+        do {
+            _ = try await transport.send(
+                hugeReq,
+                maxBytes: 1000,
+                timeoutSeconds: 10,
+                mode: .remote,
+                allowedHosts: [host]
+            )
+            XCTFail("超限响应应当熔断")
+        } catch let error as AIInterpreterError {
+            guard case .policyBlocked = error else {
+                XCTFail("期望 policyBlocked，实际为: \(error)")
+                return
+            }
+        }
+
+        let endpoint = try XCTUnwrap(URL(string: "https://\(host)/v1/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: endpoint,
+            modelName: "gpt-test",
+            keychainAccount: "acct",
+            timeoutSeconds: 10
+        )
+        let keychain = InMemoryAIKeychainStore(initialSecrets: ["acct": "secret-token"])
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let interpreter = AIInterpreterActor(configuration: config, keychain: keychain, denylist: denylist)
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/Tool",
+            isDirectory: true,
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let preview = try await interpreter.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let authority = AIConsentAndConfigurationAuthority(configuration: config)
+        let token = try authority.issueConsent(for: preview)
+        let client = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist
+        )
+        let result = try await client.executeAuthorizedExplanation(
+            preview: preview,
+            consent: token,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(result.effectiveRisk, .r2)
+    }
+
+    func testOneShotTransferStateGuaranteesOrderIndependentCancelReturn() async throws {
+        let state = AIOneShotTransferState()
+        XCTAssertNil(state.settle(.failure(AIInterpreterError.networkFailure(reason: "请求已取消"))))
+
+        var shouldStart = true
+        do {
+            _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AIHTTPResponse, Error>) in
+                let attachment = state.attach(continuation: continuation)
+                shouldStart = attachment.shouldStartTask
+                if let immediate = attachment.immediateResult {
+                    continuation.resume(with: immediate)
+                }
+            }
+            XCTFail("先取消后登记应当立即抛出错误")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(shouldStart)
+        XCTAssertNil(state.settle(.success(AIHTTPResponse(statusCode: 200, body: Data("late".utf8)))))
+    }
+
+    func testCallerTaskCancellationRejectsBeforeDispatchAndCancelsInFlightOnceWithoutDisablingAuthority() async throws {
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/alice")
+        let remoteURL = try XCTUnwrap(URL(string: "https://ai.spaceguard.test/v1/chat/completions"))
+        let config = AIProviderConfiguration(
+            mode: .remote,
+            endpointURL: remoteURL,
+            modelName: "gpt-test",
+            keychainAccount: "acct",
+            timeoutSeconds: 15
+        )
+        let interpreter = AIInterpreterActor(
+            configuration: config,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            denylist: denylist
+        )
+        let target = AITargetSafetyContext(
+            rawPath: "/Users/alice/Library/Caches/Tool",
+            isDirectory: true,
+            baselineClientRisk: .r1,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
+        let preview = try await interpreter.previewRequestEnvelope(for: target, locale: .zhHans, homeDirectory: "/Users/alice")
+        let authority = AIConsentAndConfigurationAuthority(configuration: config)
+
+        // 1. 提交前调用任务取消：在异步读取 Keychain 期间取消该 Task（绝不关闭 authority 配置）
+        let preCancelToken = try authority.issueConsent(for: preview)
+        let countingTransport = CountingMockAITransport(responseBody: Data())
+        let taskHolder = TaskCancellationHolder()
+        let hookKeychain = SuspendingHookAIKeychainStore(secret: "secret") {
+            taskHolder.cancel()
+        }
+        let preCancelClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: hookKeychain,
+            transport: countingTransport,
+            denylist: denylist
+        )
+        let preCancelTask = Task {
+            try await preCancelClient.executeAuthorizedExplanation(
+                preview: preview,
+                consent: preCancelToken,
+                homeDirectory: "/Users/alice"
+            )
+        }
+        taskHolder.set(preCancelTask)
+        do {
+            _ = try await preCancelTask.value
+            XCTFail("提交前取消的调用任务应当拒绝外发")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望取消错误 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(countingTransport.sendCount, 0)
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
+
+        // 验证提交前取消未消费 preCancelToken：同一令牌仍可由后续未取消调用正常核销使用
+        let validResponseJSON = Data("""
+        {
+          "schemaVersion": "1.0",
+          "ownerApp": "Tool",
+          "category": "cache",
+          "purpose": "验证未消耗令牌",
+          "deleteConsequence": "重建缓存",
+          "suggestedRisk": "R1",
+          "confidence": 0.9,
+          "recommendedAction": "trash_candidate"
+        }
+        """.utf8)
+        let verifyUnconsumedTransport = CountingMockAITransport(responseBody: validResponseJSON)
+        let verifyUnconsumedClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            transport: verifyUnconsumedTransport,
+            denylist: denylist
+        )
+        let unconsumedEval = try await verifyUnconsumedClient.executeAuthorizedExplanation(
+            preview: preview,
+            consent: preCancelToken,
+            homeDirectory: "/Users/alice"
+        )
+        XCTAssertEqual(unconsumedEval.effectiveRisk, .r1)
+        XCTAssertEqual(verifyUnconsumedTransport.sendCount, 1)
+
+        // 1.1 纯内存验证 AICallDispatchGate「取消 vs 提交」原子决策
+        let cancelFirstGate = AICallDispatchGate()
+        XCTAssertNil(cancelFirstGate.requestCancel())
+        XCTAssertFalse(cancelFirstGate.beginCommitDecision())
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            var count: Int { lock.withLock { n } }
+            func inc() { lock.withLock { n += 1 } }
+        }
+        let midCancelCounter = CounterBox()
+        let commitFirstGate = AICallDispatchGate()
+        XCTAssertTrue(commitFirstGate.beginCommitDecision())
+        XCTAssertNil(commitFirstGate.requestCancel())
+        let deferredCancel = commitFirstGate.finishCommitDecision { midCancelCounter.inc() }
+        XCTAssertNotNil(deferredCancel)
+        deferredCancel?()
+        XCTAssertNil(commitFirstGate.requestCancel())
+        XCTAssertEqual(midCancelCounter.count, 1)
+
+        // 2. 在途时调用任务取消：仅取消调用方 Task（不撤回全局配置），单次触发取消句柄并保证只结束一次
+        let inFlightToken = try authority.issueConsent(for: preview)
+        let hangingTransport = HangingMockAITransport()
+        let inFlightClient = AIAuthorizedTransportClient(
+            authority: authority,
+            keychain: InMemoryAIKeychainStore(initialSecrets: ["acct": "secret"]),
+            transport: hangingTransport,
+            denylist: denylist
+        )
+        let inFlightTask = Task {
+            try await inFlightClient.executeAuthorizedExplanation(
+                preview: preview,
+                consent: inFlightToken,
+                homeDirectory: "/Users/alice"
+            )
+        }
+        await hangingTransport.waitUntilStarted()
+        inFlightTask.cancel()
+        do {
+            _ = try await inFlightTask.value
+            XCTFail("在途取消的调用任务不应成功返回")
+        } catch let error as AIInterpreterError {
+            guard case .networkFailure = error else {
+                XCTFail("期望取消错误 networkFailure，实际为: \(error)")
+                return
+            }
+        }
+        XCTAssertTrue(hangingTransport.wasCancelled)
+        XCTAssertEqual(hangingTransport.cancelCount, 1)
+        // 全局配置仍保持启用，不靠全局关闭代替单次调用取消；即使随后撤回也不会二次触发该句柄
+        XCTAssertEqual(authority.currentConfigurationState().configuration.mode, .remote)
+        authority.revokeAllAndDisable()
+        XCTAssertEqual(hangingTransport.cancelCount, 1)
+    }
+}
+
+private final class TaskCancellationHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<AIRiskGateEvaluation, Error>?
+    private var cancelPending = false
+
+    func set(_ t: Task<AIRiskGateEvaluation, Error>) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            task = t
+            return cancelPending
+        }
+        if shouldCancel { t.cancel() }
+    }
+
+    func cancel() {
+        let target = lock.withLock { () -> Task<AIRiskGateEvaluation, Error>? in
+            cancelPending = true
+            return task
+        }
+        target?.cancel()
+    }
+}
+
+private actor SuspendingHookAIKeychainStore: AIKeychainStoring {
+    private let secret: String
+    private let onReadHook: @Sendable () async -> Void
+
+    init(secret: String, onReadHook: @escaping @Sendable () async -> Void) {
+        self.secret = secret
+        self.onReadHook = onReadHook
+    }
+
+    func readSecret(account: String) async throws -> String? {
+        await onReadHook()
+        return secret
+    }
+
+    func saveSecret(_ secret: String, account: String) async throws {}
+    func deleteSecret(account: String) async throws {}
+}
+
+private final class CountingMockAITransport: AIHTTPTransporting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let responseBody: Data
+    private var _sendCount = 0
+    private var _lastAuthorizationHeader: String?
+    private var _lastRequestBody: Data?
+
+    var sendCount: Int { lock.withLock { _sendCount } }
+    var lastAuthorizationHeader: String? { lock.withLock { _lastAuthorizationHeader } }
+    var lastRequestBody: Data? { lock.withLock { _lastRequestBody } }
+
+    init(responseBody: Data) {
+        self.responseBody = responseBody
+    }
+
+    func start(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void {
+        lock.withLock {
+            _sendCount += 1
+            _lastAuthorizationHeader = request.value(forHTTPHeaderField: "Authorization")
+            _lastRequestBody = request.httpBody
+        }
+        completion(.success(AIHTTPResponse(statusCode: 200, body: responseBody, finalURL: request.url)))
+        return {}
+    }
+}
+
+private final class HangingMockAITransport: AIHTTPTransporting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private var _cancelCount = 0
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    var wasCancelled: Bool { lock.withLock { _cancelCount > 0 } }
+    var cancelCount: Int { lock.withLock { _cancelCount } }
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            let alreadyStarted = lock.withLock { () -> Bool in
+                if started { return true }
+                waiter = continuation
+                return false
+            }
+            if alreadyStarted {
+                continuation.resume()
+            }
+        }
+    }
+
+    func start(
+        _ request: URLRequest,
+        maxBytes: Int,
+        timeoutSeconds: TimeInterval,
+        mode: AIProviderMode,
+        allowedHosts: Set<String>,
+        completion: @escaping @Sendable (Result<AIHTTPResponse, Error>) -> Void
+    ) -> @Sendable () -> Void {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            started = true
+            let w = waiter
+            waiter = nil
+            return w
+        }
+        cont?.resume()
+
+        return { [weak self] in
+            self?.lock.withLock {
+                self?._cancelCount += 1
+            }
+            completion(.failure(AIInterpreterError.networkFailure(reason: "请求已取消")))
+        }
+    }
+}
+
+private final class StubAIURLProtocol: URLProtocol, @unchecked Sendable {
+    enum StubAction: Sendable {
+        case success(statusCode: Int, chunks: [Data])
+        case redirect(statusCode: Int, location: URL)
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var routes: [String: @Sendable (URLRequest) -> StubAction] = [:]
+    private nonisolated(unsafe) static var hitCounts: [String: Int] = [:]
+
+    static func register(host: String, handler: @escaping @Sendable (URLRequest) -> StubAction) {
+        lock.withLock {
+            routes[host.lowercased()] = handler
+            hitCounts[host.lowercased()] = 0
+        }
+    }
+
+    static func unregister(host: String) {
+        lock.withLock {
+            routes.removeValue(forKey: host.lowercased())
+            hitCounts.removeValue(forKey: host.lowercased())
+        }
+    }
+
+    static func hitCount(forHost host: String) -> Int {
+        lock.withLock { hitCounts[host.lowercased()] ?? 0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        return lock.withLock { routes[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private var isStopped = false
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host?.lowercased() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let handler: (@Sendable (URLRequest) -> StubAction)? = Self.lock.withLock {
+            Self.hitCounts[host, default: 0] += 1
+            return Self.routes[host]
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+
+        switch handler(request) {
+        case let .success(statusCode, chunks):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: [:]
+                  ) else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                if isStopped { return }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            if !isStopped {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        case let .redirect(statusCode, location):
+            guard !isStopped,
+                  let response = HTTPURLResponse(
+                      url: url,
+                      statusCode: statusCode,
+                      httpVersion: "HTTP/1.1",
+                      headerFields: ["Location": location.absoluteString]
+                  ) else { return }
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: location), redirectResponse: response)
+        }
+    }
+
+    override func stopLoading() {
+        isStopped = true
+    }
 }
