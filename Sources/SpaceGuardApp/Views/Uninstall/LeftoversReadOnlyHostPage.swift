@@ -390,13 +390,19 @@ package final class LeftoversReadOnlyHostViewModel {
 
     package init() {}
 
-    /// 从显式注入数据源异步加载只读证据，协同取消被替代的旧加载任务并以递增代次丢弃过期异步结果。
+    /// 从显式注入数据源异步加载只读证据，协同取消被替代的旧加载任务并以递增代次丢弃过期异步结果；
+    /// 若当前最新代次自身被外层取消，必须退出 `.loading` 回到稳定 `.unselected` 状态。
     package func load(from provider: any LeftoversReadOnlySnapshotProviding) async {
         loadEpoch &+= 1
         let capturedEpoch = loadEpoch
         activeLoadTask?.cancel()
+        activeLoadTask = nil
         confidenceFilter = nil
         selectedEntryID = nil
+        guard !Task.isCancelled else {
+            loadState = .unselected
+            return
+        }
         loadState = .loading(sourceLabel: provider.sourceLabel)
 
         let loadTask = Task {
@@ -415,14 +421,22 @@ package final class LeftoversReadOnlyHostViewModel {
             } onCancel: {
                 loadTask.cancel()
             }
-            guard capturedEpoch == loadEpoch, !Task.isCancelled else { return }
+            guard capturedEpoch == loadEpoch else { return }
+            guard !Task.isCancelled else {
+                loadState = .unselected
+                return
+            }
             if let failureReason = Self.validateFailClosed(snapshot) {
                 loadState = .failed(sourceLabel: provider.sourceLabel, message: failureReason)
                 return
             }
             loadState = .verified(snapshot)
         } catch {
-            guard capturedEpoch == loadEpoch, !Task.isCancelled else { return }
+            guard capturedEpoch == loadEpoch else { return }
+            if Task.isCancelled || error is CancellationError {
+                loadState = .unselected
+                return
+            }
             loadState = .failed(
                 sourceLabel: provider.sourceLabel,
                 message: "只读残留证据加载失败，已中止展示：\(error.localizedDescription)"

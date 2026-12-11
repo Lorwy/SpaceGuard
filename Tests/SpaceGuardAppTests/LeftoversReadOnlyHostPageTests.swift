@@ -222,6 +222,34 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         await clearRaceTask.value
         XCTAssertEqual(slowProvider2.cancellationCount, 1)
         XCTAssertEqual(viewModel.loadState, .unselected)
+
+        // 3. 仅取消当前最新代次的外层任务（不发起新加载也不调 clearSelection）：
+        // 必须收到协同取消并退出 .loading 回到 .unselected，且后续新加载仍能正常完成
+        let slowProvider3 = SuspendingLeftoversSnapshotProvider(sourceLabel: "slow-source", snapshot: slowSnapshot)
+        let cancelledOuterTask = Task { @MainActor in
+            await viewModel.load(from: slowProvider3)
+        }
+        try await slowProvider3.waitUntilLoadEntered()
+        XCTAssertEqual(viewModel.loadState, .loading(sourceLabel: "slow-source"))
+        cancelledOuterTask.cancel()
+        await cancelledOuterTask.value
+        XCTAssertEqual(slowProvider3.cancellationCount, 1)
+        XCTAssertEqual(viewModel.loadState, .unselected)
+
+        // 对已取消的外层任务直接调用 load(from:) 也必须立刻回到 .unselected，不卡在 .loading
+        let preCancelledTask = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await viewModel.load(from: fastProvider)
+        }
+        await preCancelledTask.value
+        XCTAssertEqual(viewModel.loadState, .unselected)
+
+        // 取消后重新发起正常加载 -> 必须恢复展示新快照
+        await viewModel.load(from: fastProvider)
+        guard case let .verified(recovered) = viewModel.loadState else {
+            return XCTFail("取消后重新加载应正常进入 .verified 状态")
+        }
+        XCTAssertEqual(recovered.sourceLabel, "fast-source")
     }
 
     @MainActor
