@@ -555,6 +555,8 @@ public actor DeletionExecutorActor {
         guard let ledger else {
             throw SpaceGuardError.storageError(reason: "执行器数据库已关闭，无法读取操作历史")
         }
+        // 无论账本是否为空，均强制核验对账日志的可读性与 JSON 完整性
+        _ = try reconciliationJournal.records(forOperationID: UUID())
         let operations = try await ledger.recentOperations(limit: limit)
         return try operations.map { operation in
             let pendingRecords = try reconciliationJournal.records(forOperationID: operation.manifest.id)

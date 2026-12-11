@@ -2509,13 +2509,41 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(env.fs.restoreCallCount, 0)
 
         try await env.close()
+
+        // 3. 空库（0 条操作）但对账日志损坏 -> 必须核验失败并锁定撤销，绝不当成健康空历史
+        let emptyEnv = try makeOpsEnvironment()
+        let emptyJournalURL = ReconciliationJournal.defaultURL(forDatabaseURL: emptyEnv.databaseURL)
+        try Data("{empty-db-corrupted-journal".utf8).write(to: emptyJournalURL)
+        let emptyOpsVM = OpsCenterViewModel(service: emptyEnv.service, clock: { Self.baseDate })
+        XCTAssertEqual(emptyOpsVM.historyVerificationState, .unverified)
+        let unverifiedUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
+        XCTAssertFalse(unverifiedUndo)
+        XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
+
+        await emptyOpsVM.loadPersistedHistory()
+        XCTAssertTrue(emptyOpsVM.isHistoryBlockedByError)
+        XCTAssertNotNil(emptyOpsVM.historyLoadError)
+        let emptyCorruptUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
+        XCTAssertFalse(emptyCorruptUndo)
+        XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
+
+        // 清理空库损坏日志并重新加载 -> 进入 .verified 空历史，对不存在事务发起撤销仍零调用 restore
+        try? FileManager.default.removeItem(at: emptyJournalURL)
+        await emptyOpsVM.loadPersistedHistory()
+        XCTAssertEqual(emptyOpsVM.historyVerificationState, .verified)
+        XCTAssertTrue(emptyOpsVM.history.isEmpty)
+        let unknownTargetUndo = await emptyOpsVM.undoItem(operationID: UUID(), itemID: UUID())
+        XCTAssertFalse(unknownTargetUndo)
+        XCTAssertEqual(emptyEnv.fs.restoreCallCount, 0)
+
+        try await emptyEnv.close()
     }
 
     @MainActor
     func testStaleHistoryLoadCannotOverwriteNewerExecutionOrClearNewerState() async throws {
         final class SuspendingHistoryService: CleanTransactionServicing, @unchecked Sendable {
             private let lock = NSLock()
-            private var continuation: CheckedContinuation<[OperationExecutionSummary], Error>?
+            private var continuations: [CheckedContinuation<[OperationExecutionSummary], Error>] = []
             private let inner: DeletionTransactionService
 
             init(inner: DeletionTransactionService) {
@@ -2553,15 +2581,14 @@ final class CleanFlowTests: XCTestCase {
             func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
                 _ = limit
                 return try await withCheckedThrowingContinuation { cont in
-                    lock.withLock { continuation = cont }
+                    lock.withLock { continuations.append(cont) }
                 }
             }
 
             func resumeHistoryLoad(with summaries: [OperationExecutionSummary]) {
                 let cont = lock.withLock { () -> CheckedContinuation<[OperationExecutionSummary], Error>? in
-                    let current = continuation
-                    continuation = nil
-                    return current
+                    guard !continuations.isEmpty else { return nil }
+                    return continuations.removeFirst()
                 }
                 cont?.resume(returning: summaries)
             }
@@ -2603,13 +2630,29 @@ final class CleanFlowTests: XCTestCase {
         let executed = await opsVM.confirmAndExecute()
         XCTAssertEqual(executed?.id, manifest.id)
         XCTAssertEqual(opsVM.history.count, 1)
+        // 被替代的加载必须立即复位 isLoadingHistory，不让刷新永久禁用
+        XCTAssertFalse(opsVM.isLoadingHistory)
 
-        // 迟到的旧历史读取返回空列表，绝不能覆盖已执行的事务历史
+        // 发起第二次新加载后让第一次过期加载先返回 -> 既不覆写历史也不清掉第二次的 isLoadingHistory
+        let secondHistoryTask = Task {
+            await opsVM.loadPersistedHistory()
+        }
+        await Task.yield()
+        XCTAssertTrue(opsVM.isLoadingHistory)
+
+        // 第一次过期加载返回空列表，绝不能覆盖已执行的事务历史或清掉第二次加载的忙状态
         service.resumeHistoryLoad(with: [])
         await historyTask.value
 
         XCTAssertEqual(opsVM.history.count, 1)
         XCTAssertEqual(opsVM.history.first?.id, manifest.id)
+        XCTAssertTrue(opsVM.isLoadingHistory)
+
+        // 第二次加载返回 -> 正常完成并复位 isLoadingHistory
+        service.resumeHistoryLoad(with: [try XCTUnwrap(executed)])
+        await secondHistoryTask.value
+        XCTAssertFalse(opsVM.isLoadingHistory)
+        XCTAssertEqual(opsVM.historyVerificationState, .verified)
 
         try await env.close()
     }

@@ -5,6 +5,16 @@ import SpaceGuardCore
 import SpaceGuardDeletion
 import SpaceGuardStorage
 
+/// 持久化历史与对账日志核验状态。
+public enum OpsHistoryVerificationState: Sendable, Equatable {
+    /// 尚未加载或核验持久化历史与对账日志
+    case unverified
+    /// 已通过账本与对账日志核验（可为空历史）
+    case verified
+    /// 账本或对账日志核验失败，已锁定撤销操作
+    case failed(String)
+}
+
 /// 事务中心当前工作流阶段。
 public enum OpsFlowPhase: Sendable, Equatable {
     /// 空闲等待载入不可变清单
@@ -76,11 +86,24 @@ public final class OpsCenterViewModel {
     /// 是否正在加载持久化操作历史
     public private(set) var isLoadingHistory: Bool = false
 
+    /// 持久化历史与对账日志核验状态（区分未核验、已核验与核验失败）
+    public private(set) var historyVerificationState: OpsHistoryVerificationState = .unverified
+
     /// 最近一次持久化历史或对账日志加载失败的可读错误提示（非空时锁定撤销）
-    public private(set) var historyLoadError: String?
+    public var historyLoadError: String? {
+        if case let .failed(reason) = historyVerificationState {
+            return reason
+        }
+        return nil
+    }
 
     /// 是否因账本或对账日志核验失败而锁定全部撤销操作（fail-closed）
-    public private(set) var isHistoryBlockedByError: Bool = false
+    public var isHistoryBlockedByError: Bool {
+        if case .failed = historyVerificationState {
+            return true
+        }
+        return false
+    }
 
     /// 当前是否有事务正在执行
     public var isExecuting: Bool {
@@ -91,6 +114,7 @@ public final class OpsCenterViewModel {
     private let clock: @Sendable () -> Date
     private var activePreviewRequestID: UUID?
     private var activeExecution: ActiveExecutionContext?
+    private var verifiedOperationIDs: Set<UUID> = []
     @ObservationIgnored private var historyLoadEpoch: UInt64 = 0
     @ObservationIgnored private var activeHistoryLoadID: UUID?
 
@@ -142,8 +166,8 @@ public final class OpsCenterViewModel {
                 return persisted.mergingSessionMetadata(from: existing)
             }
             history = merged
-            historyLoadError = nil
-            isHistoryBlockedByError = false
+            verifiedOperationIDs = Set(merged.map(\.id))
+            historyVerificationState = .verified
 
             if case let .finished(activeSummary) = phase,
                let refreshed = merged.first(where: { $0.id == activeSummary.id }) {
@@ -155,10 +179,16 @@ public final class OpsCenterViewModel {
                 return
             }
             let reason = "加载持久化历史或对账日志失败，已锁定撤销：\(error.localizedDescription)"
-            historyLoadError = reason
-            isHistoryBlockedByError = true
+            verifiedOperationIDs.removeAll()
+            historyVerificationState = .failed(reason)
             errorMessage = reason
         }
+    }
+
+    private func invalidateInFlightHistoryLoad() {
+        historyLoadEpoch &+= 1
+        activeHistoryLoadID = nil
+        isLoadingHistory = false
     }
 
     /// 载入不可变清单并运行 `#7` 只读静态预检，进入事务预览阶段。
@@ -230,8 +260,7 @@ public final class OpsCenterViewModel {
             return nil
         }
 
-        historyLoadEpoch &+= 1
-        activeHistoryLoadID = nil
+        invalidateInFlightHistoryLoad()
         activePreviewRequestID = nil
         errorMessage = nil
         let confirmation = confirmationDraft.makeConfirmation(
@@ -272,9 +301,11 @@ public final class OpsCenterViewModel {
                 observedVolumeDeltaBytes: result.observedVolumeDeltaBytes,
                 pendingReconciliationRecords: result.pendingReconciliationRecords
             )
-            historyLoadEpoch &+= 1
-            activeHistoryLoadID = nil
+            invalidateInFlightHistoryLoad()
             upsertHistory(summary)
+            if !isHistoryBlockedByError {
+                verifiedOperationIDs.insert(summary.id)
+            }
             phase = .finished(summary)
             return summary
         } catch {
@@ -315,14 +346,23 @@ public final class OpsCenterViewModel {
             errorMessage = "当前已有事务正在执行，暂不能发起撤销"
             return false
         }
-        guard !isHistoryBlockedByError else {
-            let reason = historyLoadError ?? "持久化历史或对账日志核验失败，已锁定全部撤销"
+        if case let .failed(reason) = historyVerificationState {
             errorMessage = reason
             return false
         }
-        if let summary = history.first(where: { $0.id == operationID }),
-           !summary.pendingReconciliationRecords.isEmpty {
+        guard let summary = history.first(where: { $0.id == operationID }),
+              verifiedOperationIDs.contains(operationID) else {
+            errorMessage = "撤销已拒绝：目标事务尚未经过持久化历史核验或不存在"
+            return false
+        }
+        guard summary.pendingReconciliationRecords.isEmpty else {
             let reason = "撤销已拒绝：存在 \(summary.pendingReconciliationRecords.count) 条未决对账记录"
+            setUndoError(reason, forOperationID: operationID, itemID: itemID)
+            errorMessage = reason
+            return false
+        }
+        guard summary.canUndo(itemID: itemID) else {
+            let reason = "撤销已拒绝：当前条目不满足安全撤销条件"
             setUndoError(reason, forOperationID: operationID, itemID: itemID)
             errorMessage = reason
             return false
@@ -330,8 +370,7 @@ public final class OpsCenterViewModel {
         errorMessage = nil
         do {
             let updatedOutcome = try await service.restore(operationID: operationID, itemID: itemID)
-            historyLoadEpoch &+= 1
-            activeHistoryLoadID = nil
+            invalidateInFlightHistoryLoad()
             applyUpdatedOutcome(updatedOutcome, forOperationID: operationID)
             return true
         } catch {
