@@ -608,4 +608,204 @@ struct BenchmarkTests {
         #expect(entry.logicalBytes == 2048)
         #expect(entry.allocatedBytes == 8 * 512)
     }
+
+    /// 构造隔离双层临时目录并将 `BulkScannerActor` 确定性推进至已登记暂停态；失败时负责取消任务、恢复空闲态并移除临时目录，成功时将所有权移交调用方。
+    private func startPausedBulkScan(
+        prefix: String,
+        gateTimeoutSeconds: Double = 2.0,
+        notifyPauseWaiter: Bool = true,
+        onRootCreated: ((URL, BulkScannerActor) -> Void)? = nil
+    ) async throws -> (root: URL, bulk: BulkScannerActor, scanTask: Task<ScanResult, Error>) {
+        let root = try makeTempDirectory(prefix: prefix)
+        var scanTask: Task<ScanResult, Error>?
+        var bulk: BulkScannerActor?
+
+        let firstProgressEntered = BoundedScannerGate<Void>(label: "\(prefix)-first-progress")
+        let releaseFirstProgress = BoundedScannerGate<Void>(label: "\(prefix)-release-progress")
+        let pauseWaiterRegistered = BoundedScannerGate<Void>(label: "\(prefix)-pause-registered")
+
+        do {
+            let sub = root.appendingPathComponent("sub", isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data(repeating: 0x1A, count: 4096).write(to: root.appendingPathComponent("root.bin"))
+            try Data(repeating: 0x2B, count: 4096).write(to: sub.appendingPathComponent("child.bin"))
+
+            let createdBulk = BulkScannerActor(
+                policyObserver: nil,
+                onPauseWaiterRegistered: {
+                    if notifyPauseWaiter {
+                        pauseWaiterRegistered.finish(.success(()))
+                    }
+                }
+            )
+            bulk = createdBulk
+            onRootCreated?(root, createdBulk)
+
+            let createdTask = Task {
+                try await createdBulk.scan(
+                    rootURL: root,
+                    configuration: BulkScanConfiguration(
+                        base: ScanConfiguration(yieldIntervalDirectories: 1),
+                        maxConcurrentDirectories: 1
+                    ),
+                    onProgress: { _ in
+                        if firstProgressEntered.finish(.success(())) {
+                            _ = try? await releaseFirstProgress.wait(timeoutSeconds: gateTimeoutSeconds)
+                        }
+                    }
+                )
+            }
+            scanTask = createdTask
+
+            try await firstProgressEntered.wait(timeoutSeconds: gateTimeoutSeconds)
+            await createdBulk.pause()
+            releaseFirstProgress.finish(.success(()))
+            try await pauseWaiterRegistered.wait(timeoutSeconds: gateTimeoutSeconds)
+            guard await createdBulk.state == .paused else {
+                throw ScannerTestGateError.timedOut("\(prefix)-unexpected-state")
+            }
+
+            return (root, createdBulk, createdTask)
+        } catch {
+            firstProgressEntered.finish(.success(()))
+            releaseFirstProgress.finish(.success(()))
+            pauseWaiterRegistered.finish(.success(()))
+            scanTask?.cancel()
+            await bulk?.cancel()
+            _ = await scanTask?.result
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    @Test("Bulk 引擎暂停后恢复可完整完成扫描且状态归零")
+    func bulkPauseAndResumeCompletesWithoutDataLoss() async throws {
+        let (root, bulk, scanTask) = try await startPausedBulkScan(prefix: "bulk-pause-resume")
+        defer {
+            scanTask.cancel()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        await bulk.resume()
+        let result = try await scanTask.value
+        #expect(result.status == .completed)
+        #expect(!result.snapshots.isEmpty)
+        #expect(result.entries.count >= 2)
+        #expect(await bulk.state == .idle)
+    }
+
+    @Test("Bulk 引擎暂停中外部任务取消可唤醒等待并支持同实例继续扫描")
+    func bulkExternalTaskCancellationWakesPausedScanAndAllowsNextScan() async throws {
+        let (root, bulk, scanTask) = try await startPausedBulkScan(prefix: "bulk-pause-cancel")
+        defer {
+            scanTask.cancel()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        scanTask.cancel()
+        let cancelledResult = try await scanTask.value
+        #expect(cancelledResult.status == .cancelled)
+        #expect(cancelledResult.coverageScope == .partialCancelled)
+        #expect(cancelledResult.snapshots.isEmpty)
+        #expect(await bulk.state == .idle)
+
+        let nextResult = try await bulk.scan(
+            rootURL: root,
+            configuration: BulkScanConfiguration(maxConcurrentDirectories: 2)
+        )
+        #expect(nextResult.status == .completed)
+        #expect(!nextResult.entries.isEmpty)
+        #expect(await bulk.state == .idle)
+    }
+
+    @Test("Bulk 暂停辅助器在同步门失败时立即取消任务、恢复空闲态并清理临时夹具")
+    func bulkStartPausedScanFailureCleansUpTaskAndFixture() async throws {
+        var createdRoot: URL?
+        var createdBulk: BulkScannerActor?
+
+        do {
+            _ = try await startPausedBulkScan(
+                prefix: "bulk-pause-failure-cleanup",
+                gateTimeoutSeconds: 0.05,
+                notifyPauseWaiter: false,
+                onRootCreated: { root, bulk in
+                    createdRoot = root
+                    createdBulk = bulk
+                }
+            )
+            Issue.record("预期在 pauseWaiterRegistered 超时时抛出错误")
+        } catch let error as ScannerTestGateError {
+            guard case .timedOut = error else {
+                Issue.record("期望超时错误，实际为: \(error)")
+                return
+            }
+        }
+
+        let root = try #require(createdRoot)
+        let bulk = try #require(createdBulk)
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+        #expect(await bulk.state == .idle)
+    }
+
+    @Test("Bulk 引擎在最终进度回调期间取消绝不发布污染基线的快照")
+    func bulkCancellingDuringFinalProgressCallbackNeverPublishesBaselineSnapshots() async throws {
+        let root = try makeTempDirectory(prefix: "bulk-final-progress-cancel")
+        try Data(repeating: 0x3C, count: 4096).write(to: root.appendingPathComponent("payload.bin"))
+
+        let dbURL = root.appendingPathComponent("spaceguard-test.sqlite")
+        let storage = try StorageActor(databaseURL: dbURL)
+        let bulk = BulkScannerActor()
+
+        let finalProgressEntered = BoundedScannerGate<Void>(label: "bulk-final-progress")
+        let releaseAfterCancel = BoundedScannerGate<Void>(label: "bulk-release-after-cancel")
+        let scanTask = Task {
+            try await bulk.scan(
+                rootURL: root,
+                configuration: BulkScanConfiguration(
+                    base: ScanConfiguration(yieldIntervalDirectories: 100),
+                    maxConcurrentDirectories: 1
+                ),
+                storage: storage,
+                onProgress: { _ in
+                    if finalProgressEntered.finish(.success(())) {
+                        _ = try? await releaseAfterCancel.wait()
+                    }
+                }
+            )
+        }
+
+        let result: ScanResult
+        do {
+            try await finalProgressEntered.wait()
+            scanTask.cancel()
+            releaseAfterCancel.finish(.success(()))
+            result = try await scanTask.value
+        } catch {
+            finalProgressEntered.finish(.success(()))
+            releaseAfterCancel.finish(.success(()))
+            scanTask.cancel()
+            await bulk.cancel()
+            _ = await scanTask.result
+            try? await storage.close()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+
+        #expect(result.status == .cancelled)
+        #expect(result.coverageScope == .partialCancelled)
+        #expect(result.isBaselineSnapshotEligible == false)
+        #expect(result.snapshots.isEmpty)
+        #expect(await bulk.state == .idle)
+
+        if let scanID = result.scanID {
+            let storedScan = try await storage.scan(id: scanID)
+            #expect(storedScan?.status == .cancelled)
+        }
+        let rootMeta = try BulkAttrListReader.sampleRootMetadata(at: root.path, observedAt: Date()).get()
+        let snapshots = try await storage.snapshots(for: rootMeta.identity)
+        #expect(snapshots.isEmpty)
+
+        try? await storage.close()
+        try? FileManager.default.removeItem(at: root)
+    }
 }

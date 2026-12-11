@@ -817,12 +817,12 @@ struct ScannerTests {
 
 // MARK: - 测试辅助工具与注入适配器
 
-private enum ScannerTestGateError: Error, Equatable, Sendable {
+internal enum ScannerTestGateError: Error, Equatable, Sendable {
     case timedOut(String)
 }
 
 /// 受锁保护的单终态同步门：仅首次赢得终态迁移的调用返回 `true`，并严格在锁外唤醒 continuation。
-private final class BoundedScannerGate<Value: Sendable>: @unchecked Sendable {
+internal final class BoundedScannerGate<Value: Sendable>: @unchecked Sendable {
     private enum State {
         case pending
         case waiting(CheckedContinuation<Value, Error>)
@@ -883,7 +883,7 @@ private final class BoundedScannerGate<Value: Sendable>: @unchecked Sendable {
     }
 }
 
-private func awaitBoundedScannerGate<Value: Sendable>(
+internal func awaitBoundedScannerGate<Value: Sendable>(
     _ gate: BoundedScannerGate<Value>,
     timeoutSeconds: Double = 2.0
 ) async throws -> Value {
