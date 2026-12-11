@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 @testable import SpaceGuardApp
 import SpaceGuardCore
-import SpaceGuardUninstaller
+@testable import SpaceGuardUninstaller
 import SwiftUI
 import XCTest
 
@@ -144,6 +144,18 @@ final class UninstallUITests: XCTestCase {
         XCTAssertEqual(state.selectedDestination, .uninstall)
         XCTAssertTrue(window.contentView === host)
         XCTAssertFalse(window.isVisible || window.isKeyWindow)
+    }
+
+    func testSelectedPlistObservationIncludesLengthAndNanosecondStamps() {
+        let identity = FileIdentity(volumeID: 1, fileID: 2)
+        func sample(size: Int64 = 128, modified: Int = 20, changed: Int = 25) -> PosixScopedSignalRoot.SelectedPlistObservation {
+            .init(identity: identity, size: size, modifiedSeconds: 100, modifiedNanoseconds: modified,
+                  changedSeconds: 100, changedNanoseconds: changed)
+        }
+        XCTAssertEqual(sample(), sample())
+        XCTAssertNotEqual(sample(), sample(size: 129))
+        XCTAssertNotEqual(sample(), sample(modified: 21))
+        XCTAssertNotEqual(sample(), sample(changed: 26))
     }
 
     private func makeSelectedAppFixture(includeBundleID: Bool = true) throws -> (root: URL, app: URL) {
