@@ -88,7 +88,7 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
             URL(fileURLWithPath: "/synthetic-dedupe-two")
         ]
         for transition in 0..<3 {
-            let probe = HeldAnalysis()
+            let probe = HeldAnalysis(ignoreCancellationWhileHeld: true)
             let controller = SelectedDirectoryDedupeController { url in await probe.analyze(url) }
             controller.select(alternatives[0])
             controller.requestConfirmation()
@@ -105,6 +105,7 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
             }
             probe.release()
             await run.value
+            XCTAssertEqual(probe.lastReturnedResult, .complete([["stale-a", "stale-b"]]))
             XCTAssertEqual(controller.result, transition == 0 ? .cancelled : nil)
             XCTAssertFalse(controller.isRunning)
         }
@@ -283,10 +284,17 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
     private final class HeldAnalysis: @unchecked Sendable {
         private let lock = NSLock()
         private var released = false
+        private var recordedResult: SelectedDirectoryDedupeResult?
+        private let ignoreCancellationWhileHeld: Bool
         private let startedGate = BoundedDedupeFlowGate(label: "dedupe.started")
         private let releaseGate = BoundedDedupeFlowGate(label: "dedupe.release")
 
+        init(ignoreCancellationWhileHeld: Bool = false) {
+            self.ignoreCancellationWhileHeld = ignoreCancellationWhileHeld
+        }
+
         var didRegisterStartedWaiter: Bool { startedGate.didRegisterWaiter }
+        var lastReturnedResult: SelectedDirectoryDedupeResult? { lock.withLock { recordedResult } }
 
         func waitUntilStarted(timeoutSeconds: TimeInterval = 2.0) async throws {
             try await startedGate.wait(timeoutSeconds: timeoutSeconds)
@@ -295,17 +303,24 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
         func analyze(_ url: URL) async -> SelectedDirectoryDedupeResult {
             _ = url
             let alreadyReleased = lock.withLock { released }
-            if alreadyReleased || Task.isCancelled {
+            if alreadyReleased || (!ignoreCancellationWhileHeld && Task.isCancelled) {
                 startedGate.finish(.failure(CancellationError()))
+                lock.withLock { recordedResult = .cancelled }
                 return .cancelled
             }
             startedGate.finish(.success(()))
             do {
-                try await releaseGate.wait(timeoutSeconds: 2.0)
+                try await releaseGate.wait(
+                    timeoutSeconds: 2.0,
+                    ignoreTaskCancellation: ignoreCancellationWhileHeld
+                )
             } catch {
+                lock.withLock { recordedResult = .cancelled }
                 return .cancelled
             }
-            return .complete([["stale-a", "stale-b"]])
+            let result: SelectedDirectoryDedupeResult = .complete([["stale-a", "stale-b"]])
+            lock.withLock { recordedResult = result }
+            return result
         }
 
         func release() {
