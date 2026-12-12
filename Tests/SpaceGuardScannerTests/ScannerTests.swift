@@ -1045,6 +1045,111 @@ struct ScannerTests {
         #expect(queue.isEmpty)
         #expect(queue.count == 0)
         #expect(queue.backingStorageCount == 0)
+        queue.releaseStorage()
+        #expect(queue.backingStorageCapacity == 0)
+    }
+
+    @Test("窄链反复出入队复用小容量且超大缓冲回空后释放，并对比交替微基准（#283）")
+    func narrowChainReusesSmallQueueCapacityWithoutChurn() async throws {
+        // 1. 窄链功能与容量复用验证：单槽反复出入队（模拟低宽度深链目录树）
+        var queue = BoundedFIFOQueue<String>(compactionThreshold: 64)
+        queue.enqueue("/root")
+        let initialItem = queue.dequeue()
+        #expect(initialItem == "/root")
+        #expect(queue.isEmpty)
+        let retainedSmallCapacity = queue.backingStorageCapacity
+        #expect(retainedSmallCapacity > 0)
+        #expect(retainedSmallCapacity <= 64)
+
+        for depth in 0..<2_000 {
+            queue.enqueue("/root/d-\(depth)")
+            #expect(queue.dequeue() == "/root/d-\(depth)")
+            #expect(queue.isEmpty)
+            #expect(queue.backingStorageCount == 0)
+            #expect(queue.backingStorageCapacity == retainedSmallCapacity)
+        }
+
+        // 2. 超大缓冲回空时应自动释放，避免宽树后长期残留高水位内存
+        for index in 0..<128 {
+            queue.enqueue("/wide/\(index)")
+        }
+        #expect(queue.backingStorageCapacity > 64)
+        while queue.dequeue() != nil {}
+        #expect(queue.isEmpty)
+        #expect(queue.backingStorageCount == 0)
+        #expect(queue.backingStorageCapacity == 0)
+
+        // 3. 端到端窄链目录扫描语义验证（200 层单链）
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let chainDepth = 200
+        var path = "/virtual/chain"
+        var childrenByPath: [String: Result<[PosixSampledMetadata], SpaceGuardError>] = [:]
+        var expectedOrder: [String] = [path]
+        let rootMeta = makeMockMetadata(
+            path: path,
+            name: "chain",
+            identity: FileIdentity(volumeID: 79, fileID: 1),
+            fileType: .directory,
+            now: now
+        )
+        for index in 0..<chainDepth {
+            let nextPath = "\(path)/n-\(index)"
+            let childMeta = makeMockMetadata(
+                path: nextPath,
+                name: "n-\(index)",
+                identity: FileIdentity(volumeID: 79, fileID: UInt64(10 + index)),
+                fileType: .directory,
+                now: now
+            )
+            childrenByPath[path] = .success([childMeta])
+            expectedOrder.append(nextPath)
+            path = nextPath
+        }
+        childrenByPath[path] = .success([])
+
+        let sampler = MockFileSystemSampler(metadataByPath: ["/virtual/chain": rootMeta], childrenByPath: childrenByPath)
+        let scanner = ScannerActor(sampler: sampler)
+        let scanResult = try await scanner.scan(
+            rootURL: URL(fileURLWithPath: "/virtual/chain", isDirectory: true),
+            configuration: ScanConfiguration(yieldIntervalDirectories: 64),
+            storage: nil
+        )
+        #expect(scanResult.status == .completed)
+        #expect(sampler.listedPaths == expectedOrder)
+        #expect(scanResult.entries.filter { $0.node.fileType == .directory }.count == chainDepth + 1)
+
+        // 4. 交替 4 轮单槽出入队微基准（无脆弱绝对耗时断言，仅记录校验和与趋势）
+        let iterations = 50_000
+        let clock = ContinuousClock()
+        for round in 1...4 {
+            let arrayStart = clock.now
+            var legacyQueue: [Int] = []
+            var legacyChecksum = 0
+            for index in 0..<iterations {
+                legacyQueue.append(index)
+                legacyChecksum &+= legacyQueue.removeFirst()
+            }
+            let arrayElapsed = arrayStart.duration(to: clock.now)
+
+            let boundedStart = clock.now
+            var boundedQueue = BoundedFIFOQueue<Int>(compactionThreshold: 1_024)
+            var boundedChecksum = 0
+            for index in 0..<iterations {
+                boundedQueue.enqueue(index)
+                if let value = boundedQueue.dequeue() {
+                    boundedChecksum &+= value
+                }
+            }
+            boundedQueue.releaseStorage()
+            let boundedElapsed = boundedStart.duration(to: clock.now)
+
+            #expect(legacyChecksum == boundedChecksum)
+            let arrayMs = Double(arrayElapsed.components.seconds) * 1_000.0
+                + Double(arrayElapsed.components.attoseconds) / 1e15
+            let boundedMs = Double(boundedElapsed.components.seconds) * 1_000.0
+                + Double(boundedElapsed.components.attoseconds) / 1e15
+            print("[NarrowQueueBenchmark] round=\(round) array_ms=\(String(format: "%.2f", arrayMs)) bounded_ms=\(String(format: "%.2f", boundedMs)) checksum=\(boundedChecksum)")
+        }
     }
 }
 

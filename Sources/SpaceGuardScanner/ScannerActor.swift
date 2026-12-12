@@ -70,18 +70,11 @@ extension ScanResult {
     }
 }
 
-/// 全盘只读扫盘引擎（Swift 6 `actor`）。
-///
-/// 职责：
-/// - 在 TN3150 防实体化策略下只读采集文件元数据，绝不打开文件内容。
-/// - 按 `(volumeID, fileID)` 去重硬链接物理占用，保守处理 APFS Clone、共享未知、多硬链接与云占位文件。
-/// - 严格执行符号链接不越界、云占位目录不入队枚举、默认不跨卷、权限缺口分级记录。
-/// - 支持流式 `pause()` / `resume()` / `cancel()`（含外层 `Task` 取消唤醒）与局部子树重扫。
-/// - 仅在可比对的完整扫描时发布 `DirectorySnapshot` 基线，防止部分/取消/深度截断/子树扫描污染增长基线。
 /// 摊还 O(1) 的游标式有界压缩 FIFO 队列。
 ///
 /// 出队时立即将槽位置为 `nil` 释放路径字符串引用，避免宽目录 BFS 扫描时
-/// `Array.removeFirst()` 反复搬移剩余元素造成的二次方开销。
+/// `Array.removeFirst()` 反复搬移剩余元素造成的二次方开销；
+/// 低宽度树短暂变空时保留小容量以复用分配，超大缓冲回空或扫描结束时立即释放。
 struct BoundedFIFOQueue<Element> {
     private var storage: [Element?]
     private var head: Int = 0
@@ -112,6 +105,11 @@ struct BoundedFIFOQueue<Element> {
         storage.count
     }
 
+    /// 底层数组当前分配容量（供单测验证小容量复用与超大缓冲回收）。
+    var backingStorageCapacity: Int {
+        storage.capacity
+    }
+
     /// 在队尾追加一个元素。
     mutating func enqueue(_ element: Element) {
         storage.append(element)
@@ -129,9 +127,18 @@ struct BoundedFIFOQueue<Element> {
         return element
     }
 
+    /// 显式释放全部底层存储（用于扫描结束或提前取消退出时彻底回收缓冲）。
+    mutating func releaseStorage() {
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+    }
+
     private mutating func compactIfNeeded() {
         if head >= storage.count {
-            storage.removeAll(keepingCapacity: false)
+            // 短暂变空时仅对小容量保留复用，避免低宽度树每层反复 malloc/free；
+            // 出队已逐槽置 nil，不会保留已消费对象引用。
+            let keepCapacity = storage.capacity <= compactionThreshold
+            storage.removeAll(keepingCapacity: keepCapacity)
             head = 0
         } else if head >= compactionThreshold && head * 2 >= storage.count {
             storage.removeFirst(head)
@@ -140,6 +147,14 @@ struct BoundedFIFOQueue<Element> {
     }
 }
 
+/// 全盘只读扫盘引擎（Swift 6 `actor`）。
+///
+/// 职责：
+/// - 在 TN3150 防实体化策略下只读采集文件元数据，绝不打开文件内容。
+/// - 按 `(volumeID, fileID)` 去重硬链接物理占用，保守处理 APFS Clone、共享未知、多硬链接与云占位文件。
+/// - 严格执行符号链接不越界、云占位目录不入队枚举、默认不跨卷、权限缺口分级记录。
+/// - 支持流式 `pause()` / `resume()` / `cancel()`（含外层 `Task` 取消唤醒）与局部子树重扫。
+/// - 仅在可比对的完整扫描时发布 `DirectorySnapshot` 基线，防止部分/取消/深度截断/子树扫描污染增长基线。
 public actor ScannerActor {
     /// 实时进度回调类型
     public typealias ProgressHandler = @Sendable (ScanProgress) async -> Void
@@ -386,6 +401,7 @@ public actor ScannerActor {
             accumulator.registerDirectory(path: rootMetadata.path, identity: rootMetadata.identity)
 
             var queue = BoundedFIFOQueue(initialElement: (path: rootMetadata.path, depth: 0))
+            defer { queue.releaseStorage() }
             var processedDirs = 0
 
             while !queue.isEmpty {
