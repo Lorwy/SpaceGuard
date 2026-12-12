@@ -239,15 +239,19 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
             copies: [copyA, copyB],
             logicalBytes: 2_048
         )
+        let unverified = SelectedDedupeDisplayGroup(
+            paths: ["Hidden/u1.bin", "Hidden/u2.bin"],
+            copies: []
+        )
         let summary = SelectedDirectoryDedupeController.RetentionSummary(
-            groupCount: 1,
+            groupCount: 2,
             editableGroupCount: 1,
             physicalCopyCount: 2,
             uncheckedCopyCount: 1
         )
 
         for english in [false, true] {
-            let controller = SelectedDirectoryDedupeController { _ in .completeWithPhysicalCopies([group]) }
+            let controller = SelectedDirectoryDedupeController { _ in .completeWithPhysicalCopies([group, unverified]) }
             let root = URL(fileURLWithPath: "/Synthetic/Dedupe", isDirectory: true)
             controller.select(root)
             controller.requestConfirmation()
@@ -259,16 +263,19 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
             let view = SelectedDirectoryDedupeView(isEnglish: english, controller: controller)
             let summaryLine = view.retentionSummaryText(summary)
             let boundaryLine = view.logicalSizeBoundaryNotice()
+            let unknownLine = view.singleCopyLogicalSizeText(unverified.logicalBytes)
             if english {
-                XCTAssertTrue(summaryLine.contains("1 duplicate groups"))
+                XCTAssertTrue(summaryLine.contains("2 duplicate groups (1 previewable)"))
                 XCTAssertTrue(summaryLine.contains("2 verified physical copies"))
                 XCTAssertTrue(summaryLine.contains("1 unchecked"))
                 XCTAssertTrue(boundaryLine.contains("not represent actual disk usage or reclaimable space"))
+                XCTAssertEqual(unknownLine, "Single-copy logical size: Unknown")
             } else {
-                XCTAssertTrue(summaryLine.contains("共 1 组重复"))
+                XCTAssertTrue(summaryLine.contains("共 2 组重复（1 组可预览）"))
                 XCTAssertTrue(summaryLine.contains("2 份已核实物理副本"))
                 XCTAssertTrue(summaryLine.contains("暂拟不保留 1 份"))
                 XCTAssertTrue(boundaryLine.contains("不代表磁盘实际占用或可释放空间"))
+                XCTAssertEqual(unknownLine, "单份逻辑大小：未知")
             }
 
             let host = NSHostingView(rootView: AnyView(view))

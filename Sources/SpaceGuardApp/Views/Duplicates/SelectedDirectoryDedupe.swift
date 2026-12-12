@@ -449,7 +449,7 @@ struct SelectedDirectoryDedupeView: View {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                             if group.copies.isEmpty {
-                                groupWithPaths(index, paths: group.paths)
+                                groupWithPaths(index, paths: group.paths, showUnknownSize: true)
                             } else {
                                 retentionGroup(index, group: group)
                             }
@@ -472,9 +472,13 @@ struct SelectedDirectoryDedupeView: View {
         }
     }
 
-    private func groupWithPaths(_ index: Int, paths: [String]) -> some View {
+    private func groupWithPaths(_ index: Int, paths: [String], showUnknownSize: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             groupHeading(index)
+            if showUnknownSize {
+                Text(verbatim: singleCopyLogicalSizeText(nil))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             displayPaths(paths)
         }
     }
@@ -535,8 +539,8 @@ struct SelectedDirectoryDedupeView: View {
 
     func retentionSummaryText(_ summary: SelectedDirectoryDedupeController.RetentionSummary) -> String {
         word(
-            "共 \(summary.groupCount) 组重复 · \(summary.physicalCopyCount) 份已核实物理副本 · 当前暂拟不保留 \(summary.uncheckedCopyCount) 份（仅预览，不代表可释放空间）",
-            "\(summary.groupCount) duplicate groups · \(summary.physicalCopyCount) verified physical copies · \(summary.uncheckedCopyCount) unchecked for preview (not reclaimable space)"
+            "共 \(summary.groupCount) 组重复（\(summary.editableGroupCount) 组可预览）· \(summary.physicalCopyCount) 份已核实物理副本 · 当前暂拟不保留 \(summary.uncheckedCopyCount) 份（仅预览，不代表可释放空间）",
+            "\(summary.groupCount) duplicate groups (\(summary.editableGroupCount) previewable) · \(summary.physicalCopyCount) verified physical copies · \(summary.uncheckedCopyCount) unchecked for preview (not reclaimable space)"
         )
     }
 
