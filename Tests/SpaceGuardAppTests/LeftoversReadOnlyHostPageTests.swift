@@ -685,6 +685,110 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
+    func testTwoAppCopiesBindOneCacheObservationToTheirOwnConfirmedSnapshots() async throws {
+        let fm = FileManager.default
+        let home = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: home) }
+        let bundle = "com.example.editor"
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": bundle], format: .xml, options: 0
+        )
+        let root = home.appendingPathComponent("Library/Caches")
+        let direct = root.appendingPathComponent(bundle)
+        try fm.createDirectory(at: direct, withIntermediateDirectories: true)
+        let copies = ["A", "B"].map { home.appendingPathComponent($0 + "/Editor.app") }
+        for copy in copies {
+            let directory = copy.appendingPathComponent("Contents")
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try plist.write(to: directory.appendingPathComponent("Info.plist"))
+        }
+        func identity(_ url: URL) throws -> FileIdentity {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+            return .init(volumeID: UInt64(UInt32(bitPattern: info.st_dev)), fileID: UInt64(info.st_ino))
+        }
+        let originalMatch = try identity(direct)
+        let probe = CachePageProbe()
+        let cache = LeftoversCachePreviewController { identifier, url in
+            await probe.record()
+            let source = SelectedCacheNameObservation(
+                bundleID: identifier, directory: url, denylist: .init(homeDirectory: home.path),
+                open: SelectedCacheNameObservation.openDefaultSampler
+            )
+            return await source.observe()
+        }
+        var previous: LeftoversCachePreviewController.NameEvidence?
+        for (index, copy) in copies.enumerated() {
+            let key = AppInstallationKey(installation: try identity(copy), bundleID: bundle)
+            cache.app.choose(copy)
+            XCTAssertNil(cache.app.snapshot)
+            guard case .idle = cache.phase else { return XCTFail("换副本后不能继续显示先前命中") }
+            await cache.app.confirm()?.value
+            XCTAssertEqual(cache.app.snapshot?.installation, key)
+            let request = try XCTUnwrap(cache.prepareDirectorySelection())
+            cache.chooseDirectory(root, request: request)
+            guard case let .awaiting(selection) = cache.phase else { return XCTFail("应等待确认") }
+            if let previous { XCTAssertNil(cache.confirm(previous.selection)) }
+            let before = await probe.count
+            XCTAssertEqual(before, index)
+            await cache.confirm(selection)?.value
+            guard case let .matched(result) = cache.phase else { return XCTFail("应保留只读的同名观察") }
+            XCTAssertEqual(result.app.installation, key)
+            XCTAssertEqual(result.app.path, copy.path)
+            XCTAssertEqual(result.app.generation, selection.appGeneration)
+            XCTAssertEqual(result.selection.directoryGeneration, request)
+            XCTAssertEqual(result.match.identity, originalMatch)
+            XCTAssertEqual(result.match.root.identity, try identity(root))
+            XCTAssertEqual(result.match.path, direct.path)
+            XCTAssertNotEqual(result.app.installation, previous?.app.installation)
+            XCTAssertNotEqual(result.match.generation, previous?.match.generation)
+            if let previous {
+                XCTAssertNil(LeftoversCachePreviewController.NameEvidence(
+                    app: previous.app, selection: selection, match: result.match
+                ))
+            }
+            previous = result
+        }
+        cache.leave()
+        XCTAssertNil(cache.app.snapshot)
+        guard case .idle = cache.phase else { return XCTFail("离开应清空缓存观察") }
+        let reads = await probe.count
+        XCTAssertEqual(reads, 2)
+        for copy in copies {
+            XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("Contents/Info.plist")), plist)
+        }
+        XCTAssertEqual(try identity(direct), originalMatch)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: direct.path).isEmpty)
+    }
+
+    @MainActor
+    func testDisplayFieldsWithoutAppIdentityCannotBindANameMatch() async throws {
+        let bundle = "com.example.editor"
+        let app = SelectedLocalAppPreviewController { _ in
+            .init(name: "Editor", bundleID: bundle, version: nil)
+        }
+        let cache = LeftoversCachePreviewController(app: app) { name, url in
+            .unverifiedNameMatch(.init(
+                generation: UUID(),
+                root: .init(path: url.path, identity: .init(volumeID: 8, fileID: 1), volumeUUID: UUID()),
+                identity: .init(volumeID: 8, fileID: 2), name: name, path: url.path + "/" + name
+            ))
+        }
+        app.choose(URL(fileURLWithPath: "/Fixture/Editor.app", isDirectory: true))
+        await app.confirm()?.value
+        XCTAssertEqual(app.appInfo?.bundleID, bundle)
+        XCTAssertNil(app.snapshot)
+        let request = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true), request: request)
+        guard case let .awaiting(selection) = cache.phase else { return XCTFail("应等待确认") }
+        await cache.confirm(selection)?.value
+        guard case .observed(.invalidated) = cache.phase else {
+            return XCTFail("只有显示字段时不能从同名结果推导出已绑定的 App 副本")
+        }
+    }
+
+    @MainActor
     func testCacheMessagesKeepUnknownAndEmptySeparateInBothLanguages() {
         let localization = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: .zhHans), catalog: LocalizedCatalog.load()
@@ -696,7 +800,8 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             path: "/Fixture/Library/Caches", identity: .init(volumeID: 1, fileID: 2), volumeUUID: UUID()
         )
         let match = SelectedCacheNameObservation.Outcome.unverifiedNameMatch(
-            .init(generation: UUID(), root: root, name: "com.example.fixture", path: root.path + "/com.example.fixture")
+            .init(generation: UUID(), root: root, identity: .init(volumeID: 1, fileID: 3),
+                  name: "com.example.fixture", path: root.path + "/com.example.fixture")
         )
         for language in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(language)

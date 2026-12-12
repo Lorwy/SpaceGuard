@@ -298,6 +298,13 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
 
     /// 仅在调用方确认选择之后使用：身份在持续持有的 App FD 上取得，不推断选中时已有可信身份。
     public static func readSelectedLocalAppInfo(at appURL: URL) throws -> SelectedLocalAppInfo {
+        try observeSelectedLocalApp(at: appURL).info
+    }
+
+    /// 与显示信息来自同一次有界读取。安装键仅说明当次持有的 App 对象，不代表当前路径或归属。
+    package static func observeSelectedLocalApp(
+        at appURL: URL
+    ) throws -> (info: SelectedLocalAppInfo, installation: AppInstallationKey) {
         let path = appURL.path
         let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         let host = appURL.host?.lowercased()
@@ -370,13 +377,14 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
                   let bundleID = selectedDisplayField(dictionary["CFBundleIdentifier"]) else {
                 throw SpaceGuardError.invalidPath(path: path, reason: "无法核实该包的身份或 Bundle ID")
             }
-            return SelectedLocalAppInfo(
+            let info = SelectedLocalAppInfo(
                 name: selectedDisplayField(dictionary["CFBundleDisplayName"])
                     ?? selectedDisplayField(dictionary["CFBundleName"]) ?? String(name.dropLast(4)),
                 bundleID: bundleID,
                 version: selectedDisplayField(dictionary["CFBundleShortVersionString"])
                     ?? selectedDisplayField(dictionary["CFBundleVersion"])
             )
+            return (info, AppInstallationKey(installation: appIdentity, bundleID: bundleID))
         }
     }
 
