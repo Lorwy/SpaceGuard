@@ -158,7 +158,11 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 0
         )
 
-        let adapter = StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
+        let adapter = StorageNLQueryIndexAdapter(
+            storage: storage,
+            source: .scan(scanID: scanID),
+            homeDirectory: "/Synthetic/Users/alice"
+        )
         let executor = NLQueryReadOnlyExecutor(indexProvider: adapter)
         await executor.setEnabled(true)
 
@@ -265,7 +269,11 @@ struct StorageNLQueryBridgeTests {
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
+            indexProvider: StorageNLQueryIndexAdapter(
+                storage: storage,
+                source: .scan(scanID: scanID),
+                homeDirectory: "/Synthetic/Users/alice"
+            )
         )
         await executor.setEnabled(true)
 
@@ -327,6 +335,159 @@ struct StorageNLQueryBridgeTests {
             await gapExecutor.execute(query: "list caches", evaluatedAt: context.referenceDate)
                 == .failure(.indexBudgetExceeded(coverage: .partialPermissionGap))
         )
+
+        try await storage.close()
+    }
+
+    @Test("只读问答与 ProtocolV1Codec 对同一批路径按已知根目录和组件边界完全一致归类（#295）")
+    func bridgeAndProtocolClassifyIdenticalPathMatrixConsistently() throws {
+        let home = "/Users/alice"
+        let matrix: [(path: String, expected: AIPathCategory)] = [
+            ("/Users/alice/Library/Caches/com.example", .userLibraryCache),
+            ("/Users/alice/Library/Logs/app.log", .userLibraryLogs),
+            ("/Users/alice/Library/Containers/com.example/Data", .userLibraryContainer),
+            ("/Library/Caches/com.apple.foo", .systemOrRootLocation),
+            ("/System/Library/Caches/bar", .systemOrRootLocation),
+            ("/Users/alice2/Library/Caches/x", .systemOrRootLocation),
+            ("/Users/alice/Projects/demo/Library/Caches/item", .userSubdirectory),
+            ("/Users/alice/Projects/demo/Library/Logs/item", .userSubdirectory),
+            ("/Users/alice/Projects/demo/Library/Containers/item", .userSubdirectory),
+            ("/Users/alice/.codex/sessions", .userAgentWorkspace),
+            ("/Users/alice/.agent/run", .userAgentWorkspace),
+            ("/Users/alice/.codex-notes/todo.md", .userSubdirectory),
+            ("/Users/alice/Projects/my-app/README.md", .userSubdirectory),
+            ("/Users/alice/Projects/my-app/docs/target-plan.md", .userSubdirectory),
+            ("/Users/alice/Documents/deriveddata-notes.md", .userSubdirectory),
+            ("/Users/alice/Projects/my-app/target/debug/bin", .userDevBuildArtifact),
+            ("/Users/alice/Projects/Demo/.build/arm64", .userDevBuildArtifact),
+            ("/Users/alice/Library/Developer/Xcode/DerivedData/App/Build", .userDevBuildArtifact),
+            ("/Users/alice/Projects/web/node_modules/pkg", .userDevBuildArtifact),
+            ("/Users/alice/Library/Caches/../../../Library/Caches/sys", .systemOrRootLocation)
+        ]
+
+        for entry in matrix {
+            let protocolCategory = try ProtocolV1Codec.classifyAndMaskPath(entry.path, homeDirectory: home)
+            let adapterCategory = StorageNLQueryIndexAdapter.classifyCategory(
+                for: entry.path,
+                knownHomeDirectory: home
+            )
+            #expect(protocolCategory == entry.expected)
+            #expect(adapterCategory == protocolCategory)
+        }
+    }
+
+    @Test("未提供显式可信用户根时保守归类为系统位置，绝不从扫描根反推（#295）")
+    func unknownHomeRootClassifiesConservativelyAndExplicitHomePreservesExactBoundary() async throws {
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil) == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "relative/path") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/Users/alice") == "/Users/alice")
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/Synthetic/Users/alice") == "/Synthetic/Users/alice")
+
+        let context = try TempStorageContext()
+        defer { context.cleanup() }
+        let storage = try StorageActor(databaseURL: context.dbURL)
+
+        // 1. 未知卷根目录扫描：即使内部存在 Library/Caches 与 target，也必须保守归类为 systemOrRootLocation
+        let unknownScanID = try await storage.beginScan(
+            rootPath: "/Volumes/ExternalDisk/Projects/Demo",
+            volumeUUID: UUID(),
+            startedAt: context.referenceDate.addingTimeInterval(-60)
+        )
+        _ = try await storage.appendFileNodes(
+            [
+                FileNode(
+                    parentID: nil,
+                    name: "secret-cache",
+                    path: "/Volumes/ExternalDisk/Projects/Demo/Library/Caches/secret-cache",
+                    identity: FileIdentity(volumeID: 2, fileID: 1),
+                    fileType: .directory,
+                    size: SizeMetrics(logicalBytes: 1_000, allocatedBytes: 1_000),
+                    timestamps: TimestampSet(modifiedAt: context.referenceDate, firstSeenAt: context.referenceDate),
+                    lastSeenAt: context.referenceDate,
+                    permissionState: .accessible
+                ),
+                FileNode(
+                    parentID: nil,
+                    name: "secret-bin",
+                    path: "/Volumes/ExternalDisk/Projects/Demo/target/secret-bin",
+                    identity: FileIdentity(volumeID: 2, fileID: 2),
+                    fileType: .regularFile,
+                    size: SizeMetrics(logicalBytes: 2_000, allocatedBytes: 2_000),
+                    timestamps: TimestampSet(modifiedAt: context.referenceDate, firstSeenAt: context.referenceDate),
+                    lastSeenAt: context.referenceDate,
+                    permissionState: .accessible
+                )
+            ],
+            scanID: unknownScanID
+        )
+        try await storage.finishScan(id: unknownScanID, status: .completed, finishedAt: context.referenceDate, inaccessibleCount: 0)
+
+        let unknownAdapter = StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: unknownScanID))
+        let unknownSnapshot = try await unknownAdapter.loadReadOnlySnapshot(maxRecords: 20)
+        #expect(unknownSnapshot.records.count == 2)
+        for record in unknownSnapshot.records {
+            #expect(record.category == .systemOrRootLocation)
+            #expect(!record.displayLabel.contains("ExternalDisk"))
+            #expect(!record.displayLabel.contains("secret"))
+        }
+
+        // 2. 即使扫描根形似 /Synthetic/Users/alice/Projects/Demo，未显式传入 homeDirectory 时仍须保守归类为 systemOrRootLocation
+        let explicitScanID = try await storage.beginScan(
+            rootPath: "/Synthetic/Users/alice/Projects/Demo",
+            volumeUUID: UUID(),
+            startedAt: context.referenceDate.addingTimeInterval(-60)
+        )
+        _ = try await storage.appendFileNodes(
+            [
+                FileNode(
+                    parentID: nil,
+                    name: "secret-nested-cache",
+                    path: "/Synthetic/Users/alice/Projects/Demo/Library/Caches/secret-nested-cache",
+                    identity: FileIdentity(volumeID: 3, fileID: 1),
+                    fileType: .directory,
+                    size: SizeMetrics(logicalBytes: 1_000, allocatedBytes: 1_000),
+                    timestamps: TimestampSet(modifiedAt: context.referenceDate, firstSeenAt: context.referenceDate),
+                    lastSeenAt: context.referenceDate,
+                    permissionState: .accessible
+                ),
+                FileNode(
+                    parentID: nil,
+                    name: "secret-build",
+                    path: "/Synthetic/Users/alice/Projects/Demo/.build",
+                    identity: FileIdentity(volumeID: 3, fileID: 2),
+                    fileType: .directory,
+                    size: SizeMetrics(logicalBytes: 2_000, allocatedBytes: 2_000),
+                    timestamps: TimestampSet(modifiedAt: context.referenceDate, firstSeenAt: context.referenceDate),
+                    lastSeenAt: context.referenceDate,
+                    permissionState: .accessible
+                )
+            ],
+            scanID: explicitScanID
+        )
+        try await storage.finishScan(id: explicitScanID, status: .completed, finishedAt: context.referenceDate, inaccessibleCount: 0)
+
+        let implicitAdapter = StorageNLQueryIndexAdapter(
+            storage: storage,
+            source: .scan(scanID: explicitScanID)
+        )
+        let implicitSnapshot = try await implicitAdapter.loadReadOnlySnapshot(maxRecords: 20)
+        #expect(implicitSnapshot.records.count == 2)
+        #expect(implicitSnapshot.records.allSatisfy { $0.category == .systemOrRootLocation })
+        assertStrictlyRedacted(implicitSnapshot.records)
+
+        // 3. 显式传入 homeDirectory 时，深层目录按用户根精确区分同名 Library/Caches 与真实 .build
+        let explicitAdapter = StorageNLQueryIndexAdapter(
+            storage: storage,
+            source: .scan(scanID: explicitScanID),
+            homeDirectory: "/Synthetic/Users/alice"
+        )
+        let explicitSnapshot = try await explicitAdapter.loadReadOnlySnapshot(maxRecords: 20)
+        #expect(explicitSnapshot.records.count == 2)
+        let categories = Set(explicitSnapshot.records.map(\.category))
+        #expect(categories == [.userSubdirectory, .userDevBuildArtifact])
+        assertStrictlyRedacted(explicitSnapshot.records)
 
         try await storage.close()
     }

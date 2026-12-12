@@ -133,6 +133,58 @@ final class AIProtocolV1Tests: XCTestCase {
         XCTAssertEqual(sentData, preview.canonicalRequestData)
     }
 
+    func testClassifyAndMaskPathUsesExactHomeAndComponentBoundaries() throws {
+        let home = "/Users/alice"
+        let cases: [(path: String, expected: AIPathCategory)] = [
+            // 标准用户库目录
+            ("/Users/alice/Library/Caches", .userLibraryCache),
+            ("/Users/alice/Library/Caches/com.example", .userLibraryCache),
+            ("/Users/alice/Library/Logs/app.log", .userLibraryLogs),
+            ("/Users/alice/Library/Containers/com.example/Data", .userLibraryContainer),
+            // 系统级与其他用户目录
+            ("/Library/Caches/com.apple.foo", .systemOrRootLocation),
+            ("/System/Library/Caches/bar", .systemOrRootLocation),
+            ("/Library/Logs/sys.log", .systemOrRootLocation),
+            ("/Users/bob/Library/Caches/x", .systemOrRootLocation),
+            ("/Users/alice2/Library/Caches/x", .systemOrRootLocation),
+            // 同名深层目录与伪前缀
+            ("/Users/alice/Projects/demo/Library/Caches/item", .userSubdirectory),
+            ("/Users/alice/Projects/demo/Library/Logs/item", .userSubdirectory),
+            ("/Users/alice/Projects/demo/Library/Containers/item", .userSubdirectory),
+            ("/Users/alice/Library/CachesBackup/item", .userSubdirectory),
+            // Agent 工作区精确边界
+            ("/Users/alice/.codex/sessions", .userAgentWorkspace),
+            ("/Users/alice/.claude/projects", .userAgentWorkspace),
+            ("/Users/alice/.gemini/cache", .userAgentWorkspace),
+            ("/Users/alice/.agent/run", .userAgentWorkspace),
+            ("/Users/alice/.codex-notes/todo.md", .userSubdirectory),
+            // 普通项目文档与含子串名称（不得误判为构建产物）
+            ("/Users/alice/Projects/my-app/README.md", .userSubdirectory),
+            ("/Users/alice/Projects/my-app/docs/target-plan.md", .userSubdirectory),
+            ("/Users/alice/Documents/retarget/notes.txt", .userSubdirectory),
+            ("/Users/alice/Documents/deriveddata-notes.md", .userSubdirectory),
+            ("/Users/alice/Documents/node_modules_guide.md", .userSubdirectory),
+            // 真实构建产物精确组件
+            ("/Users/alice/Projects/my-app/target", .userDevBuildArtifact),
+            ("/Users/alice/Projects/my-app/target/debug/bin", .userDevBuildArtifact),
+            ("/Users/alice/Projects/Demo/.build/arm64", .userDevBuildArtifact),
+            ("/Users/alice/Library/Developer/Xcode/DerivedData/App/Build", .userDevBuildArtifact),
+            ("/Users/alice/Projects/web/node_modules/pkg", .userDevBuildArtifact),
+            // 路径穿越越出用户根目录
+            ("/Users/alice/Library/Caches/../../../Library/Caches/sys", .systemOrRootLocation)
+        ]
+
+        for entry in cases {
+            let actual = try ProtocolV1Codec.classifyAndMaskPath(entry.path, homeDirectory: home)
+            XCTAssertEqual(actual, entry.expected, "路径归类不符合预期: \(entry.path)")
+        }
+
+        // "/" 作为 homeDirectory 被 HardcodedDenylist 判定为非法主目录（fail-closed 拒收）
+        XCTAssertThrowsError(
+            try ProtocolV1Codec.classifyAndMaskPath("/Library/Caches/sys", homeDirectory: "/")
+        )
+    }
+
     func testUpstreamAndKeychainErrorsMapToFixedLocalMessages() async throws {
         let target = AITargetSafetyContext(
             rawPath: "/Users/alice/Library/Caches/com.example.tool",
