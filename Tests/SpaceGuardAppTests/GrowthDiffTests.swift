@@ -3966,6 +3966,8 @@ extension GrowthDiffTests {
         XCTAssertEqual(changes.appeared.map { Data($0.path.utf8) }, ["/fixture/appeared", "/fixture/é"].map { Data($0.utf8) })
         XCTAssertEqual(changes.disappeared.map { Data($0.path.utf8) }, ["/fixture/disappeared", "/fixture/e\u{301}"].map { Data($0.utf8) })
         XCTAssertEqual(changes.uncertainPathCount, 4)
+        XCTAssertEqual(changes.appeared(in: .allocated).map(\.allocatedBytes), [30, nil])
+        XCTAssertEqual(changes.disappeared(in: .allocated).map(\.allocatedBytes), [30, nil])
     }
 
     func testSelectedDirectoryPresenceCapsDisplayAndRejectsUnverifiedScopes() {
@@ -3994,6 +3996,82 @@ extension GrowthDiffTests {
             XCTAssertEqual(SelectedDirectoryPresenceChanges.from(
                 .comparison(current: unverified, baseline: baseline, actualSpan: 7200), window: .oneHour
             ), .insufficientEvidence)
+        }
+    }
+
+    @MainActor
+    func testSelectedDirectoryPresenceSizeUsesWholeSetsAndSwitchesWithoutLoading() throws {
+        let later: [RankingMeasurement] = (2...71).map {
+            .init("/fixture/new-\($0)", UInt64($0), $0 == 71 ? 4900 : 20)
+        }
+        let earlier: [RankingMeasurement] = (102...171).map {
+            .init("/fixture/old-\($0)", UInt64($0), $0 == 171 ? 4800 : 30)
+        }
+        let source: ScanSnapshotHistoryRead = .comparison(
+            current: rankingBatch(later, id: 2), baseline: rankingBatch(earlier), actualSpan: 7200
+        )
+        guard case let .compared(value) = SelectedDirectoryPresenceChanges.from(source, window: .oneHour) else {
+            return XCTFail("应保留完整可比的存在性结果")
+        }
+        XCTAssertEqual(value.appearedCount, 70)
+        XCTAssertEqual(value.disappearedCount, 70)
+        XCTAssertFalse(value.appeared.contains { $0.path == "/fixture/new-71" })
+        XCTAssertFalse(value.disappeared.contains { $0.path == "/fixture/old-171" })
+        let newest = value.appeared(in: .allocated)
+        let oldest = value.disappeared(in: .allocated)
+        XCTAssertEqual(newest.count, 50)
+        XCTAssertEqual(oldest.count, 50)
+        XCTAssertEqual(newest.first, .init(path: "/fixture/new-71", allocatedBytes: 4900))
+        XCTAssertEqual(oldest.first, .init(path: "/fixture/old-171", allocatedBytes: 4800))
+        XCTAssertEqual(Array(newest.dropFirst()), Array(value.appeared.prefix(49)))
+        XCTAssertEqual(value.appeared(in: .path), value.appeared)
+        XCTAssertEqual(value.disappeared(in: .path), value.disappeared)
+
+        _ = NSApplication.shared
+        for english in [true, false] {
+            let page = SelectedDirectoryPresenceChangesView(changes: .compared(value), isEnglish: english, order: .allocated)
+            let host = NSHostingView(rootView: page)
+            host.frame = NSRect(x: 0, y: 0, width: 560, height: 800)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(host.window)
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertEqual(page.sizeLabel(nil), english ? "Allocated: Unknown" : "已分配大小：未知")
+            XCTAssertEqual(page.sizeLabel(0), english ? "Allocated: 0 B" : "已分配大小：0 字节")
+        }
+    }
+
+    func testSelectedDirectoryPresenceSizeRejectsUnverifiedAmountsButKeepsPresence() throws {
+        let current = rankingBatch([
+            .init("/fixture/zero", 2, 0), .init("/fixture/unknown", 3, nil),
+            .init("/fixture/time", 4, 40), .init("/fixture/identity", 5, 50),
+            .init("/fixture/e\u{301}", 6, 100), .init("/fixture/é", 7, 100)
+        ], id: 2, threshold: 0)
+        let baseline = rankingBatch([.init("/fixture/old", 8, 60)], threshold: 0)
+        let changed = current.snapshots.map { snapshot in
+            DirectorySnapshot(
+                identity: snapshot.path == "/fixture/identity" ? .init(volumeID: 42, fileID: 99) : snapshot.identity,
+                path: snapshot.path, capturedAt: snapshot.path == "/fixture/time" ? snapshot.capturedAt - 1 : snapshot.capturedAt,
+                allocatedBytes: snapshot.allocatedBytes, fileCount: 0
+            )
+        }
+        for validRoot in [true, false] {
+            let candidate = ScanSnapshotBatch(scan: current.scan, coverage: current.coverage,
+                directories: current.directories, snapshots: validRoot ? changed : Array(changed.dropFirst()))
+            let source: ScanSnapshotHistoryRead = .comparison(current: candidate, baseline: baseline, actualSpan: 7200)
+            guard case let .compared(value) = SelectedDirectoryPresenceChanges.from(source, window: .oneHour) else {
+                return XCTFail("计量缺失不应抹去完整目录存在性")
+            }
+            let rows = value.appeared(in: .allocated)
+            XCTAssertEqual(rows.count, 6)
+            XCTAssertEqual(value.disappeared(in: .allocated).first?.allocatedBytes, 60)
+            if validRoot {
+                XCTAssertEqual(rows.map(\.allocatedBytes), [100, 100, 0, nil, nil, nil])
+                XCTAssertEqual(rows.map(\.id), ["e\u{301}", "é", "zero", "identity", "time", "unknown"].map {
+                    Data(("/fixture/" + $0).utf8)
+                })
+            } else {
+                XCTAssertTrue(rows.allSatisfy { $0.allocatedBytes == nil })
+            }
         }
     }
 
@@ -4029,8 +4107,8 @@ extension GrowthDiffTests {
         capture.select(fixture.root)
         await capture.captureAndSave()
         let expected: SelectedDirectoryPresenceChanges = .compared(.init(
-            appeared: [.init(path: new.path)], disappeared: [.init(path: old.path)],
-            appearedCount: 1, disappearedCount: 1, uncertainPathCount: 0
+            appeared: [.init(path: new.path, allocatedBytes: 0)],
+            disappeared: [.init(path: old.path, allocatedBytes: 0)], uncertainPathCount: 0
         ))
         XCTAssertEqual(capture.presenceChanges, expected)
         try await stored.close()

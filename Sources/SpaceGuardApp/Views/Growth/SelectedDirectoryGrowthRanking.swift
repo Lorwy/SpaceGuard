@@ -72,6 +72,12 @@ enum SelectedDirectoryGrowthRanking: Equatable {
         return root.identity == proof.rootIdentity && root.capturedAt == date && root.allocatedBytes == proof.rootAllocatedBytes
     }
 
+    /// 仅向同一批次的存在性列表投影已核实占用，不把缺记录补成零。
+    static func verifiedAllocations(_ batch: ScanSnapshotBatch) -> [Data: Int64] {
+        guard verifiedRoot(batch) else { return [:] }
+        return measurements(batch).byPath.mapValues(\.allocatedBytes)
+    }
+
     private struct Measurements {
         var keys: Set<Data> = []
         var byPath: [Data: DirectorySnapshot] = [:]

@@ -4,12 +4,15 @@ import SpaceGuardStorage
 
 /// 只比较两次已核验的目录存在观测，不推断新增、移除或移动的具体操作及发生时点。
 enum SelectedDirectoryPresenceChanges: Equatable {
+    enum Order: Hashable { case path, allocated }
+
     struct Row: Equatable, Identifiable {
         let path: String
+        let allocatedBytes: Int64?
         var id: Data { Data(path.utf8) }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.path.utf8.elementsEqual(rhs.path.utf8)
+            lhs.path.utf8.elementsEqual(rhs.path.utf8) && lhs.allocatedBytes == rhs.allocatedBytes
         }
     }
 
@@ -19,6 +22,31 @@ enum SelectedDirectoryPresenceChanges: Equatable {
         let appearedCount: Int
         let disappearedCount: Int
         let uncertainPathCount: Int
+        private let largestAppeared: [Row]
+        private let largestDisappeared: [Row]
+
+        init(appeared: [Row], disappeared: [Row], uncertainPathCount: Int) {
+            func page(_ rows: [Row], order: Order) -> [Row] {
+                let sorted = rows.sorted {
+                    if order == .allocated, $0.allocatedBytes != $1.allocatedBytes {
+                        return ($0.allocatedBytes ?? -1) > ($1.allocatedBytes ?? -1)
+                    }
+                    return $0.path.utf8.lexicographicallyPrecedes($1.path.utf8)
+                }
+                return Array(sorted.prefix(visibleLimitPerDirection))
+            }
+            // 先按各自口径处理完整集合，不能从路径已截断的第一页生成大小榜。
+            self.appeared = page(appeared, order: .path)
+            self.disappeared = page(disappeared, order: .path)
+            largestAppeared = page(appeared, order: .allocated)
+            largestDisappeared = page(disappeared, order: .allocated)
+            appearedCount = appeared.count
+            disappearedCount = disappeared.count
+            self.uncertainPathCount = uncertainPathCount
+        }
+
+        func appeared(in order: Order) -> [Row] { order == .path ? appeared : largestAppeared }
+        func disappeared(in order: Order) -> [Row] { order == .path ? disappeared : largestDisappeared }
     }
 
     case insufficientEvidence
@@ -41,6 +69,8 @@ enum SelectedDirectoryPresenceChanges: Equatable {
               currentDate.timeIntervalSince(baselineDate) == span,
               let newer = index(current), let older = index(baseline) else { return .insufficientEvidence }
 
+        let laterBytes = SelectedDirectoryGrowthRanking.verifiedAllocations(current)
+        let earlierBytes = SelectedDirectoryGrowthRanking.verifiedAllocations(baseline)
         var appeared: [Row] = []
         var disappeared: [Row] = []
         var uncertain = 0
@@ -52,23 +82,15 @@ enum SelectedDirectoryPresenceChanges: Equatable {
             case let (.some(now), nil):
                 // 另一端仍见同一身份，可能是移动或目录别名变化，不给出净增。
                 if older.identities.contains(now.identity) { uncertain += 1 }
-                else { appeared.append(Row(path: now.path)) }
+                else { appeared.append(Row(path: now.path, allocatedBytes: laterBytes[pathKey])) }
             case let (nil, .some(before)):
                 if newer.identities.contains(before.identity) { uncertain += 1 }
-                else { disappeared.append(Row(path: before.path)) }
+                else { disappeared.append(Row(path: before.path, allocatedBytes: earlierBytes[pathKey])) }
             case (nil, nil):
                 break
             }
         }
-        let appearedCount = appeared.count
-        let disappearedCount = disappeared.count
-        appeared.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
-        disappeared.sort { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
-        return .compared(Comparison(
-            appeared: Array(appeared.prefix(visibleLimitPerDirection)),
-            disappeared: Array(disappeared.prefix(visibleLimitPerDirection)),
-            appearedCount: appearedCount, disappearedCount: disappearedCount, uncertainPathCount: uncertain
-        ))
+        return .compared(Comparison(appeared: appeared, disappeared: disappeared, uncertainPathCount: uncertain))
     }
 
     private struct Index {
