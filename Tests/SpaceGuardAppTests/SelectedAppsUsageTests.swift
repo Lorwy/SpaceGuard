@@ -141,6 +141,98 @@ final class SelectedAppsUsageTests: XCTestCase {
         }
     }
 
+    func testDifferentSelectedCopiesRetainVerifiedInfoEvenWithoutDateAndClearOnReselection() async throws {
+        _ = NSApplication.shared
+        let second = URL(fileURLWithPath: "/Synthetic/Second.app", isDirectory: true)
+        let calls = OSAllocatedUnfairLock(initialState: [URL]())
+        let reader = Reader(observe: { url in
+            if url == second {
+                return (.init(name: "Editor", bundleID: "example.editor", version: nil),
+                        .init(volumeID: 2, fileID: 1, bundleID: "example.editor"))
+            }
+            return Self.sample()
+        }, lookup: { [date] url in
+            calls.withLock { $0.append(url) }
+            if url == second { return nil }
+            return .init(path: url.path, bundleID: "example.editor", lastOpened: date)
+        })
+        for english in [false, true] {
+            let controller = Controller(reader: reader)
+            let view = SelectedAppsUsageView(controller: controller, close: {})
+                .environment(\.locale, Locale(identifier: english ? "en" : "zh-Hans"))
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 500, height: 700)
+            controller.choose([app, second])
+            let pending = try batch(controller)
+            await controller.confirm(pending)?.value
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(host.window)
+            guard case .loaded(let result) = controller.phase else { return XCTFail("未完成") }
+            XCTAssertEqual(result.known.map(\.path), [app.path])
+            XCTAssertEqual(result.unknownPaths, [second.path])
+            let firstInfo = try XCTUnwrap(result.details(at: app.path))
+            let secondInfo = try XCTUnwrap(result.details(at: second.path))
+            XCTAssertEqual(firstInfo.version, "1")
+            XCTAssertEqual(secondInfo.versionText(isEnglish: english), english ? "Unknown" : "未知")
+            XCTAssertEqual(secondInfo.installation.displayName, "Editor")
+            XCTAssertEqual(secondInfo.installation.installation.bundleID, "example.editor")
+            for item in [firstInfo, secondInfo] {
+                XCTAssertTrue(item.hasAnotherCopy)
+                let warning = try XCTUnwrap(item.notice(isEnglish: english))
+                XCTAssertTrue(warning.contains(english ? "selected copy" : "本次所选"))
+                XCTAssertTrue(warning.contains(english ? "unverified" : "归属未核实"))
+            }
+            controller.choose([second])
+            XCTAssertNil(controller.confirm(pending))
+            await controller.confirm(try batch(controller))?.value
+            host.layoutSubtreeIfNeeded()
+            guard case .loaded(let replacement) = controller.phase else { return XCTFail("未替换") }
+            XCTAssertNil(replacement.details(at: app.path))
+            let item = try XCTUnwrap(replacement.details(at: second.path))
+            XCTAssertNil(item.notice(isEnglish: english))
+            XCTAssertTrue(replacement.known.isEmpty)
+        }
+        XCTAssertEqual(calls.withLock { $0 }, [app, second, second, app, second, second])
+    }
+
+    func testAliasesConflictsAndByteDistinctIdentifiersDoNotCreateWarnings() throws {
+        let second = URL(fileURLWithPath: "/Synthetic/Alias.app", isDirectory: true)
+        func result(_ url: URL, _ file: UInt64, _ bundle: String) -> Reader.Result {
+            .init(installation: .init(installation: .init(volumeID: 1, fileID: file, bundleID: bundle),
+                                      displayName: "Editor", path: url.path), version: "3", date: date)
+        }
+        let first = result(app, 1, "example.é")
+        for other in [result(second, 1, "example.é"), result(second, 2, "example.e\u{301}"),
+                      result(second, 3, "other"), result(second, 0, "example.é"), nil] {
+            let comparison = Controller.Comparison([(app, first), (second, other)], now: date, calendar: .current)
+            let info = try XCTUnwrap(comparison.details(at: app.path))
+            XCTAssertFalse(info.hasAnotherCopy)
+            XCTAssertNil(comparison.details(at: second.path)?.notice(isEnglish: false))
+            if other?.installation.installation.fileID == 1 {
+                XCTAssertTrue(comparison.known.isEmpty)
+                XCTAssertEqual(comparison.details(at: second.path)?.version, "3")
+            }
+        }
+        let conflict = Controller.Comparison([(app, first), (app, result(app, 2, "example.é"))],
+                                             now: date, calendar: .current)
+        XCTAssertNil(conflict.details(at: app.path))
+        XCTAssertTrue(conflict.known.isEmpty)
+    }
+
+    func testChangedVersionOrNameCannotSupplyBasicInfo() {
+        for changeVersion in [true, false] {
+            let observed = OSAllocatedUnfairLock(initialState: false)
+            let reader = Reader(observe: { _ in
+                let first = observed.withLock { state in defer { state = true }; return !state }
+                let sample = Self.sample()
+                if first { return sample }
+                return (.init(name: changeVersion ? "Editor" : "Other", bundleID: "example.editor",
+                              version: changeVersion ? "2" : "1"), sample.installation)
+            }, lookup: { _ in nil })
+            XCTAssertNil(reader.read(app))
+        }
+    }
+
     func testOffscreenComparisonClearsOnDeparture() async throws {
         _ = NSApplication.shared
         let controller = Controller(reader: Reader(observe: { _ in Self.sample() }, lookup: { [date] url in
