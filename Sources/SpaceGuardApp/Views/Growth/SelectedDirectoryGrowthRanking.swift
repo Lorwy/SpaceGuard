@@ -15,12 +15,16 @@ enum SelectedDirectoryGrowthRanking: Equatable {
 
     /// 只接受历史读取器给出、且仍与界面所选窗口一致的两端比较，不自行猜测新增或移除。
     static func from(_ result: ScanSnapshotHistoryRead?, window: GrowthTimeWindow) -> Self? {
+        from(result, mode: .fixed(window))
+    }
+
+    static func from(_ result: ScanSnapshotHistoryRead?, mode: GrowthHistoryMode) -> Self? {
         guard case let .comparison(current, baseline, span) = result else { return nil }
         guard current.hasSameComparisonScope(as: baseline),
               complete(current), complete(baseline),
               let currentDate = current.scan.finishedAt,
               let baselineDate = baseline.scan.finishedAt,
-              span.isFinite, span >= window.timeInterval,
+              span.isFinite, span >= mode.minimumSpan,
               currentDate.timeIntervalSince(baselineDate) == span else {
             return .insufficientEvidence
         }
@@ -54,6 +58,18 @@ enum SelectedDirectoryGrowthRanking: Equatable {
             && batch.directories.contains {
                 $0.path.utf8.elementsEqual(batch.scan.rootPath.utf8) && $0.identity == proof.rootIdentity
             }
+    }
+
+    static func verifiedRoot(_ batch: ScanSnapshotBatch) -> Bool {
+        guard complete(batch), batch.directories.count <= 10_000, batch.snapshots.count <= 10_000,
+              let date = batch.scan.finishedAt, date.timeIntervalSinceReferenceDate.isFinite else { return false }
+        let path = batch.scan.rootPath.utf8
+        guard batch.directories.lazy.filter({ $0.path.utf8.elementsEqual(path) }).count == 1 else { return false }
+        let roots = batch.snapshots.filter { $0.path.utf8.elementsEqual(path) }
+        let proof = batch.coverage
+        if proof.rootAllocatedBytes < proof.minimumAllocatedBytes { return roots.isEmpty }
+        guard roots.count == 1, let root = roots.first else { return false }
+        return root.identity == proof.rootIdentity && root.capturedAt == date && root.allocatedBytes == proof.rootAllocatedBytes
     }
 
     private struct Measurements {
