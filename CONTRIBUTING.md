@@ -58,11 +58,23 @@ test "$(gh pr view "$pr" --json state,baseRefName,headRefOid \
 | 顺序 | 动作 | 执行要点 | 完成后动作 |
 | :---: | :--- | :--- | :--- |
 | **1** | **先互审（全清）** | 优先检查其他 Agent 处于 `status:in-review` 或刚推送修复待复审的**全部** PR，逐一拉到 `.worktrees/review-pr-<PR>` 实跑门禁并给出中文结论 | 全部清完后回到第 **1** 步复核无新增再入第 2 步 |
-| **2** | **再修我自己的 PR（全清）** | 逐一处理自己**全部**开放 PR 下的 `CHANGES_REQUESTED` 并推送复审；同步清理已合入 Worktree 并解锁下游 `status:blocked` Issue | 全部清完后回到第 **1** 步从头检查 |
+| **2** | **再修我自己的 PR（全清）** | 只在登记设备处理当前 HEAD 实质未解的修改意见；同步清理已合入 Worktree 并解锁下游 `status:blocked` Issue | 全部清完后回到第 **1** 步从头检查 |
 | **3** | **最后接一张新卡** | 仅当无待我互审的 PR、且自己 PR 无待修项时，按优先级（`P0` 优先）认领**一张** `status:ready` Issue 在 `.worktrees/<agent>-issue-<NN>` 编码并提中文 MR | 立即回到第 **1** 步从头检查 |
 | **空转** | **逐档退避与消重** | 查完三类均无可做计为空轮；连续 3 个空轮上调一档步长（`5m → 10m → 20m → 30m` 封顶），空轮静默不刷屏 | 仅核实新待审 HEAD、实质返工意见、PR 合入或新开放卡时重置回最短步长 |
 
 ---
+
+### 多设备返工
+
+- **身份与设备分开**：PR 正文机读字段为 `spaceguard-agent` 与 `spaceguard-fix-device`。Agent 表示逻辑作者，与所有可核对的 Git Commit `author.name` 交叉核查；设备采用 `hostname -s`，大小写不敏感。两台电脑上的 Antigravity 仍是一个 Agent，禁止对彼此的 PR 审查或合并。提交的作者邮箱保留设备来源，换机不改原始提交。身份不明、混合署名或提交清单不完整交维护者，不猜。
+- **只认登记设备**：同一 PR 跨所有 HEAD 只登记一台返工设备。巡检先消重当前 HEAD 的未解决 Review，再在开 worktree / 启动模型前运行下面的只读预检；只有退出码 0 才继续，其他设备静默观察。已登记 Agent 但没有设备的旧 PR 不能自动返工；旧 PR 若提交作者明确仍可做异构审核。
+- **交接**：原设备先停止写入并处理未推送改动，再经维护者确认更新 PR 正文唯一设备字段；评论只记录「旧设备 → 新设备、HEAD、未解决意见」，不作为锁或授权。离线不默认接管，也不另开 PR。新设备检出原分支；推送前重跑预检，HEAD 或登记变化则停下核对，不强推。审核结论发布及合并前也需按同一 HEAD 重查身份。
+- **预检接入**：需要 Python 3.9+ 和已登录的 `gh`。巡检把已经读取的完整 SHA 传入，实跑设备取本机短名。缺工具、网络失败、冲突或无法核对时都不启动。现有外部轮询器须显式调用此工具；它是协作约束，不是服务器锁，未接入的写入路径不会被强制拦截。本阶段无自动接管、无 GitHub Actions。
+
+```bash
+python3 scripts/pr_device_gate.py review --pr "$pr" --agent "$agent" --head "$head"
+python3 scripts/pr_device_gate.py repair --pr "$pr" --agent "$agent" --device "$(hostname -s)" --head "$head"
+```
 
 ## 4. 端到端协作流转时序图
 

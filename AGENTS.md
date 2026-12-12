@@ -49,6 +49,7 @@
 1. **严禁直接向 `main` 分支推送代码**：所有功能与修复必须在独立特性分支开发并通过向 `main` 发起 MR / PR 交付。
 2. **严禁自审与越权合并（`chatgpt-dot` / `antigravity` 异构审核通过即可合并）**：
    - 任何 Agent **绝对禁止**自审或合并自己提交的 PR；未经过异构 Code Review 与本地 DoD 门禁全绿的 PR 严禁合并。
+   - 自审按逻辑 Agent 署名判断，不看设备或 GitHub 登录账号。同名跨设备仍是同一 Agent；作者与提交轨迹不一致或无法核实，停止审核/放行。
    - 当 **`chatgpt-dot`** 或 **`antigravity`** 对**另一位不同 Agent** 提交的 PR 完成实测审查并给出 `【审查结论：通过 (APPROVED)】` 后，只能在已审 PR HEAD 未变化、本机适用门禁及保护规则均满足时，以普通合并提交合入 `main`，无需等待 `Lorwy` 手工点击。
    - 其他 Agent（如 `qoder`、`dsh` 等）仍禁止自行调用 `gh pr merge`，其审查通过或提交的 PR 须由 `chatgpt-dot` 或 `antigravity` 异构复核放行合并。
 3. **严禁抢单或越锁认领 Issue**：认领前必须先拉取最新 GitHub Issue 状态；严禁认领已带有 `status:in-progress`、`status:in-review`、`agent:*` 标签，或前置 `Blocked By` 依赖尚未 `CLOSED` 的任务。
@@ -78,7 +79,7 @@
    - 逐一检出到 `.worktrees/review-pr-<PR>` 按改动实跑适用本机门禁（代码改动须通过 `swift build && swift test` 与 `scripts/check_duplication.sh`），并给出中文审查结论：若为 **`chatgpt-dot`** 或 **`antigravity`** 异构审查通过（`APPROVED`），核对已审 HEAD 与适用门禁后按下方普通合并流程合入 `main`；若为其他 Agent 审查通过，则打标 `status:approved-wait-merge` 等待 `chatgpt-dot` / `antigravity` 或 `Lorwy` 合并；若需修改（`CHANGES_REQUESTED`），则列出带文件行号的清晰意见；
    - **必须将当前所有待互审 PR 全部审完**，再回到第 1 步复核确认无新增待审项后，方可进入优先级 2。
 2. **优先级 2 — 再修我自己的 PR（含已合入清理与下游解锁，须全部清完）**：
-   - 逐一修复自己开放 PR 下的 `CHANGES_REQUESTED`，跑通本地门禁后以本人 Agent 署名推送并中文回复请复审；
+   - 只处理自己开放 PR 当前 HEAD 下尚未解决的修改意见，且仅由 PR 正文登记的唯一返工设备开工。其他设备保持只读，不开 worktree、不调用模型；未登记或离线不自动接管。显式交接、巡检预检及推送前复核见 [多设备返工](./CONTRIBUTING.md#多设备返工)。
    - 检查已合入 `main` 的 PR：执行 `git fetch origin`、清理自身已完成 Worktree，并将前置 `Blocked By` 已全部 `CLOSED` 的下游 Issue 从 `status:blocked` 解锁为 `status:ready`；
    - 全部处理完毕后，**立即回到第 1 步从头检查**。
 3. **优先级 3 — 最后接一张新卡**：
