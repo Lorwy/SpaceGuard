@@ -38,27 +38,45 @@ extension FeatureLedger {
         }
     }
 
+    /// 同一批应用身份和归属边共享一个 SQLite 事务；仅提交成功后返回行 ID。
+    /// 构造边使用本批应用顺序对应的行 ID，不跨 actor 暂停。
+    package func recordOwnershipSnapshot(
+        apps: [AppIdentity], makeEdges: @Sendable ([Int64]) -> [OwnershipEdge]
+    ) throws -> [Int64] {
+        try database.transaction {
+            let appIDs = try apps.map { try recordAppIdentity($0) }
+            try insertOwnershipEdges(makeEdges(appIDs))
+            return appIDs
+        }
+    }
+
     /// 将一组归属证据原子写入；迟到的证据不能覆盖较新的置信度或最后确认时间。
     public func recordOwnershipEdges(_ edges: [OwnershipEdge]) throws {
         try database.transaction {
-            _ = try database.batchInsert(
-                """
-                INSERT INTO OwnershipEdge
-                    (file_node_id, app_identity_id, evidence_type, confidence, first_seen_at, last_verified_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(file_node_id, app_identity_id, evidence_type) DO UPDATE SET
-                    confidence = CASE WHEN excluded.last_verified_at >= OwnershipEdge.last_verified_at
-                        THEN excluded.confidence ELSE OwnershipEdge.confidence END,
-                    first_seen_at = MIN(excluded.first_seen_at, OwnershipEdge.first_seen_at),
-                    last_verified_at = MAX(excluded.last_verified_at, OwnershipEdge.last_verified_at)
-                """,
-                records: edges
-            ) { edge in
-                guard (0...1).contains(edge.confidence) else { throw invalid("invalid ownership confidence") }
-                return try [.integer(edge.fileNodeID), .integer(edge.appIdentityID), .text(edge.evidence.rawValue),
-                            .ledgerBits(edge.confidence == 0 ? 0 : edge.confidence.bitPattern),
-                            .ledgerTime(edge.firstSeenAt), .ledgerTime(edge.lastVerifiedAt)]
-            }
+            try insertOwnershipEdges(edges)
+        }
+    }
+
+    /// 调用方须已开启事务，不能在快照批次中再嵌套事务。
+    private func insertOwnershipEdges(_ edges: [OwnershipEdge]) throws {
+        guard !edges.isEmpty else { return }
+        _ = try database.batchInsert(
+            """
+            INSERT INTO OwnershipEdge
+                (file_node_id, app_identity_id, evidence_type, confidence, first_seen_at, last_verified_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_node_id, app_identity_id, evidence_type) DO UPDATE SET
+                confidence = CASE WHEN excluded.last_verified_at >= OwnershipEdge.last_verified_at
+                    THEN excluded.confidence ELSE OwnershipEdge.confidence END,
+                first_seen_at = MIN(excluded.first_seen_at, OwnershipEdge.first_seen_at),
+                last_verified_at = MAX(excluded.last_verified_at, OwnershipEdge.last_verified_at)
+            """,
+            records: edges
+        ) { edge in
+            guard (0...1).contains(edge.confidence) else { throw invalid("invalid ownership confidence") }
+            return try [.integer(edge.fileNodeID), .integer(edge.appIdentityID), .text(edge.evidence.rawValue),
+                        .ledgerBits(edge.confidence == 0 ? 0 : edge.confidence.bitPattern),
+                        .ledgerTime(edge.firstSeenAt), .ledgerTime(edge.lastVerifiedAt)]
         }
     }
 

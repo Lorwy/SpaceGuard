@@ -375,6 +375,58 @@ struct OwnershipGraphTests {
         )
     }
 
+    @Test func persistRollsBackWholeOwnershipBatchWhenMappedNodeIsMissing() async throws {
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+        let bundle = "com.example.atomic"
+        let original = try observation(bundle, id: 501, version: "1", at: 0)
+        let updated = try observation(bundle, id: 501, version: "2", at: 1)
+        let otherCopy = try observation(bundle, id: 502, version: "2", at: 1)
+        let mapping = try await sandbox.seedFileNodes([
+            (original.bundlePath, "App-501.app", original.identity.installation),
+            (otherCopy.bundlePath, "App-502.app", otherCopy.identity.installation)
+        ], observedAt: fixedDate)
+        let originalNodeID = try #require(mapping[original.bundlePath])
+        let otherNodeID = try #require(mapping[otherCopy.bundlePath])
+
+        var originalBuilder = OwnershipGraphBuilder(denylist: HardcodedDenylist(homeDirectory: virtualHome))
+        originalBuilder.addApp(original)
+        var updatedBuilder = OwnershipGraphBuilder(denylist: HardcodedDenylist(homeDirectory: virtualHome))
+        updatedBuilder.addApps([updated, otherCopy])
+        let updatedGraph = updatedBuilder.build()
+
+        let writer = try FeatureLedger(databaseURL: sandbox.databaseURL)
+        let firstIDs = try await originalBuilder.build().persist(to: writer, fileNodeIDsByPath: mapping)
+        let reader = try FeatureLedger(databaseURL: sandbox.databaseURL)
+        let firstEdges = try await reader.ownershipEdges(fileNodeID: originalNodeID)
+        try #require(firstEdges.count == 1)
+        let originalID = try #require(firstIDs[original.installationKey])
+        #expect(firstEdges[0].appIdentityID == originalID)
+
+        let staleMapping = mapping.merging([otherCopy.bundlePath: Int64.max]) { _, new in new }
+        await #expect(throws: SpaceGuardError.self) {
+            try await updatedGraph.persist(to: writer, fileNodeIDsByPath: staleMapping)
+        }
+        let afterFailure = try await reader.appIdentities(bundleID: bundle)
+        #expect(afterFailure.count == 1)
+        #expect(afterFailure.first?.id == originalID)
+        #expect(afterFailure.first?.app.version == "1")
+        #expect(try await reader.ownershipEdges(fileNodeID: originalNodeID) == firstEdges)
+        #expect(try await reader.ownershipEdges(fileNodeID: otherNodeID).isEmpty)
+
+        let successIDs = try await updatedGraph.persist(to: writer, fileNodeIDsByPath: mapping)
+        #expect(successIDs[original.installationKey] == originalID)
+        #expect(successIDs.count == 2)
+        let afterSuccess = try await reader.appIdentities(bundleID: bundle)
+        #expect(afterSuccess.count == 2 && afterSuccess.allSatisfy { $0.app.version == "2" })
+        let otherEdges = try await reader.ownershipEdges(fileNodeID: otherNodeID)
+        #expect(otherEdges.count == 1)
+        #expect(otherEdges.first?.appIdentityID == successIDs[otherCopy.installationKey])
+        #expect(try await updatedGraph.persist(to: writer, fileNodeIDsByPath: mapping) == successIDs)
+        try await reader.close()
+        try await writer.close()
+    }
+
     @Test func duplicateBundleCopyBlocksSharedServiceDirectories() throws {
         let copy1 = try InstalledAppRecord(
             installation: FileIdentity(volumeID: 1, fileID: 1001),

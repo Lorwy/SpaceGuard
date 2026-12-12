@@ -280,25 +280,21 @@ public struct OwnershipGraph: Sendable {
         to ledger: FeatureLedger,
         fileNodeIDsByPath: [String: Int64]
     ) async throws -> [AppInstallationKey: Int64] {
-        var appRowIDs: [AppInstallationKey: Int64] = [:]
         let sortedRecords = appsByKey.sorted { lhs, rhs in
             if lhs.key.bundleID != rhs.key.bundleID { return lhs.key.bundleID < rhs.key.bundleID }
             if lhs.key.volumeID != rhs.key.volumeID { return lhs.key.volumeID < rhs.key.volumeID }
             return lhs.key.fileID < rhs.key.fileID
         }
-        for (key, record) in sortedRecords {
-            let rowID = try await ledger.recordAppIdentity(record.identity)
-            appRowIDs[key] = rowID
-        }
-
-        var storageEdges: [OwnershipEdge] = []
-        for edge in edges {
-            guard let fileNodeID = fileNodeIDsByPath[edge.targetPath],
-                  let appIdentityID = appRowIDs[edge.appInstallationKey] else {
-                continue
-            }
-            storageEdges.append(
-                OwnershipEdge(
+        guard !sortedRecords.isEmpty else { return [:] }
+        let keys = sortedRecords.map(\.key)
+        let appIDs = try await ledger.recordOwnershipSnapshot(apps: sortedRecords.map { $0.value.identity }) { ids in
+            let appRowIDs = Dictionary(uniqueKeysWithValues: zip(keys, ids))
+            return edges.compactMap { edge in
+                guard let fileNodeID = fileNodeIDsByPath[edge.targetPath],
+                      let appIdentityID = appRowIDs[edge.appInstallationKey] else {
+                    return nil
+                }
+                return OwnershipEdge(
                     fileNodeID: fileNodeID,
                     appIdentityID: appIdentityID,
                     evidence: edge.evidence,
@@ -306,13 +302,9 @@ public struct OwnershipGraph: Sendable {
                     firstSeenAt: edge.firstSeenAt,
                     lastVerifiedAt: edge.lastVerifiedAt
                 )
-            )
+            }
         }
-
-        if !storageEdges.isEmpty {
-            try await ledger.recordOwnershipEdges(storageEdges)
-        }
-        return appRowIDs
+        return Dictionary(uniqueKeysWithValues: zip(keys, appIDs))
     }
 
     // MARK: - 内部冲突检测与边收集辅助
