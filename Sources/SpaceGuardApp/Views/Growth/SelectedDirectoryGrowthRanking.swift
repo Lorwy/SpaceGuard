@@ -19,6 +19,18 @@ enum SelectedDirectoryGrowthRanking: Equatable {
     }
 
     static func from(_ result: ScanSnapshotHistoryRead?, mode: GrowthHistoryMode) -> Self? {
+        changes(result, mode: mode)?.growth
+    }
+
+    /// 两个方向共享同一次快照核验；总览仍只取原正增长结果。
+    struct Changes: Equatable {
+        let growth: SelectedDirectoryGrowthRanking
+        let decreases: [Row]
+
+        static let insufficient = Self(growth: .insufficientEvidence, decreases: [])
+    }
+
+    static func changes(_ result: ScanSnapshotHistoryRead?, mode: GrowthHistoryMode) -> Changes? {
         guard case let .comparison(current, baseline, span) = result else { return nil }
         guard current.hasSameComparisonScope(as: baseline),
               complete(current), complete(baseline),
@@ -26,26 +38,33 @@ enum SelectedDirectoryGrowthRanking: Equatable {
               let baselineDate = baseline.scan.finishedAt,
               span.isFinite, span >= mode.minimumSpan,
               currentDate.timeIntervalSince(baselineDate) == span else {
-            return .insufficientEvidence
+            return .insufficient
         }
         let first = measurements(baseline)
         let second = measurements(current)
         let keys = first.keys.union(second.keys)
         var rows: [Row] = []
+        var decreases: [Row] = []
         var compared = 0
         for key in keys {
             guard let before = first.byPath[key], let after = second.byPath[key],
                   before.identity == after.identity else { continue }
             compared += 1
-            if after.allocatedBytes > before.allocatedBytes {
-                rows.append(.init(path: after.path, deltaBytes: after.allocatedBytes - before.allocatedBytes))
-            }
+            let row = Row(path: after.path, deltaBytes: after.allocatedBytes - before.allocatedBytes)
+            if row.deltaBytes > 0 { rows.append(row) }
+            if row.deltaBytes < 0 { decreases.append(row) }
         }
-        guard compared > 0 else { return .insufficientEvidence }
+        guard compared > 0 else { return .insufficient }
         rows.sort {
             $0.deltaBytes == $1.deltaBytes ? $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) : $0.deltaBytes > $1.deltaBytes
         }
-        return .measured(rows: rows, comparableCount: compared, unmeasuredCount: keys.count - compared)
+        decreases.sort {
+            $0.deltaBytes == $1.deltaBytes ? $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) : $0.deltaBytes < $1.deltaBytes
+        }
+        return Changes(
+            growth: .measured(rows: rows, comparableCount: compared, unmeasuredCount: keys.count - compared),
+            decreases: Array(decreases.prefix(5))
+        )
     }
 
     private static func complete(_ batch: ScanSnapshotBatch) -> Bool {

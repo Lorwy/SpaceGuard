@@ -161,9 +161,9 @@ struct GrowthExamplePage: View {
                     current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes
                 ))
             }
-            if let ranking = history.directoryRanking {
+            if let changes = history.directoryChanges {
                 SelectedDirectoryGrowthRankingView(
-                    ranking: ranking, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+                    changes: changes, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
                 )
             }
         case let .baselineUnavailable(current, _):
@@ -416,9 +416,11 @@ final class GrowthHistoryController {
     }
 
     /// 与现有已选目录/窗口的结果共用同一状态，不另存可能过期的排行。
-    var directoryRanking: SelectedDirectoryGrowthRanking? {
-        SelectedDirectoryGrowthRanking.from(result, mode: mode)
+    var directoryChanges: SelectedDirectoryGrowthRanking.Changes? {
+        SelectedDirectoryGrowthRanking.changes(result, mode: mode)
     }
+
+    var directoryRanking: SelectedDirectoryGrowthRanking? { directoryChanges?.growth }
 
     var presenceChanges: SelectedDirectoryPresenceChanges? {
         SelectedDirectoryPresenceChanges.from(result, mode: mode)

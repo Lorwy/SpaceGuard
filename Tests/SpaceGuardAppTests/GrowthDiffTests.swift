@@ -3760,6 +3760,58 @@ extension GrowthDiffTests {
         ], comparableCount: 4, unmeasuredCount: 6))
     }
 
+    @MainActor
+    func testDirectoryDecreasesRankFullSetByMagnitudeAndBytePathOffscreen() throws {
+        let names = ["z", "é", "e\u{301}", "c", "b", "a", "largest", "same"]
+        let before = names.enumerated().map { index, name in
+            RankingMeasurement("/fixture/" + name, UInt64(index + 2), name == "largest" ? 100 : 80)
+        }
+        let after = before.reversed().map { row in
+            RankingMeasurement(row.path, row.identity, row.path == "/fixture/same" ? 80 : 10)
+        }
+        let read = ScanSnapshotHistoryRead.comparison(
+            current: rankingBatch(after, id: 2), baseline: rankingBatch(before), actualSpan: 7200
+        )
+        let changes = try XCTUnwrap(SelectedDirectoryGrowthRanking.changes(read, mode: .fixed(.oneHour)))
+        XCTAssertEqual(changes.growth, .measured(rows: [], comparableCount: 8, unmeasuredCount: 0))
+        XCTAssertEqual(changes.decreases.map(\.deltaBytes), [-90, -70, -70, -70, -70])
+        XCTAssertEqual(changes.decreases.map(\.id),
+                       ["largest", "a", "b", "c", "e\u{301}"].map { Data(("/fixture/" + $0).utf8) })
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.changes(read, mode: .recent), changes)
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.changes(read, mode: .fixed(.twentyFourHours)), .insufficient)
+        _ = NSApplication.shared
+        for english in [true, false] {
+            let view = SelectedDirectoryGrowthRankingView(changes: changes, isEnglish: english)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 480, height: 500)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertNil(host.window)
+        }
+    }
+
+    func testDirectoryDecreasesExcludeReplacementsDisappearancesAndMissingMeasurements() throws {
+        let baseline = rankingBatch([
+            .init("/fixture/down", 2, 80), .init("/fixture/up", 3, 40), .init("/fixture/flat", 4, 30),
+            .init("/fixture/gone", 5, 500), .init("/fixture/newID", 6, 400), .init("/fixture/small", 7, 300),
+            .init("/fixture/noReading", 8, 200), .init("/fixture/e\u{301}", 9, 120)
+        ])
+        let current = rankingBatch([
+            .init("/fixture/down", 2, 10), .init("/fixture/up", 3, 60), .init("/fixture/flat", 4, 30),
+            .init("/fixture/newID", 16, 10), .init("/fixture/small", 7, 9),
+            .init("/fixture/noReading", 8, nil), .init("/fixture/é", 9, 10)
+        ], id: 2)
+        let read = ScanSnapshotHistoryRead.comparison(current: current, baseline: baseline, actualSpan: 7200)
+        let changes = try XCTUnwrap(SelectedDirectoryGrowthRanking.changes(read, mode: .fixed(.oneHour)))
+        XCTAssertEqual(changes.decreases, [.init(path: "/fixture/down", deltaBytes: -70)])
+        XCTAssertEqual(changes.growth, .measured(rows: [.init(path: "/fixture/up", deltaBytes: 20)],
+                                                 comparableCount: 3, unmeasuredCount: 6))
+        let gap = rankingBatch([.init("/fixture/down", 2, 10)], id: 2, missingAccess: 1)
+        XCTAssertEqual(SelectedDirectoryGrowthRanking.changes(
+            .comparison(current: gap, baseline: baseline, actualSpan: 7200), mode: .fixed(.oneHour)
+        ), .insufficient)
+    }
+
     func testSelectedDirectoryRankingDistinguishesNoPositiveGrowthMissingEvidenceAndInvalidScope() {
         let baseline = rankingBatch([.init("/fixture/a", 2, 10)])
         let stable = rankingBatch([.init("/fixture/a", 2, 10)], id: 2)
@@ -4426,10 +4478,13 @@ extension GrowthDiffTests {
             XCTAssertEqual(baseline.scan.finishedAt, now - 20)
             XCTAssertEqual(current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes, delta)
             XCTAssertEqual(rows.map(\.deltaBytes), delta > 0 ? [delta] : [])
+            XCTAssertEqual(viewer.directoryChanges?.decreases.map(\.deltaBytes), delta < 0 ? [delta] : [])
             XCTAssertEqual(changes.appearedCount + changes.disappearedCount + changes.uncertainPathCount, 0)
             viewer.recent = false
             XCTAssertNil(viewer.presenceChanges)
+            XCTAssertNil(viewer.directoryChanges)
             await viewer.refresh()
+            XCTAssertEqual(viewer.directoryChanges?.decreases, [])
             guard case .comparison(_, _, 7200) = viewer.result else { return XCTFail("切回应恢复 1 小时") }
         }
     }
