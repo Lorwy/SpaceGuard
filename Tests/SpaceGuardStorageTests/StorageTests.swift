@@ -489,6 +489,118 @@ struct StorageTests {
         try await store.close()
     }
 
+    @Test func privateHistoryCapacityRollsBackLargeSaveAndKeepsBothRootsReadableAfterReopen() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let root = "/fixture/capped"
+        let other = "/fixture/previously-saved"
+        let volume = UUID()
+        let end = instant.addingTimeInterval(1)
+        let writer = try StorageActor(databaseURL: f.databaseURL, historyWriterLease: true, historyWriteLimitBytes: 4 * 1024 * 1024)
+        let first = try await writeCapacityFixture(to: writer, root: root, volume: volume, end: end)
+        let second = try await writeCapacityFixture(to: writer, root: other, volume: volume, end: end)
+        try await writer.close()
+
+        let bytes = try historyFileBytes(f)
+        let capped = try StorageActor(databaseURL: f.databaseURL, historyWriterLease: true, historyWriteLimitBytes: bytes)
+        // 既有库恰好等于上限；同一根新增长目录项必然新增页，回滚整个写事务。
+        let overflowEnd = end.addingTimeInterval(1)
+        let endState = await #expect(throws: SpaceGuardError.self) {
+            _ = try await writeCapacityFixture(to: capped, root: root, volume: volume, end: overflowEnd, children: 96)
+        }
+        #expect(endState == SQLiteDatabase.historyCapacityExceeded)
+        // 与生产失败分支一样，尝试补写本次失败行；不能遮住同一根的旧快照。
+        let fallback = await #expect(throws: SpaceGuardError.self) {
+            try await capped.recordSelectedHistoryFailure(
+                rootPath: root, volumeUUID: volume, startedAt: end, finishedAt: overflowEnd
+            )
+        }
+        #expect(fallback == SQLiteDatabase.historyCapacityExceeded)
+        try await capped.close()
+        #expect(try historyFileBytes(f) == bytes)
+
+        let raw = try f.database()
+        for table in ["Scan", "FileNode", "DirectorySnapshot", "ScanSnapshotBatch"] {
+            #expect(try integer(raw, "SELECT COUNT(*) FROM \(table)") == 2)
+        }
+        try raw.close()
+        let descriptor = open(f.databaseURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        let reopened = try StorageActor(readOnlyHistoryFrom: descriptor)
+        for (path, id) in [(root, first), (other, second)] {
+            if case let .complete(batch) = try await reopened.latestSnapshotBatch(rootPath: path) {
+                #expect(batch.scan.id == id)
+            } else {
+                Issue.record("超限后已保存的两根目录均须可读取")
+            }
+        }
+        try await reopened.close()
+    }
+
+    @Test func ordinaryHistoryFailuresRespectCapacityAndDoNotChangeOrdinaryStorage() async throws {
+        let f = try Fixture()
+        defer { f.clean() }
+        let seed = try StorageActor(databaseURL: f.databaseURL)
+        try await seed.close()
+        let bytes = try historyFileBytes(f)
+        let capped = try StorageActor(databaseURL: f.databaseURL, historyWriterLease: true, historyWriteLimitBytes: bytes)
+        let end = instant.addingTimeInterval(1)
+        let volume = UUID()
+        try await capped.recordSelectedHistoryFailure(
+            rootPath: "/fixture/small", volumeUUID: volume, startedAt: instant, finishedAt: end
+        )
+        let large = "/fixture/" + String(repeating: "x", count: 24_000)
+        let failure = await #expect(throws: SpaceGuardError.self) {
+            try await capped.recordSelectedHistoryFailure(
+                rootPath: large, volumeUUID: volume, startedAt: instant, finishedAt: end
+            )
+        }
+        #expect(failure == SQLiteDatabase.historyCapacityExceeded)
+        try await capped.close()
+        #expect(try historyFileBytes(f) == bytes)
+
+        let general = try StorageActor(databaseURL: f.databaseURL)
+        guard case .noScan = try await general.latestSnapshotBatch(rootPath: large),
+              case let .unverified(small) = try await general.latestSnapshotBatch(rootPath: "/fixture/small") else {
+            Issue.record("只保留限额内的普通失败记录")
+            return
+        }
+        #expect(small.status == .failed)
+        let id = try await general.beginScan(rootPath: large, startedAt: instant)
+        #expect(try await general.scan(id: id)?.rootPath == large)
+        try await general.close()
+        #expect(try historyFileBytes(f) > bytes)
+    }
+
+    private func historyFileBytes(_ fixture: Fixture) throws -> Int64 {
+        let info = try FileManager.default.attributesOfItem(atPath: fixture.databaseURL.path)
+        return try #require((info[.size] as? NSNumber)?.int64Value)
+    }
+
+    private func writeCapacityFixture(
+        to store: StorageActor, root: String, volume: UUID, end: Date, children: Int = 0
+    ) async throws -> Int64 {
+        let base = directory(root, identity: identity)
+        let nodes = [base] + (0..<children).map { index in
+            directory(
+                root + "/" + String(repeating: "d", count: 180) + "\(index)",
+                identity: FileIdentity(volumeID: identity.volumeID, fileID: UInt64(index + 100))
+            )
+        }
+        let coverage = ScanSnapshotCoverage(
+            volumeUUID: volume, rootIdentity: identity, rootAllocatedBytes: 1, minimumAllocatedBytes: 0,
+            directoryCount: nodes.count
+        )
+        let snapshots = nodes.map {
+            DirectorySnapshot(identity: $0.identity, path: $0.path, capturedAt: end, allocatedBytes: 1, fileCount: 0)
+        }
+        return try await store.saveSelectedHistory(
+            rootPath: root, startedAt: end.addingTimeInterval(-1), finishedAt: end,
+            coverage: coverage, directories: nodes, snapshots: snapshots
+        )
+    }
+
     private func directory(_ path: String, identity: FileIdentity, parent: Int64? = nil) -> FileNode {
         FileNode(
             parentID: parent, name: (path as NSString).lastPathComponent, path: path, identity: identity,
