@@ -649,6 +649,7 @@ public struct PosixScopedSandboxContainerReader: SandboxContainerReading, Sendab
 /// 句柄绑定只读安装包收据 `.plist` 读取器（支持单文件读取与同一目录 FD 枚举防 TOCTOU，超限或损坏均记入 `readFailures`）。
 public struct PosixScopedPackageReceiptReader: PackageReceiptReading, Sendable {
     private let scope: PosixScopedSignalRoot
+    private static let missingPathsReason = "缺少有效收据路径清单，存在覆盖缺口"
 
     /// 创建绑定指定扫描作用域的安装包收据读取器。
     public init(scope: PosixScopedSignalRoot) {
@@ -657,7 +658,12 @@ public struct PosixScopedPackageReceiptReader: PackageReceiptReading, Sendable {
 
     public func readReceipt(atURL receiptURL: URL) throws -> PackageReceiptSignal {
         let parsed = try scope.readPlistDictionary(at: receiptURL)
-        return try buildReceiptSignal(from: parsed.dictionary, canonicalPath: parsed.canonicalPath)
+        let receipt = try buildReceiptSignal(from: parsed.dictionary, canonicalPath: parsed.canonicalPath)
+        // 单文件入口不能携带覆盖诊断，不能将未知清单作为完整收据返回。
+        guard !receipt.coverageGap else {
+            throw SpaceGuardError.invalidPath(path: parsed.canonicalPath, reason: Self.missingPathsReason)
+        }
+        return receipt.signal
     }
 
     public func readReceipts(fromDirectoryURL directoryURL: URL) throws -> PackageReceiptBatchResult {
@@ -708,7 +714,17 @@ public struct PosixScopedPackageReceiptReader: PackageReceiptReading, Sendable {
                     relativePathComponents: [name],
                     displayPath: canonicalPath
                 )
-                receipts.append(try buildReceiptSignal(from: dict, canonicalPath: entryPath))
+                let receipt = try buildReceiptSignal(from: dict, canonicalPath: entryPath)
+                receipts.append(receipt.signal)
+                // 明确的空清单与无法获知清单不同；保留能解析的收据，但不得把未知覆盖记作完整。
+                if receipt.coverageGap {
+                    failures.append(
+                        SignalReadFailure(
+                            path: entryPath, kind: .packageReceipt,
+                            reason: Self.missingPathsReason
+                        )
+                    )
+                }
             } catch {
                 failures.append(
                     SignalReadFailure(
@@ -722,21 +738,23 @@ public struct PosixScopedPackageReceiptReader: PackageReceiptReading, Sendable {
         return PackageReceiptBatchResult(receipts: receipts, readFailures: failures)
     }
 
-    private func buildReceiptSignal(from dictionary: [String: Any], canonicalPath: String) throws -> PackageReceiptSignal {
+    private func buildReceiptSignal(
+        from dictionary: [String: Any], canonicalPath: String
+    ) throws -> (signal: PackageReceiptSignal, coverageGap: Bool) {
         guard let packageID = dictionary["PackageIdentifier"] as? String, !packageID.isEmpty else {
             throw SpaceGuardError.invalidPath(path: canonicalPath, reason: "缺少 PackageIdentifier")
         }
         let prefix = scope.canonicalizePathIfInside((dictionary["InstallPrefixPath"] as? String) ?? "/")
-        let rawPaths = (dictionary["OwnedPaths"] as? [String]) ?? (dictionary["Paths"] as? [String]) ?? []
-        let owned = rawPaths.compactMap { entry -> String? in
+        let primaryPaths = dictionary["OwnedPaths"] as? [String]
+        let rawPaths = primaryPaths ?? (dictionary["Paths"] as? [String])
+        let coverageGap = rawPaths == nil || (dictionary["OwnedPaths"] != nil && primaryPaths == nil)
+        let owned = (rawPaths ?? []).compactMap { entry -> String? in
             let full = entry.hasPrefix("/") ? entry : (prefix == "/" ? "/\(entry)" : "\(prefix)/\(entry)")
             return InstalledAppRecord.normalizeLexicalAbsolutePath(scope.canonicalizePathIfInside(full))
         }
-        return PackageReceiptSignal(
-            packageID: packageID,
-            installPrefixPath: prefix,
-            ownedPaths: owned,
-            receiptPath: canonicalPath
+        return (
+            PackageReceiptSignal(packageID: packageID, installPrefixPath: prefix, ownedPaths: owned, receiptPath: canonicalPath),
+            coverageGap
         )
     }
 }

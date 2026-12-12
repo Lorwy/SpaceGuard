@@ -1351,6 +1351,49 @@ struct OwnershipGraphTests {
         }
     }
 
+    @Test("收据路径清单缺失或不合法时标覆盖不足，明确空清单维持原语义（#291）")
+    func packageReceiptCoverageDistinguishesUnavailableAndExplicitEmptyPathLists() throws {
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+        let directory = try sandbox.createDirectory(relativePath: "Receipts")
+        let fixtures: [(String, [String: Any])] = [
+            ("missing", [:]),
+            ("malformed", ["OwnedPaths": "Library/Caches/not-a-list"]),
+            ("empty", ["OwnedPaths": [String]()]),
+            ("legacy", ["Paths": ["Library/Caches/legacy"]]),
+            ("fallback", ["OwnedPaths": 1, "Paths": ["Library/Caches/fallback"]])
+        ]
+        for (name, fields) in fixtures {
+            var plist = fields
+            plist["PackageIdentifier"] = "com.example.\(name)"
+            plist["InstallPrefixPath"] = sandbox.root.canonicalPath
+            try sandbox.writePlist(plist, to: directory.appendingPathComponent("\(name).plist"))
+        }
+
+        let batch = try sandbox.makeFixtureCollector().loadReceipts(fromDirectoryURL: directory)
+        #expect(Set(batch.receipts.map(\.packageID)) == Set(fixtures.map { "com.example.\($0.0)" }))
+        #expect(Set(batch.readFailures.map { URL(fileURLWithPath: $0.path).lastPathComponent }) == [
+            "missing.plist", "malformed.plist", "fallback.plist"
+        ])
+        #expect(batch.receipts.first { $0.packageID == "com.example.empty" }?.ownedPaths == [])
+        let reader = PosixScopedPackageReceiptReader(scope: sandbox.root)
+        let singleEmpty = try reader.readReceipt(atURL: directory.appendingPathComponent("empty.plist"))
+        #expect(singleEmpty.ownedPaths.isEmpty)
+        #expect(throws: SpaceGuardError.self) {
+            _ = try reader.readReceipt(atURL: directory.appendingPathComponent("missing.plist"))
+        }
+        for name in ["legacy", "fallback"] {
+            let signal = try #require(batch.receipts.first { $0.packageID == "com.example.\(name)" })
+            #expect(signal.ownedPaths == ["\(sandbox.root.canonicalPath)/Library/Caches/\(name)"])
+        }
+
+        var builder = OwnershipGraphBuilder(discoveryCoverage: .complete, denylist: HardcodedDenylist(homeDirectory: virtualHome))
+        builder.addReceiptBatchFailures(batch)
+        let graph = builder.build()
+        #expect(graph.discoveryCoverage == .incomplete)
+        #expect(graph.hasCoverageGap)
+    }
+
     @Test("异常收据导致的覆盖缺失降级绝不削弱共享组件与副本的 R4 强制阻断（#69）")
     func tempDirectoryProductionScopedReadersDegradeCoverageWithoutWeakeningBlocking() throws {
         let sandbox = try TempFixtureSandbox()
