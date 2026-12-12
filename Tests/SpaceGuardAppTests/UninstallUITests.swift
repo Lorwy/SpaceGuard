@@ -127,6 +127,41 @@ final class UninstallUITests: XCTestCase {
     }
 
     @MainActor
+    func testSelectedAppConfirmationBindsDisplayedCopyAndSelectionGeneration() async throws {
+        let reader = ImmediateSelectedAppProbe()
+        let controller = SelectedLocalAppPreviewController { await reader.read($0) }
+        let first = URL(fileURLWithPath: "/Fixture/First/Editor.app", isDirectory: true)
+        let second = URL(fileURLWithPath: "/Fixture/Second/Editor.app", isDirectory: true)
+        XCTAssertEqual(first.lastPathComponent, second.lastPathComponent)
+
+        controller.choose(first)
+        let previous = try XCTUnwrap(controller.pendingConfirmation)
+        XCTAssertEqual(previous.path, "/Fixture/First/Editor.app")
+        controller.choose(second)
+        let cancelled = try XCTUnwrap(controller.pendingConfirmation)
+        XCTAssertEqual(cancelled.path, "/Fixture/Second/Editor.app")
+        XCTAssertNil(controller.confirm(previous))
+        controller.cancel()
+        XCTAssertNil(controller.pendingConfirmation)
+        controller.choose(second)
+        let current = try XCTUnwrap(controller.pendingConfirmation)
+        XCTAssertEqual(cancelled.path, current.path)
+        XCTAssertNotEqual(cancelled, current)
+        XCTAssertNil(controller.confirm(cancelled))
+        let beforeConfirmation = await reader.requests
+        XCTAssertTrue(beforeConfirmation.isEmpty)
+
+        let read = try XCTUnwrap(controller.confirm(current))
+        XCTAssertNil(controller.pendingConfirmation)
+        XCTAssertNil(controller.confirm(current))
+        await read.value
+        let afterConfirmation = await reader.requests
+        XCTAssertEqual(afterConfirmation, [second])
+        XCTAssertEqual(controller.appInfo?.bundleID, "fixture.editor")
+        XCTAssertNil(controller.pendingConfirmation)
+    }
+
+    @MainActor
     func testSelectedAppWithOrdinaryIncompleteMetadataIsUnavailable() async throws {
         let fixture = try makeSelectedAppFixture(includeBundleID: false)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -224,6 +259,15 @@ final class UninstallUITests: XCTestCase {
                                                   applicationGroups: ["group.example.shared"]),
             observedAt: Date(timeIntervalSince1970: 1_765_000_000)
         )
+    }
+}
+
+private actor ImmediateSelectedAppProbe {
+    private(set) var requests: [URL] = []
+
+    func read(_ url: URL) -> SelectedLocalAppInfo {
+        requests.append(url)
+        return .init(name: "Editor", bundleID: "fixture.editor", version: nil)
     }
 }
 
