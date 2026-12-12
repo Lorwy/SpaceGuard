@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 import Foundation
 import SpaceGuardCore
@@ -1556,30 +1557,7 @@ final class CleanFlowTests: XCTestCase {
         )
     }
 
-    // MARK: - 10. #67 进程内实窗强制控件事件验证清理预览、分层确认与不覆盖撤销
-
-    private func requireAppKitPushButtonWindowSupport() throws {
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        try XCTSkipIf(
-            os.majorVersion >= 26,
-            "macOS \(os.majorVersion).\(os.minorVersion) 起 SwiftUI Button 不再暴露为 AppKit NSButton，需在 MBP 上使用 macOS 26 可用无障碍/窗口交互入口补验；本用例保留用于 macOS 15 真实 AppKit 控件回归"
-        )
-    }
-
-    @MainActor
-    private func requireControls<T: NSControl>(
-        _ controls: [T],
-        expectedCount: Int,
-        label: String,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) -> [T]? {
-        guard controls.count == expectedCount else {
-            XCTFail("期望找到 \(expectedCount) 个\(label)，实际找到 \(controls.count) 个", file: file, line: line)
-            return nil
-        }
-        return controls
-    }
+    // MARK: - 10. #67 本进程 AX 离屏实窗强制控件事件验证清理预览、分层确认与不覆盖撤销
 
     private func makeTieredThreeItemManifest(in env: OpsTestEnvironment) throws -> (
         manifest: OperationManifest,
@@ -1648,31 +1626,36 @@ final class CleanFlowTests: XCTestCase {
         minHeight: CGFloat = 1100
     ) -> NSWindow {
         ensureAppReadyForWindowEvents()
+        let offscreenOrigin = NSPoint(x: -10_000, y: -10_000)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: minHeight),
+            contentRect: NSRect(origin: offscreenOrigin, size: NSSize(width: width, height: minHeight)),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.title = "SpaceGuard-CleanFlow-\(UUID().uuidString)"
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
         let host = NSHostingView(rootView: rootView)
         window.contentView = host
         window.layoutIfNeeded()
         let targetHeight = max(minHeight, host.fittingSize.height + 80)
         window.setContentSize(NSSize(width: width, height: targetHeight))
+        window.setFrameOrigin(offscreenOrigin)
+        // 保持离屏透明且不抢焦点，仅用于让 macOS 26 向本进程 AXUIElementCreateApplication(getpid()) 暴露完整 SwiftUI 控件树
         window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-        window.displayIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
         return window
     }
 
     @MainActor
     private func pumpCleanWindow(_ window: NSWindow) {
-        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
-        window.layoutIfNeeded()
     }
 
     @MainActor
@@ -1687,97 +1670,278 @@ final class CleanFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func collectControls<T: NSControl>(of type: T.Type, in root: NSView, matching: (T) -> Bool) -> [(control: T, frame: NSRect)] {
-        var result: [(control: T, frame: NSRect)] = []
-        func walk(_ view: NSView) {
-            if let typed = view as? T, typed.bounds.width > 0, typed.bounds.height > 0, matching(typed) {
-                result.append((typed, typed.convert(typed.bounds, to: root)))
-            }
-            for child in view.subviews {
-                walk(child)
-            }
+    private func findSelfAXWindow(for window: NSWindow) -> AXUIElement? {
+        let selfApp = AXUIElementCreateApplication(getpid())
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(selfApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let axWindows = windowsRef as? [AXUIElement] else {
+            return nil
         }
-        walk(root)
-        return result.sorted { lhs, rhs in
-            if abs(lhs.frame.minY - rhs.frame.minY) > 4 {
-                return lhs.frame.minY < rhs.frame.minY
+        return axWindows.first { element in
+            var titleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success else {
+                return false
             }
-            return lhs.frame.minX < rhs.frame.minX
+            return (titleRef as? String) == window.title
         }
     }
 
-    @MainActor
-    private func collectCheckboxes(in window: NSWindow) -> [NSButton] {
-        guard let root = window.contentView else { return [] }
-        return collectControls(of: NSButton.self, in: root) { !$0.isBordered }.map(\.control)
+    private enum AXReadFailure: Error, Equatable {
+        case axError(AXError, attribute: String)
+        case invalidType(attribute: String, actual: String)
+    }
+
+    private func axAttributeResult(_ name: String, of element: AXUIElement) -> Result<CFTypeRef, AXReadFailure> {
+        var valueRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, name as CFString, &valueRef)
+        guard status == .success, let valueRef else {
+            return .failure(.axError(status, attribute: name))
+        }
+        return .success(valueRef)
+    }
+
+    private func axAttribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        try? axAttributeResult(name, of: element).get()
     }
 
     @MainActor
-    private func collectPushButtons(in window: NSWindow) -> [NSButton] {
-        guard let root = window.contentView else { return [] }
-        return collectControls(of: NSButton.self, in: root) { $0.isBordered }.map(\.control)
+    private func collectAXUIElements(in window: NSWindow) -> [AXUIElement] {
+        guard let axWindow = findSelfAXWindow(for: window) else {
+            return []
+        }
+        var results: [AXUIElement] = []
+        func walk(_ element: AXUIElement, depth: Int) {
+            guard depth < 40 else { return }
+            results.append(element)
+            if let children = axAttribute(kAXChildrenAttribute, of: element) as? [AXUIElement] {
+                for child in children {
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+        walk(axWindow, depth: 0)
+        return results
+    }
+
+    private func axRole(of element: AXUIElement) -> String {
+        axAttribute(kAXRoleAttribute, of: element) as? String ?? ""
+    }
+
+    private func axDisplayText(of element: AXUIElement) -> String {
+        let title = (axAttribute(kAXTitleAttribute, of: element) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !title.isEmpty {
+            return title
+        }
+        return (axAttribute(kAXDescriptionAttribute, of: element) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func axFrame(of element: AXUIElement) -> CGRect {
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        if let posRef = axAttribute(kAXPositionAttribute, of: element),
+           CFGetTypeID(posRef) == AXValueGetTypeID() {
+            AXValueGetValue(posRef as! AXValue, .cgPoint, &origin)
+        }
+        if let sizeRef = axAttribute(kAXSizeAttribute, of: element),
+           CFGetTypeID(sizeRef) == AXValueGetTypeID() {
+            AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        }
+        return CGRect(origin: origin, size: size)
+    }
+
+    private func sortedAXElements(_ elements: [AXUIElement]) -> [AXUIElement] {
+        // AXPosition 以左上角为原点且 Y 向下递增，按从上到下、从左到右排序以对齐页面视觉顺序
+        elements.sorted { lhs, rhs in
+            let lf = axFrame(of: lhs)
+            let rf = axFrame(of: rhs)
+            if abs(lf.minY - rf.minY) > 4 {
+                return lf.minY < rf.minY
+            }
+            return lf.minX < rf.minX
+        }
     }
 
     @MainActor
-    private func findTextField(placeholder: String, in window: NSWindow) -> NSTextField? {
-        guard let root = window.contentView else { return nil }
-        return collectControls(of: NSTextField.self, in: root) {
-            $0.placeholderString == placeholder
-        }.first?.control
+    private func findAXButtons(in window: NSWindow, titled: String? = nil) -> [AXUIElement] {
+        let matches = collectAXUIElements(in: window).filter { element in
+            guard axRole(of: element) == kAXButtonRole else { return false }
+            if let titled {
+                return axDisplayText(of: element) == titled
+            }
+            return true
+        }
+        return sortedAXElements(matches)
     }
 
     @MainActor
-    private func clickControl(_ control: NSControl, in window: NSWindow) throws {
-        if let button = control as? NSButton, button.isBordered {
-            button.performClick(nil)
+    private func findAXCheckboxes(in window: NSWindow, containing textFragment: String? = nil) -> [AXUIElement] {
+        let matches = collectAXUIElements(in: window).filter { element in
+            guard axRole(of: element) == kAXCheckBoxRole else { return false }
+            if let textFragment {
+                return axDisplayText(of: element).contains(textFragment)
+            }
+            return true
+        }
+        return sortedAXElements(matches)
+    }
+
+    private func readAXEnabled(_ element: AXUIElement) -> Result<Bool, AXReadFailure> {
+        switch axAttributeResult(kAXEnabledAttribute, of: element) {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(value):
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return .success(CFBooleanGetValue((value as! CFBoolean)))
+            }
+            if let boolVal = value as? Bool {
+                return .success(boolVal)
+            }
+            return .failure(.invalidType(attribute: kAXEnabledAttribute, actual: String(describing: type(of: value))))
+        }
+    }
+
+    private func readAXCheckboxChecked(_ element: AXUIElement) -> Result<Bool, AXReadFailure> {
+        switch axAttributeResult(kAXValueAttribute, of: element) {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(value):
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return .success(CFBooleanGetValue((value as! CFBoolean)))
+            }
+            if let boolVal = value as? Bool {
+                return .success(boolVal)
+            }
+            if let number = value as? NSNumber {
+                let intValue = number.intValue
+                if intValue == 0 || intValue == 1 {
+                    return .success(intValue == 1)
+                }
+            }
+            return .failure(.invalidType(attribute: kAXValueAttribute, actual: String(describing: type(of: value))))
+        }
+    }
+
+    /// 失败时返回 nil 而非 false，确保 XCTAssertEqual(..., false) 绝不把读取失败误判为「已禁用 / 未勾选」。
+    private func isAXEnabled(_ element: AXUIElement) -> Bool? {
+        try? readAXEnabled(element).get()
+    }
+
+    /// 失败时返回 nil 而非 false，确保 XCTAssertEqual(..., false) 绝不把读取失败误判为「未勾选」。
+    private func isAXCheckboxChecked(_ element: AXUIElement) -> Bool? {
+        try? readAXCheckboxChecked(element).get()
+    }
+
+    private static func validateAXPressOutcome(
+        preEnabled: Result<Bool, AXReadFailure>,
+        status: AXError,
+        postEnabled: Result<Bool, AXReadFailure>,
+        expectEnabled: Bool
+    ) -> String? {
+        if expectEnabled {
+            guard case .success(true) = preEnabled else {
+                return "期望控件启用，但点击前读取状态为: \(preEnabled)"
+            }
+            guard status == .success else {
+                return "启用控件 AXUIElementPerformAction(kAXPressAction) 失败: \(status.rawValue)"
+            }
+            return nil
+        }
+        guard case .success(false) = preEnabled else {
+            return "期望控件禁用，但点击前读取状态为: \(preEnabled)"
+        }
+        let allowedRefusal: Set<AXError> = [.success, .actionUnsupported, .cannotComplete]
+        guard allowedRefusal.contains(status) else {
+            return "禁用控件 AXUIElementPerformAction(kAXPressAction) 返回非预期错误: \(status.rawValue)"
+        }
+        guard case .success(false) = postEnabled else {
+            return "禁用控件尝试点击后复读状态未确认保持禁用: \(postEnabled)"
+        }
+        return nil
+    }
+
+    @MainActor
+    private func pressAXControl(
+        _ element: AXUIElement,
+        expectEnabled: Bool = true,
+        in window: NSWindow,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let preEnabled = readAXEnabled(element)
+        let status = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        pumpCleanWindow(window)
+        let postEnabled: Result<Bool, AXReadFailure> = expectEnabled ? preEnabled : readAXEnabled(element)
+        if let errorMessage = Self.validateAXPressOutcome(
+            preEnabled: preEnabled,
+            status: status,
+            postEnabled: postEnabled,
+            expectEnabled: expectEnabled
+        ) {
+            XCTFail(errorMessage, file: file, line: line)
+        }
+    }
+
+    @MainActor
+    private func findAXTextField(placeholder: String, in window: NSWindow) -> AXUIElement? {
+        collectAXUIElements(in: window).first { element in
+            guard axRole(of: element) == kAXTextFieldRole else { return false }
+            return (axAttribute(kAXPlaceholderValueAttribute, of: element) as? String) == placeholder
+        }
+    }
+
+    @MainActor
+    private func findNSTextField(placeholder: String, in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.placeholderString == placeholder {
+            return field
+        }
+        for subview in view.subviews {
+            if let match = findNSTextField(placeholder: placeholder, in: subview) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func setReasonText(_ text: String, placeholder: String, in window: NSWindow) throws {
+        // 先通过本进程 AX 确认输入框真实可发现，再走 AppKit fieldEditor / controlTextDidChange 通知路径同步 SwiftUI 绑定
+        _ = try XCTUnwrap(findAXTextField(placeholder: placeholder, in: window))
+        if let root = window.contentView, let field = findNSTextField(placeholder: placeholder, in: root) {
+            if window.makeFirstResponder(field),
+               let editor = window.fieldEditor(true, for: field) as? NSTextView {
+                editor.string = text
+                editor.didChangeText()
+            } else {
+                field.stringValue = text
+                if let delegate = field.delegate {
+                    delegate.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+                }
+            }
             pumpCleanWindow(window)
             return
         }
-        let center = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
-        let now = ProcessInfo.processInfo.systemUptime
-        let down = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDown,
-            location: center,
-            modifierFlags: [],
-            timestamp: now,
-            windowNumber: window.windowNumber,
-            context: nil,
-            eventNumber: 1,
-            clickCount: 1,
-            pressure: 1.0
-        ))
-        let up = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseUp,
-            location: center,
-            modifierFlags: [],
-            timestamp: now + 0.01,
-            windowNumber: window.windowNumber,
-            context: nil,
-            eventNumber: 2,
-            clickCount: 1,
-            pressure: 0.0
-        ))
-        let app = NSApplication.shared
-        app.postEvent(down, atStart: false)
-        app.postEvent(up, atStart: false)
-        while let event = app.nextEvent(
-            matching: .any,
-            until: Date(timeIntervalSinceNow: 0.05),
-            inMode: .default,
-            dequeue: true
-        ) {
-            app.sendEvent(event)
-        }
+        let axField = try XCTUnwrap(findAXTextField(placeholder: placeholder, in: window))
+        _ = AXUIElementSetAttributeValue(axField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let status = AXUIElementSetAttributeValue(axField, kAXValueAttribute as CFString, text as CFTypeRef)
+        XCTAssertEqual(status, .success, "AXUIElementSetAttributeValue(kAXValueAttribute) 失败: \(status.rawValue)")
         pumpCleanWindow(window)
     }
 
-    @MainActor
-    private func typeText(_ text: String, into field: NSTextField, in window: NSWindow) throws {
-        XCTAssertTrue(window.makeFirstResponder(field))
-        let editor = try XCTUnwrap(window.fieldEditor(true, for: field) as? NSTextView)
-        editor.string = text
-        editor.didChangeText()
-        pumpCleanWindow(window)
+    private func requireAXElements(
+        _ elements: [AXUIElement],
+        expectedCount: Int,
+        label: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> [AXUIElement]? {
+        guard elements.count == expectedCount else {
+            let summary = elements.map { "\(axDisplayText(of: $0))[\(axRole(of: $0))]" }.joined(separator: ", ")
+            XCTFail("期望找到 \(expectedCount) 个\(label)，实际找到 \(elements.count) 个: [\(summary)]", file: file, line: line)
+            return nil
+        }
+        return elements
     }
 
     @MainActor
@@ -1859,7 +2023,6 @@ final class CleanFlowTests: XCTestCase {
 
     @MainActor
     func testRealWindowCleanListBlocksProtectedItemsAndPreviewsManifestInOpsWindow() async throws {
-        try requireAppKitPushButtonWindowSupport()
         let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
         let engine = try makeWindowCandidateEngine()
 
@@ -1951,61 +2114,60 @@ final class CleanFlowTests: XCTestCase {
         }
 
         XCTAssertGreaterThan(cleanWindow.contentView?.fittingSize.height ?? 0, 0)
+        XCTAssertFalse(cleanWindow.isKeyWindow || cleanWindow.isMainWindow)
+        XCTAssertEqual(cleanWindow.alphaValue, 0)
 
-        // 强制断言 6 个候选 Checkbox 真实存在；对 R0/R4/Denylist 禁用开关发送真实鼠标点击绝不勾选
-        guard let checkboxes = requireControls(collectCheckboxes(in: cleanWindow), expectedCount: 6, label: "候选 Checkbox") else {
+        // 强制断言 6 个候选 Checkbox 真实存在；对 R0/R4/Denylist 禁用开关尝试触发绝不勾选
+        guard let checkboxes = requireAXElements(findAXCheckboxes(in: cleanWindow), expectedCount: 6, label: "候选 CheckBox") else {
             return
         }
-        XCTAssertTrue(checkboxes[0].isEnabled)
-        XCTAssertEqual(checkboxes[0].state, .on)
-        XCTAssertTrue(checkboxes[1].isEnabled)
-        XCTAssertEqual(checkboxes[1].state, .off)
-        XCTAssertTrue(checkboxes[2].isEnabled)
-        XCTAssertEqual(checkboxes[2].state, .off)
+        XCTAssertEqual(isAXEnabled(checkboxes[0]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[0]), true)
+        XCTAssertEqual(isAXEnabled(checkboxes[1]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[1]), false)
+        XCTAssertEqual(isAXEnabled(checkboxes[2]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[2]), false)
 
         for (index, blocked) in zip(3...5, [r0Item, r4Item, sshItem]) {
             XCTAssertFalse(blocked.isSelectable)
             XCTAssertNotNil(blocked.selectionDisabledReason)
-            XCTAssertFalse(checkboxes[index].isEnabled)
-            XCTAssertEqual(checkboxes[index].state, .off)
-            try clickControl(checkboxes[index], in: cleanWindow)
-            XCTAssertEqual(checkboxes[index].state, .off)
+            XCTAssertEqual(isAXEnabled(checkboxes[index]), false)
+            XCTAssertEqual(isAXCheckboxChecked(checkboxes[index]), false)
+            pressAXControl(checkboxes[index], expectEnabled: false, in: cleanWindow)
+            XCTAssertEqual(isAXCheckboxChecked(checkboxes[index]), false)
             XCTAssertEqual(cleanVM.selectedCount, 1)
         }
 
-        // 强制断言顶部/工具栏/底部 4 个 PushButton 真实存在：回滚上一版、默认安全勾选、全部取消、进入事务预览
-        guard let pushButtons = requireControls(collectPushButtons(in: cleanWindow), expectedCount: 4, label: "清理视图 PushButton") else {
-            return
-        }
-        let defaultSelectButton = pushButtons[1]
-        let clearAllButton = pushButtons[2]
-        guard let prepareButton = pushButtons.last else {
-            XCTFail("未能获取「进入事务预览」按钮")
+        // 按精确文案定位「默认安全勾选」「全部取消」「进入事务预览」
+        guard let defaultSelectButton = findAXButtons(in: cleanWindow, titled: "默认安全勾选").first,
+              let clearAllButton = findAXButtons(in: cleanWindow, titled: "全部取消").first,
+              let prepareButton = findAXButtons(in: cleanWindow, titled: "进入事务预览").first else {
+            XCTFail("未能在进程内无障碍树中定位「默认安全勾选」「全部取消」「进入事务预览」按钮")
             return
         }
 
-        // 真实点击「全部取消」→「进入事务预览」禁用且点击不触发回调
-        try clickControl(clearAllButton, in: cleanWindow)
+        // 触发「全部取消」→「进入事务预览」禁用且点击不触发回调
+        pressAXControl(clearAllButton, in: cleanWindow)
         XCTAssertEqual(cleanVM.selectedCount, 0)
-        XCTAssertFalse(prepareButton.isEnabled)
-        try clickControl(prepareButton, in: cleanWindow)
+        XCTAssertEqual(isAXEnabled(prepareButton), false)
+        pressAXControl(prepareButton, expectEnabled: false, in: cleanWindow)
         XCTAssertNil(capturedManifest)
 
-        // 真实点击「默认安全勾选」→ 重新勾选 R1 并启用预览按钮
-        try clickControl(defaultSelectButton, in: cleanWindow)
+        // 触发「默认安全勾选」→ 重新勾选 R1 并启用预览按钮
+        pressAXControl(defaultSelectButton, in: cleanWindow)
         XCTAssertEqual(cleanVM.selectedCount, 1)
-        XCTAssertTrue(prepareButton.isEnabled)
+        XCTAssertEqual(isAXEnabled(prepareButton), true)
 
-        // 真实点击 R2 与 R3 checkbox（总估算因 R3 未知而保持 nil），然后真实点击「进入事务预览」
-        try clickControl(checkboxes[1], in: cleanWindow)
-        try clickControl(checkboxes[2], in: cleanWindow)
-        XCTAssertEqual(checkboxes[1].state, .on)
-        XCTAssertEqual(checkboxes[2].state, .on)
+        // 触发 R2 与 R3 checkbox（总估算因 R3 未知而保持 nil），然后点击「进入事务预览」
+        pressAXControl(checkboxes[1], in: cleanWindow)
+        pressAXControl(checkboxes[2], in: cleanWindow)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[1]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[2]), true)
         XCTAssertEqual(cleanVM.selectedCount, 3)
         XCTAssertNil(cleanVM.selectedEstimatedReclaimableBytes)
 
-        try clickControl(prepareButton, in: cleanWindow)
-        let manifest = try XCTUnwrap(capturedManifest, "真实点击「进入事务预览」按钮必须触发清单回调")
+        pressAXControl(prepareButton, in: cleanWindow)
+        let manifest = try XCTUnwrap(capturedManifest, "触发「进入事务预览」按钮必须触发清单回调")
         XCTAssertEqual(
             Set(manifest.items.map(\.canonicalPath)),
             Set([r1Item.canonicalPath, r2Item.canonicalPath, r3Item.canonicalPath])
@@ -2022,6 +2184,8 @@ final class CleanFlowTests: XCTestCase {
             opsWindow.orderOut(nil)
             opsWindow.close()
         }
+        XCTAssertFalse(opsWindow.isKeyWindow || opsWindow.isMainWindow)
+        XCTAssertEqual(opsWindow.alphaValue, 0)
 
         let started = await opsVM.beginPreview(for: manifest)
         XCTAssertTrue(started)
@@ -2034,14 +2198,13 @@ final class CleanFlowTests: XCTestCase {
         }
         XCTAssertEqual(previewed.id, manifest.id)
         XCTAssertEqual(report.validatedItemCount, 3)
-        XCTAssertEqual(collectCheckboxes(in: opsWindow).count, 3)
-        XCTAssertNotNil(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
+        XCTAssertEqual(findAXCheckboxes(in: opsWindow).count, 3)
+        XCTAssertNotNil(findAXTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
         try await env.close()
     }
 
     @MainActor
     func testRealWindowTieredConfirmationPartialFailureSQLiteAndNonOverwritingUndo() async throws {
-        try requireAppKitPushButtonWindowSupport()
         let env = try makeOpsEnvironment(capacitySequence: [10_000, 12_048])
         let fixture = try makeTieredThreeItemManifest(in: env)
         let manifest = fixture.manifest
@@ -2055,48 +2218,51 @@ final class CleanFlowTests: XCTestCase {
             opsWindow.orderOut(nil)
             opsWindow.close()
         }
+        XCTAssertFalse(opsWindow.isKeyWindow || opsWindow.isMainWindow)
+        XCTAssertEqual(opsWindow.alphaValue, 0)
 
         _ = await opsVM.beginPreview(for: manifest)
         pumpCleanWindow(opsWindow)
 
-        guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 3, label: "分层确认 Checkbox"),
-              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "预览确认 PushButton") else {
+        guard let r1Checkbox = findAXCheckboxes(in: opsWindow, containing: "R1").first,
+              let r2Checkbox = findAXCheckboxes(in: opsWindow, containing: "R2").first,
+              let r3Checkbox = findAXCheckboxes(in: opsWindow, containing: "R3").first,
+              let confirmButton = findAXButtons(in: opsWindow, titled: "确认并移入废纸篓").first else {
+            XCTFail("未能在 OpsCenterView 实窗无障碍树中定位 R1/R2/R3 确认复选框或「确认并移入废纸篓」按钮")
             try await env.close()
             return
         }
-        let reasonField = try XCTUnwrap(findTextField(placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow))
-        let confirmButton = previewButtons[1]
 
-        // 逐级通过真实控件事件验证分层确认门禁
-        XCTAssertFalse(confirmButton.isEnabled)
-        try clickControl(confirmButton, in: opsWindow)
+        // 逐级通过进程内无障碍控件事件验证分层确认门禁
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
+        pressAXControl(confirmButton, expectEnabled: false, in: opsWindow)
         if case .previewing = opsVM.phase {} else { XCTFail("未确认时点击确认按钮不得离开 .previewing") }
 
-        try clickControl(checkboxes[0], in: opsWindow)
+        pressAXControl(r1Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR1Confirmed)
-        XCTAssertFalse(confirmButton.isEnabled)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
-        try clickControl(checkboxes[1], in: opsWindow)
+        pressAXControl(r2Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR2ExplicitlyConfirmed)
-        XCTAssertFalse(confirmButton.isEnabled)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
-        try clickControl(checkboxes[2], in: opsWindow)
+        pressAXControl(r3Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR3ExtraConfirmed)
-        XCTAssertFalse(confirmButton.isEnabled)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
-        try typeText("   ", into: reasonField, in: opsWindow)
+        try setReasonText("   ", placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow)
         XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "   ")
-        XCTAssertFalse(confirmButton.isEnabled)
-        try clickControl(confirmButton, in: opsWindow)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
+        pressAXControl(confirmButton, expectEnabled: false, in: opsWindow)
         if case .previewing = opsVM.phase {} else { XCTFail("R3 原因仅空格时点击确认按钮不得离开 .previewing") }
 
-        try typeText("实窗验收 R3 二次确认", into: reasonField, in: opsWindow)
+        try setReasonText("实窗验收 R3 二次确认", placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow)
         XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "实窗验收 R3 二次确认")
-        XCTAssertTrue(confirmButton.isEnabled)
+        XCTAssertEqual(isAXEnabled(confirmButton), true)
 
-        // 执行前制造 R3 的 TOCTOU 大小漂移，并真实点击「确认并移入废纸篓」按钮触发执行
+        // 执行前制造 R3 的 TOCTOU 大小漂移，并触发「确认并移入废纸篓」按钮执行
         env.fs.mutateSize(path: r3Path, newSize: 8192)
-        try clickControl(confirmButton, in: opsWindow)
+        pressAXControl(confirmButton, in: opsWindow)
         let finishedReached = await pumpUntil(window: opsWindow) {
             if case .finished = opsVM.phase { return true }
             return false
@@ -2127,41 +2293,37 @@ final class CleanFlowTests: XCTestCase {
         XCTAssertEqual(persistedPartial?.status, .partiallyCompleted)
         XCTAssertEqual(persistedPartial?.outcomes.first(where: { $0.itemID == r3Item.id })?.status, .toctouMismatch)
 
-        // 实窗中除顶部「刷新历史记录」（索引 0）外，仅 R1/R2 展示「安全撤销」按钮（索引 1、2），R3 不展示
-        guard let allButtonsBefore = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "初始历史与安全撤销 PushButton") else {
+        // 仅 R1/R2 展示 2 个「安全撤销」按钮，R3 不展示
+        guard let undoButtonsBefore = requireAXElements(findAXButtons(in: opsWindow, titled: "安全撤销"), expectedCount: 2, label: "初始安全撤销按钮") else {
             try await env.close()
             return
         }
-        let undoButtonsBefore = Array(allButtonsBefore.dropFirst())
-        XCTAssertEqual(undoButtonsBefore.count, 2)
 
-        // 原路径放置占坑冲突文件，真实点击第一个「安全撤销」按钮：必须拒绝且保留占坑文件
+        // 原路径放置占坑冲突文件，触发第一个「安全撤销」按钮：必须拒绝且保留占坑文件
         env.fs.putFile(path: r1Path, fileID: 8888, size: 64, modifiedAt: Self.baseDate)
-        try clickControl(undoButtonsBefore[0], in: opsWindow)
+        pressAXControl(undoButtonsBefore[0], in: opsWindow)
         let conflictErrorShown = await pumpUntil(window: opsWindow) {
             opsVM.history.first?.undoErrorByItemID[r1Item.id] != nil
         }
         XCTAssertTrue(conflictErrorShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 8888)
         XCTAssertEqual(opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .completed)
-        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 3)
+        XCTAssertEqual(findAXButtons(in: opsWindow, titled: "安全撤销").count, 2)
 
-        // 移走占坑文件后再次真实点击第一个「安全撤销」按钮：还原原始 R1，总按钮数降为 2，且 SQLite 状态更新为 .restored
+        // 移走占坑文件后再次触发第一个「安全撤销」按钮：还原原始 R1，「安全撤销」按钮降为 1，且 SQLite 状态更新为 .restored
         _ = try env.fs.moveToTrash(verifiedPath: r1Path)
-        guard let allButtonsRetry = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "重试历史与安全撤销 PushButton") else {
+        guard let undoButtonsRetry = requireAXElements(findAXButtons(in: opsWindow, titled: "安全撤销"), expectedCount: 2, label: "重试安全撤销按钮") else {
             try await env.close()
             return
         }
-        let undoButtonsRetry = Array(allButtonsRetry.dropFirst())
-        XCTAssertEqual(undoButtonsRetry.count, 2)
-        try clickControl(undoButtonsRetry[0], in: opsWindow)
+        pressAXControl(undoButtonsRetry[0], in: opsWindow)
         let restoredShown = await pumpUntil(window: opsWindow) {
             opsVM.history.first?.outcomes.first(where: { $0.itemID == r1Item.id })?.status == .restored
         }
         XCTAssertTrue(restoredShown)
         XCTAssertEqual(env.fs.entry(at: r1Path)?.identity.fileID, 601)
         XCTAssertNil(opsVM.history.first?.undoErrorByItemID[r1Item.id])
-        XCTAssertEqual(collectPushButtons(in: opsWindow).count, 2)
+        XCTAssertEqual(findAXButtons(in: opsWindow, titled: "安全撤销").count, 1)
 
         let persistedRestored = try await Self.loadPersistedOperation(id: manifest.id, from: env.databaseURL)
         XCTAssertEqual(persistedRestored?.outcomes.first(where: { $0.itemID == r1Item.id })?.status, .restored)
@@ -2171,7 +2333,6 @@ final class CleanFlowTests: XCTestCase {
 
     @MainActor
     func testRealWindowCancelDuringAuthorizationSkipsExecutorAndRevokesToken() async throws {
-        try requireAppKitPushButtonWindowSupport()
         let controller = ControlledTransactionService()
         let opsVM = OpsCenterViewModel(service: controller, clock: { Self.baseDate })
         let opsWindow = mountRealCleanWindow(rootView: OpsCenterView(viewModel: opsVM))
@@ -2179,19 +2340,20 @@ final class CleanFlowTests: XCTestCase {
             opsWindow.orderOut(nil)
             opsWindow.close()
         }
+        XCTAssertFalse(opsWindow.isKeyWindow || opsWindow.isMainWindow)
+        XCTAssertEqual(opsWindow.alphaValue, 0)
 
         let manifest = try makeSampleManifest(fileName: "window-auth-cancel.bin", fileID: 701)
         _ = await opsVM.beginPreview(for: manifest)
         pumpCleanWindow(opsWindow)
 
-        guard let checkboxes = requireControls(collectCheckboxes(in: opsWindow), expectedCount: 1, label: "R1 确认 Checkbox"),
-              let previewButtons = requireControls(collectPushButtons(in: opsWindow), expectedCount: 3, label: "预览确认 PushButton") else {
+        guard let r1Checkbox = findAXCheckboxes(in: opsWindow, containing: "R1").first,
+              let confirmButton = findAXButtons(in: opsWindow, titled: "确认并移入废纸篓").first else {
+            XCTFail("未能在授权取消实窗中定位 R1 确认复选框或「确认并移入废纸篓」按钮")
             return
         }
-        try clickControl(checkboxes[0], in: opsWindow)
-
-        let confirmButton = previewButtons[1]
-        XCTAssertTrue(confirmButton.isEnabled)
+        pressAXControl(r1Checkbox, in: opsWindow)
+        XCTAssertEqual(isAXEnabled(confirmButton), true)
 
         let auth = DeletionAuthorization(
             manifestID: manifest.id,
@@ -2203,9 +2365,9 @@ final class CleanFlowTests: XCTestCase {
         )
         await controller.holdNextAuthorization()
 
-        // 真实点击「确认并移入废纸篓」触发授权挂起
+        // 触发「确认并移入废纸篓」进入授权挂起
         defer { Task { await controller.cancelPending() } }
-        try clickControl(confirmButton, in: opsWindow)
+        pressAXControl(confirmButton, in: opsWindow)
         try await controller.waitUntilAuthorizationStarted()
         pumpCleanWindow(opsWindow)
 
@@ -2215,23 +2377,19 @@ final class CleanFlowTests: XCTestCase {
             return
         }
 
-        // 强制定位实窗中的破坏性「中止执行」按钮并真实点击
-        guard let abortButtons = requireControls(
-            collectPushButtons(in: opsWindow).filter(\.hasDestructiveAction),
-            expectedCount: 1,
-            label: "破坏性中止执行 PushButton"
-        ) else {
+        // 按精确文案定位「中止执行」按钮并触发
+        guard let abortButton = findAXButtons(in: opsWindow, titled: "中止执行").first else {
+            XCTFail("未能定位「中止执行」按钮")
             await controller.resumeHeldAuthorization(with: .success(auth))
             return
         }
-        let abortButton = abortButtons[0]
-        XCTAssertTrue(abortButton.isEnabled)
-        try clickControl(abortButton, in: opsWindow)
+        XCTAssertEqual(isAXEnabled(abortButton), true)
+        pressAXControl(abortButton, in: opsWindow)
         let cancelRequested = await pumpUntil(window: opsWindow) {
-            let destructiveButtons = self.collectPushButtons(in: opsWindow).filter(\.hasDestructiveAction)
-            return opsVM.isCancellingExecution
-                && destructiveButtons.count == 1
-                && !destructiveButtons[0].isEnabled
+            guard let currentAbort = self.findAXButtons(in: opsWindow, titled: "中止执行").first else {
+                return false
+            }
+            return opsVM.isCancellingExecution && self.isAXEnabled(currentAbort) == false
         }
         XCTAssertTrue(cancelRequested, "点击中止执行后应立即进入取消请求态并禁用中止按钮")
 
@@ -2246,6 +2404,53 @@ final class CleanFlowTests: XCTestCase {
         let revoked = await controller.revokedAuthorizationIDs()
         XCTAssertEqual(revoked, [auth.id])
         XCTAssertTrue(opsVM.history.isEmpty)
+    }
+
+    @MainActor
+    func testAXReadFailureIsNotTreatedAsDisabledOrUnchecked() {
+        let probeWindow = mountRealCleanWindow(rootView: VStack {
+            Button("AX探针按钮") {}
+                .disabled(true)
+        })
+        guard let button = findAXButtons(in: probeWindow, titled: "AX探针按钮").first else {
+            probeWindow.orderOut(nil)
+            probeWindow.close()
+            XCTFail("未能定位 AX 探针按钮")
+            return
+        }
+        XCTAssertEqual(isAXEnabled(button), false)
+        // 按钮没有勾选值属性，读取必须失败并返回 nil，绝不能默认为 false
+        XCTAssertNil(isAXCheckboxChecked(button))
+        if case .success = readAXCheckboxChecked(button) {
+            XCTFail("无 AXValue 的按钮不应返回成功的勾选布尔值")
+        }
+
+        // 使用无内容离屏探针窗口与无效 AX 句柄，确保读取失败确定性返回 .failure 与 nil（不依赖 autorelease 释放时机）
+        probeWindow.contentView = nil
+        probeWindow.orderOut(nil)
+        probeWindow.close()
+        pumpCleanWindow(probeWindow)
+        let invalidHandle = AXUIElementCreateApplication(0)
+        XCTAssertNil(isAXEnabled(invalidHandle))
+        XCTAssertNil(isAXCheckboxChecked(invalidHandle))
+        guard case .failure = readAXEnabled(invalidHandle) else {
+            XCTFail("无效 AX 句柄读取启用状态必须返回 .failure")
+            return
+        }
+        guard case .failure = readAXCheckboxChecked(invalidHandle) else {
+            XCTFail("无效 AX 句柄读取勾选状态必须返回 .failure")
+            return
+        }
+
+        // 点击结果校验：读取失败或非预期错误都必须产出错误，绝不静默通过
+        let readFail: Result<Bool, AXReadFailure> = .failure(.axError(.invalidUIElement, attribute: kAXEnabledAttribute))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: readFail, status: .actionUnsupported, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .success, postEnabled: readFail, expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .illegalArgument, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .actionUnsupported, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .success, postEnabled: .success(false), expectEnabled: true))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(true), status: .cannotComplete, postEnabled: .success(true), expectEnabled: true))
+        XCTAssertNil(Self.validateAXPressOutcome(preEnabled: .success(true), status: .success, postEnabled: .success(true), expectEnabled: true))
     }
 
     /// 跨版本 SQLite + ViewModel + 实窗渲染回归（macOS 15/26 均无跳过运行；不宣称按钮点击验证）。
