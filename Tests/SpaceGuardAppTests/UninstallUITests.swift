@@ -262,8 +262,36 @@ final class UninstallUITests: XCTestCase {
     }
 
     @MainActor
+    func testSelectedAppIdentityRejectsTrimmedIDsWithoutReusingPreviousSnapshot() async throws {
+        let controller = SelectedLocalAppPreviewController()
+        let identifier = "org.Example.My-Editor2"
+        let good = try makeSelectedAppFixture(bundleID: identifier, displayPadding: " \u{00A0}")
+        defer { try? FileManager.default.removeItem(at: good.root) }
+
+        for invalid in [" " + identifier, identifier + " ", "\u{00A0}" + identifier, identifier + "\u{00A0}"] {
+            controller.choose(good.app)
+            let first = try XCTUnwrap(controller.confirm())
+            await first.value
+            let snapshot = try XCTUnwrap(controller.snapshot)
+            XCTAssertTrue(snapshot.installation.bundleID.utf8.elementsEqual(identifier.utf8))
+            XCTAssertEqual(controller.appInfo, .init(name: "Synthetic Editor", bundleID: identifier, version: "2.4"))
+
+            let bad = try makeSelectedAppFixture(bundleID: invalid)
+            defer { try? FileManager.default.removeItem(at: bad.root) }
+            controller.choose(bad.app)
+            XCTAssertNil(controller.snapshot)
+            let replacement = try XCTUnwrap(controller.confirm())
+            await replacement.value
+            XCTAssertEqual(controller.phase, .unavailable)
+            XCTAssertNil(controller.snapshot)
+            XCTAssertNil(controller.appInfo)
+            XCTAssertNil(controller.confirmedLocation)
+        }
+    }
+
+    @MainActor
     func testSelectedAppWithOrdinaryIncompleteMetadataIsUnavailable() async throws {
-        let fixture = try makeSelectedAppFixture(includeBundleID: false)
+        let fixture = try makeSelectedAppFixture(bundleID: nil)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let controller = SelectedLocalAppPreviewController()
         controller.choose(fixture.root)
@@ -314,7 +342,9 @@ final class UninstallUITests: XCTestCase {
         XCTAssertNotEqual(sample(), sample(changed: 26))
     }
 
-    private func makeSelectedAppFixture(includeBundleID: Bool = true) throws -> (root: URL, app: URL) {
+    private func makeSelectedAppFixture(
+        bundleID: String? = "example.selected", displayPadding: String = ""
+    ) throws -> (root: URL, app: URL) {
         // 仅把测试自身临时根锚定到 macOS 的真实本地命名空间，而非改变产品拒跟随边界。
         let base = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
         defer { free(base) }
@@ -324,10 +354,11 @@ final class UninstallUITests: XCTestCase {
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
         var fields: [String: String] = [
-            "CFBundleDisplayName": "Synthetic Editor", "CFBundleShortVersionString": "2.4",
+            "CFBundleDisplayName": displayPadding + "Synthetic Editor" + displayPadding,
+            "CFBundleShortVersionString": displayPadding + "2.4" + displayPadding,
             "CFBundleVersion": "100", "CFBundleExecutable": "IgnoredField"
         ]
-        if includeBundleID { fields["CFBundleIdentifier"] = "example.selected" }
+        fields["CFBundleIdentifier"] = bundleID
         let plist = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
         try plist.write(to: contents.appendingPathComponent("Info.plist"))
         return (root, app)
