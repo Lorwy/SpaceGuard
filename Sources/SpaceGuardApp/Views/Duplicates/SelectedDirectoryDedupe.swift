@@ -17,6 +17,8 @@ struct SelectedDedupeDisplayGroup: Identifiable, Equatable, Sendable {
     let id = UUID()
     let paths: [String]
     let copies: [SelectedDedupePhysicalCopy]
+    /// 仅在整组物理副本均已核验且大小非负时投影单份逻辑字节数；绝不代表磁盘占用或可释放量。
+    var logicalBytes: Int64? = nil
 }
 
 enum SelectedDirectoryDedupeResult: Equatable, Sendable {
@@ -146,6 +148,35 @@ final class SelectedDirectoryDedupeController {
     func leave() {
         invalidate()
         selectedDirectory = nil
+    }
+
+    /// 仅汇总同代完整核验结果中的保留预览计数，不计算或推断可释放字节数。
+    struct RetentionSummary: Equatable, Sendable {
+        let groupCount: Int
+        let editableGroupCount: Int
+        let physicalCopyCount: Int
+        let uncheckedCopyCount: Int
+    }
+
+    var retentionSummary: RetentionSummary? {
+        guard retentionRevision != nil, case let .completeWithPhysicalCopies(groups) = result,
+              !groups.isEmpty else { return nil }
+        let editableGroups = groups.filter { $0.copies.count >= 2 }
+        var physicalCopyCount = 0
+        var uncheckedCopyCount = 0
+        for group in editableGroups {
+            physicalCopyCount += group.copies.count
+            let excluded = excludedCopyIDs[group.id] ?? []
+            uncheckedCopyCount += group.copies.reduce(into: 0) { count, copy in
+                if excluded.contains(copy.id) { count += 1 }
+            }
+        }
+        return RetentionSummary(
+            groupCount: groups.count,
+            editableGroupCount: editableGroups.count,
+            physicalCopyCount: physicalCopyCount,
+            uncheckedCopyCount: uncheckedCopyCount
+        )
     }
 
     var retentionRevision: UUID? {
@@ -308,7 +339,8 @@ enum SelectedDirectoryDedupeAnalyzer {
                     if eligible { copies.append(.init(aliases: relative)) }
                 }
             }
-            displayed.append(.init(paths: paths, copies: eligible ? copies : []))
+            let verifiedBytes: Int64? = (eligible && group.logicalBytes >= 0) ? group.logicalBytes : nil
+            displayed.append(.init(paths: paths, copies: eligible ? copies : [], logicalBytes: verifiedBytes))
         }
         let paths = displayed.map(\.paths)
         if !allowsPreview { return .partial(paths) }
@@ -393,6 +425,12 @@ struct SelectedDirectoryDedupeView: View {
                         "保留策略预览（仅本次分析）｜默认全保留，每组至少留一份，不移动、删除或生成清单。",
                         "Retention preview for this analysis only. Keep all by default and at least one copy per group. No files are moved or deleted, and no plan is created."
                     )).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: logicalSizeBoundaryNotice())
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if let summary = controller.retentionSummary {
+                        Text(verbatim: retentionSummaryText(summary))
+                            .font(.caption.weight(.medium))
+                    }
                     if let revision = controller.retentionRevision, !controller.directoryChoices.isEmpty {
                         Picker(word("优先保留目录", "Preferred folder"), selection: Binding(
                             get: { controller.preferredDirectory },
@@ -457,6 +495,8 @@ struct SelectedDirectoryDedupeView: View {
         let suggestion = controller.recommendation(in: group.id)
         return VStack(alignment: .leading, spacing: 5) {
             groupHeading(index)
+            Text(verbatim: singleCopyLogicalSizeText(group.logicalBytes))
+                .font(.caption2).foregroundStyle(.secondary)
             Text(word(
                 "保留 \(retainedCount)／\(group.copies.count) 份独立副本",
                 "Keeping \(retainedCount) of \(group.copies.count) physical copies"
@@ -483,6 +523,28 @@ struct SelectedDirectoryDedupeView: View {
                 displayPaths(copy.aliases)
             }
         }
+    }
+
+    func singleCopyLogicalSizeText(_ bytes: Int64?) -> String {
+        guard let bytes, bytes >= 0 else {
+            return word("单份逻辑大小：未知", "Single-copy logical size: Unknown")
+        }
+        let formatted = GrowthDiffViewModel.formatBytes(bytes)
+        return word("单份逻辑大小：\(formatted)", "Single-copy logical size: \(formatted)")
+    }
+
+    func retentionSummaryText(_ summary: SelectedDirectoryDedupeController.RetentionSummary) -> String {
+        word(
+            "共 \(summary.groupCount) 组重复 · \(summary.physicalCopyCount) 份已核实物理副本 · 当前暂拟不保留 \(summary.uncheckedCopyCount) 份（仅预览，不代表可释放空间）",
+            "\(summary.groupCount) duplicate groups · \(summary.physicalCopyCount) verified physical copies · \(summary.uncheckedCopyCount) unchecked for preview (not reclaimable space)"
+        )
+    }
+
+    func logicalSizeBoundaryNotice() -> String {
+        word(
+            "单份逻辑大小仅反映单份文件内容长度；受 APFS 克隆、快照或硬链接影响，不代表磁盘实际占用或可释放空间。",
+            "Single-copy logical size reflects file content length only and does not represent actual disk usage or reclaimable space due to APFS clones, snapshots, or hard links."
+        )
     }
 
     func copyTitle(_ number: Int, suggested: Bool) -> String {

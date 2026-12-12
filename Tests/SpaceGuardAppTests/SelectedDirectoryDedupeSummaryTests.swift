@@ -1,0 +1,287 @@
+import AppKit
+import Darwin
+@testable import SpaceGuardApp
+import SpaceGuardCore
+import SpaceGuardDedupe
+import SwiftUI
+import XCTest
+
+final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
+    private func makeTempDirectory() throws -> URL {
+        let resolved = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(resolved) }
+        let directory = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+            .appendingPathComponent("SpaceGuard-dedupe-summary-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func makeCluster(
+        volumeID: UInt64 = 1,
+        fileID: UInt64,
+        paths: [String],
+        logicalBytes: Int64
+    ) -> HardLinkCluster {
+        HardLinkCluster(
+            identity: FileIdentity(volumeID: volumeID, fileID: fileID),
+            paths: paths,
+            resolvedPaths: paths,
+            logicalBytes: logicalBytes,
+            allocatedBytes: logicalBytes,
+            modifiedAt: nil,
+            linkCount: UInt64(paths.count),
+            cloneStatus: .unknown
+        )
+    }
+
+    func testRealTempDirectoryProjectsVerifiedSingleCopyLogicalSize() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dirA = root.appendingPathComponent("A", isDirectory: true)
+        let dirB = root.appendingPathComponent("B", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+
+        let payload1024 = Data(repeating: 0x41, count: 1_024)
+        let payload2048 = Data(repeating: 0x42, count: 2_048)
+
+        let a1 = dirA.appendingPathComponent("small.bin")
+        let b1 = dirB.appendingPathComponent("small.bin")
+        let b1HardLink = dirB.appendingPathComponent("small-link.bin")
+        let a2 = dirA.appendingPathComponent("large.bin")
+        let b2 = dirB.appendingPathComponent("large.bin")
+
+        try payload1024.write(to: a1)
+        try payload1024.write(to: b1)
+        try FileManager.default.linkItem(at: b1, to: b1HardLink)
+        try payload2048.write(to: a2)
+        try payload2048.write(to: b2)
+
+        let outcome = await SelectedDirectoryDedupeAnalyzer.run(root)
+        guard case let .completeWithPhysicalCopies(groups) = outcome else {
+            return XCTFail("自建临时目录应返回完整物理副本分组")
+        }
+        XCTAssertEqual(groups.count, 2)
+        let sizes = groups.compactMap(\.logicalBytes).sorted()
+        XCTAssertEqual(sizes, [1_024, 2_048])
+        for group in groups {
+            XCTAssertEqual(group.copies.count, 2, "硬链接别名不应计为新的物理副本")
+        }
+    }
+
+    @MainActor
+    func testUnverifiedOrPartialProjectionNeverExposesLogicalSizeOrSummary() {
+        let prefix = Array("/Synthetic/Root/".utf8)
+        let sharedID = FileIdentity(volumeID: 1, fileID: 100)
+        let validGroup = DuplicateGroup(
+            sha256Hex: String(repeating: "a", count: 64),
+            logicalBytes: 4_096,
+            clusters: [
+                makeCluster(fileID: 10, paths: ["/Synthetic/Root/a1"], logicalBytes: 4_096),
+                makeCluster(fileID: 11, paths: ["/Synthetic/Root/b1"], logicalBytes: 4_096)
+            ],
+            observedDuplicateAllocatedBytes: 4_096,
+            estimatedReclaimableBytes: nil
+        )
+
+        let partial = SelectedDirectoryDedupeAnalyzer.project([validGroup], prefix: prefix, volume: 1, allowsPreview: false)
+        guard case .partial = partial else {
+            return XCTFail("allowsPreview 为 false 时应返回 .partial")
+        }
+
+        let conflictingA = DuplicateGroup(
+            sha256Hex: String(repeating: "b", count: 64),
+            logicalBytes: 512,
+            clusters: [
+                makeCluster(volumeID: sharedID.volumeID, fileID: sharedID.fileID, paths: ["/Synthetic/Root/c1"], logicalBytes: 512),
+                makeCluster(fileID: 12, paths: ["/Synthetic/Root/c2"], logicalBytes: 512)
+            ],
+            observedDuplicateAllocatedBytes: 512,
+            estimatedReclaimableBytes: nil
+        )
+        let conflictingB = DuplicateGroup(
+            sha256Hex: String(repeating: "c", count: 64),
+            logicalBytes: 512,
+            clusters: [
+                makeCluster(volumeID: sharedID.volumeID, fileID: sharedID.fileID, paths: ["/Synthetic/Root/d1"], logicalBytes: 512),
+                makeCluster(fileID: 13, paths: ["/Synthetic/Root/d2"], logicalBytes: 512)
+            ],
+            observedDuplicateAllocatedBytes: 512,
+            estimatedReclaimableBytes: nil
+        )
+        let zeroVolume = DuplicateGroup(
+            sha256Hex: String(repeating: "d", count: 64),
+            logicalBytes: 256,
+            clusters: [
+                makeCluster(volumeID: 0, fileID: 20, paths: ["/Synthetic/Root/z1"], logicalBytes: 256),
+                makeCluster(volumeID: 0, fileID: 21, paths: ["/Synthetic/Root/z2"], logicalBytes: 256)
+            ],
+            observedDuplicateAllocatedBytes: 256,
+            estimatedReclaimableBytes: nil
+        )
+        let projected = SelectedDirectoryDedupeAnalyzer.project(
+            [validGroup, conflictingA, conflictingB, zeroVolume],
+            prefix: prefix,
+            volume: 1,
+            allowsPreview: true
+        )
+        guard case let .completeWithPhysicalCopies(groups) = projected else {
+            return XCTFail("至少应保留一个有效物理副本组")
+        }
+        XCTAssertEqual(groups.count, 4)
+        XCTAssertEqual(groups[0].logicalBytes, 4_096)
+        XCTAssertEqual(groups[0].copies.count, 2)
+        for index in 1...3 {
+            XCTAssertTrue(groups[index].copies.isEmpty)
+            XCTAssertNil(groups[index].logicalBytes)
+        }
+
+        let zhView = SelectedDirectoryDedupeView(isEnglish: false)
+        let enView = SelectedDirectoryDedupeView(isEnglish: true)
+        XCTAssertEqual(zhView.singleCopyLogicalSizeText(nil), "单份逻辑大小：未知")
+        XCTAssertEqual(zhView.singleCopyLogicalSizeText(-1), "单份逻辑大小：未知")
+        XCTAssertEqual(enView.singleCopyLogicalSizeText(nil), "Single-copy logical size: Unknown")
+        XCTAssertEqual(enView.singleCopyLogicalSizeText(-1), "Single-copy logical size: Unknown")
+        XCTAssertEqual(zhView.singleCopyLogicalSizeText(1_024), "单份逻辑大小：\(GrowthDiffViewModel.formatBytes(1_024))")
+        XCTAssertEqual(enView.singleCopyLogicalSizeText(1_024), "Single-copy logical size: \(GrowthDiffViewModel.formatBytes(1_024))")
+    }
+
+    @MainActor
+    func testRetentionSummaryTracksUncheckedCopiesAndClearsOnInvalidation() async throws {
+        let copyA = SelectedDedupePhysicalCopy(aliases: ["A/file"])
+        let copyB = SelectedDedupePhysicalCopy(aliases: ["B/file"])
+        let editable = SelectedDedupeDisplayGroup(
+            paths: ["A/file", "B/file"],
+            copies: [copyA, copyB],
+            logicalBytes: 1_024
+        )
+        let unverified = SelectedDedupeDisplayGroup(
+            paths: ["Hidden/a", "Hidden/b"],
+            copies: []
+        )
+        let singleCopy = SelectedDedupeDisplayGroup(
+            paths: ["Single/x"],
+            copies: [SelectedDedupePhysicalCopy(aliases: ["Single/x"])],
+            logicalBytes: 512
+        )
+        let sample = SelectedDirectoryDedupeResult.completeWithPhysicalCopies([editable, unverified, singleCopy])
+
+        let controller = SelectedDirectoryDedupeController { _ in sample }
+        let root = URL(fileURLWithPath: "/Synthetic/Root", isDirectory: true)
+        let other = URL(fileURLWithPath: "/Synthetic/Other", isDirectory: true)
+
+        controller.select(root)
+        XCTAssertNil(controller.retentionSummary)
+        controller.requestConfirmation()
+        let token = try XCTUnwrap(controller.confirmation)
+        XCTAssertNil(controller.retentionSummary)
+        await controller.confirm(token)?.value
+
+        let revision = try XCTUnwrap(controller.retentionRevision)
+        XCTAssertEqual(
+            controller.retentionSummary,
+            .init(groupCount: 3, editableGroupCount: 1, physicalCopyCount: 2, uncheckedCopyCount: 0)
+        )
+
+        controller.setRetained(false, copyID: copyA.id, groupID: editable.id, revision: revision)
+        XCTAssertEqual(controller.retentionSummary?.uncheckedCopyCount, 1)
+
+        // 每组至少保留一份，最后一份取消请求必须被忽略
+        controller.setRetained(false, copyID: copyB.id, groupID: editable.id, revision: revision)
+        XCTAssertEqual(controller.retentionSummary?.uncheckedCopyCount, 1)
+
+        controller.setRetained(true, copyID: copyA.id, groupID: editable.id, revision: revision)
+        XCTAssertEqual(controller.retentionSummary?.uncheckedCopyCount, 0)
+
+        controller.requestConfirmation()
+        XCTAssertNil(controller.retentionSummary)
+
+        controller.select(other)
+        XCTAssertNil(controller.retentionSummary)
+
+        controller.leave()
+        XCTAssertNil(controller.retentionSummary)
+
+        let nonEditableResults: [SelectedDirectoryDedupeResult] = [
+            .complete([["a", "b"]]),
+            .completeWithPhysicalCopies([]),
+            .partial([["a", "b"]]),
+            .overBudget,
+            .unavailable,
+            .cancelled
+        ]
+        for nonEditable in nonEditableResults {
+            let otherController = SelectedDirectoryDedupeController { _ in nonEditable }
+            otherController.select(root)
+            otherController.requestConfirmation()
+            await otherController.confirm(try XCTUnwrap(otherController.confirmation))?.value
+            XCTAssertNil(otherController.retentionSummary)
+        }
+    }
+
+    @MainActor
+    func testBilingualOffscreenHostRendersSizeAndSummaryAndClearsOnDisappear() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let copyA = SelectedDedupePhysicalCopy(aliases: ["A/doc.bin"])
+        let copyB = SelectedDedupePhysicalCopy(aliases: ["B/doc.bin"])
+        let group = SelectedDedupeDisplayGroup(
+            paths: ["A/doc.bin", "B/doc.bin"],
+            copies: [copyA, copyB],
+            logicalBytes: 2_048
+        )
+        let summary = SelectedDirectoryDedupeController.RetentionSummary(
+            groupCount: 1,
+            editableGroupCount: 1,
+            physicalCopyCount: 2,
+            uncheckedCopyCount: 1
+        )
+
+        for english in [false, true] {
+            let controller = SelectedDirectoryDedupeController { _ in .completeWithPhysicalCopies([group]) }
+            let root = URL(fileURLWithPath: "/Synthetic/Dedupe", isDirectory: true)
+            controller.select(root)
+            controller.requestConfirmation()
+            await controller.confirm(try XCTUnwrap(controller.confirmation))?.value
+            let revision = try XCTUnwrap(controller.retentionRevision)
+            controller.setRetained(false, copyID: copyA.id, groupID: group.id, revision: revision)
+            XCTAssertEqual(controller.retentionSummary, summary)
+
+            let view = SelectedDirectoryDedupeView(isEnglish: english, controller: controller)
+            let summaryLine = view.retentionSummaryText(summary)
+            let boundaryLine = view.logicalSizeBoundaryNotice()
+            if english {
+                XCTAssertTrue(summaryLine.contains("1 duplicate groups"))
+                XCTAssertTrue(summaryLine.contains("2 verified physical copies"))
+                XCTAssertTrue(summaryLine.contains("1 unchecked"))
+                XCTAssertTrue(boundaryLine.contains("not represent actual disk usage or reclaimable space"))
+            } else {
+                XCTAssertTrue(summaryLine.contains("共 1 组重复"))
+                XCTAssertTrue(summaryLine.contains("2 份已核实物理副本"))
+                XCTAssertTrue(summaryLine.contains("暂拟不保留 1 份"))
+                XCTAssertTrue(boundaryLine.contains("不代表磁盘实际占用或可释放空间"))
+            }
+
+            let host = NSHostingView(rootView: AnyView(view))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            XCTAssertTrue(host.window === window)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertNil(controller.retentionSummary)
+            XCTAssertNil(controller.result)
+        }
+    }
+}
