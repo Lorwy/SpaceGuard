@@ -258,4 +258,160 @@ final class SelectedAppsUsageTests: XCTestCase {
         XCTAssertEqual(controller.phase, .idle)
         XCTAssertFalse(window.isVisible)
     }
+
+    func testCaseOnlyBundleIDConflictShowsBilingualNoticeWithoutMergingOrRewriting() async throws {
+        _ = NSApplication.shared
+        let upperURL = URL(fileURLWithPath: "/Synthetic/Upper.app", isDirectory: true)
+        let lowerURL = URL(fileURLWithPath: "/Synthetic/Lower.app", isDirectory: true)
+        let duplicateUpperURL = URL(fileURLWithPath: "/Synthetic/UpperCopy.app", isDirectory: true)
+        let calls = OSAllocatedUnfairLock(initialState: [URL]())
+        let reader = Reader(observe: { url in
+            if url == upperURL {
+                return (.init(name: "Editor", bundleID: "com.example.Editor", version: "1.0"),
+                        .init(volumeID: 1, fileID: 101, bundleID: "com.example.Editor"))
+            }
+            if url == lowerURL {
+                return (.init(name: "Editor", bundleID: "com.example.editor", version: "2.0"),
+                        .init(volumeID: 1, fileID: 102, bundleID: "com.example.editor"))
+            }
+            return (.init(name: "Editor", bundleID: "com.example.Editor", version: "1.5"),
+                    .init(volumeID: 1, fileID: 103, bundleID: "com.example.Editor"))
+        }, lookup: { [date] url in
+            calls.withLock { $0.append(url) }
+            if url == lowerURL { return nil }
+            let id = url == upperURL ? "com.example.Editor" : "com.example.Editor"
+            return .init(path: url.path, bundleID: id, lastOpened: date)
+        })
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 640),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        for english in [false, true] {
+            let controller = Controller(reader: reader)
+            let view = SelectedAppsUsageView(controller: controller, close: {})
+                .environment(\.locale, Locale(identifier: english ? "en" : "zh-Hans"))
+            let host = NSHostingView(rootView: AnyView(view))
+            window.contentView = host
+
+            // 1. 两个仅大小写不同的独立有效副本：分别保留原字段，互不合并或串日期
+            controller.choose([upperURL, lowerURL])
+            await controller.confirm(try batch(controller))?.value
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            guard case .loaded(let pair) = controller.phase else { return XCTFail("未完成") }
+            XCTAssertEqual(pair.known.map(\.path), [upperURL.path])
+            XCTAssertEqual(pair.unknownPaths, [lowerURL.path])
+            let upperDetails = try XCTUnwrap(pair.details(at: upperURL.path))
+            let lowerDetails = try XCTUnwrap(pair.details(at: lowerURL.path))
+            XCTAssertEqual(upperDetails.installation.installation.bundleID, "com.example.Editor")
+            XCTAssertEqual(lowerDetails.installation.installation.bundleID, "com.example.editor")
+            XCTAssertEqual(upperDetails.version, "1.0")
+            XCTAssertEqual(lowerDetails.version, "2.0")
+            for item in [upperDetails, lowerDetails] {
+                XCTAssertFalse(item.hasAnotherCopy)
+                XCTAssertNil(item.notice(isEnglish: english))
+                XCTAssertTrue(item.hasCaseDifferentCopy)
+                let warning = try XCTUnwrap(item.caseConflictNotice(isEnglish: english))
+                XCTAssertTrue(warning.contains(english ? "letter case" : "大小写不同"))
+                XCTAssertTrue(warning.contains(english ? "unverified" : "未核实"))
+                XCTAssertFalse(warning.lowercased().contains("deletable"))
+                XCTAssertFalse(warning.contains("可删"))
+            }
+
+            // 2. 混合 3 个 App（两个精确相同 + 一个仅大小写不同）：两种提醒独立共存不覆盖
+            controller.choose([upperURL, duplicateUpperURL, lowerURL])
+            await controller.confirm(try batch(controller))?.value
+            host.layoutSubtreeIfNeeded()
+            guard case .loaded(let mixed) = controller.phase else { return XCTFail("未完成") }
+            let mixedUpper = try XCTUnwrap(mixed.details(at: upperURL.path))
+            let mixedLower = try XCTUnwrap(mixed.details(at: lowerURL.path))
+            XCTAssertTrue(mixedUpper.hasAnotherCopy)
+            XCTAssertTrue(mixedUpper.hasCaseDifferentCopy)
+            XCTAssertNotNil(mixedUpper.notice(isEnglish: english))
+            XCTAssertNotNil(mixedUpper.caseConflictNotice(isEnglish: english))
+            XCTAssertFalse(mixedLower.hasAnotherCopy)
+            XCTAssertTrue(mixedLower.hasCaseDifferentCopy)
+
+            // 3. 重选单 App 与离页清理后旧提醒彻底消失
+            controller.choose([lowerURL])
+            await controller.confirm(try batch(controller))?.value
+            guard case .loaded(let single) = controller.phase else { return XCTFail("未完成") }
+            let solo = try XCTUnwrap(single.details(at: lowerURL.path))
+            XCTAssertFalse(solo.hasCaseDifferentCopy)
+            XCTAssertNil(solo.caseConflictNotice(isEnglish: english))
+
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertEqual(controller.phase, .idle)
+        }
+        XCTAssertEqual(calls.withLock { $0.count }, 12)
+    }
+
+    func testCaseConflictIgnoresAliasesDuplicatesInvalidIDsAndNonASCII() throws {
+        let firstURL = URL(fileURLWithPath: "/Synthetic/First.app", isDirectory: true)
+        let secondURL = URL(fileURLWithPath: "/Synthetic/Second.app", isDirectory: true)
+        func result(_ url: URL, volume: UInt64 = 1, file: UInt64, _ bundle: String) -> Reader.Result {
+            .init(
+                installation: .init(
+                    installation: .init(volumeID: volume, fileID: file, bundleID: bundle),
+                    displayName: "Editor",
+                    path: url.path
+                ),
+                version: "1",
+                date: date
+            )
+        }
+
+        // 别名（同对象不同路径）、无效身份、nil、不同 ID 均不触发大小写冲突
+        let validLower = result(firstURL, file: 1, "com.example.editor")
+        let nonTriggerOthers: [Reader.Result?] = [
+            result(secondURL, file: 1, "com.example.Editor"),
+            result(secondURL, volume: 0, file: 2, "com.example.Editor"),
+            result(secondURL, file: 0, "com.example.Editor"),
+            nil,
+            result(secondURL, file: 2, "com.example.Viewer")
+        ]
+        for other in nonTriggerOthers {
+            let comparison = Controller.Comparison([(firstURL, validLower), (secondURL, other)], now: date, calendar: .current)
+            if other?.installation.installation.fileID == 1 {
+                // 同一物理对象标识冲突会被既有护栏整体排除，双方均无详情与提醒。
+                XCTAssertNil(comparison.details(at: firstURL.path))
+                XCTAssertNil(comparison.details(at: secondURL.path))
+            } else {
+                XCTAssertEqual(comparison.details(at: firstURL.path)?.hasCaseDifferentCopy, false)
+                XCTAssertNil(comparison.details(at: secondURL.path)?.caseConflictNotice(isEnglish: false))
+            }
+        }
+
+        // 重复选择同一路径同样不触发大小写冲突
+        let dupPath = Controller.Comparison(
+            [(firstURL, validLower), (firstURL, result(firstURL, file: 2, "com.example.Editor"))],
+            now: date,
+            calendar: .current
+        )
+        XCTAssertNil(dupPath.details(at: firstURL.path))
+
+        // 非 ASCII 大小写与非法 ASCII 标识（_、首尾 .、连续 ..、/、空格）均不触发大小写冲突
+        let invalidPairs: [(String, String)] = [
+            ("com.example.é", "com.example.É"),
+            ("com.example.my_app", "com.example.MY_APP"),
+            (".com.example.app", ".com.example.APP"),
+            ("com.example.app.", "com.example.APP."),
+            ("com..example.app", "com..example.APP"),
+            ("com/example.app", "com/example.APP"),
+            ("com.example app", "com.example APP")
+        ]
+        for (a, b) in invalidPairs {
+            let comparison = Controller.Comparison(
+                [(firstURL, result(firstURL, file: 10, a)), (secondURL, result(secondURL, file: 11, b))],
+                now: date,
+                calendar: .current
+            )
+            XCTAssertEqual(comparison.details(at: firstURL.path)?.hasCaseDifferentCopy, false, "不应触发: \(a) vs \(b)")
+            XCTAssertEqual(comparison.details(at: secondURL.path)?.hasCaseDifferentCopy, false, "不应触发: \(a) vs \(b)")
+        }
+    }
 }
