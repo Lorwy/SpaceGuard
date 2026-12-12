@@ -132,11 +132,10 @@ struct GrowthExamplePage: View {
                 }
 
                 if history.phase == .saved || history.phase == .historyLoaded {
-                    Picker(text("window"), selection: $history.window) {
-                        ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: history.window) { _, _ in Task { await history.refresh() } }
+                    GrowthHistoryModePicker(
+                        history: history, title: text("window"),
+                        isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+                    )
                     historyResult
                 }
                 Divider()
@@ -154,7 +153,7 @@ struct GrowthExamplePage: View {
         case let .comparison(current, baseline, span):
             captured(current)
             if let date = baseline.scan.finishedAt {
-                LabeledContent(text("baseline")) { Text(date, format: .dateTime) }
+                LabeledContent(text("baseline")) { observationTime(date) }
             }
             LabeledContent(text("span")) { Text(elapsed(span)) }
             LabeledContent(text("delta")) {
@@ -190,14 +189,15 @@ struct GrowthExamplePage: View {
 
     private var unavailableNotice: some View {
         GrowthHistoryUnavailableNotice(
-            result: history.result, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
+            result: history.result, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en"),
+            recent: history.recent
         )
     }
 
     private func captured(_ batch: ScanSnapshotBatch) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let date = batch.scan.finishedAt {
-                LabeledContent(text("captured")) { Text(date, format: .dateTime) }
+                LabeledContent(text("captured")) { observationTime(date) }
             }
             LabeledContent(text("rootBytes")) {
                 Text(GrowthDiffViewModel.formatBytes(batch.coverage.rootAllocatedBytes))
@@ -205,8 +205,18 @@ struct GrowthExamplePage: View {
         }
     }
 
+    private func observationTime(_ date: Date) -> Text {
+        if history.recent {
+            return Text(date, format: .dateTime.year().month().day().hour().minute().second())
+        }
+        return Text(date, format: .dateTime)
+    }
+
     private func elapsed(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds > 0, seconds < 100 * 365 * 86_400 else { return text("unknownBaseline") }
+        if history.recent {
+            return GrowthHistoryModePicker.spanText(seconds, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en"))
+        }
         let formatter = DateComponentsFormatter()
         var calendar = Calendar.current
         calendar.locale = localization.locale
@@ -260,10 +270,53 @@ struct GrowthSavedReadFeedback: View {
     }
 }
 
+/// 最近模式仅改变已有历史查询的截止时间，不扩展通用窗口或接入采集。
+enum GrowthHistoryMode: Equatable {
+    case fixed(GrowthTimeWindow)
+    case recent
+
+    var minimumSpan: TimeInterval {
+        switch self {
+        case .fixed(let window): window.timeInterval
+        case .recent: 1
+        }
+    }
+}
+
+struct GrowthHistoryModePicker: View {
+    @Bindable var history: GrowthHistoryController
+    let title: String
+    let isEnglish: Bool
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Toggle(isEnglish ? "Most recent comparable snapshot" : "最近可比较快照", isOn: $history.recent)
+            if history.recent {
+                Text(isEnglish
+                     ? "At least 1 second apart. Unverified snapshots may be skipped."
+                     : "两次观察至少相隔 1 秒，无法核实的快照可能被跳过。")
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker(title, selection: $history.window) {
+                    ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        .onChange(of: history.mode) { _, _ in Task { await history.refresh() } }
+    }
+
+    static func spanText(_ seconds: TimeInterval, isEnglish: Bool) -> String {
+        let value = seconds.formatted(.number.precision(.fractionLength(0...3)).locale(Locale(identifier: isEnglish ? "en" : "zh_CN")))
+        return value + (isEnglish ? " s" : " 秒")
+    }
+}
+
 /// 历史已读出的结构化证据，不等于账本打不开。这里只解释比较状态，不修改读取流程。
 struct GrowthHistoryUnavailableNotice: View {
     let result: ScanSnapshotHistoryRead?
     let isEnglish: Bool
+    var recent = false
 
     var body: some View {
         if let message { Text(message).foregroundStyle(.secondary) }
@@ -291,8 +344,13 @@ struct GrowthHistoryUnavailableNotice: View {
         case .baselineUnavailable(_, let reason):
             switch reason {
             case .noAttemptAtCutoff:
-                word("尚无早于所选窗口的有效快照。可缩短窗口，或经过所选时长后再采集。",
-                     "No snapshot is old enough for this window. Choose a shorter window, or capture again after the selected interval.")
+                if recent {
+                    word("尚无与当前快照至少相隔 1 秒的旧快照。请稍后再为同一目录采集一次。",
+                         "No earlier snapshot is at least 1 second apart. Capture this folder again later.")
+                } else {
+                    word("尚无早于所选窗口的有效快照。可缩短窗口，或经过所选时长后再采集。",
+                         "No snapshot is old enough for this window. Choose a shorter window, or capture again after the selected interval.")
+                }
             case .noVerifiedComparableScope:
                 word("历史快照的目录、卷或测量范围与当前无法核验为一致。请对同一目录和卷建立新的比较基线。",
                      "Historical snapshots could not be verified against the current folder, volume or scope. Start a new baseline for the same folder and volume.")
@@ -344,18 +402,26 @@ final class GrowthHistoryController {
     private(set) var savedReadFailed = false
     var isCommitInFlight: Bool { commitGate.isInFlight }
     var window: GrowthTimeWindow = .oneHour {
-        didSet {
-            if oldValue != window { result = nil }
-        }
+        didSet { if oldValue != window { invalidateComparison() } }
+    }
+    var recent = false {
+        didSet { if oldValue != recent { invalidateComparison() } }
+    }
+    var mode: GrowthHistoryMode { recent ? .recent : .fixed(window) }
+
+    private func invalidateComparison() {
+        refreshGeneration &+= 1
+        result = nil
+        savedReadFailed = false
     }
 
     /// 与现有已选目录/窗口的结果共用同一状态，不另存可能过期的排行。
     var directoryRanking: SelectedDirectoryGrowthRanking? {
-        SelectedDirectoryGrowthRanking.from(result, window: window)
+        SelectedDirectoryGrowthRanking.from(result, mode: mode)
     }
 
     var presenceChanges: SelectedDirectoryPresenceChanges? {
-        SelectedDirectoryPresenceChanges.from(result, window: window)
+        SelectedDirectoryPresenceChanges.from(result, mode: mode)
     }
 
     private let openStore: @Sendable () throws -> StorageActor
@@ -653,7 +719,7 @@ final class GrowthHistoryController {
         let expectedPhase = phase
         refreshGeneration &+= 1
         let reading = refreshGeneration
-        let requested = window
+        let requested = mode
         result = nil
         // refresh() 本身不跨 await 持有写连接引用，确保 executeRefresh 返回后写租约立即释放再唤醒等待的只读打开。
         if isWriterBacked {
@@ -682,13 +748,13 @@ final class GrowthHistoryController {
         current: UInt64,
         expectedPhase: Phase,
         reading: UInt64,
-        requested: GrowthTimeWindow,
+        requested: GrowthHistoryMode,
         isWriterBacked: Bool
     ) async {
         guard let targetStore = isWriterBacked ? store : historyStore else { return }
         do {
-            let read = try await readHistory(targetStore, savedScope.rootPath, requested.timeInterval)
-            guard current == generation, reading == refreshGeneration, requested == window,
+            let read = try await readHistory(targetStore, savedScope.rootPath, requested.minimumSpan)
+            guard current == generation, reading == refreshGeneration, requested == mode,
                   phase == expectedPhase, !Task.isCancelled else { return }
             if expectedPhase == .historyLoaded {
                 guard historySampler?.historyVolumeIdentity() == savedScope else {
@@ -701,16 +767,26 @@ final class GrowthHistoryController {
             case let .comparison(batch, _, _), let .baselineUnavailable(batch, _):
                 guard batch.coverage.rootIdentity == savedScope.rootIdentity,
                       batch.coverage.volumeUUID == savedScope.volumeUUID,
-                      batch.scan.rootPath.utf8.elementsEqual(savedScope.rootPath.utf8) else {
+                      batch.scan.rootPath.utf8.elementsEqual(savedScope.rootPath.utf8),
+                      requested != .recent || SelectedDirectoryGrowthRanking.verifiedRoot(batch) else {
                     result = .currentUnavailable(.unverified(batch.scan))
                     return
                 }
             case .currentUnavailable:
                 break
             }
+            if requested == .recent, case let .comparison(current, baseline, span) = read {
+                guard current.hasSameComparisonScope(as: baseline),
+                      SelectedDirectoryGrowthRanking.verifiedRoot(baseline),
+                      let end = current.scan.finishedAt, let start = baseline.scan.finishedAt,
+                      span.isFinite, span >= requested.minimumSpan, end.timeIntervalSince(start) == span else {
+                    result = .baselineUnavailable(current: current, reason: .noVerifiedComparableScope)
+                    return
+                }
+            }
             result = read
         } catch {
-            if current == generation, reading == refreshGeneration, requested == window,
+            if current == generation, reading == refreshGeneration, requested == mode,
                phase == expectedPhase, !Task.isCancelled {
                 if expectedPhase == .historyLoaded { phase = .historyUnavailable }
                 else { savedReadFailed = true }

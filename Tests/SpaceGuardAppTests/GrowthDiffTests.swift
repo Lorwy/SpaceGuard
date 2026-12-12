@@ -4194,3 +4194,178 @@ extension GrowthDiffTests {
         XCTAssertFalse(window.isVisible || window.isKeyWindow)
     }
 }
+
+extension GrowthDiffTests {
+    @MainActor
+    private func writeRecentSample(
+        _ store: StorageActor, scope: SelectedDirectoryVolumeIdentity, at date: Date, bytes: Int64,
+        volume: UUID? = nil, minimum: Int64 = 0
+    ) async throws {
+        let root = scope.rootPath
+        let child = FileIdentity(volumeID: scope.rootIdentity.volumeID, fileID: scope.rootIdentity.fileID ^ 0x100000)
+        let entries = [(root, scope.rootIdentity), (root + "/nested", child)]
+        _ = try await store.saveSelectedHistory(
+            rootPath: root, startedAt: date, finishedAt: date,
+            coverage: .init(volumeUUID: volume ?? scope.volumeUUID, rootIdentity: scope.rootIdentity,
+                            rootAllocatedBytes: bytes, minimumAllocatedBytes: minimum, directoryCount: entries.count),
+            directories: entries.map { path, identity in
+                .init(name: URL(fileURLWithPath: path).lastPathComponent, path: path, identity: identity,
+                      fileType: .directory, size: .init(logicalBytes: bytes, allocatedBytes: bytes),
+                      timestamps: .init(firstSeenAt: date), lastSeenAt: date, permissionState: .accessible)
+            },
+            snapshots: entries.map {
+                .init(identity: $0.1, path: $0.0, capturedAt: date, allocatedBytes: bytes, fileCount: 1)
+            }
+        )
+    }
+
+    @MainActor
+    func testRecentComparableUsesSavedSQLiteAndPreservesFixedWindow() async throws {
+        for delta in [Int64(-100), 0, 100] {
+            let f = try makeGrowthHistoryFixture()
+            defer { try? FileManager.default.removeItem(at: f.home) }
+            let scope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: f.root)).historyVolumeIdentity())
+            let writer = try GrowthHistoryLocalStore.open(in: f.support)
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            try await writeRecentSample(writer, scope: scope, at: now - 7200, bytes: 20)
+            try await writeRecentSample(writer, scope: scope, at: now - 20, bytes: 200)
+            try await writeRecentSample(writer, scope: scope, at: now - 15, bytes: 35, volume: UUID())
+            try await writeRecentSample(writer, scope: scope, at: now - 10, bytes: 55, minimum: 3)
+            try await writer.recordSelectedHistoryFailure(rootPath: scope.rootPath, volumeUUID: scope.volumeUUID,
+                                                          startedAt: now - 5, finishedAt: now - 5)
+            try await writeRecentSample(writer, scope: scope, at: now - 0.5, bytes: 75)
+            try await writeRecentSample(writer, scope: scope, at: now, bytes: 200 + delta)
+            try await writer.close()
+            let viewer = GrowthHistoryController(
+                openStore: { XCTFail("不能打开写库"); throw CocoaError(.fileWriteNoPermission) },
+                openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+                prepareCapture: { _ in XCTFail("切换比较模式不能重新采集"); return .unavailable }
+            )
+            viewer.select(f.root)
+            await viewer.viewSavedHistory()
+            XCTAssertEqual(viewer.mode, .fixed(.oneHour))
+            guard case .comparison(_, _, 7200) = viewer.result else { return XCTFail("默认窗口应比较两小时前") }
+            viewer.recent = true
+            XCTAssertNil(viewer.result)
+            await viewer.refresh()
+            guard case let .comparison(current, baseline, 20) = viewer.result,
+                  case let .measured(rows, 1, 0) = viewer.directoryRanking,
+                  case let .compared(changes) = viewer.presenceChanges else { return XCTFail("应选可比较的 20 秒快照") }
+            XCTAssertEqual(current.scan.finishedAt, now)
+            XCTAssertEqual(baseline.scan.finishedAt, now - 20)
+            XCTAssertEqual(current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes, delta)
+            XCTAssertEqual(rows.map(\.deltaBytes), delta > 0 ? [delta] : [])
+            XCTAssertEqual(changes.appearedCount + changes.disappearedCount + changes.uncertainPathCount, 0)
+            viewer.recent = false
+            XCTAssertNil(viewer.presenceChanges)
+            await viewer.refresh()
+            guard case .comparison(_, _, 7200) = viewer.result else { return XCTFail("切回应恢复 1 小时") }
+        }
+    }
+
+    @MainActor
+    func testRecentComparableMinimumCutoffMissingAndBudgetDoNotImplyZero() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let scope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: f.root)).historyVolumeIdentity())
+        let writer = try GrowthHistoryLocalStore.open(in: f.support)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        for offset in [0.0, 0.5] {
+            try await writeRecentSample(writer, scope: scope, at: start + offset, bytes: 10)
+            let result = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: 1)
+            guard case .baselineUnavailable(_, .noAttemptAtCutoff) = result else { return XCTFail("不足 1 秒") }
+            for english in [false, true] {
+                let notice = GrowthHistoryUnavailableNotice(result: result, isEnglish: english, recent: true)
+                XCTAssertTrue(try XCTUnwrap(notice.message).contains(english ? "1 second" : "1 秒"))
+            }
+        }
+        try await writeRecentSample(writer, scope: scope, at: start + 1, bytes: 15)
+        let allowed = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: 1)
+        guard case .comparison(_, _, 1) = allowed else { return XCTFail("刚好 1 秒应纳入") }
+        let limited = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: 1, priorAttemptLimit: 1)
+        guard case .baselineUnavailable(_, .priorAttemptLimit) = limited else { return XCTFail("不能猜测超预算基线") }
+        try await writer.recordSelectedHistoryFailure(rootPath: scope.rootPath, volumeUUID: scope.volumeUUID,
+                                                      startedAt: start + 10, finishedAt: start + 10)
+        let failed = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: 1)
+        guard case .currentUnavailable = failed else { return XCTFail("失败不能回退") }
+        try await writer.close()
+    }
+
+    @MainActor
+    func testRecentComparableLateReadDoesNotReplaceNewWindowOrSelection() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let scope = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: f.root)).historyVolumeIdentity())
+        let writer = try GrowthHistoryLocalStore.open(in: f.support)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try await writeRecentSample(writer, scope: scope, at: now - 20, bytes: 7)
+        try await writeRecentSample(writer, scope: scope, at: now, bytes: 8)
+        try await writer.close()
+        for leave in [false, true] {
+            let hold = HistoryTestHold("最近可比读取已开始")
+            let viewer = GrowthHistoryController(
+                openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+                readHistory: { store, root, seconds in
+                    let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                    if seconds == 1 { try await Task.detached { try hold.hold() }.value }
+                    return read
+                }
+            )
+            viewer.select(f.root)
+            await viewer.viewSavedHistory()
+            viewer.recent = true
+            let late = Task { await viewer.refresh() }
+            let started = await XCTWaiter.fulfillment(of: [hold.reached], timeout: 3)
+            XCTAssertEqual(started, .completed)
+            if leave {
+                viewer.leaveHistory()
+                viewer.select(f.support)
+            } else {
+                viewer.recent = false
+                await viewer.refresh()
+            }
+            hold.release()
+            await late.value
+            if leave {
+                XCTAssertNil(viewer.result)
+                XCTAssertEqual(viewer.selectedRootPath, f.support.path)
+            } else {
+                guard case .baselineUnavailable(_, .noAttemptAtCutoff) = viewer.result else { return XCTFail("晚到结果覆盖了新窗口") }
+            }
+        }
+    }
+
+    @MainActor
+    func testRecentComparablePickerOffscreenAndPreciseBilingualSpan() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 150),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for english in [false, true] {
+            let history = GrowthHistoryController()
+            history.recent = true
+            let picker = GrowthHistoryModePicker(history: history, title: "window", isEnglish: english)
+            let hosted = NSHostingView(rootView: picker)
+            window.contentView = hosted
+            window.layoutIfNeeded()
+            XCTAssertTrue(hosted.window === window)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            XCTAssertEqual(GrowthHistoryModePicker.spanText(20.125, isEnglish: english), english ? "20.125 s" : "20.125 秒")
+        }
+    }
+}
+
+extension GrowthDiffTests {
+    func testRecentComparableRejectsMissingOrInconsistentRootEvidence() {
+        let good = rankingBatch([], rootBytes: 125)
+        XCTAssertTrue(SelectedDirectoryGrowthRanking.verifiedRoot(good))
+        XCTAssertTrue(SelectedDirectoryGrowthRanking.verifiedRoot(rankingBatch([], rootBytes: 8)))
+        for wrong in [[], good.snapshots + good.snapshots, rankingBatch([], rootBytes: 130).snapshots] {
+            let batch = ScanSnapshotBatch(scan: good.scan, coverage: good.coverage,
+                                          directories: good.directories, snapshots: wrong)
+            XCTAssertFalse(SelectedDirectoryGrowthRanking.verifiedRoot(batch))
+        }
+        XCTAssertFalse(SelectedDirectoryGrowthRanking.verifiedRoot(rankingBatch([], missingAccess: 1)))
+    }
+}

@@ -28,12 +28,16 @@ enum SelectedDirectoryPresenceChanges: Equatable {
     private static let visibleLimitPerDirection = 50
 
     static func from(_ result: ScanSnapshotHistoryRead?, window: GrowthTimeWindow) -> Self? {
+        from(result, mode: .fixed(window))
+    }
+
+    static func from(_ result: ScanSnapshotHistoryRead?, mode: GrowthHistoryMode) -> Self? {
         guard let result else { return nil }
         guard case let .comparison(current, baseline, span) = result,
               current.hasSameComparisonScope(as: baseline),
               let currentDate = current.scan.finishedAt,
               let baselineDate = baseline.scan.finishedAt,
-              span.isFinite, span >= window.timeInterval,
+              span.isFinite, span >= mode.minimumSpan,
               currentDate.timeIntervalSince(baselineDate) == span,
               let newer = index(current), let older = index(baseline) else { return .insufficientEvidence }
 
