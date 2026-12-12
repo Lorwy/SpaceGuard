@@ -128,8 +128,7 @@ final class SelectedMapLocalFilter {
         var stack = [root]
         var visited = 0
         var incomplete = partial
-        var rows: [UUID: Row] = [:]
-        var records: [NLQueryIndexRecord] = []
+        var candidates: [(node: RadarTreeNode, path: String, modified: Date?)] = []
         while let node = stack.popLast() {
             guard !Task.isCancelled else { return .idle }
             visited += 1
@@ -154,7 +153,22 @@ final class SelectedMapLocalFilter {
                   }) else { return .unavailable }
             let modified = node.timestamps.modifiedAt.flatMap { $0.timeIntervalSince1970.isFinite ? $0 : nil }
             if modified == nil, plan.modifiedMoreThanDays != nil { incomplete = true }
+            candidates.append((node, path, modified))
+        }
+
+        // 执行器先按 UUID 字符串打破并列、再截断。让每批新生成的匿名标识依序对应本次遍历，
+        // 不把名称或路径编码进标识，也不复用旧查询的定位凭据。
+        guard !Task.isCancelled else { return .idle }
+        let identifiers = candidates.map { _ in
             let id = UUID()
+            return (id: id, key: id.uuidString)
+        }.sorted { $0.key < $1.key }.map(\.id)
+        var rows: [UUID: Row] = [:]
+        var records: [NLQueryIndexRecord] = []
+        for (id, candidate) in zip(identifiers, candidates) {
+            guard !Task.isCancelled else { return .idle }
+            guard rows[id] == nil else { return .unavailable }
+            let (node, path, modified) = candidate
             rows[id] = Row(id: id, nodeID: node.id, identity: node.identity, relativePath: path,
                            logical: node.size.logicalBytes >= 0 ? node.size.logicalBytes : nil,
                            allocated: node.size.allocatedBytes, modified: modified)

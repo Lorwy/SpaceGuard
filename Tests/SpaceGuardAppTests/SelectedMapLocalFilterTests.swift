@@ -138,6 +138,45 @@ final class SelectedMapLocalFilterTests: XCTestCase {
         guard case .overBudget = filter.state else { return XCTFail("需要明确预算提示") }
     }
 
+    func testTiesUseStableTraversalBeforeClippingButNeverReuseHitIDs() async throws {
+        let model = RadarViewModel()
+        let files = (0..<125).map { index in
+            entry("folder/file\(index)", UInt64(index + 3), 1 << 20, age: index < 60 ? 10 : nil)
+        }
+        try await load(scan([entry("folder", 2, type: .directory), entry("folder/largest", 128, 2 << 20, age: 1),
+                             entry("folder/small", 129, 1, age: 5)] + files), into: model)
+        let filter = model.localFilter
+        filter.isOpen = true
+        let folder = try XCTUnwrap(model.currentRootNode?.children.first)
+        let tied = folder.children.reversed().filter { (3...127).contains($0.identity.fileID) }
+        let byDate = tied.filter { $0.timestamps.modifiedAt != nil } + tied.filter { $0.timestamps.modifiedAt == nil }
+        let base = "find files and using at least 1MiB"
+        var ids: Set<UUID> = []
+        var previous: SelectedMapLocalFilter.Row?
+        for newest in [false, true] {
+            let query = base + (newest ? " and sort by most recently modified" : "")
+            let ordered = ["folder/largest"] + (newest ? byDate : tied).map { "folder/file\($0.identity.fileID - 3)" }
+            for limit in [20, 100, 20, 100] {
+                filter.query = query + (limit == 20 ? "" : " and limit 100")
+                await filter.submit(on: model, now: now)?.value
+                guard case let .results(rows, 126, false) = filter.state else { return XCTFail("应先筛选再截断") }
+                XCTAssertEqual(rows.map(\.relativePath), Array(ordered.prefix(limit)))
+                XCTAssertEqual(Set(rows.map(\.id)).count, limit)
+                XCTAssertTrue(ids.isDisjoint(with: rows.map(\.id)))
+                ids.formUnion(rows.map(\.id))
+                if let previous {
+                    XCTAssertNil(filter.destination(for: previous, on: model))
+                    model.selectNode(id: nil)
+                    filter.locate(previous.id, on: model)
+                    XCTAssertNil(model.selectedNode)
+                }
+                let current = try XCTUnwrap(rows.first)
+                XCTAssertNotNil(filter.destination(for: current, on: model))
+                previous = current
+            }
+        }
+    }
+
     func testLateCompletionAfterChangeCloseNavigationOrReplacementIsDiscarded() async throws {
         let model = RadarViewModel()
         let result = scan([entry("folder", 2, 0, type: .directory), entry("folder/file", 3)])
