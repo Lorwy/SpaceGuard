@@ -10,10 +10,11 @@ final class SelectedDirectoryOverviewController {
     enum Comparison: Equatable {
         case noBaseline
         case insufficient
-        case measured(rows: [SelectedDirectoryGrowthRanking.Row], unmeasured: Int, period: ComparisonPeriod)
+        case measured(rows: [SelectedDirectoryGrowthRanking.Row], unmeasured: Int)
     }
 
     struct ComparisonPeriod: Equatable {
+        let rootDeltaBytes: Int64
         let baselineAt: Date
         let actualSpan: TimeInterval
         let isOlderThanWindow: Bool
@@ -34,6 +35,13 @@ final class SelectedDirectoryOverviewController {
         let allocatedBytes: Int64
         let capturedAt: Date
         let comparison: Comparison
+        let period: ComparisonPeriod?
+
+        func rootChangeText(isEnglish: Bool) -> String {
+            guard let delta = period?.rootDeltaBytes else { return isEnglish ? "Unknown" : "未知" }
+            if delta == 0 { return isEnglish ? "Unchanged (0 B)" : "不变（0 B）" }
+            return GrowthDiffViewModel.formatDeltaBytes(delta)
+        }
     }
 
     private var history: GrowthHistoryController
@@ -52,37 +60,45 @@ final class SelectedDirectoryOverviewController {
 
     var summary: Summary? {
         guard phase == .historyLoaded else { return nil }
-        switch history.result {
+        return Self.summary(from: history.result, window: window)
+    }
+
+    /// 根与子目录排行共用一次历史读取。无可比较子目录并不意味着根的证据缺失。
+    static func summary(from result: ScanSnapshotHistoryRead?, window: GrowthTimeWindow) -> Summary? {
+        switch result {
         case let .comparison(batch, baseline, span):
+            guard let currentAt = verifiedRootTime(batch) else { return nil }
+            guard batch.hasSameComparisonScope(as: baseline),
+                  let baselineAt = verifiedRootTime(baseline),
+                  span.isFinite, span >= window.timeInterval,
+                  currentAt.timeIntervalSince(baselineAt) == span else {
+                return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
+                               comparison: .insufficient, period: nil)
+            }
+            let period = ComparisonPeriod(
+                rootDeltaBytes: batch.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes,
+                baselineAt: baselineAt, actualSpan: span,
+                isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
+            )
             let comparison: Comparison
-            switch history.directoryRanking {
-            case let .measured(rows, _, unmeasured):
-                // 排行已确认两批的范围、覆盖与时间；不对未核验的比较展示跨度。
-                if let baselineAt = baseline.scan.finishedAt {
-                    let period = ComparisonPeriod(
-                        baselineAt: baselineAt,
-                        actualSpan: span,
-                        isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
-                    )
-                    comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: unmeasured, period: period)
-                } else {
-                    comparison = .insufficient
-                }
-            case .insufficientEvidence, nil:
+            if case let .measured(rows, _, omitted) = SelectedDirectoryGrowthRanking.from(result, window: window) {
+                comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: omitted)
+            } else {
                 comparison = .insufficient
             }
-            return Self.summary(for: batch, comparison: comparison)
+            return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
+                           comparison: comparison, period: period)
         case let .baselineUnavailable(batch, reason):
-            let comparison: Comparison = reason == .noAttemptAtCutoff ? .noBaseline : .insufficient
-            return Self.summary(for: batch, comparison: comparison)
+            guard let currentAt = verifiedRootTime(batch) else { return nil }
+            return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
+                           comparison: reason == .noAttemptAtCutoff ? .noBaseline : .insufficient, period: nil)
         case .currentUnavailable, nil:
             return nil
         }
     }
 
     var currentUnavailable: Bool {
-        if case .currentUnavailable = history.result { return true }
-        return false
+        history.result != nil && summary == nil
     }
 
     func select(_ url: URL) {
@@ -123,12 +139,27 @@ final class SelectedDirectoryOverviewController {
         history = makeHistory()
     }
 
-    private static func summary(for batch: ScanSnapshotBatch, comparison: Comparison) -> Summary? {
+    private static func verifiedRootTime(_ batch: ScanSnapshotBatch) -> Date? {
         let proof = batch.coverage
-        guard batch.scan.status == .completed, batch.scan.inaccessibleCount == 0,
-              batch.scan.volumeUUID == proof.volumeUUID, proof.rootAllocatedBytes >= 0,
-              let finishedAt = batch.scan.finishedAt else { return nil }
-        return Summary(allocatedBytes: proof.rootAllocatedBytes, capturedAt: finishedAt, comparison: comparison)
+        let scan = batch.scan
+        guard scan.status == .completed, scan.inaccessibleCount == 0, scan.volumeUUID == proof.volumeUUID,
+              scan.rootPath.hasPrefix("/"), scan.startedAt.timeIntervalSinceReferenceDate.isFinite,
+              let time = scan.finishedAt, time.timeIntervalSinceReferenceDate.isFinite,
+              scan.startedAt <= time, proof.rootIdentity.volumeID != 0, proof.rootIdentity.fileID != 0,
+              proof.rootAllocatedBytes >= 0, proof.minimumAllocatedBytes >= 0,
+              proof.directoryCount == batch.directories.count else { return nil }
+
+        func matchesRoot(_ path: String) -> Bool { path.utf8.elementsEqual(scan.rootPath.utf8) }
+        let roots = batch.directories.filter { $0.identity == proof.rootIdentity || matchesRoot($0.path) }
+        guard roots.count == 1, let root = roots.first, matchesRoot(root.path),
+              root.identity == proof.rootIdentity else { return nil }
+        let sizes = batch.snapshots.filter { $0.identity == proof.rootIdentity || matchesRoot($0.path) }
+        // 与存储契约一致：阈值以下无大小行，但完整覆盖仍明确记录根占用，绝不以缺行代零。
+        if proof.rootAllocatedBytes < proof.minimumAllocatedBytes { return sizes.isEmpty ? time : nil }
+        guard sizes.count == 1, let size = sizes.first, matchesRoot(size.path),
+              size.identity == proof.rootIdentity, size.capturedAt == time,
+              size.allocatedBytes == proof.rootAllocatedBytes else { return nil }
+        return time
     }
 }
 
@@ -210,14 +241,9 @@ struct SelectedDirectoryOverviewView: View {
             LabeledContent(word("逻辑用量", "Logical usage"), value: word("未知", "Unknown"))
             LabeledContent(word("估计可释放", "Estimated reclaimable"), value: word("未知", "Unknown"))
             LabeledContent(word("实际已释放", "Actually reclaimed"), value: word("未知", "Unknown"))
-            Divider()
-            Text(word("可比较目录增长前五", "Top five comparable directory increases")).font(.headline)
-            switch summary.comparison {
-            case .noBaseline:
-                Text(word("该比较窗口没有历史基线。", "No historical baseline for this window."))
-            case .insufficient:
-                Text(word("历史范围、覆盖或时间证据不足，不能比较。", "The saved scope, coverage, or time evidence is insufficient for comparison."))
-            case let .measured(rows, unmeasured, period):
+            LabeledContent(word("所选目录已分配用量净变化", "Net change in folder allocated usage"),
+                           value: summary.rootChangeText(isEnglish: isEnglish))
+            if let period = summary.period {
                 LabeledContent(word("基线观测时间", "Baseline observed")) {
                     Text(period.baselineAt, format: .dateTime)
                 }
@@ -228,6 +254,19 @@ struct SelectedDirectoryOverviewView: View {
                         "The baseline is older: the actual span exceeds 1.5 times the selected window."
                     )).foregroundStyle(.secondary)
                 }
+            }
+            Divider()
+            Text(word("可比较子目录增长前五", "Top five comparable subfolder increases")).font(.headline)
+            switch summary.comparison {
+            case .noBaseline:
+                Text(word("该比较窗口没有历史基线。", "No historical baseline for this window."))
+            case .insufficient:
+                if summary.period != nil {
+                    Text(word("没有证据充分的可排行子目录。", "No subfolders have enough evidence for ranking."))
+                } else {
+                    Text(word("历史范围、覆盖或时间证据不足，不能比较。", "The saved scope, coverage, or time evidence is insufficient for comparison."))
+                }
+            case let .measured(rows, unmeasured):
                 if rows.isEmpty {
                     Text(word("已比较目录中没有正增长。", "No increase among comparable folders."))
                 } else {
