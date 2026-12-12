@@ -149,24 +149,95 @@ struct RadarLiveTests {
         #expect(burst.observedAt == clock.addingTimeInterval(67))
         #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
 
-        // 长时间高频滑窗：t=0...27 过期后，基线必须落在未过期范围内且绝不使用过期点
+        // 长时间高频滑窗：t=0...27 过期后，未缺损时精准报警；若遇被压丢弃基线则明确报覆盖不足
         var sliding = RadarGrowthWindow(.standard)
         let slidingPath = "/fixtures/dense-sliding"
         for second in 0...80 {
             #expect(sliding.add(sample(slidingPath, seconds: second, bytes: 0), attribution: .unknown) == nil)
             #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
         }
+        var sawCoverageGap = false
         for second in 81...146 {
             let bytes = Int64(second - 80) * 3_000_000
-            #expect(sliding.add(sample(slidingPath, seconds: second, bytes: bytes), attribution: .unknown) == nil)
+            let evaluation = sliding.evaluate(sample(slidingPath, seconds: second, bytes: bytes), attribution: .unknown)
+            if case .insufficientCoverage(.evictedBaselineInWindow) = evaluation {
+                sawCoverageGap = true
+            }
+            if case .burst = evaluation {
+                Issue.record("未超过阈值前不应触发 burst")
+            }
             #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
         }
-        let rawSlidingBurst = sliding.add(sample(slidingPath, seconds: 147, bytes: 67 * 3_000_000), attribution: .unknown)
-        let slidingBurst = try #require(rawSlidingBurst)
-        #expect(slidingBurst.increaseBytes == 201_000_000)
-        #expect(slidingBurst.windowStartedAt >= clock.addingTimeInterval(27))
-        #expect(slidingBurst.windowStartedAt <= clock.addingTimeInterval(80))
+        #expect(sawCoverageGap)
+        // t=147..148 时随着压缩丢弃水位滑出窗口，恢复精确基线后触发（不续用过期点）
+        var triggeredBurst: RadarBurstWrite?
+        for second in 147...160 {
+            let bytes = Int64(second - 80) * 3_000_000
+            let evaluation = sliding.evaluate(sample(slidingPath, seconds: second, bytes: bytes), attribution: .unknown)
+            if case let .burst(write) = evaluation {
+                triggeredBurst = write
+                break
+            }
+        }
+        let slidingBurst = try #require(triggeredBurst)
+        #expect(slidingBurst.increaseBytes > 200_000_000)
+        #expect(slidingBurst.windowStartedAt >= slidingBurst.observedAt.addingTimeInterval(-120))
         #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
+    }
+
+    @Test("滚动边界下被压掉基线显式区分覆盖不足，绝不误报或冒充未超阈值（#294）")
+    func rollingBoundaryDistinguishesEvictedBaselineFromBelowThresholdAndShrink() throws {
+        // 1. chatgpt-dot 审查反例：t=0,1 为 0 B，此后每秒 +1,667,000 B 至 t=121 达 200,040,000 B
+        var window = RadarGrowthWindow(.standard)
+        let path = "/fixtures/rolling-evicted"
+        #expect(window.evaluate(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == .insufficientCoverage(.singleSample))
+        #expect(window.evaluate(sample(path, seconds: 1, bytes: 0), attribution: .unknown) == .belowThreshold(baselineTime: clock, netIncreaseBytes: 0))
+        for second in 2...119 {
+            let bytes = Int64(second - 1) * 1_667_000
+            let evaluation = window.evaluate(sample(path, seconds: second, bytes: bytes), attribution: .unknown)
+            #expect(evaluation == .belowThreshold(baselineTime: clock, netIncreaseBytes: bytes))
+            #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+        }
+        // t=120 时 cutoff=0，t=0 仍未过期，精确差值为 198_373_000
+        #expect(
+            window.evaluate(sample(path, seconds: 120, bytes: 119 * 1_667_000), attribution: .unknown)
+                == .belowThreshold(baselineTime: clock, netIncreaseBytes: 119 * 1_667_000)
+        )
+        // t=121 时 cutoff=1，t=0 过期而 t=1 已被预算压缩：必须显式报告覆盖不足而非 belowThreshold
+        let t121Eval = window.evaluate(sample(path, seconds: 121, bytes: 120 * 1_667_000), attribution: .unknown)
+        #expect(
+            t121Eval == .insufficientCoverage(
+                .evictedBaselineInWindow(
+                    latestEvictedAt: clock.addingTimeInterval(1),
+                    retainedBaselineAt: clock.addingTimeInterval(2)
+                )
+            )
+        )
+        #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+        // t=122 时 cutoff=2，t=1 也自然过期，恢复精确基线 t=2
+        #expect(
+            window.evaluate(sample(path, seconds: 122, bytes: 120 * 1_667_000), attribution: .unknown)
+                == .belowThreshold(baselineTime: clock.addingTimeInterval(2), netIncreaseBytes: 119 * 1_667_000)
+        )
+
+        // 2. 先缩小再增长的滚动缺失基线：t=0,1 为 300M，t=2..64 跌至 0，t=121 升至 250M
+        // 真实 [1, 121] 为净减少 50M；由于 t=1 已被压缩，必须报覆盖不足且绝不误报 burst
+        var shrinkWindow = RadarGrowthWindow(.standard)
+        let shrinkPath = "/fixtures/rolling-shrink-evicted"
+        _ = shrinkWindow.evaluate(sample(shrinkPath, seconds: 0, bytes: 300_000_000), attribution: .unknown)
+        _ = shrinkWindow.evaluate(sample(shrinkPath, seconds: 1, bytes: 300_000_000), attribution: .unknown)
+        for second in 2...120 {
+            _ = shrinkWindow.evaluate(sample(shrinkPath, seconds: second, bytes: 0), attribution: .unknown)
+        }
+        let shrinkEval = shrinkWindow.evaluate(sample(shrinkPath, seconds: 121, bytes: 250_000_000), attribution: .unknown)
+        #expect(
+            shrinkEval == .insufficientCoverage(
+                .evictedBaselineInWindow(
+                    latestEvictedAt: clock.addingTimeInterval(1),
+                    retainedBaselineAt: clock.addingTimeInterval(2)
+                )
+            )
+        )
     }
 
     @Test("稀疏观测严格遵守恰等阈值与过期边界（#294）")
@@ -174,17 +245,20 @@ struct RadarLiveTests {
         let path = "/fixtures/sparse"
 
         var withinWindow = RadarGrowthWindow(.standard)
-        #expect(withinWindow.add(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == nil)
-        #expect(withinWindow.add(sample(path, seconds: 119, bytes: 200_000_000), attribution: .unknown) == nil)
+        #expect(withinWindow.evaluate(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == .insufficientCoverage(.singleSample))
+        #expect(
+            withinWindow.evaluate(sample(path, seconds: 119, bytes: 200_000_000), attribution: .unknown)
+                == .belowThreshold(baselineTime: clock, netIncreaseBytes: 200_000_000)
+        )
         let rawExactBoundary = withinWindow.add(sample(path, seconds: 120, bytes: 200_000_001), attribution: .unknown)
         let exactBoundary = try #require(rawExactBoundary)
         #expect(exactBoundary.windowStartedAt == clock)
         #expect(exactBoundary.increaseBytes == 200_000_001)
 
-        // 基线严格过期（121 > 120）后绝不延长旧基线，仅剩单点覆盖不足返回 nil
+        // 基线严格过期（121 > 120）后绝不延长旧基线，仅剩单点显式报 singleSample
         var expiredWindow = RadarGrowthWindow(.standard)
-        #expect(expiredWindow.add(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == nil)
-        #expect(expiredWindow.add(sample(path, seconds: 121, bytes: 200_000_001), attribution: .unknown) == nil)
+        #expect(expiredWindow.evaluate(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == .insufficientCoverage(.singleSample))
+        #expect(expiredWindow.evaluate(sample(path, seconds: 121, bytes: 200_000_001), attribution: .unknown) == .insufficientCoverage(.singleSample))
         #expect(expiredWindow.sampleCount(for: path) == 1)
     }
 
@@ -192,13 +266,16 @@ struct RadarLiveTests {
     func shrinkThenGrowUsesNetBaselineAndHandlesMinimumSampleLimit() throws {
         var window = RadarGrowthWindow(.standard)
         let path = "/fixtures/shrink-grow"
-        #expect(window.add(sample(path, seconds: 0, bytes: 100_000_000), attribution: .unknown) == nil)
+        #expect(window.evaluate(sample(path, seconds: 0, bytes: 100_000_000), attribution: .unknown) == .insufficientCoverage(.singleSample))
         for second in 1...64 {
             let bytes: Int64 = second <= 30 ? 100_000_000 - Int64(second) * 3_000_000 : Int64(second - 30) * 5_000_000
             #expect(window.add(sample(path, seconds: second, bytes: max(0, bytes)), attribution: .unknown) == nil)
         }
         // 相对 t=30 的低点已涨 250M，但相对未过期最早基线 t=0（100M）仅净增 150M
-        #expect(window.add(sample(path, seconds: 65, bytes: 250_000_000), attribution: .unknown) == nil)
+        #expect(
+            window.evaluate(sample(path, seconds: 65, bytes: 250_000_000), attribution: .unknown)
+                == .belowThreshold(baselineTime: clock, netIncreaseBytes: 150_000_000)
+        )
         #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
         let rawNetBurst = window.add(sample(path, seconds: 67, bytes: 300_000_001), attribution: .unknown)
         let netBurst = try #require(rawNetBurst)
@@ -214,7 +291,7 @@ struct RadarLiveTests {
         #expect(rolledBurst.windowStartedAt == clock.addingTimeInterval(50))
         #expect(rolledBurst.increaseBytes == 200_000_001)
 
-        // samplesPerPath == 2：未过期期间始终保留最早基线，过期后仅剩最近两点不延长旧基线
+        // samplesPerPath == 2：未过期期间始终保留最早基线，过期后明确报 evictedBaselineInWindow
         let minSettings = try RadarWindowConfiguration(
             thresholdBytes: 200_000_000, windowSeconds: 120, maximumPaths: 4, samplesPerPath: 2
         )
@@ -232,7 +309,15 @@ struct RadarLiveTests {
         for second in 0...120 {
             #expect(minExpired.add(sample(path, seconds: second, bytes: Int64(second) * 1_500_000), attribution: .unknown) == nil)
         }
-        #expect(minExpired.add(sample(path, seconds: 121, bytes: 121 * 1_500_000), attribution: .unknown) == nil)
+        let minExpiredEval = minExpired.evaluate(sample(path, seconds: 121, bytes: 121 * 1_500_000), attribution: .unknown)
+        #expect(
+            minExpiredEval == .insufficientCoverage(
+                .evictedBaselineInWindow(
+                    latestEvictedAt: clock.addingTimeInterval(119),
+                    retainedBaselineAt: clock.addingTimeInterval(120)
+                )
+            )
+        )
         #expect(minExpired.sampleCount(for: path) == 2)
     }
 
@@ -241,7 +326,7 @@ struct RadarLiveTests {
         var window = RadarGrowthWindow(.standard)
         let path = "/fixtures/cooldown-device"
 
-        // t=67 触发首次报警后，t=68...186 持续上涨均受 120s 冷却抑制，t=187 再次触发
+        // t=67 触发首次报警后，t=68...186 持续上涨均受 120s 冷却抑制
         for second in 0...66 {
             #expect(window.add(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown) == nil)
         }
@@ -249,12 +334,36 @@ struct RadarLiveTests {
         let firstBurst = try #require(rawFirstBurst)
         #expect(firstBurst.windowStartedAt == clock)
         for second in 68...186 {
-            #expect(window.add(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown) == nil)
+            #expect(
+                window.evaluate(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown)
+                    == .suppressedByCooldown(lastBurst: clock.addingTimeInterval(67))
+            )
             #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
         }
-        let rawSecondBurst = window.add(sample(path, seconds: 187, bytes: 187 * 3_000_000), attribution: .unknown)
-        let secondBurst = try #require(rawSecondBurst)
-        #expect(secondBurst.observedAt == clock.addingTimeInterval(187))
+        // 冷却到期后：若基线完整则恰好在 187 触发；若被压缩则显式报告覆盖不足
+        let afterCooldown = window.evaluate(sample(path, seconds: 187, bytes: 187 * 3_000_000), attribution: .unknown)
+        switch afterCooldown {
+        case let .burst(write):
+            #expect(write.observedAt == clock.addingTimeInterval(187))
+        case .insufficientCoverage(.evictedBaselineInWindow):
+            break
+        default:
+            Issue.record("冷却到期后应为 burst 或 evictedBaselineInWindow，实际为 \(afterCooldown)")
+        }
+
+        // 无压缩稀疏冷却：恰好 t=187 到期立即触发 burst
+        var sparseCooldown = RadarGrowthWindow(.standard)
+        _ = sparseCooldown.evaluate(sample(path, seconds: 0, bytes: 0), attribution: .unknown)
+        let sparseFirst = sparseCooldown.add(sample(path, seconds: 67, bytes: 201_000_000), attribution: .unknown)
+        #expect(sparseFirst != nil)
+        #expect(
+            sparseCooldown.evaluate(sample(path, seconds: 186, bytes: 500_000_000), attribution: .unknown)
+                == .suppressedByCooldown(lastBurst: clock.addingTimeInterval(67))
+        )
+        let rawSparseSecond = sparseCooldown.add(sample(path, seconds: 187, bytes: 500_000_000), attribution: .unknown)
+        let sparseSecond = try #require(rawSparseSecond)
+        #expect(sparseSecond.observedAt == clock.addingTimeInterval(187))
+        #expect(sparseSecond.windowStartedAt == clock.addingTimeInterval(67))
 
         // 设备隔离：同一路径不同 originalDevice（nil / 1 / 2）互不借用基线也不互相挤占样本上限
         var isolated = RadarGrowthWindow(.standard)
