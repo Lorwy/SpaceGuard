@@ -118,7 +118,8 @@ public struct CleanCandidateItem: Sendable, Identifiable, Equatable {
             identity: candidate.identity,
             denylistMatch: explicitMatch,
             effectiveRisk: computedRisk,
-            classification: classification
+            classification: classification,
+            isUncertain: uncertain
         )
         self.selectionDisabledReason = disabledReason
         let canSelect = disabledReason == nil
@@ -155,7 +156,8 @@ public struct CleanCandidateItem: Sendable, Identifiable, Equatable {
         identity: FileIdentity,
         denylistMatch: DenylistMatch?,
         effectiveRisk: RiskLevel,
-        classification: RuleClassification
+        classification: RuleClassification,
+        isUncertain: Bool
     ) -> String? {
         if let denylistMatch {
             return "硬编码保护：\(denylistMatch.reason)（\(denylistMatch.matchedRule)）"
@@ -171,7 +173,7 @@ public struct CleanCandidateItem: Sendable, Identifiable, Equatable {
         }
         switch classification.disposition {
         case .candidate:
-            return nil
+            return isUncertain ? "候选证据不足，暂不可清理" : nil
         case .protected:
             return reasonSummary(for: classification.reasons, fallback: "受保护对象，禁止清理")
         case .readOnly:

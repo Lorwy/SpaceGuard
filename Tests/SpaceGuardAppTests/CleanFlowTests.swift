@@ -543,6 +543,52 @@ final class CleanFlowTests: XCTestCase {
     // MARK: - 1. 风险禁选、类别筛选与默认安全勾选
 
     @MainActor
+    func testUncertainCandidateCannotBeSelectedOrCountedInPreview() throws {
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let engine = try makeWindowCandidateEngine()
+        func row(name: String, fileID: UInt64, estimate: Int64, uncertain: Bool) -> CleanCandidateItem {
+            let path = "\(Self.testHome)/Library/Caches/com.example/\(name)"
+            let classification = engine.classify(RuleObservation(
+                path: path, verifiedPath: path, fileType: .regularFile, permission: .accessible,
+                coverage: .complete, residency: .local, regeneration: .confirmedRegenerable, ownership: .confirmedExclusive
+            ))
+            XCTAssertEqual(classification.disposition, .candidate)
+            return CleanCandidateItem(
+                candidate: DeletionCandidate(
+                    identity: FileIdentity(volumeID: 10, fileID: fileID), canonicalPath: path,
+                    resolvedPath: path, fileType: .regularFile, logicalBytes: estimate,
+                    estimatedReclaimableBytes: estimate, riskLevel: .r1, isSelected: true, isUncertaintyFlagged: uncertain
+                ),
+                classification: classification,
+                denylist: denylist
+            )
+        }
+        let uncertain = row(name: "uncertain.bin", fileID: 2871, estimate: 8192, uncertain: true)
+        let eligible = row(name: "eligible.bin", fileID: 2872, estimate: 512, uncertain: false)
+        XCTAssertFalse(uncertain.isSelectable)
+        XCTAssertFalse(uncertain.isSelected)
+        XCTAssertEqual(uncertain.effectiveRisk, .r1)
+        XCTAssertTrue(uncertain.selectionDisabledReason?.contains("证据不足") == true)
+
+        let onlyUncertain = CleanViewModel(items: [uncertain])
+        XCTAssertFalse(onlyUncertain.setSelection(true, for: uncertain.id))
+        XCTAssertFalse(onlyUncertain.canPrepareTransaction)
+        XCTAssertEqual(onlyUncertain.selectedCount, 0)
+        XCTAssertEqual(onlyUncertain.selectedEstimatedReclaimableBytes, 0)
+        XCTAssertTrue(try onlyUncertain.buildManifest(denylist: denylist).items.isEmpty)
+
+        let mixed = CleanViewModel(items: [uncertain, eligible])
+        XCTAssertFalse(mixed.setSelection(true, for: uncertain.id))
+        XCTAssertTrue(mixed.canPrepareTransaction)
+        let manifest = try mixed.buildManifest(denylist: denylist)
+        XCTAssertEqual(mixed.selectedCount, 1)
+        XCTAssertEqual(mixed.selectedItems.map(\.id), [eligible.id])
+        XCTAssertEqual(mixed.selectedEstimatedReclaimableBytes, 512)
+        XCTAssertEqual(manifest.items.map(\.id), [eligible.id])
+        XCTAssertEqual(manifest.estimatedReclaimableBytes, 512)
+    }
+
+    @MainActor
     func testRiskDisabledReasonsAndConservativeDefaultSelection() throws {
         let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
 
