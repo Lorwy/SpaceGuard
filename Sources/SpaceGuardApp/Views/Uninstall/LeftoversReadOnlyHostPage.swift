@@ -652,7 +652,7 @@ final class LeftoversCachePreviewController {
     private var currentPhase: Phase = .idle
     private var selectedAppGeneration: UUID?
     var phase: Phase {
-        guard let selectedAppGeneration, selectedAppGeneration == confirmedApp?.0 else { return .idle }
+        guard let selectedAppGeneration, selectedAppGeneration == confirmedApp?.generation else { return .idle }
         return currentPhase
     }
     private var generation = UUID()
@@ -674,20 +674,21 @@ final class LeftoversCachePreviewController {
         return await source.observe()
     }
 
-    private var confirmedApp: (UUID, String)? {
-        guard case let .loaded(appGeneration, info) = app.phase else { return nil }
-        return (appGeneration, info.bundleID)
+    private var confirmedApp: SelectedLocalAppPreviewController.Snapshot? {
+        // 沿用确认位置的同代、有效安装键与原始标识字节检查；显示字段不能授权观察。
+        guard app.confirmedLocation != nil else { return nil }
+        return app.snapshot
     }
 
     func prepareDirectorySelection() -> UUID? {
         clear()
-        guard let (appGeneration, _) = confirmedApp else { return nil }
+        guard let appGeneration = confirmedApp?.generation else { return nil }
         selectedAppGeneration = appGeneration
         return generation
     }
 
     func chooseDirectory(_ root: URL?, request: UUID) {
-        guard request == generation, let selectedAppGeneration, selectedAppGeneration == confirmedApp?.0,
+        guard request == generation, let selectedAppGeneration, selectedAppGeneration == confirmedApp?.generation,
               case .idle = phase else { return }
         guard let root else { currentPhase = .observed(.cancelled); return }
         // 选择回调只记录 URL；实际限定根的核验与元数据读取仅在确认后的来源执行。
@@ -697,15 +698,15 @@ final class LeftoversCachePreviewController {
     @discardableResult
     func confirm(_ selection: Selection) -> Task<Void, Never>? {
         guard case let .awaiting(displayed) = phase, displayed == selection,
-              let (appGeneration, bundleID) = confirmedApp, appGeneration == selection.appGeneration,
+              let snapshot = confirmedApp, snapshot.generation == selection.appGeneration,
               generation == selection.directoryGeneration else { return nil }
-        let snapshot = app.snapshot
         currentPhase = .observing(selection)
         let task = Task { [weak self, observe] in
-            guard !Task.isCancelled else { return }
-            let result = await observe(bundleID, selection.root)
+            // 确认与任务实际启动之间也可能已经换了 App。
+            guard !Task.isCancelled, self?.confirmedApp?.generation == snapshot.generation else { return }
+            let result = await observe(snapshot.installation.bundleID, selection.root)
             guard !Task.isCancelled, let self, self.generation == selection.directoryGeneration,
-                  self.confirmedApp?.0 == appGeneration else { return }
+                  self.confirmedApp?.generation == snapshot.generation else { return }
             self.worker = nil
             if case let .unverifiedNameMatch(match) = result {
                 guard let evidence = NameEvidence(app: snapshot, selection: selection, match: match) else {
@@ -729,7 +730,7 @@ final class LeftoversCachePreviewController {
             return
         }
         clear()
-        selectedAppGeneration = confirmedApp?.0
+        selectedAppGeneration = confirmedApp?.generation
         currentPhase = .observed(.cancelled)
     }
 
@@ -849,7 +850,7 @@ struct LeftoversReadOnlyHostPage: View {
                 closeCachePanel()
                 cachePreview.clear()
             }
-            if cachePreview.app.appInfo != nil {
+            if cachePreview.app.confirmedLocation != nil {
                 Text(verbatim: cacheFolderNavigationMessage).foregroundStyle(.secondary)
                 Text(verbatim: Self.localCacheFolderHint).font(.body.monospaced()).textSelection(.enabled)
                 Button(isEnglish ? "Choose local cache folder" : "选择本机缓存目录", action: pickCache)

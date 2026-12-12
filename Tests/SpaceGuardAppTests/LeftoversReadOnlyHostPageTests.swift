@@ -539,6 +539,17 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
+    private func fixtureApp(probe: CachePageProbe? = nil) -> SelectedLocalAppPreviewController {
+        SelectedLocalAppPreviewController(observe: { url in
+            await probe?.record()
+            let bundle = "com.example.fixture"
+            let fileID: UInt64 = url.lastPathComponent == "Second.app" ? 2 : 1
+            return (.init(name: url.lastPathComponent, bundleID: bundle, version: nil),
+                    .init(volumeID: 8, fileID: fileID, bundleID: bundle))
+        })
+    }
+
+    @MainActor
     func testRealCacheHostSourceSwitchRequiresSeparateConfirmationsAndClearsOnReturn() async throws {
         _ = NSApplication.shared
         let settings = LocalizationController(
@@ -546,10 +557,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         )
         let appProbe = CachePageProbe()
         let cacheProbe = CachePageProbe()
-        let app = SelectedLocalAppPreviewController { _ in
-            await appProbe.record()
-            return .init(name: "Fixture App", bundleID: "com.example.fixture", version: nil)
-        }
+        let app = fixtureApp(probe: appProbe)
         let cache = LeftoversCachePreviewController(app: app) { bundle, _ in
             guard bundle == "com.example.fixture" else { return .unavailable }
             await cacheProbe.record()
@@ -614,9 +622,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
 
     @MainActor
     func testCacheChangeAndLeaveDiscardLateObservation() async throws {
-        let app = SelectedLocalAppPreviewController { _ in
-            .init(name: "Fixture App", bundleID: "com.example.fixture", version: nil)
-        }
+        let app = fixtureApp()
         let gate = BoundedLeftoversGate<SelectedCacheNameObservation.Outcome>()
         let called = BoundedLeftoversGate<Void>()
         let cache = LeftoversCachePreviewController(app: app) { _, _ in
@@ -646,9 +652,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
 
     @MainActor
     func testCacheSelectionGetsFreshIdentityAfterCancelAndAppChange() async throws {
-        let app = SelectedLocalAppPreviewController { url in
-            .init(name: url.lastPathComponent, bundleID: "com.example.fixture", version: nil)
-        }
+        let app = fixtureApp()
         let probe = CachePageProbe()
         let cache = LeftoversCachePreviewController(app: app) { _, _ in
             await probe.record()
@@ -672,6 +676,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         app.choose(URL(fileURLWithPath: "/Fixture/Second.app", isDirectory: true))
         await app.confirm()?.value
         guard case .idle = cache.phase else { return XCTFail("换 App 后应等待新的目录选择") }
+        XCTAssertNil(cache.confirm(second))
         let thirdRequest = try XCTUnwrap(cache.prepareDirectorySelection())
         cache.chooseDirectory(root, request: thirdRequest)
         guard case let .awaiting(third) = cache.phase else { return XCTFail("应显示新 App 的目录") }
@@ -763,29 +768,64 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
-    func testDisplayFieldsWithoutAppIdentityCannotBindANameMatch() async throws {
-        let bundle = "com.example.editor"
-        let app = SelectedLocalAppPreviewController { _ in
-            .init(name: "Editor", bundleID: bundle, version: nil)
+    func testCachePickerAndObservationRequireValidByteAlignedAppIdentity() async throws {
+        let info = SelectedLocalAppInfo(name: "Editor", bundleID: "org.editor.é", version: nil)
+        let probe = CachePageProbe()
+        var pickerCount = 0
+        let keys: [AppInstallationKey?] = [
+            nil, .init(volumeID: 8, fileID: 1, bundleID: ""),
+            .init(volumeID: 8, fileID: 0, bundleID: info.bundleID),
+            .init(volumeID: 8, fileID: 1, bundleID: "org.editor.other"),
+            .init(volumeID: 8, fileID: 1, bundleID: "org.editor.e\u{301}")
+        ]
+        for key in keys {
+            let app: SelectedLocalAppPreviewController
+            if let key {
+                app = .init(observe: { _ in (info, key) })
+            } else {
+                app = .init(read: { _ in info })
+            }
+            let cache = LeftoversCachePreviewController(app: app) { _, _ in
+                await probe.record()
+                return .empty
+            }
+            app.choose(URL(fileURLWithPath: "/Fixture/Editor.app", isDirectory: true))
+            await app.confirm()?.value
+            XCTAssertEqual(app.appInfo, info)
+            XCTAssertNil(app.confirmedLocation)
+            // 与页面一致，只有取得请求才会打开选择器；用合成回调检测是否能越过确认。
+            if let request = cache.prepareDirectorySelection() {
+                pickerCount += 1
+                cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches"), request: request)
+                if case let .awaiting(selection) = cache.phase { await cache.confirm(selection)?.value }
+            }
         }
-        let cache = LeftoversCachePreviewController(app: app) { name, url in
-            .unverifiedNameMatch(.init(
-                generation: UUID(),
-                root: .init(path: url.path, identity: .init(volumeID: 8, fileID: 1), volumeUUID: UUID()),
-                identity: .init(volumeID: 8, fileID: 2), name: name, path: url.path + "/" + name
-            ))
+        XCTAssertEqual(pickerCount, 0)
+        let observations = await probe.count
+        XCTAssertEqual(observations, 0)
+    }
+
+    @MainActor
+    func testChangingAppBeforeObservationStartsInvalidatesConfirmedRequest() async throws {
+        let app = fixtureApp()
+        let probe = CachePageProbe()
+        let cache = LeftoversCachePreviewController(app: app) { _, _ in
+            await probe.record()
+            return .empty
         }
-        app.choose(URL(fileURLWithPath: "/Fixture/Editor.app", isDirectory: true))
+        app.choose(URL(fileURLWithPath: "/Fixture/First.app"))
         await app.confirm()?.value
-        XCTAssertEqual(app.appInfo?.bundleID, bundle)
-        XCTAssertNil(app.snapshot)
         let request = try XCTUnwrap(cache.prepareDirectorySelection())
-        cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true), request: request)
+        cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches"), request: request)
         guard case let .awaiting(selection) = cache.phase else { return XCTFail("应等待确认") }
-        await cache.confirm(selection)?.value
-        guard case .observed(.invalidated) = cache.phase else {
-            return XCTFail("只有显示字段时不能从同名结果推导出已绑定的 App 副本")
-        }
+        let pending = try XCTUnwrap(cache.confirm(selection))
+        // 同一主线程回合内换 App，观察任务尚未开始。
+        app.choose(URL(fileURLWithPath: "/Fixture/Second.app"))
+        XCTAssertNil(cache.confirm(selection))
+        await pending.value
+        XCTAssertNil(cache.prepareDirectorySelection())
+        let observations = await probe.count
+        XCTAssertEqual(observations, 0)
     }
 
     @MainActor
@@ -839,9 +879,11 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         defer { window.close() }
 
         for language in [AppLanguagePreference.zhHans, .en] {
-            let app = SelectedLocalAppPreviewController { _ in
-                .init(name: "Protected", bundleID: "com.tencent.xinWeChat", version: "1.0")
-            }
+            let app = SelectedLocalAppPreviewController(observe: { _ in
+                let bundle = "com.tencent.xinWeChat"
+                return (.init(name: "Protected", bundleID: bundle, version: "1.0"),
+                        .init(volumeID: 8, fileID: 9, bundleID: bundle))
+            })
             let cache = LeftoversCachePreviewController(app: app) { _, _ in .protected }
             let localization = LocalizationController(
                 store: InMemoryLanguagePreferenceStore(initial: language),
