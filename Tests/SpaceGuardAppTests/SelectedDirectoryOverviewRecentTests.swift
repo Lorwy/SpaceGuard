@@ -410,9 +410,11 @@ final class SelectedDirectoryOverviewRecentTests: XCTestCase {
                 XCTAssertFalse(metric.note.contains("清理回收"))
             }
             if english {
-                XCTAssertTrue(metrics[3].note.contains("not 0 B"))
+                XCTAssertTrue(metrics[3].note.contains("No measured reclaim data for this snapshot."))
+                XCTAssertFalse(metrics[3].note.contains("not 0 B"))
             } else {
-                XCTAssertTrue(metrics[3].note.contains("并非 0 B"))
+                XCTAssertTrue(metrics[3].note.contains("没有该次实测记录；目录占用下降不代表实测释放。"))
+                XCTAssertFalse(metrics[3].note.contains("并非 0 B"))
             }
         }
 

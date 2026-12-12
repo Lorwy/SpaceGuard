@@ -117,8 +117,8 @@ final class SelectedDirectoryOverviewController {
                     value: .unknown,
                     valueText: unknownText,
                     note: isEnglish
-                        ? "No measured record for this snapshot (not 0 B). A usage drop is not measured reclamation."
-                        : "没有该次实测记录（并非 0 B）；目录占用下降不代表实测释放。"
+                        ? "No measured reclaim data for this snapshot. A drop in usage does not establish how much space was reclaimed."
+                        : "没有该次实测记录；目录占用下降不代表实测释放。"
                 )
             ]
         }
