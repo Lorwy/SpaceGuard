@@ -332,6 +332,8 @@ final class GrowthHistoryController {
     @ObservationIgnored private var activeCaptureID: UUID?
     @ObservationIgnored private var store: StorageActor?
     @ObservationIgnored private var savedScope: SelectedDirectoryVolumeIdentity?
+    @ObservationIgnored private var inFlightWriterReads = 0
+    @ObservationIgnored private var writerReleaseWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var historySampler: SelectedDirectorySampler?
     @ObservationIgnored private var historyStore: StorageActor?
     @ObservationIgnored private var activeHistoryRead: Task<(SelectedDirectoryVolumeIdentity, StorageActor?), any Error>?
@@ -439,6 +441,10 @@ final class GrowthHistoryController {
         savedScope = nil
         result = nil
         phase = .readingSaved
+        // 若本页仍有在途旧刷新借用自有写连接，先等待其释放租约，避免同页重选后的首次只读打开被自己挡住。
+        await waitForOwnWriterRelease()
+        guard current == generation, phase == .readingSaved else { return }
+        if Task.isCancelled { cancel(); return }
         let open = openReadOnlyStore
         do {
             let worker = Task.detached {
@@ -590,16 +596,39 @@ final class GrowthHistoryController {
     }
 
     func refresh() async {
-        guard phase == .saved || phase == .historyLoaded, let savedScope,
-              let store = phase == .historyLoaded ? historyStore : store else { return }
+        guard phase == .saved || phase == .historyLoaded, let savedScope else { return }
+        let isWriterBacked = phase == .saved
+        guard (isWriterBacked ? store : historyStore) != nil else { return }
         let current = generation
         let expectedPhase = phase
         refreshGeneration &+= 1
         let reading = refreshGeneration
         let requested = window
         result = nil
+        // refresh() 本身不跨 await 持有写连接引用，确保 executeRefresh 返回后写租约立即释放再唤醒等待的只读打开。
+        if isWriterBacked { inFlightWriterReads += 1 }
+        await executeRefresh(
+            savedScope: savedScope,
+            current: current,
+            expectedPhase: expectedPhase,
+            reading: reading,
+            requested: requested,
+            isWriterBacked: isWriterBacked
+        )
+        if isWriterBacked { finishWriterRead() }
+    }
+
+    private func executeRefresh(
+        savedScope: SelectedDirectoryVolumeIdentity,
+        current: UInt64,
+        expectedPhase: Phase,
+        reading: UInt64,
+        requested: GrowthTimeWindow,
+        isWriterBacked: Bool
+    ) async {
+        guard let targetStore = isWriterBacked ? store : historyStore else { return }
         do {
-            let read = try await readHistory(store, savedScope.rootPath, requested.timeInterval)
+            let read = try await readHistory(targetStore, savedScope.rootPath, requested.timeInterval)
             guard current == generation, reading == refreshGeneration, requested == window,
                   phase == expectedPhase, !Task.isCancelled else { return }
             if expectedPhase == .historyLoaded {
@@ -628,6 +657,32 @@ final class GrowthHistoryController {
                 else { result = .currentUnavailable(.noScan) }
             }
         }
+    }
+
+    private func waitForOwnWriterRelease() async {
+        guard inFlightWriterReads > 0 else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard inFlightWriterReads > 0, !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                writerReleaseWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.writerReleaseWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    private func finishWriterRead() {
+        inFlightWriterReads = max(0, inFlightWriterReads - 1)
+        guard inFlightWriterReads == 0, !writerReleaseWaiters.isEmpty else { return }
+        let waiters = writerReleaseWaiters.values
+        writerReleaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 }
 

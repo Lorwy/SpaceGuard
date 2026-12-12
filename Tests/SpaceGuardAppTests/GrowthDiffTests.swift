@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
+import os
 import SpaceGuardCore
 import SpaceGuardScanner
 @testable import SpaceGuardStorage
@@ -2919,6 +2920,75 @@ extension GrowthDiffTests {
         await refreshController.viewSavedHistory()
         XCTAssertEqual(refreshController.phase, .historyLoaded)
         XCTAssertNotNil(refreshController.result)
+    }
+
+    @MainActor
+    func testReselectingWhileOldRefreshIsStillHeldWaitsAndReadsSavedHistoryInOneClick() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("held-refresh-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+
+        let refreshHold = HistoryTestHold("旧刷新仍在跨 await 持有自有写连接")
+        let readOnlyOpened = XCTestExpectation(description: "旧刷新释放自有写连接后才发起只读打开")
+        readOnlyOpened.isInverted = true
+        let gateState = OSAllocatedUnfairLock(initialState: false)
+
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: {
+                let isReleased = gateState.withLock { $0 }
+                if !isReleased {
+                    readOnlyOpened.fulfill()
+                }
+                return try GrowthHistoryLocalStore.openReadOnly(in: f.support)
+            },
+            readHistory: { store, root, seconds in
+                let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                if root == f.root.path, seconds == GrowthTimeWindow.twentyFourHours.timeInterval {
+                    try await Task.detached { try refreshHold.hold() }.value
+                }
+                return read
+            }
+        )
+
+        // 保存 A 并让 24h 旧刷新挂起在持有自有写连接的 readHistory 内部
+        controller.select(f.root)
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .saved)
+        controller.window = .twentyFourHours
+        let oldRefresh = Task { await controller.refresh() }
+        let started = await XCTWaiter.fulfillment(of: [refreshHold.reached], timeout: 3)
+        if started != .completed {
+            refreshHold.release()
+            await oldRefresh.value
+            return XCTFail("旧刷新未进入同步门")
+        }
+
+        // 不释放旧刷新，立即同页重选 A 并发起一次 viewSavedHistory()
+        controller.select(f.root)
+        controller.window = .oneHour
+        let firstRead = Task { await controller.viewSavedHistory() }
+        // 确认旧刷新释放前尚未提前触发只读打开导致自阻塞
+        await XCTWaiter.fulfillment(of: [readOnlyOpened], timeout: 0.1)
+
+        // 放行旧刷新，无需再次点击即可在同一次 viewSavedHistory() 中成功读到 A 的已保存历史
+        gateState.withLock { $0 = true }
+        refreshHold.release()
+        await oldRefresh.value
+        await firstRead.value
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        XCTAssertEqual(controller.selectedRootPath, f.root.path)
+        guard case let .baselineUnavailable(batch, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("旧刷新释放后同一次重选读取应直接返回 A 的已保存批次")
+        }
+        XCTAssertEqual(batch.scan.rootPath, f.root.path)
+
+        // 再切到无记录的 B，不应出现 A 的结果
+        controller.select(other)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertNil(controller.result)
     }
 
     @MainActor
