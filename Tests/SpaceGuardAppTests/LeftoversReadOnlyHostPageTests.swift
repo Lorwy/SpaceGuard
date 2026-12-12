@@ -807,11 +807,14 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             localization.setPreference(language)
             XCTAssertEqual(page.cacheEvidenceMessage(.empty), language == .en
                 ? "No matching folder was shown in this check." : "本次未显示匹配目录")
+            XCTAssertEqual(page.cacheEvidenceMessage(.protected), language == .en
+                ? "Skipped by protection rules; whether a related folder exists is unknown."
+                : "按保护规则跳过；是否有相关目录未知")
             XCTAssertEqual(page.cacheEvidenceMessage(match), language == .en
                 ? "Matching name only. Ownership and whether this is a leftover are unverified."
                 : "仅名称匹配，未核实归属或是否为残留。")
             let outcomes: [SelectedCacheNameObservation.Outcome] = [
-                .empty, .incomplete, .cancelled, .unavailable, .invalidated, match
+                .empty, .protected, .incomplete, .cancelled, .unavailable, .invalidated, match
             ]
             XCTAssertEqual(Set(outcomes.map(page.cacheEvidenceMessage)).count, outcomes.count)
             XCTAssertEqual(LeftoversReadOnlyHostPage.localCacheFolderHint, "~/Library/Caches")
@@ -820,6 +823,69 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                 ? "This check could not be completed. You can choose the folder again."
                 : "本次检查未完成，可以重新选择目录")
             XCTAssertTrue(page.visibleRows.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testProtectedCacheOutcomeKeepsPathNilAndClearsOnCancelSwitchOrReselection() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let app = SelectedLocalAppPreviewController { _ in
+                .init(name: "Protected", bundleID: "com.tencent.xinWeChat", version: "1.0")
+            }
+            let cache = LeftoversCachePreviewController(app: app) { _, _ in .protected }
+            let localization = LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: language),
+                catalog: LocalizedCatalog.load()
+            )
+            let page = LeftoversReadOnlyHostPage(
+                fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)),
+                localization: localization,
+                cachePreview: cache
+            )
+            let host = NSHostingView(rootView: AnyView(page.environment(\.locale, localization.locale)))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+
+            app.choose(URL(fileURLWithPath: "/Fixture/WeChat.app", isDirectory: true))
+            await app.confirm()?.value
+            let request = try XCTUnwrap(cache.prepareDirectorySelection())
+            cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true), request: request)
+            guard case let .awaiting(selection) = cache.phase else { return XCTFail("应等待确认") }
+            await cache.confirm(selection)?.value
+            guard case .observed(.protected) = cache.phase else {
+                return XCTFail("受保护候选应进入 .observed(.protected)")
+            }
+            XCTAssertNil(page.matchingCachePath)
+
+            // 重选目录与重选 App 均清理受保护结果
+            _ = cache.prepareDirectorySelection()
+            guard case .idle = cache.phase else { return XCTFail("重选目录应清空状态") }
+
+            let nextRequest = try XCTUnwrap(cache.prepareDirectorySelection())
+            cache.chooseDirectory(URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true), request: nextRequest)
+            guard case let .awaiting(nextSelection) = cache.phase else { return XCTFail("应等待二次确认") }
+            await cache.confirm(nextSelection)?.value
+            guard case .observed(.protected) = cache.phase else { return XCTFail("应再次进入 .protected") }
+            app.choose(nil)
+            guard case .idle = cache.phase else { return XCTFail("重选 App 应清空缓存状态") }
+
+            // 离页彻底清空
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+            guard case .idle = cache.phase else { return XCTFail("离页应清空缓存状态") }
+            XCTAssertNil(app.appInfo)
         }
     }
 

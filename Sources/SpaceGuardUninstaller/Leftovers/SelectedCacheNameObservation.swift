@@ -26,7 +26,7 @@ package actor SelectedCacheNameObservation {
     }
 
     package enum Outcome: Equatable, Sendable {
-        case unavailable, incomplete, invalidated, cancelled, empty
+        case unavailable, incomplete, invalidated, cancelled, empty, protected
         case unverifiedNameMatch(NameObservation)
     }
 
@@ -76,6 +76,11 @@ package actor SelectedCacheNameObservation {
         let rootPath = home + "/Library/Caches"
         guard directory.path.utf8.elementsEqual(rootPath.utf8),
               !denylist.isBlocked(path: rootPath, isDirectory: true) else { return .unavailable }
+        // 在打开目录或枚举前仅用硬编码保护规则对预期候选路径做词法拦截，命中时不携带路径或存在性证据。
+        let expectedCandidatePath = rootPath + "/" + bundleID
+        guard !denylist.isBlocked(path: expectedCandidatePath, isDirectory: true) else {
+            return .protected
+        }
 
         let session: Session
         do { session = try open(directory) } catch { return Task.isCancelled ? .cancelled : .unavailable }
@@ -104,7 +109,8 @@ package actor SelectedCacheNameObservation {
             match = entry
         }
         guard !Task.isCancelled else { return .cancelled }
-        guard let match, !denylist.isBlocked(path: match.path, isDirectory: true) else { return .empty }
+        guard let match else { return .empty }
+        guard !denylist.isBlocked(path: match.path, isDirectory: true) else { return .protected }
         guard match.isLocalAccessible, match.identity.fileID != 0,
               match.identity != before.identity, match.fileType != .unknown else { return .incomplete }
         guard match.fileType == .directory else { return .empty }
