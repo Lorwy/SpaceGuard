@@ -2575,11 +2575,25 @@ final class ExecutionTests: XCTestCase {
             estimatedReclaimableBytes: 384
         )
 
-        // 1. 未登记：无清单 -> notRecorded；带合法清单 -> acceptFreshSubmission；空/重复/错 ID 清单 -> unknown
+        // 0. 默认未证明快照一致性（snapshotQuality == .unproven）：即使双空也必须 Fail-Closed 返回 unknown
+        let unprovenReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: nil,
+            reconciliationRecords: [],
+            submittedManifest: manifest
+        )
+        XCTAssertEqual(unprovenReport.classification, .unknown)
+        XCTAssertEqual(unprovenReport.disposition, .blockedUnknownRequiresReconciliation)
+        XCTAssertTrue(unprovenReport.conflicts.contains(.unprovenReconciliationSnapshot))
+        XCTAssertFalse(unprovenReport.allowsAutomaticRetryMove)
+        XCTAssertTrue(unprovenReport.forbidsMove(for: item1ID))
+
+        // 1. 已证明完整一致快照下的未登记：仅作纯报告展示，不提供首次登记或移动放行信号
         let emptyReport = PersistedTransactionRecovery.classify(
             operationID: manifest.id,
             storedOperation: nil,
-            reconciliationRecords: []
+            reconciliationRecords: [],
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(emptyReport.classification, .notRecorded)
         XCTAssertEqual(emptyReport.disposition, .notRecorded)
@@ -2590,11 +2604,13 @@ final class ExecutionTests: XCTestCase {
             operationID: manifest.id,
             storedOperation: nil,
             reconciliationRecords: [],
-            submittedManifest: manifest
+            submittedManifest: manifest,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(freshReport.classification, .notRecorded)
-        XCTAssertEqual(freshReport.disposition, .acceptFreshSubmission)
+        XCTAssertEqual(freshReport.disposition, .notRecorded)
         XCTAssertFalse(freshReport.allowsAutomaticRetryMove)
+        XCTAssertTrue(freshReport.forbidsMove(for: item1ID))
 
         let emptySubmitted = OperationManifest(id: manifest.id, createdAt: Self.baseDate, operationType: .cleanup, items: [])
         XCTAssertEqual(
@@ -2602,7 +2618,8 @@ final class ExecutionTests: XCTestCase {
                 operationID: manifest.id,
                 storedOperation: nil,
                 reconciliationRecords: [],
-                submittedManifest: emptySubmitted
+                submittedManifest: emptySubmitted,
+                snapshotQuality: .verifiedConsistentSnapshot
             ).classification,
             .unknown
         )
@@ -2613,7 +2630,8 @@ final class ExecutionTests: XCTestCase {
                 operationID: manifest.id,
                 storedOperation: nil,
                 reconciliationRecords: [],
-                submittedManifest: mismatchedSubmitted
+                submittedManifest: mismatchedSubmitted,
+                snapshotQuality: .verifiedConsistentSnapshot
             ).conflicts,
             [.submittedManifestOperationIDMismatch(expected: manifest.id, actual: mismatchedSubmitted.id)]
         )
@@ -2632,7 +2650,8 @@ final class ExecutionTests: XCTestCase {
             operationID: manifest.id,
             storedOperation: completedOp,
             reconciliationRecords: [],
-            submittedManifest: manifest
+            submittedManifest: manifest,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(completedReport.classification, .completed)
         XCTAssertEqual(completedReport.disposition, .idempotentAlreadyCompleted)
@@ -2678,7 +2697,8 @@ final class ExecutionTests: XCTestCase {
                 operationID: manifest.id,
                 storedOperation: op,
                 reconciliationRecords: [],
-                submittedManifest: manifest
+                submittedManifest: manifest,
+                snapshotQuality: .verifiedConsistentSnapshot
             )
             XCTAssertEqual(report.classification, .incomplete)
             XCTAssertEqual(report.disposition, .idempotentAlreadyTerminalIncomplete)
@@ -2687,7 +2707,7 @@ final class ExecutionTests: XCTestCase {
             XCTAssertTrue(report.forbidsMove(for: item2ID))
         }
 
-        // 4. 干净中断（.pending 头 + 条目 1 已完成 + 条目 2 未开始）与收口前崩溃窗口
+        // 4. 干净中断（.pending 头 + 条目 1 已完成 + 条目 2 未开始）与收口前崩溃窗口（纯报告：forbidsMove 恒为 true）
         let interruptedOp = StoredOperation(
             manifest: manifest,
             status: .pending,
@@ -2701,13 +2721,14 @@ final class ExecutionTests: XCTestCase {
             operationID: manifest.id,
             storedOperation: interruptedOp,
             reconciliationRecords: [],
-            submittedManifest: manifest
+            submittedManifest: manifest,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(interruptedReport.classification, .incomplete)
         XCTAssertEqual(interruptedReport.disposition, .incompleteRequiresExplicitResume(notStartedItemIDs: [item2ID]))
         XCTAssertFalse(interruptedReport.allowsAutomaticRetryMove)
         XCTAssertTrue(interruptedReport.forbidsMove(for: item1ID))
-        XCTAssertFalse(interruptedReport.forbidsMove(for: item2ID))
+        XCTAssertTrue(interruptedReport.forbidsMove(for: item2ID))
 
         let pendingFinalizeOp = StoredOperation(
             manifest: manifest,
@@ -2721,7 +2742,8 @@ final class ExecutionTests: XCTestCase {
         let pendingFinalizeReport = PersistedTransactionRecovery.classify(
             operationID: manifest.id,
             storedOperation: pendingFinalizeOp,
-            reconciliationRecords: []
+            reconciliationRecords: [],
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(pendingFinalizeReport.classification, .incomplete)
         XCTAssertEqual(pendingFinalizeReport.disposition, .pendingFinalizationNoMoveNeeded)
@@ -2787,7 +2809,8 @@ final class ExecutionTests: XCTestCase {
                 operationID: manifest.id,
                 storedOperation: pendingOp,
                 reconciliationRecords: [record],
-                submittedManifest: manifest
+                submittedManifest: manifest,
+                snapshotQuality: .verifiedConsistentSnapshot
             )
             XCTAssertEqual(report.classification, .unknown)
             XCTAssertEqual(report.disposition, .blockedUnknownRequiresReconciliation)
@@ -2812,7 +2835,8 @@ final class ExecutionTests: XCTestCase {
             operationID: manifest.id,
             storedOperation: nil,
             reconciliationRecords: [orphanRecord],
-            submittedManifest: manifest
+            submittedManifest: manifest,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(orphanReport.classification, .unknown)
         XCTAssertEqual(orphanReport.disposition, .blockedUnknownRequiresReconciliation)
@@ -2830,7 +2854,8 @@ final class ExecutionTests: XCTestCase {
         let mixedReport = PersistedTransactionRecovery.classify(
             operationID: manifest.id,
             storedOperation: pendingOp,
-            reconciliationRecords: mixedRecords
+            reconciliationRecords: mixedRecords,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(mixedReport.classification, .unknown)
         XCTAssertTrue(mixedReport.conflicts.contains(.crossOperationReconciliationRecord(recordOperationID: otherOpID, itemID: item1ID)))
@@ -2867,12 +2892,13 @@ final class ExecutionTests: XCTestCase {
             operationID: manifest.id,
             storedOperation: completedOp,
             reconciliationRecords: [],
-            submittedManifest: nfcManifest
+            submittedManifest: nfcManifest,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(tamperReport.classification, .unknown)
         XCTAssertTrue(tamperReport.conflicts.contains(.submittedManifestMismatch))
 
-        // 5. 结果矛盾：completed 缺 trashPath / skipped 携带 trashPath / 终态操作含 pending / 头与明细矛盾 / 缺 outcome
+        // 5. 结果矛盾：completed 缺/非绝对 trashPath、restored 缺/非绝对 trashPath、skipped 携带 trashPath、终态操作含 pending、头与明细矛盾、缺 outcome
         let badOutcomes: [(StoredOperation, PersistedEvidenceConflict)] = [
             (
                 StoredOperation(
@@ -2885,6 +2911,42 @@ final class ExecutionTests: XCTestCase {
                     ]
                 ),
                 .completedOutcomeMissingTrashPath(itemID: item1ID)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "relative/trash"),
+                        OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/t/2")
+                    ]
+                ),
+                .completedOutcomeMissingTrashPath(itemID: item1ID)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .restored, trashPath: nil),
+                        OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/t/2")
+                    ]
+                ),
+                .restoredOutcomeInvalidTrashPath(itemID: item1ID)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .restored, trashPath: "relative/trash"),
+                        OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/t/2")
+                    ]
+                ),
+                .restoredOutcomeInvalidTrashPath(itemID: item1ID)
             ),
             (
                 StoredOperation(
@@ -2938,7 +3000,8 @@ final class ExecutionTests: XCTestCase {
             let report = PersistedTransactionRecovery.classify(
                 operationID: manifest.id,
                 storedOperation: badOp,
-                reconciliationRecords: []
+                reconciliationRecords: [],
+                snapshotQuality: .verifiedConsistentSnapshot
             )
             XCTAssertEqual(report.classification, .unknown)
             XCTAssertEqual(report.disposition, .blockedUnknownRequiresReconciliation)
@@ -2987,12 +3050,13 @@ final class ExecutionTests: XCTestCase {
             operationID: manifestA.id,
             storedOperation: storedA,
             reconciliationRecords: try journalA.allRecordsSnapshot(),
-            submittedManifest: manifestA
+            submittedManifest: manifestA,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(reportA.classification, .incomplete)
         XCTAssertEqual(reportA.disposition, .incompleteRequiresExplicitResume(notStartedItemIDs: [manifestA.items[1].id]))
         XCTAssertTrue(reportA.forbidsMove(for: manifestA.items[0].id))
-        XCTAssertFalse(reportA.forbidsMove(for: manifestA.items[1].id))
+        XCTAssertTrue(reportA.forbidsMove(for: manifestA.items[1].id))
         XCTAssertFalse(reportA.allowsAutomaticRetryMove)
         XCTAssertEqual(envA.trashAdapter.movedPaths, [pathA1])
 
@@ -3033,7 +3097,8 @@ final class ExecutionTests: XCTestCase {
             operationID: manifestB.id,
             storedOperation: storedB,
             reconciliationRecords: try journalB.allRecordsSnapshot(),
-            submittedManifest: manifestB
+            submittedManifest: manifestB,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(reportB.classification, .unknown)
         XCTAssertEqual(reportB.disposition, .blockedUnknownRequiresReconciliation)
@@ -3067,7 +3132,8 @@ final class ExecutionTests: XCTestCase {
             operationID: manifestC.id,
             storedOperation: storedC,
             reconciliationRecords: try journalC.allRecordsSnapshot(),
-            submittedManifest: manifestC
+            submittedManifest: manifestC,
+            snapshotQuality: .verifiedConsistentSnapshot
         )
         XCTAssertEqual(reportC.classification, .completed)
         XCTAssertEqual(reportC.disposition, .idempotentAlreadyCompleted)

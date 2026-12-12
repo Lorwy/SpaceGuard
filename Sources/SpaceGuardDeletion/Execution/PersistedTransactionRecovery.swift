@@ -50,8 +50,12 @@ public enum PersistedEvidenceConflict: Sendable, Hashable {
     case orphanReconciliationItemNotInManifest(itemID: UUID, state: ReconciliationState)
     /// 同一条目存在多条未决对账记录。
     case duplicateReconciliationRecords(itemID: UUID)
-    /// 账本条目状态为 `.completed`，但缺少有效的非空 `trashPath`。
+    /// 账本条目状态为 `.completed`，但缺少合法的绝对 `trashPath`。
     case completedOutcomeMissingTrashPath(itemID: UUID)
+    /// 账本条目状态为 `.restored`，但缺少合法的绝对 `trashPath`。
+    case restoredOutcomeInvalidTrashPath(itemID: UUID)
+    /// 传入的账本与对账日志未证明来自同一已核验完整性快照（Fail-Closed 阻断）。
+    case unprovenReconciliationSnapshot
     /// 非 `.completed`/`.restored` 状态的账本条目异常携带了 `trashPath`。
     case nonCompletedOutcomeHasTrashPath(itemID: UUID, status: OperationItemStatus)
     /// 终态操作中仍残留 `.pending` 状态条目。
@@ -106,23 +110,32 @@ public enum PersistedOperationClassification: Sendable, Hashable {
     case unknown
 }
 
-/// 面对中断、重启或重复提交时的只读处置建议。
+/// 持久化证据快照来源完整性等级。
 ///
-/// 本枚举仅表达持久化证据给出的安全处置语义，**绝不**构成自动重试或执行放行令牌。
+/// 裸 `StoredOperation` 与 `[ReconciliationRecord]` 数组无法自证“已核验为空、未读取失败且来自同一快照”；
+/// 默认必须为 `.unproven`，并触发 Fail-Closed 返回 `.unknown`。
+public enum PersistedEvidenceSnapshotQuality: Sendable, Hashable {
+    /// 未证明账本与对账日志来自同一完整、权威读取快照（默认，一律阻断为 `.unknown`）。
+    case unproven
+    /// 调用方已通过权威跨进程锁与一致性读取确认两边来自同一完整快照（仅用于纯报告分类与合成测试，仍不授权任何移动）。
+    case verifiedConsistentSnapshot
+}
+
+/// 面对中断、重启或重复提交时的只读处置说明。
+///
+/// 本枚举仅作纯报告展示，**不提供**任何可重提、可首次登记或可移动的放行信号。
 public enum DuplicateSubmissionDisposition: Sendable, Hashable {
-    /// 无任何持久化记录，且未附带新的提交清单。
+    /// 已在完整一致快照下确认账本与对账日志均无该操作记录（仍不构成执行放行）。
     case notRecorded
-    /// 无任何持久化记录且附带了结构合法的新清单，可作为首次登记。
-    case acceptFreshSubmission
     /// 全部条目已完成或已还原，重复提交应幂等返回且零移动。
     case idempotentAlreadyCompleted
     /// 操作已终态且无未决项（含至少一个未移动终止项），重复提交应幂等返回且零移动。
     case idempotentAlreadyTerminalIncomplete
     /// 操作头仍为 `.pending` 但全部明细均已终态（崩溃发生在收口写头前），重启后无需任何移动。
     case pendingFinalizationNoMoveNeeded
-    /// 干净中断且无任何未知项；已完成项绝不重移，未开始项须显式恢复并重新授权，绝不自动移动。
+    /// 干净中断且无任何未知项；已完成项绝不重移，未开始项仅作报告列出，绝不自动或凭本报告移动。
     case incompleteRequiresExplicitResume(notStartedItemIDs: [UUID])
-    /// 存在未知项、未决对账记录、孤立记录或证据冲突，必须暂停且零移动零撤销。
+    /// 存在未知项、未决对账记录、孤立记录、快照未证明或证据冲突，必须暂停且零移动零撤销。
     case blockedUnknownRequiresReconciliation
 }
 
@@ -186,16 +199,11 @@ public struct PersistedOperationRecoveryReport: Sendable, Hashable {
     /// 固化「绝不自动重复移动」契约：任何恢复报告均恒返回 `false`。
     public var allowsAutomaticRetryMove: Bool { false }
 
-    /// 判断指定条目是否严禁再次发起移动。
+    /// 判断指定条目是否严禁依据本纯报告发起移动。
     ///
-    /// 对所有已完成、已还原、已终止未完成、未知及受阻状态恒返回 `true`；
-    /// 仅当整笔操作处于干净中断（`.incompleteRequiresExplicitResume`）且该条目明确位于 `notStartedItemIDs` 时返回 `false`
-    ///（即便返回 `false` 仍须显式恢复与重新授权，绝不自动移动）。
+    /// 本契约收窄为纯只读报告，不提供任何可重提或可移动放行信号，因此对所有条目恒返回 `true`。
     public func forbidsMove(for itemID: UUID) -> Bool {
-        guard case let .incompleteRequiresExplicitResume(notStartedItemIDs) = disposition else {
-            return true
-        }
-        return !notStartedItemIDs.contains(itemID)
+        true
     }
 }
 
@@ -205,14 +213,21 @@ public struct PersistedOperationRecoveryReport: Sendable, Hashable {
 /// 在中断、重启、重复提交场景下严格区分「已完成 / 未完成 / 未知 / 未登记」，
 /// 绝不执行任何磁盘 I/O、绝不修改账本或对账日志、绝不授权自动重复移动。
 public struct PersistedTransactionRecovery: Sendable {
-    /// 根据持久化账本、对账日志记录与可选的重复提交清单生成三态恢复分类报告。
+    /// 根据持久化账本、对账日志记录与可选的重复提交清单生成纯只读三态恢复分类报告。
+    ///
+    /// - Parameter snapshotQuality: 证据快照一致性证明等级，默认 `.unproven`（Fail-Closed 返回 `.unknown`）。
     public static func classify(
         operationID: UUID,
         storedOperation: StoredOperation?,
         reconciliationRecords: [ReconciliationRecord],
-        submittedManifest: OperationManifest? = nil
+        submittedManifest: OperationManifest? = nil,
+        snapshotQuality: PersistedEvidenceSnapshotQuality = .unproven
     ) -> PersistedOperationRecoveryReport {
         var conflicts: [PersistedEvidenceConflict] = []
+
+        if snapshotQuality == .unproven {
+            conflicts.append(.unprovenReconciliationSnapshot)
+        }
 
         // 1. 隔离并记录跨操作对账记录污染
         var sameOpRecords: [ReconciliationRecord] = []
@@ -281,13 +296,10 @@ public struct PersistedTransactionRecovery: Sendable {
                 )
             }
 
-            let disposition: DuplicateSubmissionDisposition = (submittedManifest != nil)
-                ? .acceptFreshSubmission
-                : .notRecorded
             return PersistedOperationRecoveryReport(
                 operationID: operationID,
                 classification: .notRecorded,
-                disposition: disposition,
+                disposition: .notRecorded,
                 items: [],
                 conflicts: []
             )
@@ -386,7 +398,7 @@ public struct PersistedTransactionRecovery: Sendable {
 
             switch outcome.status {
             case .completed:
-                guard let trashPath = nonEmptyTrashPath(outcome.trashPath) else {
+                guard let trashPath = validPersistedAbsoluteTrashPath(outcome.trashPath) else {
                     let conflict = PersistedEvidenceConflict.completedOutcomeMissingTrashPath(itemID: itemID)
                     conflicts.append(conflict)
                     entries.append(
@@ -406,11 +418,22 @@ public struct PersistedTransactionRecovery: Sendable {
                 )
 
             case .restored:
+                guard let trashPath = validPersistedAbsoluteTrashPath(outcome.trashPath) else {
+                    let conflict = PersistedEvidenceConflict.restoredOutcomeInvalidTrashPath(itemID: itemID)
+                    conflicts.append(conflict)
+                    entries.append(
+                        PersistedItemRecoveryEntry(
+                            itemID: itemID,
+                            state: .unknown(.conflictingEvidence(conflict))
+                        )
+                    )
+                    continue
+                }
                 restoredCount += 1
                 entries.append(
                     PersistedItemRecoveryEntry(
                         itemID: itemID,
-                        state: .completed(.restored(previousTrashPath: outcome.trashPath))
+                        state: .completed(.restored(previousTrashPath: trashPath))
                     )
                 )
 
@@ -590,9 +613,13 @@ public struct PersistedTransactionRecovery: Sendable {
         return true
     }
 
-    private static func nonEmptyTrashPath(_ rawPath: String?) -> String? {
+    /// 校验已持久化的废纸篓路径符合 `FeatureSchema` 约束（非空、非纯空白、无 `\0` 且为以 `/` 开头的绝对路径）。
+    private static func validPersistedAbsoluteTrashPath(_ rawPath: String?) -> String? {
         guard let rawPath,
-              !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              !rawPath.isEmpty,
+              !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !rawPath.contains("\0"),
+              rawPath.utf8.first == 0x2F else {
             return nil
         }
         return rawPath
