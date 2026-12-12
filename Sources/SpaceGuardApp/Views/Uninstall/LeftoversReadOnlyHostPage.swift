@@ -620,8 +620,32 @@ final class LeftoversCachePreviewController {
         let root: URL
     }
 
+    /// 仅把本次观测关联到当时确认的快照。没有当前归属结论、候选状态或执行入口。
+    struct NameEvidence: Equatable {
+        let app: SelectedLocalAppPreviewController.Snapshot
+        let selection: Selection
+        let match: SelectedCacheNameObservation.NameObservation
+
+        init?(
+            app: SelectedLocalAppPreviewController.Snapshot?,
+            selection: Selection,
+            match: SelectedCacheNameObservation.NameObservation
+        ) {
+            guard let app, app.generation == selection.appGeneration, app.installation.isValid,
+                  app.installation.bundleID.utf8.elementsEqual(match.name.utf8),
+                  selection.root.path.utf8.elementsEqual(match.root.path.utf8),
+                  match.path.utf8.elementsEqual((match.root.path + "/" + match.name).utf8),
+                  match.identity.fileID != 0, match.identity.volumeID == match.root.identity.volumeID,
+                  match.identity != match.root.identity else { return nil }
+            self.app = app
+            self.selection = selection
+            self.match = match
+        }
+    }
+
     enum Phase {
         case idle, awaiting(Selection), observing(Selection), observed(SelectedCacheNameObservation.Outcome)
+        case matched(NameEvidence)
     }
 
     let app: SelectedLocalAppPreviewController
@@ -675,6 +699,7 @@ final class LeftoversCachePreviewController {
         guard case let .awaiting(displayed) = phase, displayed == selection,
               let (appGeneration, bundleID) = confirmedApp, appGeneration == selection.appGeneration,
               generation == selection.directoryGeneration else { return nil }
+        let snapshot = app.snapshot
         currentPhase = .observing(selection)
         let task = Task { [weak self, observe] in
             guard !Task.isCancelled else { return }
@@ -682,7 +707,15 @@ final class LeftoversCachePreviewController {
             guard !Task.isCancelled, let self, self.generation == selection.directoryGeneration,
                   self.confirmedApp?.0 == appGeneration else { return }
             self.worker = nil
-            self.currentPhase = .observed(result)
+            if case let .unverifiedNameMatch(match) = result {
+                guard let evidence = NameEvidence(app: snapshot, selection: selection, match: match) else {
+                    self.currentPhase = .observed(.invalidated)
+                    return
+                }
+                self.currentPhase = .matched(evidence)
+            } else {
+                self.currentPhase = .observed(result)
+            }
         }
         worker = task
         return task
@@ -692,7 +725,7 @@ final class LeftoversCachePreviewController {
         switch phase {
         case let .awaiting(current), let .observing(current):
             guard current == selection else { return }
-        case .idle, .observed:
+        case .idle, .observed, .matched:
             return
         }
         clear()
@@ -834,9 +867,16 @@ struct LeftoversReadOnlyHostPage: View {
                 case let .observing(selection):
                     ProgressView().controlSize(.small)
                     Button(isEnglish ? "Cancel check" : "取消检查") { cachePreview.cancel(selection) }
+                case let .matched(evidence):
+                    Text(isEnglish ? "Previously confirmed app snapshot" : "上次确认的 App 快照")
+                        .font(.caption.bold())
+                    Text(verbatim: evidence.app.path).textSelection(.enabled)
+                    Text(isEnglish ? "The app was not rechecked. Shared or unverified items cannot be selected."
+                         : "本次未重新核验 App，无法排除其他副本。共享或归属未知的项目不可选。")
+                        .foregroundStyle(.secondary)
+                    localCacheEvidence(.unverifiedNameMatch(evidence.match))
                 case let .observed(outcome):
                     localCacheEvidence(outcome)
-                    Button(isEnglish ? "Clear check result" : "清除检查结果") { cachePreview.clear() }
                 }
             }
         }
@@ -850,7 +890,7 @@ struct LeftoversReadOnlyHostPage: View {
         case .empty: isEnglish ? "No matching folder was shown in this check." : "本次未显示匹配目录"
         case .incomplete: isEnglish ? "The folder could not be checked completely." : "目录观测不完整"
         case .cancelled: isEnglish ? "Check cancelled." : "已取消检查"
-        case .invalidated: isEnglish ? "The selected scope changed. Choose the folder again." : "所选范围已失效，请重新选择目录"
+        case .invalidated: isEnglish ? "The selection changed. Confirm the app and folder again." : "所选范围已失效，请重新确认 App 与目录"
         case .unavailable: isEnglish ? "This check could not be completed. You can choose the folder again." : "本次检查未完成，可以重新选择目录"
         }
     }
@@ -861,6 +901,7 @@ struct LeftoversReadOnlyHostPage: View {
         if case let .unverifiedNameMatch(match) = outcome {
             Text(verbatim: match.path).textSelection(.enabled)
         }
+        Button(isEnglish ? "Clear check result" : "清除检查结果") { cachePreview.clear() }
     }
 
     private func pickCache() {

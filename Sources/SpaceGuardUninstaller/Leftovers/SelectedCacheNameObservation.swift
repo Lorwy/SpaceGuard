@@ -18,6 +18,8 @@ package actor SelectedCacheNameObservation {
     package struct NameObservation: Equatable, Sendable {
         package let generation: UUID
         package let root: RootObservation
+        /// 本次单层枚举实际返回的子目录身份；不能当作后续操作的授权。
+        package let identity: FileIdentity
         /// 这些标签仅描述观测时的名字与范围，不绑定未来对该路径的操作。
         package let name: String
         package let path: String
@@ -106,7 +108,9 @@ package actor SelectedCacheNameObservation {
         guard match.isLocalAccessible, match.identity.fileID != 0,
               match.identity != before.identity, match.fileType != .unknown else { return .incomplete }
         guard match.fileType == .directory else { return .empty }
-        return .unverifiedNameMatch(.init(generation: UUID(), root: before, name: match.name, path: match.path))
+        return .unverifiedNameMatch(.init(
+            generation: UUID(), root: before, identity: match.identity, name: match.name, path: match.path
+        ))
     }
 
     static func openDefaultSampler(_ directory: URL) throws -> Session {

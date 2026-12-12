@@ -19,6 +19,7 @@ struct SelectedCacheNameObservationTests {
         #expect(match.name == bundle)
         #expect(match.path == root + "/" + bundle)
         #expect(match.root == rootObservation())
+        #expect(match.identity == entry(bundle).identity)
         #expect(await source.observe() == .invalidated)
         let second = makeSource(entries: [entry(bundle)])
         if case let .unverifiedNameMatch(other) = await second.observe() {
@@ -90,7 +91,12 @@ struct SelectedCacheNameObservationTests {
                 return [match]
             })
         }
-        #expect(await source.observe() == .cancelled)
+        // 只取消单次观察，保留测试任务来核对返回值和来源已消费状态。
+        let observation = Task { await source.observe() }
+        let outcome = await observation.value
+        #expect(observation.isCancelled)
+        #expect(outcome == .cancelled)
+        #expect(await source.observe() == .invalidated)
     }
 
     @Test func realMetadataSamplerObservesOnlyOneLayerOfDisposableCacheRoot() async throws {
@@ -116,6 +122,10 @@ struct SelectedCacheNameObservationTests {
         #expect(match.path == direct.path)
         #expect(match.root.path == cache.path)
         #expect(match.root.identity.fileID != 0)
+        var observed = stat()
+        try #require(lstat(direct.path, &observed) == 0)
+        #expect(match.identity.fileID == UInt64(observed.st_ino))
+        #expect(match.identity.volumeID == UInt64(UInt32(bitPattern: observed.st_dev)))
     }
 
     private func makeSource(entries: [Source.ListingEntry]?) -> Source {

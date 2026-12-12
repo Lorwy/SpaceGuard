@@ -236,23 +236,33 @@ final class SelectedLocalAppPreviewController {
         var path: String { url.path }
     }
 
+    /// 已确认读取时的副本，不跟踪之后的磁盘变化。普通显示信息本身不能构造此快照。
+    struct Snapshot: Equatable {
+        let generation: UUID
+        let path: String
+        let installation: AppInstallationKey
+    }
+
     private(set) var phase: Phase = .idle
+    private(set) var snapshot: Snapshot?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
-    @ObservationIgnored private let read: @Sendable (URL) async throws -> SelectedLocalAppInfo
+    @ObservationIgnored private let read: @Sendable (URL) async throws -> (SelectedLocalAppInfo, AppInstallationKey?)
 
-    init(read: @escaping @Sendable (URL) async throws -> SelectedLocalAppInfo = { url in
-        let operation = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            return try PosixScopedSignalRoot.readSelectedLocalAppInfo(at: url)
+    init(read: (@Sendable (URL) async throws -> SelectedLocalAppInfo)? = nil) {
+        self.read = { url in
+            if let read { return (try await read(url), nil) }
+            let operation = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try PosixScopedSignalRoot.observeSelectedLocalApp(at: url)
+            }
+            let result = try await withTaskCancellationHandler {
+                try await operation.value
+            } onCancel: {
+                operation.cancel()
+            }
+            return (result.info, result.installation)
         }
-        return try await withTaskCancellationHandler {
-            try await operation.value
-        } onCancel: {
-            operation.cancel()
-        }
-    }) {
-        self.read = read
     }
 
     var appInfo: SelectedLocalAppInfo? {
@@ -291,8 +301,9 @@ final class SelectedLocalAppPreviewController {
         let operation = Task { [weak self, read] in
             guard !Task.isCancelled else { return }
             do {
-                let info = try await read(url)
+                let (info, installation) = try await read(url)
                 guard let self, self.generation == captured, !Task.isCancelled else { return }
+                self.snapshot = installation.map { Snapshot(generation: captured, path: confirmation.path, installation: $0) }
                 self.phase = .loaded(captured, info)
                 self.worker = nil
             } catch {
@@ -309,6 +320,7 @@ final class SelectedLocalAppPreviewController {
         generation = UUID()
         worker?.cancel()
         worker = nil
+        snapshot = nil
         phase = .idle
     }
 }
