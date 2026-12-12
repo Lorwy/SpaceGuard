@@ -346,4 +346,177 @@ final class SelectedDirectoryOverviewRecentTests: XCTestCase {
             XCTAssertNil(controller.summary)
         }
     }
+
+    @MainActor
+    func testOverviewSpaceMetricsDistinguishPositiveZeroUnknownAndNetDrop() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)
+        let scope = try XCTUnwrap(sampler.historyVolumeIdentity())
+        let writer = try GrowthHistoryLocalStore.open(in: fixture.support)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func saveBelowThresholdRoot(at date: Date, rootBytes: Int64) async throws {
+            let rootNode = FileNode(
+                name: fixture.root.lastPathComponent,
+                path: scope.rootPath,
+                identity: scope.rootIdentity,
+                fileType: .directory,
+                size: SizeMetrics(logicalBytes: rootBytes, allocatedBytes: rootBytes),
+                timestamps: TimestampSet(firstSeenAt: date),
+                lastSeenAt: date,
+                permissionState: .accessible
+            )
+            let coverage = ScanSnapshotCoverage(
+                volumeUUID: scope.volumeUUID,
+                rootIdentity: scope.rootIdentity,
+                rootAllocatedBytes: rootBytes,
+                minimumAllocatedBytes: 1_024,
+                directoryCount: 1
+            )
+            _ = try await writer.saveSelectedHistory(
+                rootPath: scope.rootPath,
+                startedAt: date,
+                finishedAt: date,
+                coverage: coverage,
+                directories: [rootNode],
+                snapshots: []
+            )
+        }
+
+        // 先写入 1024 B 快照与 0 B 低于阈值快照，验证净下降 -100 B 与零变化以及真实 0 B
+        try await writeSnapshot(writer, scope: scope, at: now - 7_200, rootBytes: 1_024)
+        try await writeSnapshot(writer, scope: scope, at: now, rootBytes: 924)
+        let dropRead = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: GrowthTimeWindow.oneHour.timeInterval)
+        let dropSummary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(from: dropRead, mode: .fixed(.oneHour)))
+        XCTAssertEqual(dropSummary.period?.rootDeltaBytes, -100)
+        XCTAssertFalse(dropSummary.rootChangeText(isEnglish: false).contains("清理回收"))
+        XCTAssertFalse(dropSummary.rootChangeText(isEnglish: true).lowercased().contains("reclaimed"))
+
+        for english in [false, true] {
+            let metrics = dropSummary.spaceMetrics(isEnglish: english)
+            XCTAssertEqual(metrics.map(\.kind), [.logicalSize, .recordedAllocated, .estimatedReclaimable, .actualReclaimed])
+            let expectedUnknown = english ? "Unknown" : "未知"
+            XCTAssertEqual(metrics[0].value, .unknown)
+            XCTAssertEqual(metrics[0].valueText, expectedUnknown)
+            XCTAssertEqual(metrics[1].value, .measuredBytes(924))
+            XCTAssertEqual(metrics[1].valueText, GrowthDiffViewModel.formatBytes(924))
+            XCTAssertEqual(metrics[2].value, .unknown)
+            XCTAssertEqual(metrics[2].valueText, expectedUnknown)
+            XCTAssertEqual(metrics[3].value, .unknown)
+            XCTAssertEqual(metrics[3].valueText, expectedUnknown)
+            for metric in metrics {
+                XCTAssertFalse(metric.label.contains("清理回收"))
+                XCTAssertFalse(metric.note.contains("清理回收"))
+            }
+            if english {
+                XCTAssertTrue(metrics[3].note.contains("not 0 B"))
+            } else {
+                XCTAssertTrue(metrics[3].note.contains("并非 0 B"))
+            }
+        }
+
+        // 零变化与真实 0 B（低于阈值、无根快照行）仍必须明确显示 "0 B" 而非未知，其余三项保持未知
+        try await saveBelowThresholdRoot(at: now + 7_200, rootBytes: 0)
+        try await saveBelowThresholdRoot(at: now + 14_400, rootBytes: 0)
+        let zeroRead = try await writer.snapshotHistory(rootPath: scope.rootPath, windowSeconds: GrowthTimeWindow.oneHour.timeInterval)
+        try await writer.close()
+
+        let zeroSummary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(from: zeroRead, mode: .fixed(.oneHour)))
+        XCTAssertEqual(zeroSummary.allocatedBytes, 0)
+        XCTAssertEqual(zeroSummary.period?.rootDeltaBytes, 0)
+        for english in [false, true] {
+            let metrics = zeroSummary.spaceMetrics(isEnglish: english)
+            XCTAssertEqual(metrics[1].value, .measuredBytes(0))
+            XCTAssertEqual(metrics[1].valueText, "0 B")
+            XCTAssertEqual(metrics[0].value, .unknown)
+            XCTAssertEqual(metrics[2].value, .unknown)
+            XCTAssertEqual(metrics[3].value, .unknown)
+        }
+
+        // 异常负值退回未知，绝不伪造数值
+        let invalidSummary = SelectedDirectoryOverviewController.Summary(
+            allocatedBytes: -1,
+            capturedAt: now,
+            comparison: .insufficient,
+            period: nil
+        )
+        XCTAssertEqual(invalidSummary.spaceMetrics(isEnglish: false)[1].value, .unknown)
+        XCTAssertEqual(invalidSummary.spaceMetrics(isEnglish: false)[1].valueText, "未知")
+        XCTAssertEqual(invalidSummary.spaceMetrics(isEnglish: true)[1].valueText, "Unknown")
+
+        // 从有效结果切换到无有效根证据的读取后，summary 必须立即为 nil
+        let validController = SelectedDirectoryOverviewController {
+            GrowthHistoryController(
+                openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) },
+                readHistory: { _, _, _ in zeroRead }
+            )
+        }
+        validController.select(fixture.root)
+        await validController.readSaved()?.value
+        XCTAssertNotNil(validController.summary)
+
+        if case let .comparison(current, baseline, span) = dropRead {
+            let missingRoot = ScanSnapshotBatch(
+                scan: current.scan,
+                coverage: current.coverage,
+                directories: [],
+                snapshots: current.snapshots
+            )
+            let broken = ScanSnapshotHistoryRead.comparison(current: missingRoot, baseline: baseline, actualSpan: span)
+            XCTAssertNil(SelectedDirectoryOverviewController.summary(from: broken, mode: .fixed(.oneHour)))
+        } else {
+            XCTFail("应构造有效 comparison 用于根缺失验证")
+        }
+    }
+
+    @MainActor
+    func testOverviewSpaceMetricsMountsOffscreenInBothLanguagesAndClearsOnDisappear() async throws {
+        _ = NSApplication.shared
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let sampler = try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)
+        let scope = try XCTUnwrap(sampler.historyVolumeIdentity())
+        let writer = try GrowthHistoryLocalStore.open(in: fixture.support)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try await writeSnapshot(writer, scope: scope, at: now - 7_200, rootBytes: 512)
+        try await writeSnapshot(writer, scope: scope, at: now, rootBytes: 0)
+        try await writer.close()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        for english in [false, true] {
+            let controller = SelectedDirectoryOverviewController {
+                GrowthHistoryController(
+                    openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) }
+                )
+            }
+            controller.select(fixture.root)
+            await controller.readSaved()?.value
+            let summary = try XCTUnwrap(controller.summary)
+            XCTAssertEqual(summary.allocatedBytes, 0)
+            XCTAssertEqual(summary.period?.rootDeltaBytes, -512)
+            XCTAssertEqual(summary.spaceMetrics(isEnglish: english)[1].valueText, "0 B")
+
+            let view = SelectedDirectoryOverviewView(isEnglish: english, controller: controller)
+            let host = NSHostingView(rootView: AnyView(view))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            XCTAssertTrue(host.window === window)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(controller.phase, .idle)
+            XCTAssertNil(controller.summary)
+        }
+    }
 }
