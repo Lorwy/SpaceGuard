@@ -3903,6 +3903,372 @@ struct OTARecoveryAndSyncCoordinatorTests {
         }
     }
 
+    // MARK: - #298 回滚首次提交前协作取消保护确定性回归
+
+    private enum RollbackTestAction: Sendable {
+        case previous
+        case target(String)
+    }
+
+    private struct RollbackFixture {
+        let tempDir: URL
+        let archiveURL: URL
+        let databaseURL: URL
+        let ledger: FeatureLedger
+        let manager: OTAManagerActor
+        let hookState: RollbackHookController
+
+        func cleanup() async {
+            try? await ledger.close()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private actor RollbackHookController {
+        enum Mode: Sendable {
+            case pass
+            case suspendCooperative(BoundedOTAGate<Void>)
+            case suspendNonCooperative(AsyncGate)
+            case throwError(any Error & Sendable)
+        }
+
+        private var verifyMode: Mode = .pass
+        private var syncMode: Mode = .pass
+        private(set) var verifyCalls = 0
+        private(set) var syncCalls = 0
+
+        func setVerifyMode(_ mode: Mode) {
+            verifyMode = mode
+        }
+
+        func setSyncMode(_ mode: Mode) {
+            syncMode = mode
+        }
+
+        func runVerifyHook() async throws {
+            verifyCalls += 1
+            try await execute(verifyMode)
+        }
+
+        func runSyncHook() async throws {
+            syncCalls += 1
+            try await execute(syncMode)
+        }
+
+        private func execute(_ mode: Mode) async throws {
+            switch mode {
+            case .pass:
+                return
+            case let .suspendCooperative(gate):
+                gate.finish(.success(()))
+                let release = BoundedOTAGate<Void>(label: "rollback.verify.release")
+                try await release.wait(timeoutSeconds: 2.0)
+            case let .suspendNonCooperative(gate):
+                await gate.enterAndWait()
+            case let .throwError(error):
+                throw error
+            }
+        }
+    }
+
+    private func makeRollbackFixture(versions: [String]) async throws -> RollbackFixture {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTARollbackCancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let databaseURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_700_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let payloads = try versions.enumerated().map { index, version in
+            try makeSignedPayload(
+                privateKey: keyPair,
+                packVersion: version,
+                rulesEntries: [
+                    makeRuleEntry(
+                        id: "ota.rollback.cancel.\(version)",
+                        packVersion: version,
+                        path: "~/Library/Caches/RollbackCancel/\(version)",
+                        defaultSelected: false
+                    )
+                ],
+                publishedAt: baseDate.addingTimeInterval(Double(index) * 60),
+                expiresAt: baseDate.addingTimeInterval(86_400)
+            )
+        }
+        guard let firstPayload = payloads.first else {
+            throw SpaceGuardError.invalidRulePack(reason: "测试 fixture 至少需要一个 OTA 版本")
+        }
+
+        let fetcher = MockOTAFetcher(payload: firstPayload)
+        let ledger = try FeatureLedger(databaseURL: databaseURL)
+        let hookState = RollbackHookController()
+        let manager = try await OTAManagerActor.openWithLedger(
+            archiveURL: archiveURL,
+            ledger: ledger,
+            beforeLedgerSyncHook: { try await hookState.runSyncHook() },
+            rollbackLedgerVerifyHook: { try await hookState.runVerifyHook() },
+            homeDirectory: otaFixtureHome,
+            publicKey: keyPair.publicKey,
+            builtinPack: builtinPack,
+            fetcher: fetcher,
+            clock: { baseDate.addingTimeInterval(300) }
+        )
+        for payload in payloads {
+            await fetcher.setPayload(payload)
+            _ = try await manager.applyUpdate()
+        }
+        return RollbackFixture(
+            tempDir: tempDir,
+            archiveURL: archiveURL,
+            databaseURL: databaseURL,
+            ledger: ledger,
+            manager: manager,
+            hookState: hookState
+        )
+    }
+
+    private func assertRollbackUnchanged(
+        _ fixture: RollbackFixture,
+        expectedBytes: Data,
+        expectedVersion: String,
+        expectedStack: [String]
+    ) async throws {
+        let snap = await fixture.manager.currentStatusSnapshot()
+        #expect(!snap.isArchiveLocked)
+        #expect(snap.activeVersion == expectedVersion)
+        #expect(snap.availableRollbackVersions == expectedStack)
+        #expect(try Data(contentsOf: fixture.archiveURL) == expectedBytes)
+        #expect(try await fixture.ledger.activeRulePack(source: .ota)?.version == expectedVersion)
+    }
+
+    private func invokeRollback(_ action: RollbackTestAction, on manager: OTAManagerActor) async throws -> String? {
+        switch action {
+        case .previous:
+            return try await manager.rollbackToPrevious()
+        case let .target(version):
+            try await manager.rollback(to: version)
+            return version
+        }
+    }
+
+    @Test("回滚直接预取消时不改版本、历史、档案或账本且可立即重试（#298）")
+    func rollbackPreCancelledLeavesStateIntactAndAllowsRetry() async throws {
+        // 1. 双版本：rollbackToPrevious() 与 rollback(to: "1.0.0")
+        for action in [RollbackTestAction.previous, .target("1.0.0")] {
+            let fixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+            do {
+                let bytesBefore = try Data(contentsOf: fixture.archiveURL)
+                let task = Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    _ = try await invokeRollback(action, on: fixture.manager)
+                }
+                do {
+                    try await task.value
+                    Issue.record("预取消回滚应当抛出 CancellationError")
+                } catch is CancellationError {
+                    // 预期
+                }
+                try await assertRollbackUnchanged(
+                    fixture,
+                    expectedBytes: bytesBefore,
+                    expectedVersion: "2.0.0",
+                    expectedStack: ["1.0.0", "2.0.0"]
+                )
+                #expect(await fixture.hookState.verifyCalls == 0)
+
+                // 立即重试应成功切换至 1.0.0
+                _ = try await invokeRollback(action, on: fixture.manager)
+                let snapAfter = await fixture.manager.currentStatusSnapshot()
+                #expect(!snapAfter.isArchiveLocked)
+                #expect(snapAfter.activeVersion == "1.0.0")
+                #expect(snapAfter.availableRollbackVersions == ["1.0.0"])
+                #expect(try await fixture.ledger.activeRulePack(source: .ota)?.version == "1.0.0")
+                await fixture.cleanup()
+            } catch {
+                await fixture.cleanup()
+                throw error
+            }
+        }
+
+        // 2. 单版本基线回退预取消
+        let baselineFixture = try await makeRollbackFixture(versions: ["1.0.0"])
+        do {
+            let bytesBefore = try Data(contentsOf: baselineFixture.archiveURL)
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await baselineFixture.manager.rollbackToPrevious()
+            }
+            do {
+                _ = try await task.value
+                Issue.record("基线回退预取消应当抛出 CancellationError")
+            } catch is CancellationError {
+                // 预期
+            }
+            try await assertRollbackUnchanged(
+                baselineFixture,
+                expectedBytes: bytesBefore,
+                expectedVersion: "1.0.0",
+                expectedStack: ["1.0.0"]
+            )
+            let retried = try await baselineFixture.manager.rollbackToPrevious()
+            #expect(retried == nil)
+            let snapAfter = await baselineFixture.manager.currentStatusSnapshot()
+            #expect(!snapAfter.isArchiveLocked)
+            #expect(snapAfter.activeVersion == nil)
+            #expect(try await baselineFixture.ledger.activeRulePack(source: .ota) == nil)
+            await baselineFixture.cleanup()
+        } catch {
+            await baselineFixture.cleanup()
+            throw error
+        }
+    }
+
+    @Test("回滚查账等待中协作与非协作取消均收敛为 CancellationError 且不误设分歧锁（#298）")
+    func rollbackCancelledDuringLedgerVerificationDoesNotLockOrMutate() async throws {
+        let actions: [RollbackTestAction] = [.previous, .target("1.0.0")]
+        for action in actions {
+            // 2a. 协作挂起取消
+            let coopFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+            do {
+                let bytesBefore = try Data(contentsOf: coopFixture.archiveURL)
+                let enteredGate = BoundedOTAGate<Void>(label: "rollback.coop.entered")
+                await coopFixture.hookState.setVerifyMode(.suspendCooperative(enteredGate))
+
+                let task = Task {
+                    _ = try await invokeRollback(action, on: coopFixture.manager)
+                }
+                try await enteredGate.wait(timeoutSeconds: 2.0)
+                task.cancel()
+                do {
+                    try await task.value
+                    Issue.record("查账协作取消应当抛出 CancellationError")
+                } catch is CancellationError {
+                    // 预期
+                }
+                try await assertRollbackUnchanged(
+                    coopFixture,
+                    expectedBytes: bytesBefore,
+                    expectedVersion: "2.0.0",
+                    expectedStack: ["1.0.0", "2.0.0"]
+                )
+                await coopFixture.hookState.setVerifyMode(.pass)
+                _ = try await invokeRollback(action, on: coopFixture.manager)
+                #expect(await coopFixture.manager.currentStatusSnapshot().activeVersion == "1.0.0")
+                await coopFixture.cleanup()
+            } catch {
+                await coopFixture.cleanup()
+                throw error
+            }
+
+            // 2b. 查账抛出 SpaceGuardError.cancelled 同样收敛为 CancellationError 且不误锁
+            let mappedFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+            do {
+                let bytesBefore = try Data(contentsOf: mappedFixture.archiveURL)
+                await mappedFixture.hookState.setVerifyMode(.throwError(SpaceGuardError.cancelled))
+                do {
+                    _ = try await invokeRollback(action, on: mappedFixture.manager)
+                    Issue.record("查账抛出 SpaceGuardError.cancelled 应当收敛为 CancellationError")
+                } catch is CancellationError {
+                    // 预期
+                }
+                try await assertRollbackUnchanged(
+                    mappedFixture,
+                    expectedBytes: bytesBefore,
+                    expectedVersion: "2.0.0",
+                    expectedStack: ["1.0.0", "2.0.0"]
+                )
+                await mappedFixture.hookState.setVerifyMode(.pass)
+                _ = try await invokeRollback(action, on: mappedFixture.manager)
+                #expect(await mappedFixture.manager.currentStatusSnapshot().activeVersion == "1.0.0")
+                await mappedFixture.cleanup()
+            } catch {
+                await mappedFixture.cleanup()
+                throw error
+            }
+
+            // 2c. 非协作等待正常返回后，提交前仍被 Task.checkCancellation() 拦截
+            let nonCoopFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+            do {
+                let bytesBefore = try Data(contentsOf: nonCoopFixture.archiveURL)
+                let gate = AsyncGate(label: "rollback.noncoop")
+                await nonCoopFixture.hookState.setVerifyMode(.suspendNonCooperative(gate))
+
+                let task = Task {
+                    _ = try await invokeRollback(action, on: nonCoopFixture.manager)
+                }
+                try await gate.waitUntilEntered(timeoutSeconds: 2.0)
+                task.cancel()
+                gate.release()
+                do {
+                    try await task.value
+                    Issue.record("非协作查账返回后若任务已取消应当抛出 CancellationError")
+                } catch is CancellationError {
+                    // 预期
+                }
+                try await assertRollbackUnchanged(
+                    nonCoopFixture,
+                    expectedBytes: bytesBefore,
+                    expectedVersion: "2.0.0",
+                    expectedStack: ["1.0.0", "2.0.0"]
+                )
+                await nonCoopFixture.hookState.setVerifyMode(.pass)
+                _ = try await invokeRollback(action, on: nonCoopFixture.manager)
+                #expect(await nonCoopFixture.manager.currentStatusSnapshot().activeVersion == "1.0.0")
+                await nonCoopFixture.cleanup()
+            } catch {
+                await nonCoopFixture.cleanup()
+                throw error
+            }
+        }
+    }
+
+    @Test("回滚首次落盘后取消不中断双写提交，同步失败仍按原语义锁定（#298）")
+    func rollbackAfterDiskWritePreservesCommitAndDivergenceLockSemantics() async throws {
+        // 3a. 首次落盘后取消：完成账本同步，双端一致停留在 1.0.0 且不锁定
+        let commitFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+        do {
+            let syncGate = AsyncGate(label: "rollback.afterwrite.cancel")
+            await commitFixture.hookState.setSyncMode(.suspendNonCooperative(syncGate))
+            let task = Task {
+                try await commitFixture.manager.rollbackToPrevious()
+            }
+            try await syncGate.waitUntilEntered(timeoutSeconds: 2.0)
+            task.cancel()
+            syncGate.release()
+            let version = try await task.value
+            #expect(version == "1.0.0")
+            let snap = await commitFixture.manager.currentStatusSnapshot()
+            #expect(!snap.isArchiveLocked)
+            #expect(snap.activeVersion == "1.0.0")
+            #expect(try await commitFixture.ledger.activeRulePack(source: .ota)?.version == "1.0.0")
+            await commitFixture.cleanup()
+        } catch {
+            await commitFixture.cleanup()
+            throw error
+        }
+
+        // 3b. 首次落盘后账本同步失败：保持抛出 storageError 并进入分歧锁
+        let lockFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+        do {
+            await lockFixture.hookState.setSyncMode(
+                .throwError(SpaceGuardError.storageError(reason: "模拟双写同步失败"))
+            )
+            await #expect(throws: SpaceGuardError.self) {
+                try await lockFixture.manager.rollback(to: "1.0.0")
+            }
+            let snap = await lockFixture.manager.currentStatusSnapshot()
+            #expect(snap.isArchiveLocked)
+            #expect(snap.activeVersion == nil)
+            await lockFixture.cleanup()
+        } catch {
+            await lockFixture.cleanup()
+            throw error
+        }
+    }
+
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
