@@ -91,12 +91,24 @@ struct SQLRow {
 
 /// 仅由 StorageActor 访问；句柄和预编译语句从不跨 actor 传递。
 final class SQLiteDatabase {
+    static let maximumReadOnlyHistoryBytes: Int64 = 128 * 1024 * 1024
+    static let historyCapacityExceeded = invalid("directory history database exceeds its write capacity")
+
     private var handle: OpaquePointer?
     private var lastErrorCode: Int32?
     private var historyWriterLease: (any Sendable)?
+    private let historyWriteLimitBytes: Int64?
 
-    init(url: URL, historyWriterLease: (any Sendable)? = nil) throws {
+    init(
+        url: URL, historyWriterLease: (any Sendable)? = nil, historyWriteLimitBytes: Int64? = nil
+    ) throws {
         self.historyWriterLease = historyWriterLease
+        self.historyWriteLimitBytes = historyWriteLimitBytes
+        if let historyWriteLimitBytes {
+            guard historyWriterLease != nil, (100...Self.maximumReadOnlyHistoryBytes).contains(historyWriteLimitBytes) else {
+                throw invalid("invalid directory history database write capacity")
+            }
+        }
         guard url.isFileURL, url.path.hasPrefix("/"), !url.hasDirectoryPath,
               !url.path.utf8.contains(0) else {
             throw invalid("storage requires an absolute local database file URL")
@@ -120,9 +132,10 @@ final class SQLiteDatabase {
 
     /// 从已校验且无活动日志的数据库句柄读取有界内存副本。SQLite 永不接触原文件路径。
     init(readOnlyHistoryFrom descriptor: Int32) throws {
+        self.historyWriteLimitBytes = nil
         var before = stat()
         guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
-              (100...(128 * 1024 * 1024)).contains(before.st_size),
+              (100...Self.maximumReadOnlyHistoryBytes).contains(before.st_size),
               let buffer = sqlite3_malloc64(UInt64(before.st_size))?.assumingMemoryBound(to: UInt8.self) else {
             throw invalid("growth history database is unavailable or exceeds its read limit")
         }
@@ -230,11 +243,25 @@ final class SQLiteDatabase {
         try check(sqlite3_exec(liveHandle(), sql, nil, nil, nil), "execute")
     }
 
+    /// 对私有历史写连接，在同一事务中检查主库在 WAL 回写后的逻辑尺寸。
+    /// 先除以页面大小，避免乘法溢出；已释放但仍占用主库空间的页不能减计。
+    private func checkHistoryWriteCapacity() throws {
+        guard let limit = historyWriteLimitBytes else { return }
+        let pageSize = try query("PRAGMA main.page_size", decode: { try $0.integer(0) }).first
+        let pageCount = try query("PRAGMA main.page_count", decode: { try $0.integer(0) }).first
+        guard let pageSize, pageSize > 0, let pageCount, pageCount >= 0 else {
+            throw invalid("directory history database page accounting unavailable")
+        }
+        guard pageCount <= limit / pageSize else { throw Self.historyCapacityExceeded }
+    }
+
     func transaction<T>(_ body: () throws -> T) throws -> T {
         let handle = try liveHandle()
         try execute("BEGIN IMMEDIATE")
         do {
+            try checkHistoryWriteCapacity()
             let result = try body()
+            try checkHistoryWriteCapacity()
             try execute("COMMIT")
             return result
         } catch {

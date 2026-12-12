@@ -74,7 +74,16 @@ package enum ScanSnapshotHistoryRead: Sendable {
 /// 本地磁盘索引的单连接所有者。SQLite 操作和事务在 actor 内连续执行，
 /// 不通过 await 交出未提交的事务，也不遍历、不修改被索引的文件。
 public actor StorageActor {
+    private struct HistoryAttempt: Equatable {
+        let rootBytes: [UInt8]
+        let volumeUUID: UUID
+        let startedAt: Date
+        let finishedAt: Date
+    }
+
     private let database: SQLiteDatabase
+    // 页面提交失败后可能在同一连接补写失败标记；容量拒绝不能由该标记覆盖旧历史。
+    private var capacityRejectedAttempt: HistoryAttempt?
 
     /// 使用明确指定的本地磁盘数据库；调用者管理其父目录。
     public init(databaseURL: URL) throws {
@@ -84,8 +93,13 @@ public actor StorageActor {
     }
 
     /// 只供私有增长历史写库使用；借据必须与 SQLite 连接同寿命。
-    package init(databaseURL: URL, historyWriterLease: any Sendable) throws {
-        let database = try SQLiteDatabase(url: databaseURL, historyWriterLease: historyWriterLease)
+    package init(
+        databaseURL: URL, historyWriterLease: any Sendable, historyWriteLimitBytes: Int64? = nil
+    ) throws {
+        let database = try SQLiteDatabase(
+            url: databaseURL, historyWriterLease: historyWriterLease,
+            historyWriteLimitBytes: historyWriteLimitBytes ?? SQLiteDatabase.maximumReadOnlyHistoryBytes
+        )
         try StorageSchema.prepare(database)
         self.database = database
     }
@@ -156,15 +170,25 @@ public actor StorageActor {
     ) throws -> Int64 {
         guard !directories.isEmpty, directories.count <= 8_192, directories.count == coverage.directoryCount,
               snapshots.count <= directories.count else { throw invalid("selected history directory budget is invalid") }
-        return try database.transaction {
-            try Task.checkCancellation()
-            let scanID = try beginScan(rootPath: rootPath, volumeUUID: coverage.volumeUUID, startedAt: startedAt)
-            try insertSelectedHistoryDirectories(directories, rootPath: rootPath, scanID: scanID)
-            try writeScanWithSnapshots(
-                id: scanID, status: .completed, finishedAt: finishedAt, inaccessibleCount: 0,
-                snapshots: snapshots, coverage: coverage
-            )
-            return scanID
+        let attempt = HistoryAttempt(
+            rootBytes: Array(rootPath.utf8), volumeUUID: coverage.volumeUUID, startedAt: startedAt, finishedAt: finishedAt
+        )
+        do {
+            let id = try database.transaction {
+                try Task.checkCancellation()
+                let scanID = try beginScan(rootPath: rootPath, volumeUUID: coverage.volumeUUID, startedAt: startedAt)
+                try insertSelectedHistoryDirectories(directories, rootPath: rootPath, scanID: scanID)
+                try writeScanWithSnapshots(
+                    id: scanID, status: .completed, finishedAt: finishedAt, inaccessibleCount: 0,
+                    snapshots: snapshots, coverage: coverage
+                )
+                return scanID
+            }
+            if capacityRejectedAttempt == attempt { capacityRejectedAttempt = nil }
+            return id
+        } catch let error as SpaceGuardError where error == SQLiteDatabase.historyCapacityExceeded {
+            capacityRejectedAttempt = attempt
+            throw error
         }
     }
 
@@ -172,6 +196,10 @@ public actor StorageActor {
     package func recordSelectedHistoryFailure(
         rootPath: String, volumeUUID: UUID, startedAt: Date, finishedAt: Date
     ) throws {
+        let attempt = HistoryAttempt(
+            rootBytes: Array(rootPath.utf8), volumeUUID: volumeUUID, startedAt: startedAt, finishedAt: finishedAt
+        )
+        guard attempt != capacityRejectedAttempt else { throw SQLiteDatabase.historyCapacityExceeded }
         try database.transaction {
             let scanID = try beginScan(rootPath: rootPath, volumeUUID: volumeUUID, startedAt: startedAt)
             try finishScan(id: scanID, status: .failed, finishedAt: finishedAt, inaccessibleCount: 0)
