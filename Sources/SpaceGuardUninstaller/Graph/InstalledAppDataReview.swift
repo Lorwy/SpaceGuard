@@ -91,13 +91,41 @@ package struct InstalledAppDataReview: Sendable {
         let paths = Dictionary(grouping: inputs, by: { $0.target.path })
         let identities = Dictionary(grouping: inputs.compactMap(\.observation), by: \.identity)
         let caseConflict = Self.hasCaseConflict(for: selection.installation.bundleID, in: graph)
-        self.rows = inputs.map { input in
+        let initial = inputs.map { input in
             let object = input.observation
             let unique = paths[input.target.path]?.count == 1
                 && object.map { identities[$0.identity]?.count == 1 } == true
             return Self.row(for: input, selection: selection, graph: graph,
                             unique: unique, caseConflict: caseConflict)
         }
+        // 同批候选未必已写入图。先独立判定，再让每个否定证据一次覆盖所有祖先，不依赖输入顺序。
+        let blocked = Self.conflictingDirectories(in: initial)
+        self.rows = zip(inputs, initial).map { input, row in
+            guard row.ownership == .exclusive, input.target.isDirectory,
+                  blocked.contains(Data(row.path.utf8)) else { return row }
+            return Row(path: row.path, ownership: .unverified, purpose: row.purpose,
+                       reason: "同批目录范围内存在非独占或未核实的项目，无法确认整个目录的归属。",
+                       allocatedBytes: row.allocatedBytes)
+        }
+    }
+
+    /// 规范化只用于否决；按斜杠字节截取目录边界，不按字符串前缀匹配同级目录。
+    private static func conflictingDirectories(in rows: [Row]) -> Set<Data> {
+        let candidates = Set(rows.lazy.filter { $0.ownership == .exclusive }.map { Data($0.path.utf8) })
+        var blocked: Set<Data> = []
+        guard !candidates.isEmpty else { return blocked }
+        for row in rows where row.ownership != .exclusive {
+            guard let path = InstalledAppRecord.normalizeLexicalAbsolutePath(row.path) else { continue }
+            let bytes = Data(path.utf8)
+            // 只保留批次中实际出现的候选，不为深路径的每一级都保存前缀。
+            for index in bytes.indices where bytes[index] == 47 && index != bytes.startIndex {
+                let ancestor = bytes[..<index]
+                if candidates.contains(ancestor) { blocked.insert(ancestor) }
+            }
+            // 另一种非规范拼写也可能指向同一目录，不能用它推导独占。
+            if candidates.contains(bytes) { blocked.insert(bytes) }
+        }
+        return blocked
     }
 
     /// 仅标记当前图中的矛盾；相同物理对象也可能报告两个拼写，不改写安装键或共享索引。
