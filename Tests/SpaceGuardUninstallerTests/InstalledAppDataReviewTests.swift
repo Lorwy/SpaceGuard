@@ -218,6 +218,60 @@ struct InstalledAppDataReviewTests {
         }
     }
 
+    private func sharedEntry(_ item: Review.Object) -> Review.Input {
+        .init(target: .init(path: item.path, kind: .groupContainer, associatedAppGroupID: "group.example"),
+              observation: item, association: .unknown, purpose: .settingsAndHistory, allocatedBytes: 17)
+    }
+
+    @Test func batchDescendantVetoPreservesChildEvidenceInEitherOrder() throws {
+        let snapshot = graph([try app()])
+        let parent = input(object(cache), purpose: .settingsAndHistory, size: 0)
+        let child = object(cache + "/nested/records", id: 101)
+        let missing = Review.Input(target: .init(path: cache + "/missing"), observation: nil,
+                                   association: .unknown, purpose: .otherOrUnknown, allocatedBytes: 0)
+        for (entry, state) in [(input(child, risk: .r4), Review.Ownership.protected),
+                               (sharedEntry(child), .shared), (input(child, association: .historical), .unverified),
+                               (missing, .unverified)] {
+            let alone = Review(selection: selected, graph: snapshot, inputs: [entry])
+            #expect(alone.rows.first?.ownership == state)
+            for batch in [[parent, entry], [entry, parent]] {
+                let rows = Review(selection: selected, graph: snapshot, inputs: batch).rows
+                #expect(rows.map(\.path) == batch.map(\.target.path))
+                #expect(rows.filter { $0.path != cache } == alone.rows)
+                let folder = try #require(rows.first { $0.path == cache })
+                #expect(folder.ownership == .unverified)
+                #expect(folder.reason.contains("同批"))
+                #expect(folder.purpose == .settingsAndHistory)
+                #expect(folder.allocatedBytes == 0)
+            }
+        }
+    }
+
+    @Test func batchContainmentHonorsComponentsAndPreservesStrongerDenials() throws {
+        let snapshot = graph([try app()])
+        let parent = object(cache)
+        let nested = object(cache + "/nested", id: 101)
+        let sibling = input(object(cache + ".bak/log", id: 102), association: .unknown)
+        func review(_ batch: [Review.Input]) -> [Review.Row] {
+            Review(selection: selected, graph: snapshot, inputs: batch).rows
+        }
+        let positive = [input(parent), input(nested)]
+        #expect(review(positive + [sibling]).map(\.ownership) == [.exclusive, .exclusive, .unverified])
+        let bad = input(object(nested.path + "/deep", id: 103), association: .unknown)
+        #expect(review(positive + [bad]).map(\.ownership) == [.unverified, .unverified, .unverified])
+        for blocked in [input(parent, risk: .r0), sharedEntry(parent), input(parent, association: .nameOnly)] {
+            #expect(review([blocked, bad]).first == review([blocked]).first)
+        }
+        let outside = input(object(cache + "/../other/file", id: 104))
+        let inside = input(object(cache + "//nested/./file", id: 105))
+        #expect(review([input(parent), outside]).first?.ownership == .exclusive)
+        let ambiguous = input(object(cache + "/./", id: 106))
+        #expect(review([input(parent), ambiguous]).first?.ownership == .unverified)
+        let uncertain = review([input(parent), inside])
+        #expect(uncertain.first?.ownership == .unverified)
+        #expect(uncertain.last?.ownership != .exclusive)
+    }
+
     @Test func otherApplicationsDescendantPreventsExclusiveParent() throws {
         let child = SandboxContainerSignal(
             metadataIdentifier: "org.example.other", containerPath: cache + "/child", isGroupContainer: false
