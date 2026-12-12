@@ -57,6 +57,47 @@ final class SelectedAppsUsageTests: XCTestCase {
         XCTAssertTrue(comparison.known.isEmpty)
     }
 
+    func testReferenceSampledOnceAfterFinalObservationAcrossMidnight() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 12, hour: 23, minute: 59, second: 59
+        )))
+        let finish = start.addingTimeInterval(3)
+        let urls = ["Yesterday", "During", "AtEnd", "Future", "Mismatch", "Missing"].map {
+            URL(fileURLWithPath: "/Synthetic/\($0).app", isDirectory: true)
+        }
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let reader = Reader(observe: { url in
+            guard let index = urls.firstIndex(of: url) else { throw TestError.unexpectedPhase }
+            events.withLock { $0.append("observe:\(index)") }
+            return Self.sample(UInt64(index + 1))
+        }, lookup: { url in
+            guard let index = urls.firstIndex(of: url) else { return nil }
+            events.withLock { $0.append("lookup:\(index)") }
+            if index == 5 { return nil }
+            let elapsed: [TimeInterval] = [0, 2, 3, 4, 1]
+            return .init(path: url.path, bundleID: index == 4 ? "example.other" : "example.editor",
+                         lastOpened: start.addingTimeInterval(elapsed[index]))
+        })
+        let controller = Controller(reader: reader, reference: { [calendar] in
+            events.withLock { trace in
+                let completed = trace.last == "observe:5"
+                trace.append("clock")
+                return (completed ? finish : start, calendar)
+            }
+        })
+        controller.choose(urls)
+        let job = try XCTUnwrap(controller.confirm(batch(controller)))
+        await job.value
+        let reads = urls.indices.flatMap { ["observe:\($0)", "lookup:\($0)", "observe:\($0)"] }
+        XCTAssertEqual(events.withLock { $0 }, reads + ["clock"])
+        guard case .loaded(let comparison) = controller.phase else { return XCTFail("未完成") }
+        XCTAssertEqual(comparison.known.map(\.path), urls.prefix(3).map(\.path))
+        XCTAssertEqual(comparison.known.map(\.elapsedDays), [1, 0, 0])
+        XCTAssertEqual(Set(comparison.unknownPaths), Set(urls.suffix(3).map(\.path)))
+    }
+
     func testPartialSpotlightResponseDoesNotSupplyOpenDate() {
         var values: [String: Any] = ["kMDItemPath": app.path, "kMDItemCFBundleIdentifier": "example.editor",
                                      "kMDItemLastUsedDate": date as NSDate]

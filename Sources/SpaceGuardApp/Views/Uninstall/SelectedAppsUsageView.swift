@@ -130,7 +130,13 @@ final class SelectedAppsUsageController {
     @ObservationIgnored private var worker: Task<Void, Never>?
     private let reader: SelectedAppSpotlightReader
 
-    init(reader: SelectedAppSpotlightReader = .init()) { self.reader = reader }
+    private let reference: @Sendable () -> (Date, Calendar)
+
+    init(reader: SelectedAppSpotlightReader = .init(),
+         reference: @escaping @Sendable () -> (Date, Calendar) = { (.now, .current) }) {
+        self.reader = reader
+        self.reference = reference
+    }
 
     func choose(_ urls: [URL]) {
         cancel()
@@ -151,12 +157,13 @@ final class SelectedAppsUsageController {
         guard phase == .pending(batch) else { return nil }
         current = batch.id
         phase = .reading
-        let operation = Task { [weak self, reader] in
+        let operation = Task { [weak self, reader, reference] in
             guard !Task.isCancelled else { return }
             let job = Task.detached(priority: .userInitiated) {
-                let now = Date.now
                 let results = batch.urls.map { ($0, reader.read($0)) }
-                return Comparison(results, now: now, calendar: .current)
+                // 整批读取可能跨越午夜；在最后一次核对后统一确定日期和相对天数的参照。
+                let (now, calendar) = reference()
+                return Comparison(results, now: now, calendar: calendar)
             }
             let comparison = await withTaskCancellationHandler {
                 await job.value
