@@ -33,7 +33,21 @@ public final class RadarViewModel {
     public private(set) var scanErrorMessage: String?
 
     /// 单调递增的扫描代次标识，防止已取消或过期旧任务回写状态
-    public private(set) var currentScanGeneration: UInt64 = 0
+    public private(set) var currentScanGeneration: UInt64 = 0 {
+        didSet { localFilter.close() }
+    }
+
+    let localFilter = SelectedMapLocalFilter()
+    private var selectedMapGeneration: UInt64?
+
+    var filterScope: SelectedMapLocalFilter.Scope? {
+        guard selectedMapGeneration == currentScanGeneration, !isScanning,
+              let summary = coverageSummary, summary.status == .completed,
+              let selectedDirectoryPath, selectedDirectoryPath.utf8.elementsEqual(summary.rootPath.utf8),
+              let root = currentRootNode, root.isDirectory, root.observedInCurrentScanAt != nil else { return nil }
+        return .init(generation: currentScanGeneration, path: Data(root.path.utf8), identity: root.identity,
+                     partial: !summary.isComplete)
+    }
 
     /// 关联的 Quick Look 协调器（用于切换目录/改选中/退出时自动清理预览）
     public weak var quickLookCoordinator: QuickLookCoordinator?
@@ -284,6 +298,7 @@ public final class RadarViewModel {
             case let .map(summary, tree):
                 coverageSummary = summary
                 applyLoadedTree(tree)
+                selectedMapGeneration = work.generation
             case .cancelled:
                 selectedDirectoryNotice = .cancelled
             case .permissionDenied:
@@ -328,6 +343,7 @@ public final class RadarViewModel {
               let path = rootNode.breadcrumbPath(to: nodeID) else {
             return
         }
+        localFilter.close()
         quickLookCoordinator?.clearPreview()
         breadcrumbStack = path
         selectedNodeID = target.children.first?.id ?? target.id
@@ -339,6 +355,7 @@ public final class RadarViewModel {
         guard let index = breadcrumbStack.firstIndex(where: { $0.id == nodeID }) else {
             return
         }
+        localFilter.close()
         quickLookCoordinator?.clearPreview()
         breadcrumbStack = Array(breadcrumbStack.prefix(index + 1))
         if let current = breadcrumbStack.last {
@@ -352,6 +369,7 @@ public final class RadarViewModel {
         guard breadcrumbStack.count > 1 else {
             return
         }
+        localFilter.close()
         quickLookCoordinator?.clearPreview()
         breadcrumbStack.removeLast()
         if let current = breadcrumbStack.last {
@@ -447,6 +465,11 @@ public struct SpaceRadarMapView: View {
             )
             Divider()
 
+            if mode == .selectedDirectory, viewModel.filterScope != nil {
+                SelectedMapLocalFilterView(model: viewModel, isEnglish: isEnglish)
+                Divider()
+            }
+
             if let currentRoot = viewModel.currentRootNode {
                 if mode != .scan {
                     GeometryReader { geometry in
@@ -475,6 +498,7 @@ public struct SpaceRadarMapView: View {
         .onDisappear {
             quickLookCoordinator?.clearPreview()
             if mode == .selectedDirectory {
+                viewModel.localFilter.close()
                 let panel = selectedDirectoryPicker
                 selectedDirectoryPicker = nil
                 panel?.cancel(nil)
