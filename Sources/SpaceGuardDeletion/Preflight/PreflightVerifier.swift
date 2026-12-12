@@ -176,6 +176,8 @@ public struct PreflightVerifier: Sendable {
 
         var seenIdentities = Set<FileIdentity>()
         var seenPaths = Set<String>()
+        var normalizedPaths: [String] = []
+        normalizedPaths.reserveCapacity(manifest.items.count)
 
         for item in manifest.items {
             guard item.identity.isConfirmed else {
@@ -202,7 +204,10 @@ public struct PreflightVerifier: Sendable {
                     reason: "清单内存在重复规范化路径: \(normalizedPath)"
                 )
             }
+            normalizedPaths.append(normalizedPath)
         }
+
+        try ManifestPathOverlapValidator.validate(normalizedPaths: normalizedPaths)
 
         return StaticPreflightReport(
             manifestID: manifest.id,
@@ -239,6 +244,9 @@ public struct PreflightVerifier: Sendable {
                 reason: "目标条目未在当前不可变清单中登记"
             )
         }
+
+        // 在发起只读实时采样前再次校验整张清单不存在父目录与子项重叠，拦截绕过静态预检的调用方。
+        try ManifestPathOverlapValidator.validate(items: manifest.items, denylist: denylist)
 
         // 2. 执行只读实时采样
         let observation = try probe.probe(item: item)

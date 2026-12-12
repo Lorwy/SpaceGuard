@@ -799,6 +799,332 @@ final class PreflightTests: XCTestCase {
 
     // MARK: - 合成夹具辅助
 
+    func testManifestBuilderRejectsParentAndChildOverlapRegardlessOfOrderAndResolvedPath() {
+        let parentDir = makeCandidate(
+            fileID: 1101,
+            path: "/Users/alice/Library/Caches/OverlapApp",
+            fileType: .directory,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let childFile = makeCandidate(
+            fileID: 1102,
+            path: "/Users/alice/Library/Caches/OverlapApp/data.bin",
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let subDir = makeCandidate(
+            fileID: 1103,
+            path: "/Users/alice/Library/Caches/OverlapApp/sub",
+            fileType: .directory,
+            logicalBytes: 2048,
+            estimatedReclaimableBytes: 2048,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let grandchildFile = makeCandidate(
+            fileID: 1104,
+            path: "/Users/alice/Library/Caches/OverlapApp/sub/deep.log",
+            fileType: .regularFile,
+            logicalBytes: 512,
+            estimatedReclaimableBytes: 512,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let unrelatedSibling = makeCandidate(
+            fileID: 1105,
+            path: "/Users/alice/Library/Caches/OtherApp/item.tmp",
+            fileType: .regularFile,
+            logicalBytes: 256,
+            estimatedReclaimableBytes: 256,
+            riskLevel: .r1,
+            isSelected: true
+        )
+
+        let overlappingSets: [[DeletionCandidate]] = [
+            [parentDir, childFile],
+            [childFile, parentDir],
+            [grandchildFile, unrelatedSibling, parentDir],
+            [parentDir, subDir],
+            [subDir, parentDir]
+        ]
+        for set in overlappingSets {
+            assertThrowsSpaceGuardError(
+                try ManifestBuilder.build(from: set, denylist: denylist, createdAt: baseDate)
+            ) { error in
+                guard case let .invalidPath(_, reason) = error else {
+                    XCTFail("期望抛出 invalidPath 拒绝父子路径重叠，实际为: \(error)")
+                    return
+                }
+                XCTAssertTrue(reason.contains("父目录"), "错误信息应明确说明父目录覆盖原因，实际: \(reason)")
+            }
+        }
+
+        // 含 `~` 展开、尾部斜杠、大小写差异与 `..` 的父子重叠路径同样拒绝
+        let tildeParent = makeCandidate(
+            fileID: 1106,
+            path: "~/Library/Caches/OverlapApp/",
+            fileType: .directory,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let dotDotChild = makeCandidate(
+            fileID: 1107,
+            path: "/Users/alice/Library/Caches/overlapapp/sub/../a.log",
+            fileType: .regularFile,
+            logicalBytes: 512,
+            estimatedReclaimableBytes: 512,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        assertThrowsSpaceGuardError(
+            try ManifestBuilder.build(from: [tildeParent, dotDotChild], denylist: denylist, createdAt: baseDate)
+        ) { error in
+            guard case .invalidPath = error else {
+                XCTFail("期望规范化后仍拒绝父子路径重叠，实际为: \(error)")
+                return
+            }
+        }
+
+        // 通过 resolvedPath 形成父子包含的候选组合同样拒绝
+        let aliasedParent = DeletionCandidate(
+            id: UUID(),
+            identity: FileIdentity(volumeID: 16_777_220, fileID: 1108),
+            canonicalPath: "/Users/alice/Library/Caches/AliasParent",
+            resolvedPath: "/Users/alice/Library/Caches/RealTarget",
+            fileType: .directory,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            modifiedAt: Date(timeIntervalSince1970: 1_699_999_000),
+            riskLevel: .r1,
+            ruleID: "test.rule",
+            isSelected: true,
+            isUncertaintyFlagged: false
+        )
+        let realChild = makeCandidate(
+            fileID: 1109,
+            path: "/Users/alice/Library/Caches/RealTarget/child.cache",
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        assertThrowsSpaceGuardError(
+            try ManifestBuilder.build(from: [aliasedParent, realChild], denylist: denylist, createdAt: baseDate)
+        ) { error in
+            guard case .invalidPath = error else {
+                XCTFail("期望 resolvedPath 形成父子重叠时同样抛出 invalidPath，实际为: \(error)")
+                return
+            }
+        }
+    }
+
+    func testManifestBuilderAllowsSingleSelectionAndSimilarPrefixSiblings() throws {
+        let parentUnselected = makeCandidate(
+            fileID: 1201,
+            path: "/Users/alice/Library/Caches/foo",
+            fileType: .directory,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            riskLevel: .r1,
+            isSelected: false
+        )
+        let childSelected = makeCandidate(
+            fileID: 1202,
+            path: "/Users/alice/Library/Caches/foo/only-child.bin",
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            estimatedReclaimableBytes: 1024,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let onlyChildManifest = try ManifestBuilder.build(
+            from: [parentUnselected, childSelected], denylist: denylist, createdAt: baseDate
+        )
+        XCTAssertEqual(onlyChildManifest.items.count, 1)
+        XCTAssertEqual(onlyChildManifest.estimatedReclaimableBytes, 1024)
+
+        let parentUncertain = makeCandidate(
+            fileID: 1203,
+            path: "/Users/alice/Library/Caches/bar",
+            fileType: .directory,
+            logicalBytes: 4096,
+            estimatedReclaimableBytes: 4096,
+            riskLevel: .r1,
+            isSelected: true,
+            isUncertaintyFlagged: true
+        )
+        let barChild = makeCandidate(
+            fileID: 1204,
+            path: "/Users/alice/Library/Caches/bar/child.log",
+            fileType: .regularFile,
+            logicalBytes: 512,
+            estimatedReclaimableBytes: 512,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let barManifest = try ManifestBuilder.build(
+            from: [parentUncertain, barChild], denylist: denylist, createdAt: baseDate
+        )
+        XCTAssertEqual(barManifest.items.count, 1)
+        XCTAssertEqual(barManifest.estimatedReclaimableBytes, 512)
+
+        // 仅选父目录时照常通过
+        let parentOnly = makeCandidate(
+            fileID: 1205,
+            path: "/Users/alice/Library/Caches/baz",
+            fileType: .directory,
+            logicalBytes: 8192,
+            estimatedReclaimableBytes: 8192,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let childUnselected = makeCandidate(
+            fileID: 1206,
+            path: "/Users/alice/Library/Caches/baz/nested.bin",
+            fileType: .regularFile,
+            logicalBytes: 2048,
+            estimatedReclaimableBytes: 2048,
+            riskLevel: .r1,
+            isSelected: false
+        )
+        let onlyParentManifest = try ManifestBuilder.build(
+            from: [parentOnly, childUnselected], denylist: denylist, createdAt: baseDate
+        )
+        XCTAssertEqual(onlyParentManifest.items.count, 1)
+        XCTAssertEqual(onlyParentManifest.estimatedReclaimableBytes, 8192)
+
+        // 相似前缀的兄弟目录/文件按路径组件比较不得误判
+        let siblingFoo = makeCandidate(
+            fileID: 1207,
+            path: "/Users/alice/Library/Caches/foo",
+            fileType: .directory,
+            logicalBytes: 1000,
+            estimatedReclaimableBytes: 1000,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let siblingFoobar = makeCandidate(
+            fileID: 1208,
+            path: "/Users/alice/Library/Caches/foobar/a.log",
+            fileType: .regularFile,
+            logicalBytes: 200,
+            estimatedReclaimableBytes: 200,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let siblingFooBak = makeCandidate(
+            fileID: 1209,
+            path: "/Users/alice/Library/Caches/foo.bak/b.log",
+            fileType: .regularFile,
+            logicalBytes: 300,
+            estimatedReclaimableBytes: 300,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let siblingFooDash = makeCandidate(
+            fileID: 1210,
+            path: "/Users/alice/Library/Caches/foo-2",
+            fileType: .regularFile,
+            logicalBytes: 400,
+            estimatedReclaimableBytes: 400,
+            riskLevel: .r1,
+            isSelected: true
+        )
+        let siblingsManifest = try ManifestBuilder.build(
+            from: [siblingFoo, siblingFoobar, siblingFooBak, siblingFooDash],
+            denylist: denylist,
+            createdAt: baseDate
+        )
+        XCTAssertEqual(siblingsManifest.items.count, 4)
+        XCTAssertEqual(siblingsManifest.estimatedReclaimableBytes, 1900)
+        let report = try PreflightVerifier().staticPreflight(manifest: siblingsManifest, denylist: denylist)
+        XCTAssertEqual(report.validatedItemCount, 4)
+    }
+
+    func testPreflightVerifierRejectsOverlappingManualManifestWithoutProbing() async throws {
+        let mtime = baseDate.addingTimeInterval(-60)
+        let parentItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 16_777_220, fileID: 1301),
+            canonicalPath: "/Users/alice/Library/Caches/ManualApp",
+            fileType: .directory,
+            logicalBytes: 4096,
+            modifiedAt: mtime,
+            riskLevel: .r1
+        )
+        let childItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 16_777_220, fileID: 1302),
+            canonicalPath: "/Users/alice/Library/Caches/manualapp/sub/../nested.bin",
+            fileType: .regularFile,
+            logicalBytes: 1024,
+            modifiedAt: mtime,
+            riskLevel: .r1
+        )
+
+        let fixedNow = baseDate.addingTimeInterval(1)
+        let verifier = PreflightVerifier(clock: { fixedNow })
+        let authority = AuthorizationAuthority()
+
+        for items in [[parentItem, childItem], [childItem, parentItem]] {
+            let manualManifest = OperationManifest(
+                createdAt: baseDate,
+                operationType: .cleanup,
+                items: items,
+                estimatedReclaimableBytes: 5120
+            )
+            assertThrowsSpaceGuardError(
+                try verifier.staticPreflight(manifest: manualManifest, denylist: denylist)
+            ) { error in
+                guard case let .invalidPath(_, reason) = error else {
+                    XCTFail("期望 staticPreflight 拒绝重叠清单，实际为: \(error)")
+                    return
+                }
+                XCTAssertTrue(reason.contains("父目录"))
+            }
+
+            let auth = try await authority.issue(
+                manifest: manualManifest,
+                confirmation: RiskConfirmation(manifest: manualManifest, isR1Confirmed: true),
+                now: baseDate,
+                denylist: denylist
+            )
+            let spyProbe = SpyReadOnlyProbe { item in
+                LiveTargetObservation(
+                    resolvedPath: item.canonicalPath,
+                    observedIdentity: item.identity,
+                    observedFileType: item.fileType,
+                    observedLogicalBytes: item.logicalBytes,
+                    observedModifiedAt: item.modifiedAt
+                )
+            }
+
+            await assertThrowsSpaceGuardErrorAsync {
+                _ = try await verifier.verifyBeforeExecution(
+                    manifest: manualManifest,
+                    authority: authority,
+                    authorization: auth,
+                    itemID: childItem.id,
+                    probe: spyProbe,
+                    denylist: denylist
+                )
+            } verify: { error in
+                guard case .invalidPath = error else {
+                    XCTFail("期望 verifyBeforeExecution 拒绝重叠清单，实际为: \(error)")
+                    return
+                }
+            }
+            XCTAssertTrue(spyProbe.probedItemIDs.isEmpty, "重叠清单在进入探针采样前必须被拒绝")
+        }
+    }
+
     private func makeCandidate(
         id: UUID = UUID(),
         volumeID: UInt64 = 16_777_220,
