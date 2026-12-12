@@ -374,7 +374,10 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
             guard currentApp == appIdentity, currentInfo == infoIdentity,
                   try selectedPlistObservation(readerEnd, path: path) == initial,
                   try selectedPlistObservation(nameEnd, path: path) == initial,
-                  let bundleID = selectedDisplayField(dictionary["CFBundleIdentifier"]) else {
+                  // 身份字段只能核验，不能像展示用的名称、版本那样裁剪后再绑定。
+                  let bundleID = dictionary["CFBundleIdentifier"] as? String,
+                  let checkedID = selectedDisplayField(bundleID),
+                  bundleID.utf8.elementsEqual(checkedID.utf8) else {
                 throw SpaceGuardError.invalidPath(path: path, reason: "无法核实该包的身份或 Bundle ID")
             }
             let info = SelectedLocalAppInfo(
