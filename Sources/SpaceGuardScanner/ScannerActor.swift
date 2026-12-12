@@ -70,6 +70,83 @@ extension ScanResult {
     }
 }
 
+/// 摊还 O(1) 的游标式有界压缩 FIFO 队列。
+///
+/// 出队时立即将槽位置为 `nil` 释放路径字符串引用，避免宽目录 BFS 扫描时
+/// `Array.removeFirst()` 反复搬移剩余元素造成的二次方开销；
+/// 低宽度树短暂变空时保留小容量以复用分配，超大缓冲回空或扫描结束时立即释放。
+struct BoundedFIFOQueue<Element> {
+    private var storage: [Element?]
+    private var head: Int = 0
+    private let compactionThreshold: Int
+
+    /// 初始化队列，可选放入首个元素。
+    init(initialElement: Element? = nil, compactionThreshold: Int = 1_024) {
+        self.compactionThreshold = max(1, compactionThreshold)
+        if let initialElement {
+            self.storage = [initialElement]
+        } else {
+            self.storage = []
+        }
+    }
+
+    /// 队列当前待消费元素数量。
+    var count: Int {
+        storage.count - head
+    }
+
+    /// 队列是否为空。
+    var isEmpty: Bool {
+        head >= storage.count
+    }
+
+    /// 底层数组当前占用的槽位数（含尚未压缩的已消费前缀，供单测验证压缩有界性）。
+    var backingStorageCount: Int {
+        storage.count
+    }
+
+    /// 底层数组当前分配容量（供单测验证小容量复用与超大缓冲回收）。
+    var backingStorageCapacity: Int {
+        storage.capacity
+    }
+
+    /// 在队尾追加一个元素。
+    mutating func enqueue(_ element: Element) {
+        storage.append(element)
+    }
+
+    /// 从队首弹出元素；队列为空时返回 `nil`。
+    mutating func dequeue() -> Element? {
+        guard head < storage.count else {
+            return nil
+        }
+        let element = storage[head]
+        storage[head] = nil
+        head += 1
+        compactIfNeeded()
+        return element
+    }
+
+    /// 显式释放全部底层存储（用于扫描结束或提前取消退出时彻底回收缓冲）。
+    mutating func releaseStorage() {
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+    }
+
+    private mutating func compactIfNeeded() {
+        if head >= storage.count {
+            // 短暂变空时仅对小容量保留复用，避免低宽度树每层反复 malloc/free；
+            // 出队已逐槽置 nil，不会保留已消费对象引用。
+            let keepCapacity = storage.capacity <= compactionThreshold
+            storage.removeAll(keepingCapacity: keepCapacity)
+            head = 0
+        } else if head >= compactionThreshold && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
+    }
+}
+
 /// 全盘只读扫盘引擎（Swift 6 `actor`）。
 ///
 /// 职责：
@@ -323,7 +400,8 @@ public actor ScannerActor {
             accumulator.recordSampledEntry(rootMetadata, parentPath: nil)
             accumulator.registerDirectory(path: rootMetadata.path, identity: rootMetadata.identity)
 
-            var queue: [(path: String, depth: Int)] = [(rootMetadata.path, 0)]
+            var queue = BoundedFIFOQueue(initialElement: (path: rootMetadata.path, depth: 0))
+            defer { queue.releaseStorage() }
             var processedDirs = 0
 
             while !queue.isEmpty {
@@ -341,7 +419,7 @@ public actor ScannerActor {
                     )
                 }
 
-                let current = queue.removeFirst()
+                guard let current = queue.dequeue() else { break }
                 processedDirs += 1
 
                 if let maxDepth = configuration.maxDepth, current.depth >= maxDepth {
@@ -414,7 +492,7 @@ public actor ScannerActor {
                         let addedPhysicalBytes = accumulator.recordSampledEntry(child, parentPath: current.path)
                         if child.fileType == .directory {
                             accumulator.registerDirectory(path: child.path, identity: child.identity)
-                            queue.append((child.path, current.depth + 1))
+                            queue.enqueue((path: child.path, depth: current.depth + 1))
                         } else if addedPhysicalBytes > 0 {
                             accumulator.addBytesToAncestorDirectories(
                                 path: current.path,
