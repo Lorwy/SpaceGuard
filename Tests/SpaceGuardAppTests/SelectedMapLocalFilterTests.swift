@@ -169,6 +169,113 @@ final class SelectedMapLocalFilterTests: XCTestCase {
         }
     }
 
+    private func hits(_ model: RadarViewModel) async throws -> [SelectedMapLocalFilter.Row] {
+        let filter = model.localFilter
+        filter.isOpen = true
+        filter.query = "find files"
+        await filter.submit(on: model, now: now)?.value
+        guard case let .results(rows, _, _) = filter.state else { XCTFail("未产生筛选结果"); return [] }
+        return rows
+    }
+
+    func testRevealNestedHitFromSubtreeAndRejectStaleOrChangedActions() async throws {
+        let model = RadarViewModel()
+        let fixture = scan([entry("A", 2, type: .directory), entry("A/B", 3, type: .directory),
+                            entry("A/B/é.mov", 4), entry("A/direct", 5), entry("other", 6)])
+        try await load(fixture, into: model)
+        let initial = try await hits(model)
+        let first = try XCTUnwrap(initial.first { $0.relativePath == "A/B/é.mov" })
+        let folder = try XCTUnwrap(model.currentRootNode?.children.first(where: \.isDirectory))
+        model.drillDown(to: folder.id)
+        let local = try await hits(model)
+        let direct = try XCTUnwrap(local.first { $0.relativePath == "direct" })
+        let nested = try XCTUnwrap(local.first { $0.relativePath == "B/é.mov" })
+        model.localFilter.locate(direct.id, on: model)
+        let changed = SelectedMapLocalFilter.Row(
+            id: nested.id, nodeID: nested.nodeID, identity: nested.identity, relativePath: "B/e\u{301}.mov",
+            logical: nested.logical, allocated: nested.allocated, modified: nested.modified
+        )
+        for invalid in [first, direct, changed] {
+            XCTAssertNil(model.localFilter.destination(for: invalid, on: model))
+            model.revealFilterHit(invalid)
+            XCTAssertEqual(model.selectedNodeID, direct.nodeID)
+            XCTAssertEqual(model.currentRootNode?.id, folder.id)
+            XCTAssertTrue(model.localFilter.isOpen)
+        }
+        model.revealFilterHit(nested)
+        XCTAssertEqual(model.breadcrumbStack.map(\.identity.fileID), [1, 2, 3])
+        XCTAssertEqual(model.selectedNode?.identity.fileID, 4)
+        XCTAssertFalse(model.localFilter.isOpen)
+        XCTAssertTrue(model.localFilter.query.isEmpty)
+        XCTAssertNil(model.lastQuickLookDecision)
+        model.navigateToBreadcrumb(nodeID: folder.id)
+        XCTAssertEqual(model.currentDepth, 1)
+        try await load(fixture, into: model)
+        _ = try await hits(model)
+        let before = model.selectedNodeID
+        model.revealFilterHit(first)
+        XCTAssertEqual(model.currentDepth, 0)
+        XCTAssertEqual(model.selectedNodeID, before)
+        XCTAssertTrue(model.localFilter.isOpen)
+    }
+
+    func testRevealCollapsedZeroByteFileSynchronizesOutlineAndInspectorInBothLanguages() async throws {
+        _ = NSApplication.shared
+        // 离屏布局不会保证 SwiftUI 的模型更新已交给 AppKit，显式推进一次主循环。
+        func flushMapUpdates(_ window: NSWindow) {
+            window.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            window.layoutIfNeeded()
+        }
+        func outline(in view: NSView) -> NSOutlineView? {
+            if let tree = view as? NSOutlineView { return tree }
+            for child in view.subviews {
+                if let tree = outline(in: child) { return tree }
+            }
+            return nil
+        }
+        for english in [true, false] {
+            let model = RadarViewModel()
+            try await load(scan([entry("A", 2, type: .directory), entry("A/B", 3, type: .directory),
+                                 entry("A/B/video.mov", 4, 0), entry("A/B/larger", 5),
+                                 entry("C", 6, type: .directory), entry("C/video.mov", 7)]), into: model)
+            let localization = LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: english ? .en : .zhHans), catalog: LocalizedCatalog.load()
+            )
+            let view = SpaceRadarMapView(viewModel: model, localization: localization, mode: .selectedDirectory)
+            let host = NSHostingView(rootView: view)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = host
+            flushMapUpdates(window)
+            let rows = try await hits(model)
+            let hit = try XCTUnwrap(rows.first { $0.relativePath == "A/B/video.mov" })
+            XCTAssertEqual(SelectedMapLocalFilterView(model: model, isEnglish: english).revealTitle,
+                           english ? "Locate on map" : "在地图中定位")
+            model.localFilter.locate(hit.id, on: model)
+            flushMapUpdates(window)
+            XCTAssertEqual(model.currentDepth, 0)
+            XCTAssertTrue(model.localFilter.isOpen)
+            XCTAssertEqual(model.selectedNodeID, hit.nodeID)
+            model.revealFilterHit(hit)
+            flushMapUpdates(window)
+            let tree = try XCTUnwrap(outline(in: host))
+            XCTAssertGreaterThanOrEqual(tree.selectedRow, 0)
+            let selected = try XCTUnwrap(tree.item(atRow: tree.selectedRow) as? RadarOutlineRowItem)
+            XCTAssertEqual(selected.node.identity.fileID, 4)
+            XCTAssertEqual(selected.node.id, hit.nodeID)
+            XCTAssertEqual(model.selectedNodeID, hit.nodeID)
+            XCTAssertEqual(model.currentRootNode?.identity.fileID, 3)
+            XCTAssertEqual(view.evidenceInspector(for: model.selectedNode).selectedNode?.id, selected.node.id)
+            XCTAssertEqual(model.selectedNode?.size.allocatedBytes, 0)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            model.navigateUp()
+            XCTAssertEqual(model.currentRootNode?.identity.fileID, 2)
+        }
+    }
+
     func testSelectedMapBilingualHostAndDeparture() async throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 720),
