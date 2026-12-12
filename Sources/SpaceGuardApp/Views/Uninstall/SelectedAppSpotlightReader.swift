@@ -12,7 +12,18 @@ struct SelectedAppSpotlightReader: Sendable {
 
     struct Result: Sendable {
         let installation: AppLastUseInstallation
+        let version: String?
         let date: Date?
+
+        func sameObject(as other: Self) -> Bool {
+            let a = installation.installation
+            let b = other.installation.installation
+            return a.volumeID == b.volumeID && a.fileID == b.fileID
+        }
+
+        func sameIdentifier(as other: Self) -> Bool {
+            installation.installation.bundleID.utf8.elementsEqual(other.installation.installation.bundleID.utf8)
+        }
     }
 
     typealias Observation = (info: SelectedLocalAppInfo, installation: AppInstallationKey)
@@ -38,14 +49,16 @@ struct SelectedAppSpotlightReader: Sendable {
               !Task.isCancelled else { return nil }
         let record = lookup(url)
         guard !Task.isCancelled, let after = try? observe(url),
-              before.installation == after.installation, before.info == after.info,
+              before.installation == after.installation,
+              before.info.name.utf8.elementsEqual(after.info.name.utf8),
+              before.info.version.map({ Data($0.utf8) }) == after.info.version.map({ Data($0.utf8) }),
               before.info.bundleID.utf8.elementsEqual(after.info.bundleID.utf8),
               after.info.bundleID.utf8.elementsEqual(after.installation.bundleID.utf8) else { return nil }
         let app = AppLastUseInstallation(installation: before.installation, displayName: before.info.name, path: url.path)
         guard let record, record.path.utf8.elementsEqual(url.path.utf8),
               record.bundleID.utf8.elementsEqual(before.info.bundleID.utf8) else {
-            return Result(installation: app, date: nil)
+            return Result(installation: app, version: before.info.version, date: nil)
         }
-        return Result(installation: app, date: record.lastOpened)
+        return Result(installation: app, version: before.info.version, date: record.lastOpened)
     }
 }

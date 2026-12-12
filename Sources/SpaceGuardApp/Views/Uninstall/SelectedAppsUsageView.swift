@@ -15,15 +15,53 @@ final class SelectedAppsUsageController {
         let known: [AppLastUseRow]
         let unknownPaths: [String]
 
+        struct Details: Equatable {
+            let installation: AppLastUseInstallation
+            let version: String?
+            let hasAnotherCopy: Bool
+
+            func versionText(isEnglish: Bool) -> String {
+                version ?? (isEnglish ? "Unknown" : "未知")
+            }
+
+            func notice(isEnglish: Bool) -> String? {
+                guard hasAnotherCopy else { return nil }
+                return isEnglish
+                    ? "Another selected copy has this Bundle ID. Ownership of related settings and caches is unverified."
+                    : "本次所选中还有同标识副本，相关设置与缓存归属未核实。"
+            }
+        }
+
+        private let detailsByPath: [Data: Details]
+
+        func details(at path: String) -> Details? { detailsByPath[Data(path.utf8)] }
+
         init(_ results: [(URL, SelectedAppSpotlightReader.Result?)], now: Date, calendar: Calendar) {
             var apps: [AppLastUseInstallation] = []
             var evidence: [AppLastUseEvidence] = []
             var unknown: [String] = []
-            for (url, result) in results {
-                // 同一对象以多个位置出现时不跨位置合并或借用日期。
-                guard let result, results.count(where: {
-                    $0.1?.installation.installation == result.installation.installation
-                }) == 1 else {
+            var details: [Data: Details] = [:]
+            // 同一路径重复出现时不将一行的有效信息移给另一行；同一对象标识冲突也不参与判断。
+            let observations = results.compactMap { $0.1 }
+            let trusted = results.compactMap { url, result -> SelectedAppSpotlightReader.Result? in
+                guard let result, result.installation.installation.isValid,
+                      result.installation.path.utf8.elementsEqual(url.path.utf8),
+                      results.count(where: { $0.0.path.utf8.elementsEqual(url.path.utf8) }) == 1,
+                      !observations.contains(where: { result.sameObject(as: $0) && !result.sameIdentifier(as: $0) })
+                else { return nil }
+                return result
+            }
+            for (url, _) in results {
+                guard let result = trusted.first(where: { $0.installation.path.utf8.elementsEqual(url.path.utf8) }) else {
+                    unknown.append(url.path)
+                    continue
+                }
+                let another = trusted.contains { !result.sameObject(as: $0) && result.sameIdentifier(as: $0) }
+                details[Data(url.path.utf8)] = Details(
+                    installation: result.installation, version: result.version, hasAnotherCopy: another
+                )
+                // 同一对象以多个位置出现时保留各位置的基本信息，但不跨位置合并或借用日期。
+                guard observations.count(where: { result.sameObject(as: $0) }) == 1 else {
                     unknown.append(url.path)
                     continue
                 }
@@ -32,6 +70,7 @@ final class SelectedAppsUsageController {
                                       kind: result.date.map(AppLastUseEvidence.Kind.lastOpened) ?? .unavailable))
             }
             let directory = AppLastUsePresenter.build(installations: apps, evidences: evidence, now: now, calendar: calendar)
+            detailsByPath = details
             known = directory.recordedOldestFirst
             unknownPaths = unknown + directory.unknown.map(\.path)
         }
@@ -122,17 +161,18 @@ struct SelectedAppsUsageView: View {
                         if !comparison.known.isEmpty {
                             Text(word("系统在该位置上次记录打开 · 最早在前", "Last system-recorded open at this location · Oldest first")).bold()
                             ForEach(comparison.known) { row in
-                                Text(verbatim: row.displayName).font(.headline)
+                                appDetails(comparison, at: row.path)
                                 if let days = row.elapsedDays, let date = row.formattedDate {
                                     Text(verbatim: word(days == 0 ? "今天" : "\(days) 天前",
                                                         days == 0 ? "Today" : "\(days)d ago") + " · " + date)
                                 }
-                                path(row.path)
                             }
                         }
                         if !comparison.unknownPaths.isEmpty {
                             Text(word("未知 · 记录缺失或无法核实", "Unknown · Missing or unverified records")).bold()
-                            paths(comparison.unknownPaths)
+                            ForEach(comparison.unknownPaths.indices, id: \.self) { index in
+                                appDetails(comparison, at: comparison.unknownPaths[index])
+                            }
                         }
                     }
                     if controller.phase != .idle {
@@ -144,6 +184,21 @@ struct SelectedAppsUsageView: View {
         }
         .padding(16)
         .onDisappear(perform: reset)
+    }
+
+    private func appDetails(_ comparison: SelectedAppsUsageController.Comparison, at location: String) -> some View {
+        let english = locale.language.languageCode?.identifier == "en"
+        return VStack(alignment: .leading, spacing: 4) {
+            if let details = comparison.details(at: location) {
+                Text(verbatim: details.installation.displayName).font(.headline)
+                Text(verbatim: word("版本：", "Version: ") + details.versionText(isEnglish: english))
+                Text(verbatim: "Bundle ID: " + details.installation.installation.bundleID).textSelection(.enabled)
+                if let notice = details.notice(isEnglish: english) {
+                    Text(verbatim: notice).font(.callout.bold())
+                }
+            }
+            path(location)
+        }
     }
 
     private func paths(_ values: [String]) -> some View {
