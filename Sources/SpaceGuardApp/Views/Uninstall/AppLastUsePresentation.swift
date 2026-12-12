@@ -96,7 +96,7 @@ enum AppLastUsePresenter {
         now: Date,
         calendar: Calendar
     ) -> AppLastUseDirectory {
-        // 先按稳定顺序去重，防止重复输入导致 Identifiable 冲突。
+        // 先按包含 displayName 的完整确定性顺序排序再去重，防止同副本不同显示名受输入顺序影响。
         var seen: Set<AppInstallationKey> = []
         var uniqueInstallations: [AppLastUseInstallation] = []
         let sortedInputs = installations.sorted(by: compareInstallations)
@@ -202,8 +202,20 @@ enum AppLastUsePresenter {
             }
         }
 
+        // 运行中是独立的实时证据，不能被历史打开时间的未来值或冲突值吞掉；同时不展示有问题的历史日期。
+        if isRunning {
+            return AppLastUseRow(
+                installation: target.installation,
+                displayName: target.displayName,
+                path: target.path,
+                state: .running,
+                elapsedDays: nil,
+                formattedDate: nil
+            )
+        }
+
         if sawFutureOrInvalidDate {
-            let reason: AppLastUseUnknownReason = (isRunning || !validDates.isEmpty) ? .conflictingRecords : .futureTimestamp
+            let reason: AppLastUseUnknownReason = !validDates.isEmpty ? .conflictingRecords : .futureTimestamp
             return AppLastUseRow(
                 installation: target.installation,
                 displayName: target.displayName,
@@ -220,17 +232,6 @@ enum AppLastUsePresenter {
                 displayName: target.displayName,
                 path: target.path,
                 state: .unknown(.conflictingRecords),
-                elapsedDays: nil,
-                formattedDate: nil
-            )
-        }
-
-        if isRunning {
-            return AppLastUseRow(
-                installation: target.installation,
-                displayName: target.displayName,
-                path: target.path,
-                state: .running,
                 elapsedDays: nil,
                 formattedDate: nil
             )
@@ -271,18 +272,20 @@ enum AppLastUsePresenter {
     }
 
     private static func compareInstallations(_ lhs: AppLastUseInstallation, _ rhs: AppLastUseInstallation) -> Bool {
-        compareIdentity(lhs.installation, lhs.path, rhs.installation, rhs.path)
+        compareIdentity(lhs.installation, lhs.path, lhs.displayName, rhs.installation, rhs.path, rhs.displayName)
     }
 
     private static func compareRows(_ lhs: AppLastUseRow, _ rhs: AppLastUseRow) -> Bool {
-        compareIdentity(lhs.installation, lhs.path, rhs.installation, rhs.path)
+        compareIdentity(lhs.installation, lhs.path, lhs.displayName, rhs.installation, rhs.path, rhs.displayName)
     }
 
     private static func compareIdentity(
         _ lhsKey: AppInstallationKey,
         _ lhsPath: String,
+        _ lhsDisplayName: String,
         _ rhsKey: AppInstallationKey,
-        _ rhsPath: String
+        _ rhsPath: String,
+        _ rhsDisplayName: String
     ) -> Bool {
         if !lhsKey.bundleID.utf8.elementsEqual(rhsKey.bundleID.utf8) {
             return lhsKey.bundleID.utf8.lexicographicallyPrecedes(rhsKey.bundleID.utf8)
@@ -293,6 +296,9 @@ enum AppLastUsePresenter {
         if lhsKey.fileID != rhsKey.fileID {
             return lhsKey.fileID < rhsKey.fileID
         }
-        return lhsPath.utf8.lexicographicallyPrecedes(rhsPath.utf8)
+        if !lhsPath.utf8.elementsEqual(rhsPath.utf8) {
+            return lhsPath.utf8.lexicographicallyPrecedes(rhsPath.utf8)
+        }
+        return lhsDisplayName.utf8.lexicographicallyPrecedes(rhsDisplayName.utf8)
     }
 }

@@ -83,22 +83,22 @@ final class AppLastUsePresentationTests: XCTestCase {
             displayName: "ConflictDates",
             path: "/Applications/ConflictDates.app"
         )
-        let conflictRunningFuture = AppLastUseInstallation(
-            installation: key(1, 16, "com.example.conflictrunning"),
-            displayName: "ConflictRunning",
-            path: "/Applications/ConflictRunning.app"
+        let futureWithPast = AppLastUseInstallation(
+            installation: key(1, 16, "com.example.futurewithpast"),
+            displayName: "FutureWithPast",
+            path: "/Applications/FutureWithPast.app"
         )
 
         let directory = AppLastUsePresenter.build(
-            installations: [invalid, noRecord, unavailable, unmatched, future, conflictDates, conflictRunningFuture],
+            installations: [invalid, noRecord, unavailable, unmatched, future, conflictDates, futureWithPast],
             evidences: [
                 AppLastUseEvidence(installation: unavailable.installation, kind: .unavailable),
                 AppLastUseEvidence(installation: key(2, 999, "com.example.unmatched"), kind: .lastOpened(now.addingTimeInterval(-3600))),
                 AppLastUseEvidence(installation: future.installation, kind: .lastOpened(now.addingTimeInterval(0.001))),
                 AppLastUseEvidence(installation: conflictDates.installation, kind: .lastOpened(now.addingTimeInterval(-3600))),
                 AppLastUseEvidence(installation: conflictDates.installation, kind: .lastOpened(now.addingTimeInterval(-7200))),
-                AppLastUseEvidence(installation: conflictRunningFuture.installation, kind: .running),
-                AppLastUseEvidence(installation: conflictRunningFuture.installation, kind: .lastOpened(now.addingTimeInterval(60))),
+                AppLastUseEvidence(installation: futureWithPast.installation, kind: .lastOpened(now.addingTimeInterval(-3600))),
+                AppLastUseEvidence(installation: futureWithPast.installation, kind: .lastOpened(now.addingTimeInterval(60))),
             ],
             now: now,
             calendar: utcCalendar()
@@ -115,7 +115,7 @@ final class AppLastUsePresentationTests: XCTestCase {
         XCTAssertEqual(byID[unmatched.installation]?.state, .unknown(.unmatchedInstallation))
         XCTAssertEqual(byID[future.installation]?.state, .unknown(.futureTimestamp))
         XCTAssertEqual(byID[conflictDates.installation]?.state, .unknown(.conflictingRecords))
-        XCTAssertEqual(byID[conflictRunningFuture.installation]?.state, .unknown(.conflictingRecords))
+        XCTAssertEqual(byID[futureWithPast.installation]?.state, .unknown(.conflictingRecords))
 
         for row in directory.unknown {
             let zh = row.label(isEnglish: false)
@@ -139,6 +139,16 @@ final class AppLastUsePresentationTests: XCTestCase {
             displayName: "RunningWithHistory",
             path: "/Applications/RunningWithHistory.app"
         )
+        let runningWithFuture = AppLastUseInstallation(
+            installation: key(1, 33, "com.example.running.future"),
+            displayName: "RunningWithFuture",
+            path: "/Applications/RunningWithFuture.app"
+        )
+        let runningWithConflict = AppLastUseInstallation(
+            installation: key(1, 34, "com.example.running.conflict"),
+            displayName: "RunningWithConflict",
+            path: "/Applications/RunningWithConflict.app"
+        )
         let idle = AppLastUseInstallation(
             installation: key(1, 32, "com.example.idle"),
             displayName: "Idle",
@@ -146,11 +156,16 @@ final class AppLastUsePresentationTests: XCTestCase {
         )
 
         let directory = AppLastUsePresenter.build(
-            installations: [idle, runningWithHistory, runningOnly],
+            installations: [idle, runningWithConflict, runningWithFuture, runningWithHistory, runningOnly],
             evidences: [
                 AppLastUseEvidence(installation: runningOnly.installation, kind: .running),
                 AppLastUseEvidence(installation: runningWithHistory.installation, kind: .running),
                 AppLastUseEvidence(installation: runningWithHistory.installation, kind: .lastOpened(now.addingTimeInterval(-30 * 86_400))),
+                AppLastUseEvidence(installation: runningWithFuture.installation, kind: .running),
+                AppLastUseEvidence(installation: runningWithFuture.installation, kind: .lastOpened(now.addingTimeInterval(600))),
+                AppLastUseEvidence(installation: runningWithConflict.installation, kind: .running),
+                AppLastUseEvidence(installation: runningWithConflict.installation, kind: .lastOpened(now.addingTimeInterval(-3600))),
+                AppLastUseEvidence(installation: runningWithConflict.installation, kind: .lastOpened(now.addingTimeInterval(-7200))),
                 AppLastUseEvidence(installation: idle.installation, kind: .lastOpened(now.addingTimeInterval(-5 * 86_400))),
             ],
             now: now,
@@ -158,9 +173,17 @@ final class AppLastUsePresentationTests: XCTestCase {
         )
 
         XCTAssertEqual(directory.recordedOldestFirst.map(\.id), [idle.installation])
-        XCTAssertEqual(directory.running.map(\.id), [runningWithHistory.installation, runningOnly.installation])
-        XCTAssertEqual(directory.running.first?.label(isEnglish: false), "运行中")
-        XCTAssertEqual(directory.running.first?.label(isEnglish: true), "Running")
+        XCTAssertEqual(
+            directory.running.map(\.id),
+            [runningWithConflict.installation, runningWithFuture.installation, runningWithHistory.installation, runningOnly.installation]
+        )
+        for row in directory.running {
+            XCTAssertEqual(row.state, .running)
+            XCTAssertNil(row.elapsedDays)
+            XCTAssertNil(row.formattedDate)
+            XCTAssertEqual(row.label(isEnglish: false), "运行中")
+            XCTAssertEqual(row.label(isEnglish: true), "Running")
+        }
         XCTAssertTrue(directory.unknown.isEmpty)
     }
 
@@ -238,14 +261,17 @@ final class AppLastUsePresentationTests: XCTestCase {
             AppLastUseEvidence(installation: recent.installation, kind: .lastOpened(now.addingTimeInterval(-2 * 86_400))),
         ]
 
+        let tieADuplicateRenamed = AppLastUseInstallation(
+            installation: tieA.installation, displayName: "A (Alias)", path: tieA.path
+        )
         let forward = AppLastUsePresenter.build(
-            installations: [oldest, tieA, tieB, recent, tieA],
+            installations: [oldest, tieADuplicateRenamed, tieA, tieB, recent],
             evidences: evidences,
             now: now,
             calendar: utcCalendar()
         )
         let reversed = AppLastUsePresenter.build(
-            installations: [recent, tieB, tieA, oldest, oldest],
+            installations: [recent, tieB, tieA, tieADuplicateRenamed, oldest],
             evidences: evidences.reversed(),
             now: now,
             calendar: utcCalendar()
@@ -256,5 +282,7 @@ final class AppLastUsePresentationTests: XCTestCase {
             forward.recordedOldestFirst.map(\.id),
             [oldest.installation, tieA.installation, tieB.installation, recent.installation]
         )
+        XCTAssertEqual(forward.recordedOldestFirst[1].displayName, "A")
+        XCTAssertEqual(reversed.recordedOldestFirst[1].displayName, "A")
     }
 }
