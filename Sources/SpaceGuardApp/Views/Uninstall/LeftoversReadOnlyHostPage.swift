@@ -897,11 +897,17 @@ struct LeftoversReadOnlyHostPage: View {
 
     @ViewBuilder
     private func localCacheEvidence(_ outcome: SelectedCacheNameObservation.Outcome) -> some View {
-        Text(verbatim: cacheEvidenceMessage(outcome))
-        if case let .unverifiedNameMatch(match) = outcome {
-            Text(verbatim: match.path).textSelection(.enabled)
-        }
+        InstalledAppDataReviewSection(
+            source: .localCache(message: cacheEvidenceMessage(outcome), matchingPath: matchingCachePath),
+            isEnglish: isEnglish
+        )
         Button(isEnglish ? "Clear check result" : "清除检查结果") { cachePreview.clear() }
+    }
+
+    // 不保存第二份结果。取消、重选或离开来源时，控制器立即撤下旧线索。
+    var matchingCachePath: String? {
+        guard case let .matched(evidence) = cachePreview.phase else { return nil }
+        return evidence.match.path
     }
 
     private func pickCache() {
