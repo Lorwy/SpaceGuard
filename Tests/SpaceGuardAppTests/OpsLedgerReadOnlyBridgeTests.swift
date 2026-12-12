@@ -589,6 +589,213 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
         }
     }
+
+    @MainActor
+    func testOperationTypeLabelsUninstallNoticeAndBilingualMetricsProjection() {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let fdaChecker = FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let sampleID = UUID(uuidString: "00000000-0000-0000-0000-000000000388") ?? UUID()
+        let item = OperationManifestItem(
+            id: UUID(),
+            identity: FileIdentity(volumeID: 1, fileID: 388),
+            canonicalPath: "/Synthetic/ops/sample.app",
+            fileType: .directory,
+            logicalBytes: 2_048,
+            modifiedAt: fixedDate,
+            riskLevel: .r2,
+            ruleID: "ops.type.projection"
+        )
+        func entry(
+            type: OperationType = .cleanup,
+            estimated: Int64? = nil,
+            observedDelta: Int64? = nil,
+            actualFreed: Int64? = nil
+        ) -> OpsReadOnlyHistoryEntry {
+            OpsReadOnlyHistoryEntry(
+                manifest: OperationManifest(
+                    id: sampleID,
+                    createdAt: fixedDate,
+                    operationType: type,
+                    items: [item],
+                    estimatedReclaimableBytes: estimated
+                ),
+                status: .completed,
+                outcomes: [],
+                actualFreedBytes: actualFreed,
+                observedVolumeDeltaBytes: observedDelta
+            )
+        }
+
+        let expectedLabels: [(OperationType, String, String)] = [
+            (.trash, "移入废纸篓", "Move to Trash"),
+            (.uninstall, "应用卸载", "App Uninstall"),
+            (.dedupeTrash, "重复文件清理", "Duplicate Cleanup"),
+            (.cleanup, "规则清理", "Rule Cleanup")
+        ]
+
+        for (pref, english) in [(AppLanguagePreference.zhHans, false), (.en, true)] {
+            localization.setPreference(pref)
+            let page = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization, provider: nil)
+            XCTAssertEqual(
+                page.operationTitle(for: sampleID),
+                english ? "Operation \(sampleID.uuidString)" : "事务 \(sampleID.uuidString)"
+            )
+            for (type, zhLabel, enLabel) in expectedLabels {
+                XCTAssertEqual(page.operationTypeLabel(for: type), english ? enLabel : zhLabel)
+                let notice = page.uninstallNoInAppUndoNotice(for: type)
+                if type == .uninstall {
+                    XCTAssertEqual(
+                        notice,
+                        english
+                            ? "App uninstall records are history only and do not support in-app undo."
+                            : "应用卸载仅保留历史记录，不提供应用内撤销。"
+                    )
+                } else {
+                    XCTAssertNil(notice)
+                }
+            }
+
+            let unknownText = english ? "Unknown" : "未知"
+            let missingMetrics = page.operationMetricsTexts(for: entry(estimated: nil, observedDelta: nil, actualFreed: nil))
+            XCTAssertEqual(missingMetrics.estimated, english ? "Estimated reclaimable: \(unknownText)" : "估算可回收：\(unknownText)")
+            XCTAssertEqual(missingMetrics.observedDelta, english ? "Observed volume change: \(unknownText)" : "实测卷容量变化：\(unknownText)")
+            XCTAssertEqual(missingMetrics.actualFreed, english ? "Ledger recorded freed: \(unknownText)" : "账本记录释放：\(unknownText)")
+
+            let zeroMetrics = page.operationMetricsTexts(for: entry(estimated: 0, observedDelta: 0, actualFreed: 0))
+            XCTAssertEqual(zeroMetrics.estimated, english ? "Estimated reclaimable: 0 B" : "估算可回收：0 B")
+            XCTAssertEqual(zeroMetrics.observedDelta, english ? "Observed volume change: 0 B" : "实测卷容量变化：0 B")
+            XCTAssertEqual(zeroMetrics.actualFreed, english ? "Ledger recorded freed: 0 B" : "账本记录释放：0 B")
+
+            let invalidMetrics = page.operationMetricsTexts(for: entry(estimated: -1, observedDelta: Int64.min, actualFreed: -42))
+            XCTAssertEqual(invalidMetrics.estimated, english ? "Estimated reclaimable: \(unknownText)" : "估算可回收：\(unknownText)")
+            XCTAssertEqual(invalidMetrics.observedDelta, english ? "Observed volume change: \(unknownText)" : "实测卷容量变化：\(unknownText)")
+            XCTAssertEqual(invalidMetrics.actualFreed, english ? "Ledger recorded freed: \(unknownText)" : "账本记录释放：\(unknownText)")
+
+            let signedMetrics = page.operationMetricsTexts(for: entry(estimated: 4_096, observedDelta: -1_024, actualFreed: 2_048))
+            XCTAssertTrue(signedMetrics.observedDelta.contains("-"))
+            XCTAssertFalse(signedMetrics.estimated.contains(unknownText))
+            XCTAssertFalse(signedMetrics.actualFreed.contains(unknownText))
+        }
+    }
+
+    @MainActor
+    func testUninstallAndCleanupHistoryMountOffscreenWithBilingualNoticeAndNoUndoAction() async throws {
+        _ = NSApplication.shared
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let uninstallItem = OperationManifestItem(
+            id: UUID(),
+            identity: FileIdentity(volumeID: 1, fileID: 901),
+            canonicalPath: "/Synthetic/Applications/Sample.app",
+            fileType: .directory,
+            logicalBytes: 8_192,
+            modifiedAt: fixedDate,
+            riskLevel: .r2,
+            ruleID: "ops.uninstall.synthetic"
+        )
+        let cleanupItem = OperationManifestItem(
+            id: UUID(),
+            identity: FileIdentity(volumeID: 1, fileID: 902),
+            canonicalPath: "/Synthetic/Caches/sample.cache",
+            fileType: .regularFile,
+            logicalBytes: 4_096,
+            modifiedAt: fixedDate,
+            riskLevel: .r1,
+            ruleID: "ops.cleanup.synthetic"
+        )
+        let uninstallEntry = OpsReadOnlyHistoryEntry(
+            manifest: OperationManifest(
+                id: UUID(),
+                createdAt: fixedDate,
+                operationType: .uninstall,
+                items: [uninstallItem],
+                estimatedReclaimableBytes: 0
+            ),
+            status: .completed,
+            outcomes: [OperationItemOutcome(
+                itemID: uninstallItem.id,
+                status: .completed,
+                trashPath: "/Synthetic/.Trash/Sample.app",
+                error: nil
+            )],
+            actualFreedBytes: nil,
+            observedVolumeDeltaBytes: nil
+        )
+        let cleanupEntry = OpsReadOnlyHistoryEntry(
+            manifest: OperationManifest(
+                id: UUID(),
+                createdAt: fixedDate,
+                operationType: .cleanup,
+                items: [cleanupItem],
+                estimatedReclaimableBytes: 4_096
+            ),
+            status: .completed,
+            outcomes: [OperationItemOutcome(
+                itemID: cleanupItem.id,
+                status: .completed,
+                trashPath: "/Synthetic/.Trash/sample.cache",
+                error: nil
+            )],
+            actualFreedBytes: 4_096,
+            observedVolumeDeltaBytes: 4_096
+        )
+
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+
+        for pref in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(pref)
+            let english = pref == .en
+            let requested = XCTestExpectation(description: "离屏只读宿主页已加载合成卸载与清理记录")
+            let provider = InjectedOpsReadOnlyHistoryProvider(sourceLabel: "合成卸载与清理历史（非真实磁盘）") {
+                requested.fulfill()
+                return [uninstallEntry, cleanupEntry]
+            }
+            let viewModel = OpsReadOnlyHostViewModel(provider: provider)
+            let page = OpsReadOnlyHostPage(localization: localization, viewModel: viewModel)
+            XCTAssertNotNil(page.uninstallNoInAppUndoNotice(for: .uninstall))
+            XCTAssertNil(page.uninstallNoInAppUndoNotice(for: .cleanup))
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 920, height: 720),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+
+            let host = NSHostingView(rootView: page.environment(\.locale, localization.locale))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            await viewModel.reload()
+            let waitResult = await XCTWaiter.fulfillment(of: [requested], timeout: 3)
+            XCTAssertEqual(waitResult, .completed)
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+
+            guard case let .verified(entries) = viewModel.state else {
+                return XCTFail("预期加载合成历史成功，实际状态：\(viewModel.state)")
+            }
+            XCTAssertEqual(entries, [uninstallEntry, cleanupEntry])
+            XCTAssertEqual(
+                page.operationTypeLabel(for: .uninstall),
+                english ? "App Uninstall" : "应用卸载"
+            )
+            XCTAssertEqual(
+                page.operationTypeLabel(for: .cleanup),
+                english ? "Rule Cleanup" : "规则清理"
+            )
+            XCTAssertTrue(host.window === window)
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        }
+    }
 }
 
 private actor CountingReconciliationProvider: OpsReadOnlyReconciliationSnapshotProviding {

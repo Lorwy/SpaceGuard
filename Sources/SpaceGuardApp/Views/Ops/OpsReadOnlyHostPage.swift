@@ -498,15 +498,81 @@ struct OpsReadOnlyHostPage: View {
         }
     }
 
+    /// 生成只读历史卡片的中英标题。
+    func operationTitle(for id: UUID) -> String {
+        isEnglish ? "Operation \(id.uuidString)" : "事务 \(id.uuidString)"
+    }
+
+    /// 将事务类型映射为中英可读标签。
+    func operationTypeLabel(for type: OperationType) -> String {
+        switch type {
+        case .trash:
+            return isEnglish ? "Move to Trash" : "移入废纸篓"
+        case .uninstall:
+            return isEnglish ? "App Uninstall" : "应用卸载"
+        case .dedupeTrash:
+            return isEnglish ? "Duplicate Cleanup" : "重复文件清理"
+        case .cleanup:
+            return isEnglish ? "Rule Cleanup" : "规则清理"
+        }
+    }
+
+    /// 仅应用卸载事务提示“不提供应用内撤销”，其余类型返回 `nil`。
+    func uninstallNoInAppUndoNotice(for type: OperationType) -> String? {
+        guard type == .uninstall else { return nil }
+        return isEnglish
+            ? "App uninstall records are history only and do not support in-app undo."
+            : "应用卸载仅保留历史记录，不提供应用内撤销。"
+    }
+
+    /// 格式化只读非负字节数；`nil` 或负数统一回退为“未知 / Unknown”，真实零固定显示 `"0 B"`。
+    private func formatReadOnlyBytes(_ bytes: Int64?) -> String {
+        guard let bytes, bytes >= 0 else {
+            return isEnglish ? "Unknown" : "未知"
+        }
+        if bytes == 0 {
+            return "0 B"
+        }
+        return SpaceMetricFormatter.formatBytes(bytes)
+    }
+
+    /// 格式化只读带符号卷容量变化；`nil` 或 `Int64.min` 统一回退为“未知 / Unknown”。
+    private func formatReadOnlySignedDelta(_ deltaBytes: Int64?) -> String {
+        guard let deltaBytes, deltaBytes != Int64.min else {
+            return isEnglish ? "Unknown" : "未知"
+        }
+        return SpaceMetricFormatter.formatSignedDelta(deltaBytes)
+    }
+
+    /// 生成只读历史卡片三项空间指标的双语文案。
+    func operationMetricsTexts(
+        for summary: OpsReadOnlyHistoryEntry
+    ) -> (estimated: String, observedDelta: String, actualFreed: String) {
+        let estimatedValue = formatReadOnlyBytes(summary.estimatedReclaimableBytes)
+        let observedValue = formatReadOnlySignedDelta(summary.observedVolumeDeltaBytes)
+        let actualValue = formatReadOnlyBytes(summary.actualFreedBytes)
+        return (
+            estimated: isEnglish ? "Estimated reclaimable: \(estimatedValue)" : "估算可回收：\(estimatedValue)",
+            observedDelta: isEnglish ? "Observed volume change: \(observedValue)" : "实测卷容量变化：\(observedValue)",
+            actualFreed: isEnglish ? "Ledger recorded freed: \(actualValue)" : "账本记录释放：\(actualValue)"
+        )
+    }
+
     private func readOnlyOperationCard(_ summary: OpsReadOnlyHistoryEntry) -> some View {
         // 注入快照也必须严格匹配当前事务，外部事务的记录不能覆盖本行历史。
         let pendingRecords = summary.pendingReconciliationRecords.filter { $0.operationID == summary.id }
         let pendingItemIDs = Set(pendingRecords.map(\.itemID))
+        let metrics = operationMetricsTexts(for: summary)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("事务 \(summary.id.uuidString)")
+                Text(verbatim: operationTitle(for: summary.id))
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                Text(verbatim: operationTypeLabel(for: summary.manifest.operationType))
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
                 Text(summary.status.rawValue)
                     .font(.caption.monospaced())
                     .padding(.horizontal, 8)
@@ -515,12 +581,18 @@ struct OpsReadOnlyHostPage: View {
             }
 
             HStack(spacing: 16) {
-                Text("估算可回收：\(SpaceMetricFormatter.formatBytes(summary.estimatedReclaimableBytes))")
-                Text("实测卷容量变化：\(SpaceMetricFormatter.formatSignedDelta(summary.observedVolumeDeltaBytes))")
-                Text("账本记录释放：\(SpaceMetricFormatter.formatBytes(summary.actualFreedBytes))")
+                Text(verbatim: metrics.estimated)
+                Text(verbatim: metrics.observedDelta)
+                Text(verbatim: metrics.actualFreed)
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
+
+            if let uninstallNotice = uninstallNoInAppUndoNotice(for: summary.manifest.operationType) {
+                Text(verbatim: uninstallNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if !pendingRecords.isEmpty {
                 Text(
