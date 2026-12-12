@@ -888,6 +888,9 @@ struct LeftoversReadOnlyHostPage: View {
             isEnglish ? "Matching name only. Ownership and whether this is a leftover are unverified."
                       : "仅名称匹配，未核实归属或是否为残留。"
         case .empty: isEnglish ? "No matching folder was shown in this check." : "本次未显示匹配目录"
+        case .protected:
+            isEnglish ? "Skipped by protection rules; whether a related folder exists is unknown."
+                      : "按保护规则跳过；是否有相关目录未知"
         case .incomplete: isEnglish ? "The folder could not be checked completely." : "目录观测不完整"
         case .cancelled: isEnglish ? "Check cancelled." : "已取消检查"
         case .invalidated: isEnglish ? "The selection changed. Confirm the app and folder again." : "所选范围已失效，请重新确认 App 与目录"

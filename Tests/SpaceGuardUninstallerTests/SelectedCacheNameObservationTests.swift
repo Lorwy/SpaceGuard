@@ -128,6 +128,95 @@ struct SelectedCacheNameObservationTests {
         #expect(match.identity.volumeID == UInt64(UInt32(bitPattern: observed.st_dev)))
     }
 
+    @Test func protectedCandidateShortCircuitsBeforeOpeningOrListing() async {
+        let denylist = HardcodedDenylist(homeDirectory: home)
+        let counters = CallCounters()
+        for protectedID in ["com.tencent.xinWeChat", "com.tencent.xinwechat"] {
+            for hasEntry in [false, true] {
+                counters.reset()
+                let info = rootObservation()
+                let candidate = ListingEntryFixture.directory(root: root, name: protectedID)
+                let source = Source(
+                    bundleID: protectedID,
+                    directory: URL(fileURLWithPath: root, isDirectory: true),
+                    denylist: denylist
+                ) { _ in
+                    counters.recordOpen()
+                    return .init(
+                        observeRoot: {
+                            counters.recordObserveRoot()
+                            return info
+                        },
+                        listDirectChildren: {
+                            counters.recordList()
+                            return hasEntry ? [candidate] : []
+                        }
+                    )
+                }
+                #expect(await source.observe() == .protected)
+                #expect(counters.openCount == 0)
+                #expect(counters.observeRootCount == 0)
+                #expect(counters.listCount == 0)
+                #expect(await source.observe() == .invalidated)
+            }
+        }
+    }
+
+    @Test func invalidOrUnconfirmedInputWithProtectedBundleIDReturnsUnavailableWithoutOpening() async throws {
+        let denylist = HardcodedDenylist(homeDirectory: home)
+        let remoteURL = try #require(URL(string: "file://remote/Library/Caches"))
+        let invalidDirectories: [URL?] = [
+            nil,
+            remoteURL,
+            URL(fileURLWithPath: root + "/nested", isDirectory: true),
+            URL(fileURLWithPath: "/Synthetic/Other/Library/Caches", isDirectory: true)
+        ]
+        for directory in invalidDirectories {
+            let counters = CallCounters()
+            let source = Source(bundleID: "com.tencent.xinWeChat", directory: directory, denylist: denylist) { _ in
+                counters.recordOpen()
+                throw CocoaError(.fileReadNoPermission)
+            }
+            #expect(await source.observe() == .unavailable)
+            #expect(counters.openCount == 0)
+        }
+    }
+
+    private enum ListingEntryFixture {
+        static func directory(root: String, name: String) -> Source.ListingEntry {
+            .init(
+                name: name,
+                path: root + "/" + name,
+                identity: .init(volumeID: 1, fileID: 99),
+                fileType: .directory,
+                isLocalAccessible: true
+            )
+        }
+    }
+
+    private final class CallCounters: @unchecked Sendable {
+        private let lock = NSLock()
+        private var opens = 0
+        private var observes = 0
+        private var lists = 0
+
+        var openCount: Int { lock.withLock { opens } }
+        var observeRootCount: Int { lock.withLock { observes } }
+        var listCount: Int { lock.withLock { lists } }
+
+        func reset() {
+            lock.withLock {
+                opens = 0
+                observes = 0
+                lists = 0
+            }
+        }
+
+        func recordOpen() { lock.withLock { opens += 1 } }
+        func recordObserveRoot() { lock.withLock { observes += 1 } }
+        func recordList() { lock.withLock { lists += 1 } }
+    }
+
     private func makeSource(entries: [Source.ListingEntry]?) -> Source {
         let info = rootObservation()
         return Source(bundleID: bundle, directory: URL(fileURLWithPath: root), denylist: .init(homeDirectory: home)) { _ in
