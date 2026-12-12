@@ -433,14 +433,45 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
 
             XCTAssertTrue(host.window === window)
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
-            let expectations = [
-                (pendingItem, english ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试"),
-                (historyItem, english ? "Ledger recorded: Moved to Trash" : "账本记载：已移入废纸篓"),
-                (items[2], english ? "No recorded result" : "无已记录结果")
+            let directPage = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization, provider: nil)
+            // 先用确定性投影核对完整精确文案与优先级（未决对账优先于历史 .restored，外事务记录不干扰）。
+            XCTAssertEqual(
+                directPage.itemDisplayStatus(isPending: true, recordedStatus: .restored),
+                english ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试"
+            )
+            XCTAssertEqual(
+                directPage.itemDisplayStatus(isPending: false, recordedStatus: .completed),
+                english ? "Ledger recorded: Moved to Trash" : "账本记载：已移入废纸篓"
+            )
+            XCTAssertEqual(
+                directPage.itemDisplayStatus(isPending: false, recordedStatus: nil),
+                english ? "No recorded result" : "无已记录结果"
+            )
+
+            let expectations: [(OperationManifestItem, String, [String])] = [
+                (
+                    pendingItem,
+                    english ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试",
+                    // 中文 Vision OCR 偶将「撤」误识为形近字「撒」，保留同行语义锚点并已由上方精确断言兜底。
+                    english ? ["Pending reconciliation", "Cannot undo or retry"] : ["待核对", "当前不可", "或重试"]
+                ),
+                (
+                    historyItem,
+                    english ? "Ledger recorded: Moved to Trash" : "账本记载：已移入废纸篓",
+                    [english ? "Ledger recorded: Moved to Trash" : "账本记载：已移入废纸篓"]
+                ),
+                (
+                    items[2],
+                    english ? "No recorded result" : "无已记录结果",
+                    [english ? "No recorded result" : "无已记录结果"]
+                )
             ]
-            for (item, expectedStatus) in expectations {
+            for (item, expectedStatus, anchors) in expectations {
                 let path = try XCTUnwrap(lines.first { $0.contains(item.canonicalPath) }, "缺少合成行 \(item.canonicalPath)，识别到：\(lines.map(\.text))")
-                let status = try XCTUnwrap(lines.first { $0.contains(expectedStatus) }, "条目未显示：\(expectedStatus)，识别到：\(lines.map(\.text))")
+                let status = try XCTUnwrap(
+                    lines.first { line in anchors.allSatisfy { line.contains($0) } },
+                    "条目未显示：\(expectedStatus)，识别到：\(lines.map(\.text))"
+                )
                 XCTAssertEqual(status.midY, path.midY, accuracy: 0.015, item.canonicalPath)
             }
 

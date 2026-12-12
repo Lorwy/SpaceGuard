@@ -613,11 +613,7 @@ struct OpsReadOnlyHostPage: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Text(
-                        isPending
-                        ? (isEnglish ? "Pending reconciliation · Cannot undo or retry" : "待核对 · 当前不可撤销或重试")
-                        : historicalItemStatusText(recordedStatus)
-                    )
+                    Text(verbatim: itemDisplayStatus(isPending: isPending, recordedStatus: recordedStatus))
                     .font(.caption.weight(isPending ? .semibold : .regular))
                     .foregroundStyle(isPending ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -630,6 +626,16 @@ struct OpsReadOnlyHostPage: View {
         }
         .padding(14)
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// 返回单条只读历史行的展示状态：未决对账优先于历史记录，绝不将历史当作当前对象或还原结果凭证。
+    func itemDisplayStatus(isPending: Bool, recordedStatus: OperationItemStatus?) -> String {
+        if isPending {
+            return isEnglish
+                ? "Pending reconciliation · Cannot undo or retry"
+                : "待核对 · 当前不可撤销或重试"
+        }
+        return historicalItemStatusText(recordedStatus)
     }
 
     /// 只展示账本历史，不将已有状态当作当前对象或还原结果的凭证。
