@@ -1576,6 +1576,160 @@ final class ExecutionTests: XCTestCase {
         XCTAssertEqual(loadCounter.count, 0)
     }
 
+    func testRecentOperationsWithReconciliationEmptyLedgerWithPendingJournalFailsClosedWithoutPathLeak() async throws {
+        let env = try makeTestEnvironment()
+        let authority = AuthorizationAuthority()
+        let loadCounter = DiskLoadCounter()
+        let journalURL = ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL)
+        let journal = ReconciliationJournal(
+            journalURL: journalURL,
+            onDiskLoad: { loadCounter.increment() }
+        )
+        let executor = try DeletionExecutorActor(
+            databaseURL: env.databaseURL,
+            authority: authority,
+            probe: env.probe,
+            trashAdapter: env.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journal,
+            denylist: env.denylist,
+            clock: { Self.baseDate }
+        )
+
+        // 1. 真双空正常：首次无对账文件，以及对账文件存在但全部已结清
+        loadCounter.reset()
+        let initialEmpty = try await executor.recentOperationsWithReconciliation(limit: 10)
+        XCTAssertTrue(initialEmpty.isEmpty)
+        XCTAssertEqual(loadCounter.count, 1)
+
+        let settledOpID = UUID()
+        let settledItemID = UUID()
+        try journal.claimInFlight(
+            operationID: settledOpID,
+            itemID: settledItemID,
+            originalPath: "\(Self.testHome)/Library/Caches/settled/item.cache",
+            at: Self.baseDate
+        )
+        try journal.settle(operationID: settledOpID, itemID: settledItemID)
+        loadCounter.reset()
+        let settledEmpty = try await executor.recentOperationsWithReconciliation(limit: 10)
+        XCTAssertTrue(settledEmpty.isEmpty)
+        XCTAssertEqual(loadCounter.count, 1)
+
+        // 2. 空账本 + 合成有效未决日志（覆盖 claimInFlight / movedPendingLedger / unresolvedUndo）：
+        // 必须单次快照后 fail-closed 抛出「无法核验」且绝不泄露路径、原因或标识
+        let secretOpID = UUID()
+        let secretItemID = UUID()
+        let secretOriginalPath = "\(Self.testHome)/Library/Caches/secret-sentinel-dir/private-token.cache"
+        let secretTrashPath = "/virtual-trash/secret-trash-entry"
+        let secretErrorReason = "secret-error-detail-991"
+
+        for mode in 0..<3 {
+            if mode == 0 {
+                try journal.claimInFlight(
+                    operationID: secretOpID,
+                    itemID: secretItemID,
+                    originalPath: secretOriginalPath,
+                    at: Self.baseDate
+                )
+            } else {
+                let state: ReconciliationState = mode == 1 ? .movedPendingLedger : .unresolvedUndo
+                try journal.markPendingReconciliation(
+                    operationID: secretOpID,
+                    itemID: secretItemID,
+                    originalPath: secretOriginalPath,
+                    state: state,
+                    trashPath: secretTrashPath,
+                    errorReason: secretErrorReason,
+                    at: Self.baseDate
+                )
+            }
+
+            loadCounter.reset()
+            do {
+                _ = try await executor.recentOperationsWithReconciliation(limit: 10)
+                XCTFail("空账本存在未决对账记录（mode=\(mode)）时必须 fail-closed 抛出错误")
+            } catch let SpaceGuardError.storageError(reason) {
+                XCTAssertTrue(reason.contains("无法核验"), "错误文案应明确历史状态无法核验: \(reason)")
+                for forbidden in [
+                    "secret-sentinel-dir",
+                    "private-token.cache",
+                    "secret-trash-entry",
+                    "secret-error-detail-991",
+                    journalURL.path,
+                    secretOpID.uuidString,
+                    secretItemID.uuidString
+                ] {
+                    XCTAssertFalse(reason.contains(forbidden), "错误文案不得泄露敏感信息: \(forbidden)")
+                }
+            }
+            XCTAssertEqual(loadCounter.count, 1)
+            try journal.settle(operationID: secretOpID, itemID: secretItemID)
+        }
+        XCTAssertTrue(env.trashAdapter.movedPaths.isEmpty)
+
+        // 3. 非空分页不中伤：通过临时账本直接写入 2 笔合成操作（不调用 execute 移动文件）
+        let olderPath = "\(Self.testHome)/Library/Caches/com.example.ro/older.cache"
+        let newerPath = "\(Self.testHome)/Library/Caches/com.example.ro/newer.cache"
+        env.fs.putFile(path: olderPath, fileID: 901, size: 512, modifiedAt: Self.baseDate)
+        env.fs.putFile(path: newerPath, fileID: 902, size: 1024, modifiedAt: Self.baseDate.addingTimeInterval(10))
+        let olderManifest = try buildManifest(from: env.fs, paths: [olderPath], estimatedBytes: [512])
+        let newerManifest = try buildManifest(from: env.fs, paths: [newerPath], estimatedBytes: [1024])
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        try await ledger.storeOperationManifest(olderManifest)
+        try await ledger.storeOperationManifest(newerManifest)
+        try await ledger.close()
+
+        let orphanOpID = UUID()
+        try journal.markPendingReconciliation(
+            operationID: olderManifest.id,
+            itemID: olderManifest.items[0].id,
+            originalPath: olderPath,
+            state: .movedPendingLedger,
+            trashPath: "/virtual-trash/older",
+            errorReason: "模拟旧记录未决",
+            at: Self.baseDate
+        )
+        try journal.markPendingReconciliation(
+            operationID: orphanOpID,
+            itemID: UUID(),
+            originalPath: secretOriginalPath,
+            state: .unresolvedUndo,
+            trashPath: secretTrashPath,
+            errorReason: secretErrorReason,
+            at: Self.baseDate
+        )
+
+        loadCounter.reset()
+        let pagedResults = try await executor.recentOperationsWithReconciliation(limit: 1)
+        XCTAssertEqual(loadCounter.count, 1)
+        XCTAssertEqual(pagedResults.count, 1)
+
+        loadCounter.reset()
+        let allResults = try await executor.recentOperationsWithReconciliation(limit: 10)
+        XCTAssertEqual(loadCounter.count, 1)
+        XCTAssertEqual(allResults.count, 2)
+        let byID = Dictionary(uniqueKeysWithValues: allResults.map { ($0.operation.manifest.id, $0) })
+        XCTAssertEqual(byID[olderManifest.id]?.pendingReconciliationRecords.map(\.itemID), [olderManifest.items[0].id])
+        XCTAssertEqual(byID[newerManifest.id]?.pendingReconciliationRecords.isEmpty, true)
+        XCTAssertTrue(env.trashAdapter.movedPaths.isEmpty)
+
+        // 4. 损坏日志与关闭执行器保持 fail-closed
+        try Data("{corrupted-json".utf8).write(to: journalURL)
+        loadCounter.reset()
+        await assertThrowsStorageError {
+            _ = try await executor.recentOperationsWithReconciliation(limit: 10)
+        }
+        XCTAssertEqual(loadCounter.count, 1)
+
+        try await executor.close()
+        loadCounter.reset()
+        await assertThrowsStorageError {
+            _ = try await executor.recentOperationsWithReconciliation(limit: 10)
+        }
+        XCTAssertEqual(loadCounter.count, 0)
+    }
+
     func testReconciliationJournalAllRecordsSnapshotReturnsAllOperationsAndFailsClosedOnCorruption() throws {
         guard let root = tempRootURL else {
             throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")

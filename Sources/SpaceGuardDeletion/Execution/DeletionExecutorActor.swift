@@ -565,7 +565,9 @@ public actor DeletionExecutorActor {
 
     /// 同源只读加载最近已持久化的操作历史及其对应 `ReconciliationJournal` 未决对账记录。
     /// 在读取账本后仅执行一次跨进程文件锁内全量对账快照并按 `operationID` 内存分组，消除 `N+1` 次磁盘锁解析与跨条目撕裂视图；
-    /// 若数据库已关闭或对账日志损坏/不可读，立即抛出错误（绝不静默返回空对账列表）；跨重启 `observedVolumeDeltaBytes` 保持 `nil`。
+    /// 若数据库已关闭或对账日志损坏/不可读，立即抛出错误（绝不静默返回空对账列表）；
+    /// 若操作账本为空但对账日志仍存在未决记录，立即 fail-closed 抛出不泄露路径的 `SpaceGuardError.storageError`，
+    /// 避免调用方误显示为已核验空。跨重启 `observedVolumeDeltaBytes` 保持 `nil`。
     public func recentOperationsWithReconciliation(limit: Int = 50) async throws -> [DeletionExecutionResult] {
         guard let ledger else {
             throw SpaceGuardError.storageError(reason: "执行器数据库已关闭，无法读取操作历史")
@@ -577,6 +579,11 @@ public actor DeletionExecutorActor {
         }
         // 无论账本是否为空，均在单次文件锁内一次性权威读取并核验对账日志快照
         let allPendingRecords = try reconciliationJournal.allRecordsSnapshot()
+        if operations.isEmpty, !allPendingRecords.isEmpty {
+            throw SpaceGuardError.storageError(
+                reason: "操作账本为空但对账日志仍存在未决记录，历史状态无法核验，已暂停展示与撤销"
+            )
+        }
         let pendingByOperationID = Dictionary(grouping: allPendingRecords, by: \.operationID)
         return operations.map { operation in
             DeletionExecutionResult(
