@@ -17,6 +17,7 @@ final class SelectedMapLocalFilter {
     struct Row: Identifiable, Sendable {
         let id: UUID
         let nodeID: String
+        let identity: FileIdentity
         let relativePath: String
         let logical: Int64?
         let allocated: Int64
@@ -59,6 +60,38 @@ final class SelectedMapLocalFilter {
         model.selectNode(id: row.nodeID)
     }
 
+    private nonisolated static let budget = 4_096
+
+    /// 仅沿当前内存子树逐段复核，不从整棵地图按名称或物理身份反查。
+    func destination(for hit: Row, on model: RadarViewModel) -> [RadarTreeNode]? {
+        guard model.localFilter === self, isOpen, let scope, model.filterScope == scope,
+              case let .results(rows, _, _) = state, let row = rows.first(where: { $0.id == hit.id }),
+              row.nodeID.utf8.elementsEqual(hit.nodeID.utf8), row.identity == hit.identity,
+              row.relativePath.utf8.elementsEqual(hit.relativePath.utf8),
+              var parent = model.currentRootNode else { return nil }
+
+        let components = row.relativePath.utf8.split(separator: 47, omittingEmptySubsequences: false)
+        guard components.count > 1, components.count < Self.budget else { return nil }
+        var remaining = Self.budget - 1
+        var route: [RadarTreeNode] = []
+        var expected = Array(parent.path.utf8)
+        for component in components {
+            guard parent.isDirectory, !component.isEmpty,
+                  parent.children.count <= remaining else { return nil }
+            remaining -= parent.children.count
+            if expected.last != 47 { expected.append(47) }
+            expected.append(contentsOf: component)
+            guard let next = parent.children.first(where: { $0.path.utf8.elementsEqual(expected) }),
+                  next.observedInCurrentScanAt != nil, next.identity.volumeID == scope.identity.volumeID,
+                  next.identity.fileID != 0 else { return nil }
+            route.append(next)
+            parent = next
+        }
+        guard parent.entryType == .regularFile, parent.identity == row.identity,
+              parent.id.utf8.elementsEqual(row.nodeID.utf8) else { return nil }
+        return route
+    }
+
     @discardableResult
     func submit(on model: RadarViewModel, now: Date = Date(), execute: @escaping Execute = run) -> Task<Void, Never>? {
         invalidate()
@@ -91,7 +124,6 @@ final class SelectedMapLocalFilter {
     nonisolated private static func filter(
         _ root: RadarTreeNode, partial: Bool, input: String, plan: NLQueryPlan, now: Date, execute: Execute
     ) async -> State {
-        let budget = 4_096
         let prefix = (root.path == "/" ? "/" : root.path + "/").utf8
         var stack = [root]
         var visited = 0
@@ -123,7 +155,7 @@ final class SelectedMapLocalFilter {
             let modified = node.timestamps.modifiedAt.flatMap { $0.timeIntervalSince1970.isFinite ? $0 : nil }
             if modified == nil, plan.modifiedMoreThanDays != nil { incomplete = true }
             let id = UUID()
-            rows[id] = Row(id: id, nodeID: node.id, relativePath: path,
+            rows[id] = Row(id: id, nodeID: node.id, identity: node.identity, relativePath: path,
                            logical: node.size.logicalBytes >= 0 ? node.size.logicalBytes : nil,
                            allocated: node.size.allocatedBytes, modified: modified)
             records.append(.init(id: id, displayLabel: "", entryType: .regularFile, category: nil,
@@ -146,6 +178,8 @@ final class SelectedMapLocalFilter {
 struct SelectedMapLocalFilterView: View {
     let model: RadarViewModel
     let isEnglish: Bool
+
+    var revealTitle: String { word("在地图中定位", "Locate on map") }
 
     var body: some View {
         @Bindable var filter = model.localFilter
@@ -186,10 +220,16 @@ struct SelectedMapLocalFilterView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading) {
                         ForEach(rows) { row in
-                            Button { model.localFilter.locate(row.id, on: model) } label: {
-                                VStack(alignment: .leading) {
-                                    Text(verbatim: row.relativePath).lineLimit(2).truncationMode(.middle)
-                                    Text(details(row)).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Button { model.localFilter.locate(row.id, on: model) } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(verbatim: row.relativePath).lineLimit(2).truncationMode(.middle)
+                                        Text(details(row)).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if model.localFilter.destination(for: row, on: model) != nil {
+                                    Button(revealTitle) { model.revealFilterHit(row) }
+                                        .fixedSize()
                                 }
                             }
                         }

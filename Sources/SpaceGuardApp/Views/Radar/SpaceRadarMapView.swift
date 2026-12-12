@@ -335,6 +335,16 @@ public final class RadarViewModel {
         lastQuickLookDecision = nil
     }
 
+    /// 先完整验证当前命中，再一次进入直属目录；不逐层下钻或触发预览。
+    func revealFilterHit(_ row: SelectedMapLocalFilter.Row) {
+        guard let route = localFilter.destination(for: row, on: self), let file = route.last else { return }
+        localFilter.close()
+        quickLookCoordinator?.clearPreview()
+        breadcrumbStack.append(contentsOf: route.dropLast())
+        selectedNodeID = file.id
+        lastQuickLookDecision = nil
+    }
+
     /// 下钻进入指定目录节点并更新面包屑路径。
     public func drillDown(to nodeID: String) {
         guard let rootNode,
