@@ -5,7 +5,7 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardDeletion
 import SpaceGuardRules
-import SpaceGuardStorage
+@testable import SpaceGuardStorage
 import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
@@ -4030,6 +4030,203 @@ final class CleanFlowTests: XCTestCase {
             lateTxTask.cancel()
             _ = await lateTxTask.value
             throw error
+        }
+    }
+
+    private actor PendingUndoTestService: CleanTransactionServicing {
+        private var snapshots: [OperationExecutionSummary]
+        private var restoredTargets: [(operationID: UUID, itemID: UUID)] = []
+
+        func restoredTargetsSnapshot() -> [(operationID: UUID, itemID: UUID)] {
+            restoredTargets
+        }
+
+        init(snapshots: [OperationExecutionSummary]) {
+            self.snapshots = snapshots
+        }
+
+        func setSnapshots(_ next: [OperationExecutionSummary]) {
+            snapshots = next
+        }
+
+        func staticPreflight(manifest: OperationManifest) async throws -> StaticPreflightReport {
+            StaticPreflightReport(
+                manifestID: manifest.id,
+                manifestFingerprint: manifest.fingerprint,
+                validatedItemCount: manifest.items.count,
+                highestRiskLevel: manifest.items.map(\.riskLevel).max()
+            )
+        }
+
+        func issueAuthorization(manifest: OperationManifest, confirmation: RiskConfirmation) async throws -> DeletionAuthorization {
+            _ = manifest
+            _ = confirmation
+            throw SpaceGuardError.cancelled
+        }
+
+        func revokeAuthorization(authorizationID: UUID, reason: String) async {
+            _ = authorizationID
+            _ = reason
+        }
+
+        func execute(
+            manifest: OperationManifest,
+            authorization: DeletionAuthorization,
+            cancellationCheck: (@Sendable () -> Bool)?
+        ) async throws -> DeletionExecutionResult {
+            _ = manifest
+            _ = authorization
+            _ = cancellationCheck
+            throw SpaceGuardError.cancelled
+        }
+
+        func restore(operationID: UUID, itemID: UUID) async throws -> OperationItemOutcome {
+            restoredTargets.append((operationID: operationID, itemID: itemID))
+            return OperationItemOutcome(
+                itemID: itemID,
+                status: .restored,
+                trashPath: "/virtual-trash/restored",
+                error: nil
+            )
+        }
+
+        func loadRecentHistory(limit: Int) async throws -> [OperationExecutionSummary] {
+            Array(snapshots.prefix(limit))
+        }
+    }
+
+    @MainActor
+    func testPendingOperationRejectsUndoWithoutCallingRestoreOrLockingTerminalOperations() async throws {
+        let pendingManifest = try makeSampleManifest(fileName: "pending-item.bin", fileID: 9911)
+        let pendingItemID = pendingManifest.items[0].id
+        let pendingOutcome = OperationItemOutcome(
+            itemID: pendingItemID,
+            status: .completed,
+            trashPath: "/virtual-trash/pending-item.bin",
+            error: nil
+        )
+        let pendingSummary = OperationExecutionSummary(
+            operation: StoredOperation(
+                manifest: pendingManifest,
+                status: .pending,
+                actualFreedBytes: nil,
+                outcomes: [pendingOutcome]
+            ),
+            observedVolumeDeltaBytes: nil,
+            pendingReconciliationRecords: []
+        )
+
+        let terminalManifest = try makeSampleManifest(fileName: "terminal-item.bin", fileID: 9912)
+        let terminalItemID = terminalManifest.items[0].id
+        let terminalOutcome = OperationItemOutcome(
+            itemID: terminalItemID,
+            status: .completed,
+            trashPath: "/virtual-trash/terminal-item.bin",
+            error: nil
+        )
+        let terminalSummary = OperationExecutionSummary(
+            operation: StoredOperation(
+                manifest: terminalManifest,
+                status: .completed,
+                actualFreedBytes: nil,
+                outcomes: [terminalOutcome]
+            ),
+            observedVolumeDeltaBytes: nil,
+            pendingReconciliationRecords: []
+        )
+
+        let service = PendingUndoTestService(snapshots: [pendingSummary, terminalSummary])
+        let opsVM = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+        await opsVM.loadPersistedHistory()
+
+        // 1. 整笔 pending 即使单项已完成且无未决对账，也不显示可撤销、不调用 restore、不锁住其他终态事务
+        XCTAssertFalse(pendingSummary.canUndo(itemID: pendingItemID))
+        XCTAssertFalse(opsVM.canUndoItem(operationID: pendingSummary.id, itemID: pendingItemID))
+        XCTAssertTrue(opsVM.canUndoItem(operationID: terminalSummary.id, itemID: terminalItemID))
+
+        let pendingUndoResult = await opsVM.undoItem(operationID: pendingSummary.id, itemID: pendingItemID)
+        XCTAssertFalse(pendingUndoResult)
+        let restoredAfterPending = await service.restoredTargetsSnapshot()
+        XCTAssertTrue(restoredAfterPending.isEmpty, "pending 事务禁止调用 restore")
+        XCTAssertFalse(opsVM.isHistoryBlockedByError)
+        XCTAssertTrue(opsVM.errorMessage?.contains("pending") == true)
+        XCTAssertTrue(opsVM.canUndoItem(operationID: terminalSummary.id, itemID: terminalItemID))
+
+        // 2. 其他终态事务仍可正常撤销
+        let terminalUndoResult = await opsVM.undoItem(operationID: terminalSummary.id, itemID: terminalItemID)
+        XCTAssertTrue(terminalUndoResult)
+        let restoredAfterTerminal = await service.restoredTargetsSnapshot()
+        XCTAssertEqual(restoredAfterTerminal.count, 1)
+        XCTAssertEqual(restoredAfterTerminal.first?.operationID, terminalSummary.id)
+        XCTAssertEqual(restoredAfterTerminal.first?.itemID, terminalItemID)
+        XCTAssertEqual(opsVM.history.first(where: { $0.id == terminalSummary.id })?.outcomes.first?.status, .restored)
+
+        // 3. 同一笔事务推进到受支持终态且无未决对账后，清除过期 pending 提示并恢复可撤销
+        let supportedTerminalStatuses: [OperationStatus] = [.partiallyCompleted, .completed, .cancelled, .failed]
+        for terminalStatus in supportedTerminalStatuses {
+            let singleService = PendingUndoTestService(snapshots: [pendingSummary])
+            let singleVM = OpsCenterViewModel(service: singleService, clock: { Self.baseDate })
+            await singleVM.loadPersistedHistory()
+            XCTAssertFalse(singleVM.canUndoItem(operationID: pendingSummary.id, itemID: pendingItemID))
+            _ = await singleVM.undoItem(operationID: pendingSummary.id, itemID: pendingItemID)
+            XCTAssertTrue(singleVM.history.first?.undoErrorByItemID[pendingItemID]?.contains("pending") == true)
+
+            // 3a. 无未决对账记录直接进入受支持终态 -> 自动清除过期 pending 错误并恢复可撤销
+            let recoveredSummary = OperationExecutionSummary(
+                operation: StoredOperation(
+                    manifest: pendingManifest,
+                    status: terminalStatus,
+                    actualFreedBytes: nil,
+                    outcomes: [pendingOutcome]
+                ),
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: []
+            )
+            XCTAssertTrue(recoveredSummary.canUndo(itemID: pendingItemID))
+            await singleService.setSnapshots([recoveredSummary])
+            await singleVM.loadPersistedHistory()
+            XCTAssertTrue(singleVM.canUndoItem(operationID: pendingSummary.id, itemID: pendingItemID))
+            XCTAssertNil(singleVM.history.first?.undoErrorByItemID[pendingItemID])
+
+            // 3b. 即使已进入终态，一旦存在未决对账记录仍必须保留对账锁
+            let unresolvedRecord = ReconciliationRecord(
+                operationID: pendingSummary.id,
+                itemID: pendingItemID,
+                originalPath: pendingManifest.items[0].canonicalPath,
+                trashPath: "/virtual-trash/pending-item.bin",
+                state: .unresolvedDestination,
+                errorReason: "模拟未决对账",
+                updatedAt: Self.baseDate
+            )
+            let reconciledSummary = OperationExecutionSummary(
+                operation: StoredOperation(
+                    manifest: pendingManifest,
+                    status: terminalStatus,
+                    actualFreedBytes: nil,
+                    outcomes: [pendingOutcome]
+                ),
+                observedVolumeDeltaBytes: nil,
+                pendingReconciliationRecords: [unresolvedRecord]
+            )
+            XCTAssertFalse(reconciledSummary.canUndo(itemID: pendingItemID))
+            await singleService.setSnapshots([reconciledSummary])
+            await singleVM.loadPersistedHistory()
+            XCTAssertFalse(singleVM.canUndoItem(operationID: pendingSummary.id, itemID: pendingItemID))
+            let blockedByReconciliation = await singleVM.undoItem(operationID: pendingSummary.id, itemID: pendingItemID)
+            XCTAssertFalse(blockedByReconciliation)
+            let restoredDuringReconciliation = await singleService.restoredTargetsSnapshot()
+            XCTAssertTrue(restoredDuringReconciliation.isEmpty)
+
+            // 3c. 清除未决对账记录后可正常执行撤销并清除错误提示
+            await singleService.setSnapshots([recoveredSummary])
+            await singleVM.loadPersistedHistory()
+            XCTAssertTrue(singleVM.canUndoItem(operationID: pendingSummary.id, itemID: pendingItemID))
+            let recoveredResult = await singleVM.undoItem(operationID: pendingSummary.id, itemID: pendingItemID)
+            XCTAssertTrue(recoveredResult)
+            let restoredAfterRecovery = await singleService.restoredTargetsSnapshot()
+            XCTAssertEqual(restoredAfterRecovery.count, 1)
+            XCTAssertEqual(singleVM.history.first?.outcomes.first?.status, .restored)
+            XCTAssertNil(singleVM.history.first?.undoErrorByItemID[pendingItemID])
         }
     }
 }
