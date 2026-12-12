@@ -7,7 +7,7 @@ import SpaceGuardScanner
 import SpaceGuardStorage
 import SwiftUI
 
-/// 主窗口增长与近期新增页只读示例容器（在存在权限/覆盖缺口时保留本机 FDA 权限引导，并与合成快照区隔）。
+/// 主窗口增长与近期新增页只读示例容器（在存在权限/覆盖缺口时保留本机权限与覆盖范围被动说明，不提供 FDA 操作入口，并与合成快照区隔）。
 struct GrowthExamplePage: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController

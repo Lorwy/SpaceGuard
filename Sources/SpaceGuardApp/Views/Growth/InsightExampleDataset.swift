@@ -462,20 +462,107 @@ struct InsightExampleBanner: View {
     }
 }
 
-/// 本机权限引导隔离容器：严格区分本机 FDA 权限状态与下方内存合成示例数据，不触发自动探测或权限变更。
+/// 本机权限与覆盖范围只读说明容器：严格区分本机 FDA 权限状态与下方内存合成示例数据，
+/// 在示例页仅提供被动说明，不展示任何权限跳转或重新检测操作入口。
 struct LocalFDAGuideSection: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("本机权限状态（与下方内存示例数据独立，未自动探测或改动系统权限）", systemImage: "shield.lefthalf.filled")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            FDAGuideCard(
-                fdaChecker: fdaChecker,
-                localization: localization
-            )
+    /// 是否当前界面使用英文文案。
+    private var isEnglish: Bool {
+        localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
+    /// 示例页被动只读范围说明（明确无需启用完全磁盘访问权限）。
+    var passiveScopeDisclosure: String {
+        if isEnglish {
+            return "Full Disk Access is not required. Sample data below is in-memory and independent of local permissions; selected-folder history and saved summaries only read folders you explicitly choose."
         }
+        return "无需开启「完全磁盘访问权限」。下方仅展示内存合成示例数据，与本机权限状态独立；手选目录历史和已存目录摘要仅读取你显式选择的本地目录。"
+    }
+
+    private var headerTitle: String {
+        isEnglish
+            ? "Local Permission & Coverage Notice (Read-Only)"
+            : "本机权限与覆盖范围说明（只读）"
+    }
+
+    private var isAuthorizationGranted: Bool {
+        fdaChecker.status == .granted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: fdaChecker.hasCoverageGap ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                    .font(.title3)
+                    .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(headerTitle)
+                        .font(.headline)
+
+                    Text(passiveScopeDisclosure)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        Text("\(localization.text("fda.status.label")):")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(localization.text(fdaChecker.statusTitleKey))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("\(localization.text("fda.scope.label")):")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(localization.text(fdaChecker.observableScope.titleKey))
+                            .font(.caption)
+                            .foregroundStyle(fdaChecker.isFullCoverageConfirmed ? Color.green : Color.secondary)
+                    }
+                }
+            }
+
+            Text(localization.text(fdaChecker.coverageBannerKey))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            if fdaChecker.hasCoverageGap {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(fdaChecker.coverageGaps) { gap in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(.top, 3)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(localization.text(gap.titleKey))
+                                    .font(.subheadline.weight(.medium))
+                                Text(localization.text(gap.descriptionKey))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(
+                    fdaChecker.hasCoverageGap ? Color.orange.opacity(0.45) : Color.green.opacity(0.35),
+                    lineWidth: 1
+                )
+        )
     }
 }

@@ -1102,18 +1102,29 @@ final class GrowthDiffTests: XCTestCase {
 
     @MainActor
     func testMainWindowPreservesFDAGuideCardForOverviewAndGrowthWithInjectedStates() throws {
+        let openURLCalls = OSAllocatedUnfairLock(initialState: 0)
         let deniedChecker = FDAChecker(
             probe: StaticFDAProbe(outcome: .denied),
             observableScope: .unverified,
-            openURLHandler: { _ in }
+            openURLHandler: { _ in
+                openURLCalls.withLock { $0 += 1 }
+            }
         )
         let deniedState = AppShellState(
             selectedDestination: .overview,
+            localization: LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+                catalog: LocalizedCatalog.load()
+            ),
             fdaChecker: deniedChecker
         )
-        let guideTitle = deniedState.localization.text("fda.guide.title")
+        let passiveSection = LocalFDAGuideSection(
+            fdaChecker: deniedChecker,
+            localization: deniedState.localization
+        )
         let recheckTitle = deniedState.localization.text("fda.action.recheck")
         let settingsTitle = deniedState.localization.text("fda.action.open_settings")
+        let deniedHeader = "本机权限与覆盖范围说明（只读）"
 
         let deniedTitle = "SpaceGuard-Test-Denied-\(UUID().uuidString)"
         let (deniedWindow, deniedHosting) = mountMainWindow(shellState: deniedState, title: deniedTitle, size: NSSize(width: 1100, height: 760))
@@ -1123,37 +1134,52 @@ final class GrowthDiffTests: XCTestCase {
         }
         let deniedAX = try XCTUnwrap(findAXWindow(title: deniedTitle))
 
-        // 1. 有缺口/未授权时，总览必须同时呈现原有 FDA 引导与示例数据标识
+        // 1. 有缺口/未授权时，总览必须仅展示被动只读说明与覆盖缺口，不提供 FDA 操作按钮
         var texts = collectAXTexts(in: deniedAX)
+        var buttons = collectButtonTitles(in: deniedHosting)
         var segments = collectSegmentedControls(in: deniedHosting)
-        XCTAssertTrue(texts.contains(guideTitle), "总览页应呈现 FDA 引导标题")
-        XCTAssertTrue(texts.contains(recheckTitle), "总览页应呈现重新检测按钮")
-        XCTAssertTrue(texts.contains(settingsTitle), "未授权总览页应呈现前往系统设置按钮")
-        XCTAssertTrue(texts.contains("本机权限状态（与下方内存示例数据独立，未自动探测或改动系统权限）"))
+        XCTAssertTrue(texts.contains(deniedHeader), "总览页应呈现被动权限说明标题")
+        XCTAssertTrue(texts.contains(passiveSection.passiveScopeDisclosure), "总览页应明确无需开启完全磁盘访问权限")
+        for gap in deniedChecker.coverageGaps {
+            XCTAssertTrue(texts.contains(deniedState.localization.text(gap.titleKey)), "总览页应保留覆盖缺口说明：\(gap.titleKey)")
+        }
+        XCTAssertFalse(buttons.contains(recheckTitle), "示例总览页不应出现重新检测按钮")
+        XCTAssertFalse(buttons.contains(settingsTitle), "示例总览页不应出现前往系统设置按钮")
         XCTAssertTrue(texts.contains("示例数据"))
         XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
 
-        // 2. 有缺口/未授权时，切到增长页必须保留原有 FDA 引导卡片
+        // 2. 有缺口/未授权时，切到增长页必须保留被动说明与覆盖缺口，且不提供 FDA 操作按钮
         deniedState.navigate(to: .growth)
         pumpWindow(deniedWindow, hostingView: deniedHosting)
         texts = collectAXTexts(in: deniedAX)
+        buttons = collectButtonTitles(in: deniedHosting)
         segments = collectSegmentedControls(in: deniedHosting)
-        XCTAssertTrue(texts.contains(guideTitle), "存在覆盖缺口时增长页应呈现 FDA 引导标题")
-        XCTAssertTrue(texts.contains(recheckTitle), "存在覆盖缺口时增长页应呈现重新检测按钮")
-        XCTAssertTrue(texts.contains(settingsTitle), "未授权且有覆盖缺口时增长页应呈现前往系统设置按钮")
+        XCTAssertTrue(texts.contains(deniedHeader), "存在覆盖缺口时增长页应呈现被动权限说明标题")
+        XCTAssertTrue(texts.contains(passiveSection.passiveScopeDisclosure), "存在覆盖缺口时增长页应明确无需开启完全磁盘访问权限")
+        for gap in deniedChecker.coverageGaps {
+            XCTAssertTrue(texts.contains(deniedState.localization.text(gap.titleKey)), "增长页应保留覆盖缺口说明：\(gap.titleKey)")
+        }
+        XCTAssertFalse(buttons.contains(recheckTitle), "示例增长页不应出现重新检测按钮")
+        XCTAssertFalse(buttons.contains(settingsTitle), "示例增长页不应出现前往系统设置按钮")
         XCTAssertTrue(texts.contains("示例数据"))
         XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
         XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
 
-        // 3. 已授权且完整覆盖时，总览仍显示 FDA 引导（无系统设置按钮），增长页则按原条件隐藏 FDA 引导
+        // 3. 已授权且完整覆盖时，总览仍显示被动说明，增长页则按原条件隐藏
         let grantedChecker = FDAChecker(
             probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
             observableScope: .verifiedComplete,
-            openURLHandler: { _ in }
+            openURLHandler: { _ in
+                openURLCalls.withLock { $0 += 1 }
+            }
         )
         XCTAssertFalse(grantedChecker.hasCoverageGap)
         let grantedState = AppShellState(
             selectedDestination: .overview,
+            localization: LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+                catalog: LocalizedCatalog.load()
+            ),
             fdaChecker: grantedChecker
         )
         let grantedTitle = "SpaceGuard-Test-Granted-\(UUID().uuidString)"
@@ -1165,19 +1191,105 @@ final class GrowthDiffTests: XCTestCase {
         let grantedAX = try XCTUnwrap(findAXWindow(title: grantedTitle))
 
         texts = collectAXTexts(in: grantedAX)
-        XCTAssertTrue(texts.contains(guideTitle), "已授权且完整覆盖时总览仍应保留 FDA 引导卡片")
-        XCTAssertTrue(texts.contains(recheckTitle))
-        XCTAssertFalse(texts.contains(settingsTitle), "已授权时总览不应显示前往系统设置按钮")
+        buttons = collectButtonTitles(in: grantedHosting)
+        XCTAssertTrue(texts.contains(deniedHeader), "已授权且完整覆盖时总览仍应保留被动权限说明")
+        XCTAssertTrue(texts.contains(passiveSection.passiveScopeDisclosure))
+        XCTAssertFalse(buttons.contains(recheckTitle), "已授权时示例总览不应显示重新检测按钮")
+        XCTAssertFalse(buttons.contains(settingsTitle), "已授权时示例总览不应显示前往系统设置按钮")
 
         grantedState.navigate(to: .growth)
         pumpWindow(grantedWindow, hostingView: grantedHosting)
         texts = collectAXTexts(in: grantedAX)
+        buttons = collectButtonTitles(in: grantedHosting)
         segments = collectSegmentedControls(in: grantedHosting)
-        XCTAssertFalse(texts.contains(guideTitle), "已授权且无覆盖缺口时增长页不应显示 FDA 引导卡片")
-        XCTAssertFalse(texts.contains(recheckTitle))
-        XCTAssertFalse(texts.contains(settingsTitle))
+        XCTAssertFalse(texts.contains(deniedHeader), "已授权且无覆盖缺口时增长页不应显示被动权限说明")
+        XCTAssertFalse(buttons.contains(recheckTitle))
+        XCTAssertFalse(buttons.contains(settingsTitle))
         XCTAssertTrue(texts.contains("示例数据"))
         XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+        XCTAssertEqual(openURLCalls.withLock { $0 }, 0, "示例页不应触发系统设置 URL 打开")
+    }
+
+    @MainActor
+    func testExampleOverviewAndGrowthOmitFDAActionsAcrossAllStatesInBothLanguages() throws {
+        let locales: [AppLanguagePreference] = [.zhHans, .en]
+        let states: [(name: String, outcome: FDAProbeOutcome, scope: ObservableScanScope)] = [
+            ("unknown", .unknown, .unverified),
+            ("denied", .denied, .unverified),
+            ("granted", .explicitlyConfirmedGranted, .verifiedComplete),
+        ]
+        let destinations: [AppDestination] = [.overview, .growth]
+
+        for locale in locales {
+            for state in states {
+                let probe = SpyFDAProbe(outcome: state.outcome)
+                let checker = FDAChecker(
+                    probe: probe,
+                    observableScope: state.scope,
+                    openURLHandler: { url in
+                        XCTFail("示例页不应打开系统设置 URL：\(url)")
+                    }
+                )
+                let localization = LocalizationController(
+                    store: InMemoryLanguagePreferenceStore(initial: locale),
+                    catalog: LocalizedCatalog.load()
+                )
+                let baselineProbeCalls = probe.callCount
+                let recheckTitle = localization.text("fda.action.recheck")
+                let settingsTitle = localization.text("fda.action.open_settings")
+                let section = LocalFDAGuideSection(fdaChecker: checker, localization: localization)
+                let expectedDisclosure = section.passiveScopeDisclosure
+
+                for destination in destinations {
+                    let shellState = AppShellState(
+                        selectedDestination: destination,
+                        localization: localization,
+                        fdaChecker: checker
+                    )
+                    let title = "SpaceGuard-FDA-Matrix-\(locale.rawValue)-\(state.name)-\(destination.rawValue)-\(UUID().uuidString)"
+                    let (window, hosting) = mountMainWindow(
+                        shellState: shellState,
+                        title: title,
+                        size: NSSize(width: 1100, height: 760)
+                    )
+                    defer {
+                        window.orderOut(nil)
+                        window.contentView = nil
+                    }
+                    let axWindow = try XCTUnwrap(findAXWindow(title: title))
+                    let texts = collectAXTexts(in: axWindow)
+                    let buttons = collectButtonTitles(in: hosting)
+
+                    XCTAssertFalse(
+                        buttons.contains(settingsTitle),
+                        "[\(locale.rawValue)/\(state.name)/\(destination.rawValue)] 不应渲染前往系统设置按钮"
+                    )
+                    XCTAssertFalse(
+                        buttons.contains(recheckTitle),
+                        "[\(locale.rawValue)/\(state.name)/\(destination.rawValue)] 不应渲染重新检测按钮"
+                    )
+                    XCTAssertEqual(
+                        probe.callCount, baselineProbeCalls,
+                        "[\(locale.rawValue)/\(state.name)/\(destination.rawValue)] 渲染示例页不应新增触发 FDA 探针"
+                    )
+
+                    let shouldShowNotice = destination == .overview || checker.hasCoverageGap
+                    XCTAssertEqual(
+                        texts.contains(expectedDisclosure),
+                        shouldShowNotice,
+                        "[\(locale.rawValue)/\(state.name)/\(destination.rawValue)] 被动范围说明显隐应符合预期"
+                    )
+                    if shouldShowNotice, state.outcome != .explicitlyConfirmedGranted {
+                        for gap in checker.coverageGaps {
+                            XCTAssertTrue(
+                                texts.contains(localization.text(gap.titleKey)),
+                                "[\(locale.rawValue)/\(state.name)/\(destination.rawValue)] 应保留受限范围缺口标题：\(gap.titleKey)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @MainActor
@@ -1510,6 +1622,44 @@ final class GrowthDiffTests: XCTestCase {
             }
         }
         return false
+    }
+
+    @MainActor
+    private func collectButtonTitles(in view: NSView) -> [String] {
+        var result: [String] = []
+        if let button = view as? NSButton {
+            if !button.title.isEmpty {
+                result.append(button.title)
+            }
+            if let attrTitle = button.attributedTitle.string.isEmpty ? nil : button.attributedTitle.string {
+                result.append(attrTitle)
+            }
+            if let label = button.accessibilityLabel(), !label.isEmpty {
+                result.append(label)
+            }
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: collectButtonTitles(in: subview))
+        }
+        return result
+    }
+
+    private final class SpyFDAProbe: FDAProbe {
+        private let outcome: FDAProbeOutcome
+        private let counter = OSAllocatedUnfairLock(initialState: 0)
+
+        init(outcome: FDAProbeOutcome) {
+            self.outcome = outcome
+        }
+
+        var callCount: Int {
+            counter.withLock { $0 }
+        }
+
+        func probeOutcome() -> FDAProbeOutcome {
+            counter.withLock { $0 += 1 }
+            return outcome
+        }
     }
 
     @MainActor

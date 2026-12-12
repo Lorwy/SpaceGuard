@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 主窗口总览页只读示例容器（保留本机 FDA 权限引导并与确定性内存合成快照严格区隔）。
+/// 主窗口总览页只读示例容器（保留本机权限与覆盖范围被动说明，不提供 FDA 操作入口，并与确定性内存合成快照严格区隔）。
 struct OverviewExamplePage: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
