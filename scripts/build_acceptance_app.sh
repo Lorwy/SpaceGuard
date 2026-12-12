@@ -61,10 +61,14 @@ if manifest.get("dependencies") != []:
     raise SystemExit("验收封包仅接受没有外部依赖的本地 SwiftPM 清单。")
 PY
 
-printf '构建 %s（arm64，release）\n' "$head"
-"$swift" build "${spm[@]}" -c release --arch arm64 -Xswiftc -warnings-as-errors > "$out/build.log" 2>&1 ||
-    { tail -80 "$out/build.log" >&2; die 'SwiftPM 严格构建失败。'; }
-bin_path="$("$swift" build "${spm[@]}" -c release --arch arm64 --show-bin-path)"
+# 封包需要 native SwiftPM 生成的 release.yaml 与资源访问器。
+# Swift 6.4 的默认后端不保证这种布局；构建和路径查询必须使用同一套参数。
+release_build=("${spm[@]}" --build-system native -c release --arch arm64 -Xswiftc -warnings-as-errors)
+printf '构建 %s（arm64，release，SwiftPM native）\n' "$head"
+"$swift" build "${release_build[@]}" > "$out/build.log" 2>&1 ||
+    { tail -80 "$out/build.log" >&2; die 'SwiftPM native 严格构建失败；请确认所用 Swift 6 工具链仍支持 native 后端。'; }
+bin_path="$("$swift" build "${release_build[@]}" --show-bin-path 2>> "$out/build.log")" ||
+    die '无法取得 SwiftPM native 产物路径，请检查 build.log。'
 app="$scratch/stage/SpaceGuard.app"
 
 # 仅调整临时 SwiftPM 衍生访问器。使用该工具链生成的编译/链接参数，格式变化时明确停止。
