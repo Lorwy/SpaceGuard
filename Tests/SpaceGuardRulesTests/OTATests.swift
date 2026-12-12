@@ -4267,13 +4267,27 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(lockSnap.activeVersion == nil)
         await lockFixture.cleanup()
 
-        // 3c. 查账抛出真实账本一致性错误且此刻 Task.isCancelled == true：保留原错误诊断并进入分歧锁，绝不被取消覆盖
+        // 3c. 查账抛出真实账本一致性错误且此刻子任务 Task.isCancelled == true：保留原错误诊断并进入分歧锁，绝不被取消覆盖
+        // 必须放在独立 Task 中执行，避免 cancelThenThrow 取消 Swift Testing 自身测试任务。
         let mismatchFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
         await mismatchFixture.hookState.setVerifyMode(
             .cancelThenThrow(SpaceGuardError.storageError(reason: "模拟并发取消下真实账本校验失败"))
         )
-        await #expect(throws: SpaceGuardError.self) {
+        let mismatchTask = Task<Void, Error> {
             try await mismatchFixture.manager.rollback(to: "1.0.0")
+        }
+        do {
+            try await mismatchTask.value
+            Issue.record("查账并发取消时预期保留 SpaceGuardError.storageError")
+        } catch let error as SpaceGuardError {
+            guard case let .storageError(reason) = error else {
+                Issue.record("预期抛出 SpaceGuardError.storageError，实际为: \(error)")
+                await mismatchFixture.cleanup()
+                return
+            }
+            #expect(reason.contains("模拟并发取消下真实账本校验失败"))
+        } catch {
+            Issue.record("预期抛出 SpaceGuardError.storageError，实际为: \(error)")
         }
         let mismatchSnap = await mismatchFixture.manager.currentStatusSnapshot()
         #expect(mismatchSnap.isArchiveLocked)
