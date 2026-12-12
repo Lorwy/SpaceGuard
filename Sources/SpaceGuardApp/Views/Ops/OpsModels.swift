@@ -145,17 +145,31 @@ public struct OperationExecutionSummary: Sendable, Identifiable, Equatable {
         self.undoErrorByItemID = undoErrorByItemID
     }
 
-    /// 保留同一会话已观测的整卷容量差值与撤销冲突提示，其余状态以持久化账本与对账记录为准。
+    /// 保留同一会话已观测的整卷容量差值与撤销冲突提示，其余状态以持久化账本与对账记录为准；
+    /// 当整笔事务从 `.pending` 推进至终态时，清除此前针对 pending 拒绝产生的过期错误提示。
     public func mergingSessionMetadata(from existing: OperationExecutionSummary) -> OperationExecutionSummary {
-        OperationExecutionSummary(
+        let mergedUndoErrors = (existing.status == .pending && status != .pending)
+            ? [:]
+            : existing.undoErrorByItemID
+        return OperationExecutionSummary(
             manifest: manifest,
             status: status,
             actualFreedBytes: actualFreedBytes,
             outcomes: outcomes,
             observedVolumeDeltaBytes: existing.observedVolumeDeltaBytes ?? observedVolumeDeltaBytes,
             pendingReconciliationRecords: pendingReconciliationRecords,
-            undoErrorByItemID: existing.undoErrorByItemID
+            undoErrorByItemID: mergedUndoErrors
         )
+    }
+
+    /// 仅当整笔事务已进入受支持的终态（非 `.pending`）时，才允许按单项状态与对账记录进一步判定可撤销性。
+    private var supportsUndoByOperationStatus: Bool {
+        switch status {
+        case .pending:
+            return false
+        case .completed, .partiallyCompleted, .cancelled, .failed:
+            return true
+        }
     }
 
     /// 清单估算可回收字节数（未知为 `nil`，与实测卷容量变化独立）。
@@ -165,6 +179,7 @@ public struct OperationExecutionSummary: Sendable, Identifiable, Equatable {
 
     /// 判断指定条目当前是否允许触发安全不覆盖撤销。
     public func canUndo(itemID: UUID) -> Bool {
+        guard supportsUndoByOperationStatus else { return false }
         guard pendingReconciliationRecords.isEmpty else { return false }
         guard let outcome = outcomes.first(where: { $0.itemID == itemID }) else {
             return false

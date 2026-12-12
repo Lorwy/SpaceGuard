@@ -464,6 +464,13 @@ public final class OpsCenterViewModel {
                 errorSource: .operation
             )
         }
+        guard summary.status != .pending else {
+            return UndoRejection(
+                reason: "撤销已拒绝：目标事务仍处于处理中（pending），进入终态后方可撤销",
+                bindToItem: true,
+                errorSource: .operation
+            )
+        }
         guard summary.canUndo(itemID: itemID) else {
             return UndoRejection(
                 reason: "撤销已拒绝：当前条目不满足安全撤销条件",
