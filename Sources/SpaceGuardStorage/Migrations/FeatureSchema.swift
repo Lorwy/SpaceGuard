@@ -1,6 +1,13 @@
 import SpaceGuardCore
 
 extension StorageSchema {
+    /// 旧记录保留原值；空时间仅表示没有可验证的身份观测时点。
+    static let createVersion6 = """
+        ALTER TABLE AppIdentity ADD COLUMN identity_observed_at INTEGER;
+        ALTER TABLE AppIdentity ADD COLUMN identity_conflicted INTEGER NOT NULL DEFAULT 0
+            CHECK (identity_conflicted IN (0, 1) AND (identity_conflicted = 0 OR identity_observed_at IS NOT NULL));
+        """
+
     static let version2Tables = [
         "AppIdentity", "OwnershipEdge", "CleanupRule", "RulePackVersion", "Operation", "OperationItem", "FileEvent"
     ]
