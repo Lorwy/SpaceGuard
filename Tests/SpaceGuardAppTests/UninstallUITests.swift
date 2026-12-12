@@ -114,6 +114,7 @@ final class UninstallUITests: XCTestCase {
         controller.choose(second)
         await reader.completeFirst(with: .init(name: "Old", bundleID: "fixture.old", version: nil))
         await old.value
+        XCTAssertNil(controller.confirmedLocation)
         XCTAssertEqual(controller.phase, .awaitingConfirmation(second))
         XCTAssertNil(controller.appInfo)
 
@@ -122,6 +123,7 @@ final class UninstallUITests: XCTestCase {
         controller.cancel()
         await reader.completeFirst(with: .init(name: "New", bundleID: "fixture.new", version: "3"))
         await pending.value
+        XCTAssertNil(controller.confirmedLocation)
         XCTAssertEqual(controller.phase, .idle)
         XCTAssertNil(controller.appInfo)
     }
@@ -159,6 +161,104 @@ final class UninstallUITests: XCTestCase {
         XCTAssertEqual(afterConfirmation, [second])
         XCTAssertEqual(controller.appInfo?.bundleID, "fixture.editor")
         XCTAssertNil(controller.pendingConfirmation)
+    }
+
+    @MainActor
+    func testConfirmedLocationFollowsOnlyCurrentCopyInBothBilingualPages() async throws {
+        _ = NSApplication.shared
+        let first = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        let second = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: second.root) }
+        XCTAssertEqual(first.app.lastPathComponent, second.app.lastPathComponent)
+        XCTAssertNotEqual(first.app.path, second.app.path)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for embedded in [false, true] {
+            for english in [false, true] {
+                let app = SelectedLocalAppPreviewController()
+                let settings = LocalizationController(
+                    store: InMemoryLanguagePreferenceStore(initial: english ? .en : .zhHans),
+                    catalog: LocalizedCatalog.load()
+                )
+                let page: AnyView
+                if embedded {
+                    let cache = LeftoversCachePreviewController(app: app) { _, _ in
+                        XCTFail("显示所选位置不应读取缓存")
+                        return .unavailable
+                    }
+                    page = AnyView(LeftoversReadOnlyHostPage(
+                        fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)),
+                        localization: settings, cachePreview: cache
+                    ))
+                } else {
+                    page = AnyView(SelectedLocalAppPreviewPage(controller: app))
+                }
+                let host = NSHostingView(rootView: AnyView(page.environment(\.locale, settings.locale)))
+                window.contentView = host
+                host.layoutSubtreeIfNeeded()
+                if embedded {
+                    try openLocalCacheDetails(host, english: english)
+                    try await Task.sleep(for: .milliseconds(60))
+                    host.layoutSubtreeIfNeeded()
+                }
+                for url in [first.app, second.app] {
+                    app.choose(url)
+                    XCTAssertNil(app.confirmedLocation)
+                    let old = try XCTUnwrap(app.pendingConfirmation)
+                    app.choose(url)
+                    XCTAssertNil(app.confirm(old))
+                    let read = try XCTUnwrap(app.confirm())
+                    XCTAssertNil(app.confirmedLocation)
+                    await read.value
+                    host.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(app.appInfo, .init(name: "Synthetic Editor", bundleID: "example.selected", version: "2.4"))
+                    XCTAssertEqual(app.confirmedLocation, url.path)
+                    XCTAssertEqual(app.confirmedLocation, app.snapshot?.path)
+                }
+                XCTAssertFalse(window.isVisible || window.isKeyWindow)
+                host.rootView = AnyView(EmptyView())
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(80))
+                XCTAssertNil(app.confirmedLocation)
+                XCTAssertNil(app.snapshot)
+            }
+        }
+    }
+
+    @MainActor
+    private func openLocalCacheDetails(_ host: NSView, english: Bool) throws {
+        var views = [host]
+        while let view = views.popLast() {
+            if let picker = view as? NSSegmentedControl, picker.segmentCount == 2,
+               picker.label(forSegment: 1) == (english ? "Local cache names" : "本机缓存名称") {
+                picker.selectedSegment = 1
+                XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(picker.action), to: picker.target, from: picker))
+                return
+            }
+            views.append(contentsOf: view.subviews)
+        }
+        XCTFail("未挂载残留页本机入口")
+    }
+
+    @MainActor
+    func testInfoOnlyLocationStaysUnknownWithoutAdditionalReads() async throws {
+        let probe = ImmediateSelectedAppProbe()
+        let app = SelectedLocalAppPreviewController { await probe.read($0) }
+        let url = URL(fileURLWithPath: "/Fixture/Unverified.app", isDirectory: true)
+        app.choose(url)
+        await app.confirm()?.value
+        XCTAssertNotNil(app.appInfo)
+        XCTAssertNil(app.snapshot)
+        for embedded in [false, true] {
+            let host = NSHostingView(rootView: SelectedLocalAppPreviewPage(controller: app, embedded: embedded))
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(app.confirmedLocation)
+        }
+        let reads = await probe.requests
+        XCTAssertEqual(reads, [url])
     }
 
     @MainActor

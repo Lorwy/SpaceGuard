@@ -270,6 +270,14 @@ final class SelectedLocalAppPreviewController {
         return info
     }
 
+    /// 只展示本代读取时绑定到安装副本的路径；不把选择器输入当成核验结果。
+    var confirmedLocation: String? {
+        guard case let .loaded(id, info) = phase, id == generation,
+              let snapshot, snapshot.generation == id, snapshot.installation.isValid,
+              snapshot.installation.bundleID.utf8.elementsEqual(info.bundleID.utf8) else { return nil }
+        return snapshot.path
+    }
+
     var pendingConfirmation: Confirmation? {
         guard case let .awaitingConfirmation(url) = phase else { return nil }
         return Confirmation(url: url, generation: generation)
@@ -441,6 +449,16 @@ struct SelectedLocalAppPreviewPage: View {
             LabeledContent(report.nameLabel) { Text(verbatim: report.info.name).textSelection(.enabled) }
             LabeledContent("Bundle ID") { Text(verbatim: report.info.bundleID).textSelection(.enabled) }
             LabeledContent(report.versionLabel) { Text(verbatim: report.version).textSelection(.enabled) }
+            if let path = controller.confirmedLocation {
+                Text(word("已确认位置（上次读取）", "Confirmed location (last read)")).font(.caption.bold())
+                Text(verbatim: path)
+                    .font(.callout.monospaced())
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } else {
+                Text(word("位置未知", "Location unknown")).foregroundStyle(.secondary)
+            }
             Text(verbatim: report.signatureStatus)
                 .foregroundStyle(.secondary)
             if !embedded {
