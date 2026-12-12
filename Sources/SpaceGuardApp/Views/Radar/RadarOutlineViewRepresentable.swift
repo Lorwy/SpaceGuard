@@ -255,6 +255,17 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
+    /// 返回目录树控件的本地化可访问性标签。
+    static func outlineAccessibilityLabel(isEnglish: Bool) -> String {
+        isEnglish ? "Space directory tree" : "空间目录树"
+    }
+
+    /// 统一应用目录树的可访问性标识与本地化标签。
+    static func applyAccessibility(to outlineView: NSOutlineView, isEnglish: Bool) {
+        outlineView.setAccessibilityLabel(outlineAccessibilityLabel(isEnglish: isEnglish))
+        outlineView.setAccessibilityIdentifier("radar.outline.tree")
+    }
+
     public func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -270,6 +281,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
         outlineView.allowsColumnReordering = false
         outlineView.rowHeight = 22
         outlineView.columnAutoresizingStyle = .noColumnAutoresizing
+        Self.applyAccessibility(to: outlineView, isEnglish: isEnglish)
 
         for columnDef in ColumnID.allCases {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(columnDef.rawValue))
@@ -297,6 +309,7 @@ public struct RadarOutlineViewRepresentable: NSViewRepresentable {
     public func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         if let outline = context.coordinator.outlineView {
+            Self.applyAccessibility(to: outline, isEnglish: isEnglish)
             updateKeyboardActions(for: context.coordinator, outline: outline)
         }
         context.coordinator.updateRoot(rootNode, selectedNodeID: selectedNodeID, isEnglish: isEnglish)

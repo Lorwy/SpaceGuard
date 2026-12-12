@@ -1967,4 +1967,116 @@ extension RadarLayoutTests {
         // 仅在当前测试进程投递给已挂载的原生视图，不发送全局事件或抢占系统焦点。
         outline.keyDown(with: event)
     }
+
+    func testTreemapEmptyStateCopyMatchesLocaleAndAccessibleSummaryStaysBounded() {
+        let zhCopy = TreemapCanvasView.emptyStateCopy(locale: Locale(identifier: "zh-Hans"))
+        let enCopy = TreemapCanvasView.emptyStateCopy(locale: Locale(identifier: "en"))
+        XCTAssertEqual(zhCopy.title, "当前目录无可绘制占用条目")
+        XCTAssertEqual(zhCopy.description, "仅展示物理占用大于 0 字节的目录或文件。")
+        XCTAssertEqual(enCopy.title, "No drawable items in this folder")
+        XCTAssertEqual(enCopy.description, "Only folders or files with physical usage above 0 bytes are shown.")
+
+        let zhSummary = TreemapCanvasView.accessibleSummary(items: [], locale: Locale(identifier: "zh-Hans"))
+        let enSummary = TreemapCanvasView.accessibleSummary(items: [], locale: Locale(identifier: "en"))
+        XCTAssertTrue(zhSummary.contains("当前地图没有绘制条目"))
+        XCTAssertTrue(enSummary.contains("No visible items in this map"))
+    }
+
+    func testBreadcrumbBarAccessibilityPathSummaryReflectsHierarchy() {
+        XCTAssertEqual(TreemapBreadcrumbBar.accessibilityPathSummary(breadcrumbs: [], isEnglish: false), "根目录")
+        XCTAssertEqual(TreemapBreadcrumbBar.accessibilityPathSummary(breadcrumbs: [], isEnglish: true), "Root")
+
+        let root = makeSyntheticTree()
+        XCTAssertEqual(TreemapBreadcrumbBar.accessibilityPathSummary(breadcrumbs: [root], isEnglish: false), root.name)
+        if let firstDir = root.children.first(where: { $0.isDirectory }) {
+            let expected = "\(root.name) / \(firstDir.name)"
+            XCTAssertEqual(
+                TreemapBreadcrumbBar.accessibilityPathSummary(breadcrumbs: [root, firstDir], isEnglish: true),
+                expected
+            )
+            XCTAssertEqual(
+                TreemapBreadcrumbBar.accessibilityPathSummary(breadcrumbs: [root, firstDir], isEnglish: false),
+                expected
+            )
+        }
+    }
+
+    @MainActor
+    func testRadarOutlineViewUpdatesLocalizedAccessibilityLabelAndKeepsQuickLookDisabled() throws {
+        let model = RadarViewModel(rootNode: makeSyntheticTree())
+        let (window, outline) = try mountRealRadarWindow(viewModel: model, mode: .selectedDirectory)
+        defer { window.close() }
+
+        XCTAssertEqual(outline.accessibilityIdentifier(), "radar.outline.tree")
+        RadarOutlineViewRepresentable.applyAccessibility(to: outline, isEnglish: false)
+        XCTAssertEqual(outline.accessibilityLabel(), "空间目录树")
+        RadarOutlineViewRepresentable.applyAccessibility(to: outline, isEnglish: true)
+        XCTAssertEqual(outline.accessibilityLabel(), "Space directory tree")
+        RadarOutlineViewRepresentable.applyAccessibility(to: outline, isEnglish: false)
+        XCTAssertEqual(outline.accessibilityLabel(), "空间目录树")
+        XCTAssertNil(outline.onSpaceKeyPressed, "选定目录只读模式不得开启 Quick Look 空格触发")
+
+        let spaceEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+        ))
+        outline.keyDown(with: spaceEvent)
+        XCTAssertNil(model.lastQuickLookDecision)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    @MainActor
+    func testSelectedDirectoryEntryPresentationAndOffscreenMountStayReadOnly() throws {
+        let zhLocalization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let enLocalization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .en),
+            catalog: LocalizedCatalog.load()
+        )
+        let idleModel = RadarViewModel()
+        let zhView = SpaceRadarMapView(viewModel: idleModel, localization: zhLocalization, mode: .selectedDirectory)
+        let enView = SpaceRadarMapView(viewModel: idleModel, localization: enLocalization, mode: .selectedDirectory)
+
+        XCTAssertFalse(zhView.selectedDirectoryEntryPresentation.allowsFileActions)
+        XCTAssertEqual(zhView.selectedDirectoryEntryPresentation.actionTitle, "选择目录只读扫描")
+        XCTAssertEqual(zhView.selectedDirectoryEntryPresentation.emptyTitle, "尚未加载空间扫描结果")
+        XCTAssertNil(zhView.selectedDirectoryEntryPresentation.statusNotice)
+
+        XCTAssertFalse(enView.selectedDirectoryEntryPresentation.allowsFileActions)
+        XCTAssertEqual(enView.selectedDirectoryEntryPresentation.actionTitle, "Choose Directory & Scan")
+        XCTAssertEqual(enView.selectedDirectoryEntryPresentation.emptyTitle, "No Scan Loaded")
+        XCTAssertNil(enView.selectedDirectoryEntryPresentation.statusNotice)
+
+        XCTAssertEqual(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .cancelled, isEnglish: false), "扫描已取消。")
+        XCTAssertEqual(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .cancelled, isEnglish: true), "Scan cancelled.")
+        XCTAssertTrue(
+            try XCTUnwrap(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .permissionDenied, isEnglish: false))
+                .contains("没有所选目录的读取权限")
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .permissionDenied, isEnglish: true))
+                .contains("No read access")
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .unavailable, isEnglish: false))
+                .contains("无法读取所选目录")
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(SpaceRadarMapView.selectedDirectoryStatusNotice(for: .unavailable, isEnglish: true))
+                .contains("Could not read")
+        )
+
+        let treeModel = RadarViewModel(rootNode: makeSyntheticTree())
+        let (window, _) = try mountRealRadarWindow(viewModel: treeModel, mode: .selectedDirectory)
+        defer { window.close() }
+        treeModel.drillDown(to: "projects-dir")
+        XCTAssertEqual(treeModel.currentRootNode?.id, "projects-dir")
+        treeModel.navigateUp()
+        XCTAssertEqual(treeModel.currentRootNode?.id, "root")
+        XCTAssertFalse(treeModel.isScanning)
+        XCTAssertNil(treeModel.lastQuickLookDecision)
+        XCTAssertFalse(window.isVisible)
+    }
 }

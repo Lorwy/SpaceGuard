@@ -33,6 +33,14 @@ public struct TreemapBreadcrumbBar: View {
         self.onNavigateUp = onNavigateUp
     }
 
+    /// 返回面包屑路径的可访问性摘要文本。
+    nonisolated static func accessibilityPathSummary(breadcrumbs: [RadarTreeNode], isEnglish: Bool) -> String {
+        guard !breadcrumbs.isEmpty else {
+            return isEnglish ? "Root" : "根目录"
+        }
+        return breadcrumbs.map(\.name).joined(separator: " / ")
+    }
+
     public var body: some View {
         HStack(spacing: 8) {
             Button(action: onNavigateUp) {
@@ -41,6 +49,7 @@ public struct TreemapBreadcrumbBar: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!canNavigateUp)
+            .accessibilityHint(isEnglish ? "Return to parent folder" : "返回上一级目录")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
@@ -49,6 +58,7 @@ public struct TreemapBreadcrumbBar: View {
                             Image(systemName: "chevron.right")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                         }
 
                         Button {
@@ -71,9 +81,13 @@ public struct TreemapBreadcrumbBar: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(index == breadcrumbs.count - 1 ? .isSelected : [])
                     }
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(isEnglish ? "Folder path breadcrumbs" : "目录路径面包屑")
+            .accessibilityValue(Self.accessibilityPathSummary(breadcrumbs: breadcrumbs, isEnglish: isEnglish))
 
             Spacer(minLength: 0)
         }
@@ -119,6 +133,20 @@ public struct TreemapCanvasView: View {
         self.onDrillDown = onDrillDown
     }
 
+    /// 返回面积图空态的本地化标题与说明文案。
+    nonisolated static func emptyStateCopy(locale: Locale) -> (title: String, description: String) {
+        if locale.language.languageCode?.identifier == "en" {
+            return (
+                "No drawable items in this folder",
+                "Only folders or files with physical usage above 0 bytes are shown."
+            )
+        }
+        return (
+            "当前目录无可绘制占用条目",
+            "仅展示物理占用大于 0 字节的目录或文件。"
+        )
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             let canvasSize = geometry.size
@@ -130,10 +158,11 @@ public struct TreemapCanvasView: View {
 
             ZStack {
                 if items.isEmpty {
+                    let emptyCopy = Self.emptyStateCopy(locale: locale)
                     ContentUnavailableView(
-                        "当前目录无可绘制占用条目",
+                        emptyCopy.title,
                         systemImage: "square.grid.3x3",
-                        description: Text("仅展示物理占用大于 0 字节的目录或文件。")
+                        description: Text(emptyCopy.description)
                     )
                 } else {
                     Canvas { context, size in
