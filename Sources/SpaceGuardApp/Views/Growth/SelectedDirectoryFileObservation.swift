@@ -4,12 +4,14 @@ import Observation
 import SpaceGuardScanner
 import SwiftUI
 
-/// 只描述一次扫描所观察到的文件路径和时间，不推测历史首次出现。
+/// 只描述一次扫描所观察到的文件路径、大小和时间，不推测历史首次出现。
 struct SelectedDirectoryFileObservation: Sendable {
     struct Row: Sendable, Identifiable {
         let relativePath: String
         let observedAt: Date
         let createdAt: Date?
+        let logicalBytes: Int64?
+        let allocatedBytes: Int64?
         var id: Data { Data(relativePath.utf8) }
     }
 
@@ -17,8 +19,11 @@ struct SelectedDirectoryFileObservation: Sendable {
         case all, last24Hours, last7Days
     }
 
+    enum SortOrder: Hashable { case newest, allocated }
+
     static let displayLimit = 100
     let rows: [Row]
+    private let allocatedRows: [CreationWindow: [Row]]
     let observedPathCount: Int
     let hasCoverageGap: Bool
     let finishedAt: Date
@@ -34,9 +39,32 @@ struct SelectedDirectoryFileObservation: Sendable {
         }
     }
 
-    func displayedRows(_ window: CreationWindow) -> ArraySlice<Row> {
-        // 创建时间降序且未知在末尾；任一时间窗的匹配始终是同一排序的前缀。
-        rows.prefix(matchingCount(window))
+    func displayedRows(_ window: CreationWindow, order: SortOrder = .newest) -> ArraySlice<Row> {
+        if order == .allocated { return allocatedRows[window, default: []][...] }
+        // 时间窗口始终是时间榜的前缀，但大小榜必须先按窗口分别入榜。
+        return rows.prefix(matchingCount(window))
+    }
+
+    /// 单次遍历只保留四个有界榜单，不在结果中保存全量路径。
+    private static func retain(_ row: Row, in ranked: inout [Row], order: SortOrder) {
+        func precedes(_ other: Row) -> Bool {
+            if order == .allocated, row.allocatedBytes != other.allocatedBytes {
+                // 已验证的大小非负，因此未知一定排在实际零字节之后。
+                return (row.allocatedBytes ?? -1) > (other.allocatedBytes ?? -1)
+            }
+            if let lhs = row.createdAt, let rhs = other.createdAt, lhs != rhs { return lhs > rhs }
+            if (row.createdAt != nil) != (other.createdAt != nil) { return row.createdAt != nil }
+            return row.relativePath.utf8.lexicographicallyPrecedes(other.relativePath.utf8)
+        }
+        if ranked.count == displayLimit, let last = ranked.last, !precedes(last) { return }
+        var lower = 0
+        var upper = ranked.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if precedes(ranked[middle]) { upper = middle } else { lower = middle + 1 }
+        }
+        if ranked.count == displayLimit { ranked.removeLast() }
+        ranked.insert(row, at: lower)
     }
 
     init?(scan: ScanResult) {
@@ -49,7 +77,9 @@ struct SelectedDirectoryFileObservation: Sendable {
         var count24h = 0
         var count7d = 0
         let rootPrefix = Array((scan.rootPath + "/").utf8)
-        var eligible: [Row] = []
+        var observedCount = 0
+        var newest: [Row] = []
+        var bySize: [CreationWindow: [Row]] = [:]
         for entry in scan.entries {
             if Task.isCancelled { return nil }
             let node = entry.node
@@ -61,25 +91,32 @@ struct SelectedDirectoryFileObservation: Sendable {
             let createdAt = node.timestamps.createdAt.flatMap { date in
                 date.timeIntervalSinceReferenceDate.isFinite && date <= anchor ? date : nil
             }
-            if let createdAt {
-                if createdAt >= cutoff24Hours { count24h += 1 }
-                if createdAt >= cutoff7Days { count7d += 1 }
-            } else {
-                unknownCount += 1
-            }
-            eligible.append(Row(
+            let row = Row(
                 relativePath: relativePath,
                 observedAt: node.lastSeenAt,
-                createdAt: createdAt
-            ))
+                createdAt: createdAt,
+                logicalBytes: node.size.logicalBytes >= 0 ? node.size.logicalBytes : nil,
+                allocatedBytes: node.size.allocatedBytes >= 0 ? node.size.allocatedBytes : nil
+            )
+            observedCount += 1
+            Self.retain(row, in: &newest, order: .newest)
+            Self.retain(row, in: &bySize[.all, default: []], order: .allocated)
+            guard let createdAt else {
+                unknownCount += 1
+                continue
+            }
+            if createdAt >= cutoff7Days {
+                count7d += 1
+                Self.retain(row, in: &bySize[.last7Days, default: []], order: .allocated)
+            }
+            if createdAt >= cutoff24Hours {
+                count24h += 1
+                Self.retain(row, in: &bySize[.last24Hours, default: []], order: .allocated)
+            }
         }
-        eligible.sort {
-            if let lhs = $0.createdAt, let rhs = $1.createdAt, lhs != rhs { return lhs > rhs }
-            if ($0.createdAt != nil) != ($1.createdAt != nil) { return $0.createdAt != nil }
-            return $0.relativePath.utf8.lexicographicallyPrecedes($1.relativePath.utf8)
-        }
-        rows = Array(eligible.prefix(Self.displayLimit))
-        observedPathCount = eligible.count
+        rows = newest
+        allocatedRows = bySize
+        observedPathCount = observedCount
         finishedAt = anchor
         unknownCreationCount = unknownCount
         last24HoursCount = count24h
@@ -97,6 +134,7 @@ final class SelectedDirectoryFileObservationController {
     private(set) var selectedURL: URL?
     private(set) var result: SelectedDirectoryFileObservation?
     var creationWindow: SelectedDirectoryFileObservation.CreationWindow = .all
+    var sortOrder: SelectedDirectoryFileObservation.SortOrder = .newest
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private let load: Loader
@@ -144,6 +182,7 @@ final class SelectedDirectoryFileObservationController {
         worker = nil
         result = nil
         creationWindow = .all
+        sortOrder = .newest
     }
 }
 
@@ -161,8 +200,18 @@ private func selectedDirectoryObservation(_ url: URL) async throws -> SelectedDi
 struct SelectedDirectoryFileObservationView: View {
     let isEnglish: Bool
 
-    @State private var controller = SelectedDirectoryFileObservationController()
+    @State private var controller: SelectedDirectoryFileObservationController
     @State private var panel: NSOpenPanel?
+
+    init(isEnglish: Bool, controller: SelectedDirectoryFileObservationController = .init()) {
+        self.isEnglish = isEnglish
+        _controller = State(initialValue: controller)
+    }
+
+    func sizeLabel(_ bytes: Int64?) -> String {
+        guard let bytes else { return label("未知", "Unknown") }
+        return bytes.formatted(.number) + label(" 字节", " B")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -191,7 +240,7 @@ struct SelectedDirectoryFileObservationView: View {
             }
             if let result = controller.result {
                 let window = controller.creationWindow
-                let rows = result.displayedRows(window)
+                let rows = result.displayedRows(window, order: controller.sortOrder)
                 let matchingCount = result.matchingCount(window)
                 let outsideCount = result.observedPathCount - result.unknownCreationCount - matchingCount
                 Picker(label("按创建时间", "Filter by creation time"), selection: Binding(
@@ -202,6 +251,17 @@ struct SelectedDirectoryFileObservationView: View {
                     Text(label("近 24 小时", "Last 24 hours")).tag(SelectedDirectoryFileObservation.CreationWindow.last24Hours)
                     Text(label("近 7 天", "Last 7 days")).tag(SelectedDirectoryFileObservation.CreationWindow.last7Days)
                 }
+                Picker(label("排序", "Sort by"), selection: Binding(
+                    get: { controller.sortOrder },
+                    set: { controller.sortOrder = $0 }
+                )) {
+                    Text(label("创建时间最新", "Newest first")).tag(SelectedDirectoryFileObservation.SortOrder.newest)
+                    Text(label("已分配大小最大", "Largest allocated size")).tag(SelectedDirectoryFileObservation.SortOrder.allocated)
+                }
+                Text(label(
+                    "大小按路径显示。硬链接或克隆可能共享空间，已分配大小不代表可回收或已释放空间。",
+                    "Sizes are per path. Hard links or clones may share space. Allocated size is not reclaimable or freed space."
+                )).foregroundStyle(.secondary)
                 LabeledContent(label("时间范围截至本次观察完成", "Windows end at scan completion")) {
                     Text(result.finishedAt, format: .dateTime)
                 }
@@ -236,6 +296,8 @@ struct SelectedDirectoryFileObservationView: View {
                         ForEach(rows) { row in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(row.relativePath).font(.callout.monospaced()).textSelection(.enabled)
+                                LabeledContent(label("逻辑大小", "Logical size"), value: sizeLabel(row.logicalBytes))
+                                LabeledContent(label("已分配大小", "Allocated size"), value: sizeLabel(row.allocatedBytes))
                                 LabeledContent(label("本次观察", "Observed in this scan")) {
                                     Text(row.observedAt, format: .dateTime)
                                 }

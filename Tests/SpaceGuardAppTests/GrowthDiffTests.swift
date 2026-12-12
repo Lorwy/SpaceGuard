@@ -4082,6 +4082,52 @@ extension GrowthDiffTests {
         XCTAssertTrue(result.hasCoverageGap)
     }
 
+    func testCreationAllocatedRankingUsesEachWholeWindowBeforeTruncation() throws {
+        let anchor = Date(timeIntervalSince1970: 1_700_000_000)
+        let offsets: [TimeInterval?] = Array(repeating: -1, count: 100) + [-86_400, -604_800, -604_801]
+        let result = try XCTUnwrap(creationFilterObservation(completedAt: anchor, offsets: offsets, sizes: [
+            100: .init(logicalBytes: 8_000_000_000, allocatedBytes: 8_000_000_000),
+            101: .init(logicalBytes: 9_000_000_000, allocatedBytes: 9_000_000_000),
+            102: .init(logicalBytes: 10_000_000_000, allocatedBytes: 10_000_000_000)
+        ]))
+        XCTAssertTrue(result.hasCoverageGap)
+        for window in SelectedDirectoryFileObservation.CreationWindow.allCases {
+            let count = result.matchingCount(window)
+            let newest = result.displayedRows(window)
+            let ranked = result.displayedRows(window, order: .allocated)
+            XCTAssertEqual(newest.count, 100)
+            XCTAssertFalse(newest.contains { $0.relativePath == "file-100" })
+            XCTAssertEqual(ranked.count, 100)
+            XCTAssertEqual(ranked.first?.relativePath, "file-\(count - 1)")
+        }
+        XCTAssertEqual(result.matchingCount(.last24Hours), 101)
+        XCTAssertEqual(result.matchingCount(.last7Days), 102)
+        XCTAssertEqual(result.observedPathCount, 103)
+    }
+
+    func testCreationAllocatedRankingDistinguishesSparseZeroUnknownAndByteTies() throws {
+        let result = try XCTUnwrap(creationFilterObservation(
+            completedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            offsets: [-1, -2, -2, -3, nil, 1, 0, 0],
+            sizes: [
+                0: .init(logicalBytes: 1_000_000, allocatedBytes: 0),
+                4: .init(logicalBytes: 10, allocatedBytes: 10),
+                5: .init(logicalBytes: -1, allocatedBytes: 1),
+                6: .init(logicalBytes: 0, allocatedBytes: -1),
+                7: .init(logicalBytes: 1, allocatedBytes: Int64.min)
+            ], names: [1: "é", 2: "e\u{301}"]
+        ))
+        let ranked = Array(result.displayedRows(.all, order: .allocated))
+        XCTAssertEqual(ranked.map(\.id), ["file-4", "e\u{301}", "é", "file-3", "file-5", "file-0",
+                                         "file-6", "file-7"].map { Data($0.utf8) })
+        XCTAssertEqual(ranked.map(\.allocatedBytes), [10, 1, 1, 1, 1, 0, nil, nil])
+        XCTAssertEqual(ranked.map(\.logicalBytes), [10, 1, 1, 1, nil, 1_000_000, 0, 1])
+        XCTAssertEqual(result.unknownCreationCount, 2)
+        let day = result.displayedRows(.last24Hours, order: .allocated)
+        XCTAssertEqual(day.count, 6)
+        XCTAssertTrue(day.allSatisfy { $0.createdAt != nil })
+    }
+
     @MainActor
     func testCreationWindowSwitchDoesNotReloadAndChangingFolderResetsState() async throws {
         let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
@@ -4089,15 +4135,27 @@ extension GrowthDiffTests {
         let second = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [nil]))
         let source = URL(fileURLWithPath: "/synthetic-growth-first")
         let destination = URL(fileURLWithPath: "/synthetic-growth-second")
-        let controller = SelectedDirectoryFileObservationController { url in url == source ? first : second }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let controller = SelectedDirectoryFileObservationController { url in
+            calls.withLock { $0 += 1 }
+            return url == source ? first : second
+        }
         controller.select(source)
         let initial = try XCTUnwrap(controller.observe())
         await initial.value
+        XCTAssertEqual(controller.sortOrder, .newest)
+        controller.sortOrder = .allocated
+        for window in SelectedDirectoryFileObservation.CreationWindow.allCases {
+            controller.creationWindow = window
+            XCTAssertEqual(controller.result?.displayedRows(window, order: controller.sortOrder).count, 1)
+        }
+        XCTAssertEqual(calls.withLock { $0 }, 1)
         controller.creationWindow = .last24Hours
         XCTAssertEqual(controller.result?.matchingCount(controller.creationWindow), 1)
         XCTAssertEqual(controller.phase, .completed)
         controller.select(destination)
         XCTAssertEqual(controller.creationWindow, .all)
+        XCTAssertEqual(controller.sortOrder, .newest)
         XCTAssertNil(controller.result)
         let next = try XCTUnwrap(controller.observe())
         await next.value
@@ -4105,13 +4163,48 @@ extension GrowthDiffTests {
         XCTAssertEqual(controller.result?.matchingCount(.last24Hours), 0)
     }
 
-    private func creationFilterObservation(completedAt: Date, offsets: [TimeInterval?]) -> SelectedDirectoryFileObservation? {
+    @MainActor
+    func testCreationAllocatedOrderOffscreenLabelsAndCancellation() async throws {
+        _ = NSApplication.shared
+        let fixture = try XCTUnwrap(creationFilterObservation(
+            completedAt: Date(timeIntervalSince1970: 1_700_000_000), offsets: [-1, nil],
+            sizes: [0: .init(logicalBytes: -1, allocatedBytes: 0)]
+        ))
+        for english in [true, false] {
+            let controller = SelectedDirectoryFileObservationController { _ in fixture }
+            controller.select(URL(fileURLWithPath: "/synthetic-growth", isDirectory: true))
+            await controller.observe()?.value
+            controller.sortOrder = .allocated
+            controller.creationWindow = .last7Days
+            let view = SelectedDirectoryFileObservationView(isEnglish: english, controller: controller)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 540, height: 600)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(host.window)
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertEqual(view.sizeLabel(nil), english ? "Unknown" : "未知")
+            XCTAssertEqual(view.sizeLabel(0), 0.formatted(.number) + (english ? " B" : " 字节"))
+            let pending = try XCTUnwrap(controller.observe())
+            controller.sortOrder = .allocated
+            controller.creationWindow = .last24Hours
+            controller.cancel()
+            await pending.value
+            XCTAssertNil(controller.result)
+            XCTAssertEqual(controller.phase, .cancelled)
+            XCTAssertEqual(controller.sortOrder, .newest)
+            XCTAssertEqual(controller.creationWindow, .all)
+        }
+    }
+
+    private func creationFilterObservation(
+        completedAt: Date, offsets: [TimeInterval?], sizes: [Int: SizeMetrics] = [:], names: [Int: String] = [:]
+    ) -> SelectedDirectoryFileObservation? {
         let root = "/synthetic-growth"
         let entries = offsets.enumerated().map { index, offset in
-            let name = "file-\(index)"
+            let name = names[index] ?? "file-\(index)"
             let node = FileNode(
                 name: name, path: "\(root)/\(name)", identity: .init(volumeID: 1, fileID: UInt64(index + 2)),
-                fileType: .regularFile, size: .init(logicalBytes: 1, allocatedBytes: 1),
+                fileType: .regularFile, size: sizes[index] ?? .init(logicalBytes: 1, allocatedBytes: 1),
                 timestamps: .init(createdAt: offset.map { completedAt.addingTimeInterval($0) }, firstSeenAt: completedAt),
                 lastSeenAt: completedAt, permissionState: .accessible
             )
