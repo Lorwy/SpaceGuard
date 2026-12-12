@@ -813,6 +813,239 @@ struct ScannerTests {
             permissionState: .accessible
         )
     }
+
+    @Test("宽目录树保持 FIFO 访问顺序、深度截断、硬链接去重与覆盖缺口并记录耗时内存趋势（#283）")
+    func wideTreePreservesFIFODepthHardlinksGapsAndRecordsTrend() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let widths = [1_000, 5_000, 20_000]
+        let clock = ContinuousClock()
+
+        func currentResidentBytes() -> UInt64 {
+            var info = mach_task_basic_info()
+            var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPointer in
+                    task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), intPointer, &count)
+                }
+            }
+            return result == KERN_SUCCESS ? info.resident_size : 0
+        }
+
+        for width in widths {
+            let rootPath = "/virtual/wide-tree-\(width)"
+            let rootMeta = makeMockMetadata(
+                path: rootPath,
+                name: "wide-tree-\(width)",
+                identity: FileIdentity(volumeID: 77, fileID: 1),
+                fileType: .directory,
+                now: now
+            )
+
+            var childrenByPath: [String: Result<[PosixSampledMetadata], SpaceGuardError>] = [:]
+            var rootChildren: [PosixSampledMetadata] = []
+            rootChildren.reserveCapacity(width)
+            var expectedFIFO: [String] = [rootPath]
+            expectedFIFO.reserveCapacity(width + 2)
+            var nestedPaths: [String] = []
+
+            var nextFileID: UInt64 = 10
+            for index in 0..<width {
+                let dirPath = "\(rootPath)/dir-\(index)"
+                let dirMeta = makeMockMetadata(
+                    path: dirPath,
+                    name: "dir-\(index)",
+                    identity: FileIdentity(volumeID: 77, fileID: nextFileID),
+                    fileType: .directory,
+                    now: now
+                )
+                nextFileID += 1
+                rootChildren.append(dirMeta)
+                expectedFIFO.append(dirPath)
+
+                if index == 0 {
+                    // 在首目录挂载一个普通文件与一个同 inode 硬链接，验证物理字节仅计一次
+                    let fileA = makeMockMetadata(
+                        path: "\(dirPath)/shared-a.bin",
+                        name: "shared-a.bin",
+                        identity: FileIdentity(volumeID: 77, fileID: 9_000_001),
+                        fileType: .regularFile,
+                        logicalBytes: 4096,
+                        allocatedBytes: 4096,
+                        linkCount: 2,
+                        now: now
+                    )
+                    let fileB = makeMockMetadata(
+                        path: "\(dirPath)/shared-b.bin",
+                        name: "shared-b.bin",
+                        identity: FileIdentity(volumeID: 77, fileID: 9_000_001),
+                        fileType: .regularFile,
+                        logicalBytes: 4096,
+                        allocatedBytes: 4096,
+                        linkCount: 2,
+                        now: now
+                    )
+                    let nestedDirPath = "\(dirPath)/nested"
+                    let nestedDir = makeMockMetadata(
+                        path: nestedDirPath,
+                        name: "nested",
+                        identity: FileIdentity(volumeID: 77, fileID: 9_000_002),
+                        fileType: .directory,
+                        now: now
+                    )
+                    childrenByPath[dirPath] = .success([fileA, fileB, nestedDir])
+                    nestedPaths.append(nestedDirPath)
+                } else if index == 1 {
+                    childrenByPath[dirPath] = .failure(.permissionDenied(path: dirPath, errnoCode: EACCES))
+                } else {
+                    childrenByPath[dirPath] = .success([])
+                }
+            }
+            childrenByPath[rootPath] = .success(rootChildren)
+            expectedFIFO.append(contentsOf: nestedPaths)
+
+            let sampler = MockFileSystemSampler(
+                metadataByPath: [rootPath: rootMeta],
+                childrenByPath: childrenByPath
+            )
+            let scanner = ScannerActor(sampler: sampler)
+            let rssBefore = currentResidentBytes()
+            let started = clock.now
+            let result = try await scanner.scan(
+                rootURL: URL(fileURLWithPath: rootPath, isDirectory: true),
+                configuration: ScanConfiguration(yieldIntervalDirectories: max(1, width / 4)),
+                storage: nil
+            )
+            let elapsed = started.duration(to: clock.now)
+            let rssAfter = currentResidentBytes()
+            let elapsedMs = Double(elapsed.components.seconds) * 1_000.0
+                + Double(elapsed.components.attoseconds) / 1e15
+            let rssDeltaMB = Double(Int64(rssAfter) - Int64(rssBefore)) / (1024.0 * 1024.0)
+            print("[WideTreeBenchmark] width=\(width) elapsed_ms=\(String(format: "%.2f", elapsedMs)) rss_delta_mb=\(String(format: "%.2f", rssDeltaMB))")
+
+            #expect(sampler.listedPaths == expectedFIFO)
+            #expect(result.status == .completed)
+            #expect(result.entries.filter { $0.node.fileType == .directory }.count == width + 2)
+            #expect(result.entries.filter { $0.node.fileType == .regularFile }.count == 2)
+            #expect(result.deduplicatedAllocatedBytes == 4096)
+            #expect(result.inaccessibleCount == 1)
+            #expect(result.coverageReasons.contains(.hasInaccessiblePaths))
+
+            if width == 1_000 {
+                // 验证 maxDepth: 1 截断语义在宽树下保持一致
+                let depthSampler = MockFileSystemSampler(
+                    metadataByPath: [rootPath: rootMeta],
+                    childrenByPath: childrenByPath
+                )
+                let depthScanner = ScannerActor(sampler: depthSampler)
+                let depthResult = try await depthScanner.scan(
+                    rootURL: URL(fileURLWithPath: rootPath, isDirectory: true),
+                    configuration: ScanConfiguration(maxDepth: 1, yieldIntervalDirectories: 256),
+                    storage: nil
+                )
+                #expect(depthResult.coverageScope == .depthTruncated)
+                #expect(depthResult.coverageReasons.contains(.depthTruncated))
+                #expect(depthSampler.listedPaths == [rootPath])
+            }
+        }
+    }
+
+    @Test("宽目录树暂停与取消保持终态语义且不污染下一次扫描（#283）")
+    func wideTreePauseAndCancelKeepTerminalSemantics() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let width = 1_000
+        let rootPath = "/virtual/wide-cancel"
+        let rootMeta = makeMockMetadata(
+            path: rootPath,
+            name: "wide-cancel",
+            identity: FileIdentity(volumeID: 78, fileID: 1),
+            fileType: .directory,
+            now: now
+        )
+        var childrenByPath: [String: Result<[PosixSampledMetadata], SpaceGuardError>] = [:]
+        var rootChildren: [PosixSampledMetadata] = []
+        for index in 0..<width {
+            let dirPath = "\(rootPath)/d-\(index)"
+            rootChildren.append(
+                makeMockMetadata(
+                    path: dirPath,
+                    name: "d-\(index)",
+                    identity: FileIdentity(volumeID: 78, fileID: UInt64(10 + index)),
+                    fileType: .directory,
+                    now: now
+                )
+            )
+            childrenByPath[dirPath] = .success([])
+        }
+        childrenByPath[rootPath] = .success(rootChildren)
+
+        let sampler = MockFileSystemSampler(metadataByPath: [rootPath: rootMeta], childrenByPath: childrenByPath)
+        let scanner = ScannerActor(sampler: sampler)
+        let enteredGate = BoundedScannerGate<Void>(label: "wide.pause.entered")
+        let scanTask = Task<ScanResult, Error> {
+            try await scanner.scan(
+                rootURL: URL(fileURLWithPath: rootPath, isDirectory: true),
+                configuration: ScanConfiguration(yieldIntervalDirectories: 16),
+                storage: nil,
+                onProgress: { _ in
+                    enteredGate.finish(.success(()))
+                }
+            )
+        }
+        try await enteredGate.wait(timeoutSeconds: 2.0)
+        await scanner.pause()
+        await scanner.cancel()
+        let cancelledResult = try await scanTask.value
+        #expect(cancelledResult.status == .cancelled)
+        #expect(cancelledResult.coverageScope.isComplete == false)
+        #expect(cancelledResult.coverageReasons.contains(.cancelled))
+
+        // 同实例下一次宽树扫描应正常完成
+        let nextSampler = MockFileSystemSampler(metadataByPath: [rootPath: rootMeta], childrenByPath: childrenByPath)
+        let nextScanner = ScannerActor(sampler: nextSampler)
+        let completedResult = try await nextScanner.scan(
+            rootURL: URL(fileURLWithPath: rootPath, isDirectory: true),
+            configuration: ScanConfiguration(yieldIntervalDirectories: 128),
+            storage: nil
+        )
+        #expect(completedResult.status == .completed)
+        #expect(completedResult.entries.filter { $0.node.fileType == .directory }.count == width + 1)
+    }
+
+    @Test("BoundedFIFOQueue 保持 FIFO、有界前缀压缩与清空回收（#283）")
+    func boundedFIFOQueueCompactsAndReleases() {
+        var queue = BoundedFIFOQueue<Int>(compactionThreshold: 8)
+        #expect(queue.isEmpty)
+        #expect(queue.count == 0)
+        #expect(queue.dequeue() == nil)
+
+        for value in 0..<20 {
+            queue.enqueue(value)
+        }
+        #expect(queue.count == 20)
+        #expect(queue.backingStorageCount == 20)
+
+        var popped: [Int] = []
+        for _ in 0..<10 {
+            if let item = queue.dequeue() {
+                popped.append(item)
+            }
+        }
+        #expect(popped == Array(0..<10))
+        #expect(queue.count == 10)
+        // head(10) >= threshold(8) 且 10 * 2 >= 20，已触发前缀压缩
+        #expect(queue.backingStorageCount == 10)
+
+        for value in 20..<24 {
+            queue.enqueue(value)
+        }
+        while let item = queue.dequeue() {
+            popped.append(item)
+        }
+        #expect(popped == Array(0..<24))
+        #expect(queue.isEmpty)
+        #expect(queue.count == 0)
+        #expect(queue.backingStorageCount == 0)
+    }
 }
 
 // MARK: - 测试辅助工具与注入适配器
