@@ -948,18 +948,26 @@ struct OwnershipGraphTests {
 
             let sharedNodeID = try #require(pathToNodeID[canonicalSharedPath])
             let sharedEdges = try await ledger2.ownershipEdges(fileNodeID: sharedNodeID)
+            let persistedToolA = try await ledger2.appIdentities(bundleID: "com.example.toola")
+            let persistedToolB = try await ledger2.appIdentities(bundleID: "com.example.toolb")
+            let toolAAppID = try #require(persistedToolA.first?.id)
+            let toolBAppID = try #require(persistedToolB.first?.id)
             #expect(sharedEdges.count == 2)
             #expect(sharedEdges.allSatisfy { $0.evidence == .references })
+            #expect(Set(sharedEdges.map(\.appIdentityID)) == Set([toolAAppID, toolBAppID]))
 
             let containerNodeID = try #require(pathToNodeID[canonicalToolAContainerPath])
             let containerEdges = try await ledger2.ownershipEdges(fileNodeID: containerNodeID)
             #expect(containerEdges.count == 1)
             #expect(containerEdges.first?.evidence == .ownedBy)
+            #expect(containerEdges.map(\.appIdentityID) == [toolAAppID])
 
+            let copy1AppID = try #require(persistedEditors.first { $0.app.installation.fileID == copy1ID.fileID }?.id)
             let copy1NodeID = try #require(pathToNodeID[copy1Result.record.bundlePath])
             let copy1Edges = try await ledger2.ownershipEdges(fileNodeID: copy1NodeID)
             #expect(copy1Edges.count == 1)
             #expect(copy1Edges.first?.evidence == .ownedBy)
+            #expect(copy1Edges.map(\.appIdentityID) == [copy1AppID])
             try await ledger2.close()
         } catch {
             try? await ledger2.close()
@@ -1065,8 +1073,9 @@ struct OwnershipGraphTests {
         )
         let ledger = try FeatureLedger(databaseURL: sandbox.databaseURL)
         let groupNodeID = try #require(pathToNodeID[canonicalGroupPath])
+        let persistedAppIDs: [AppInstallationKey: Int64]
         do {
-            _ = try await graph.persist(to: ledger, fileNodeIDsByPath: pathToNodeID)
+            persistedAppIDs = try await graph.persist(to: ledger, fileNodeIDsByPath: pathToNodeID)
             try await ledger.close()
         } catch {
             try? await ledger.close()
@@ -1079,12 +1088,17 @@ struct OwnershipGraphTests {
             let persistedReaders = try await reopenedLedger.appIdentities(bundleID: "com.example.suitereader")
             #expect(persistedWriters.count == 1)
             #expect(persistedReaders.count == 1)
+            let writerAppID = try #require(persistedWriters.first?.id)
+            let readerAppID = try #require(persistedReaders.first?.id)
             #expect(persistedWriters.first?.app.teamID == "TEAMSUITE1")
             #expect(persistedReaders.first?.app.teamID == "TEAMSUITE1")
+            #expect(writerAppID == persistedAppIDs[AppInstallationKey(installation: writerID, bundleID: "com.example.suitewriter")])
+            #expect(readerAppID == persistedAppIDs[AppInstallationKey(installation: readerID, bundleID: "com.example.suitereader")])
 
             let edges = try await reopenedLedger.ownershipEdges(fileNodeID: groupNodeID)
             #expect(edges.count == 2)
             #expect(edges.allSatisfy { $0.evidence == .sharedBy })
+            #expect(Set(edges.map(\.appIdentityID)) == Set([writerAppID, readerAppID]))
             try await reopenedLedger.close()
         } catch {
             try? await reopenedLedger.close()
@@ -1092,26 +1106,12 @@ struct OwnershipGraphTests {
         }
     }
 
-    @Test("生产作用域只读信号读取器到反向共享阻断图及跨连接 SQLite 账本端到端闭环（#69）")
+    @Test("生产作用域只读信号读取器到反向共享阻断图及跨连接 SQLite 账本正常端到端闭环（#69）")
     func tempDirectoryProductionScopedReadersFullEndToEndBlockingAndLedgerReopen() async throws {
         let sandbox = try TempFixtureSandbox()
         defer { sandbox.cleanup() }
 
-        let outsideDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SpaceGuardE2EOutside-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: outsideDir) }
-        let outsidePlistURL = outsideDir.appendingPathComponent("outside-receipt.plist")
-        try sandbox.writePlist(
-            [
-                "PackageIdentifier": "com.example.outside",
-                "InstallPrefixPath": outsideDir.path,
-                "OwnedPaths": ["Library/Caches/com.example.outside"]
-            ],
-            to: outsidePlistURL
-        )
-
-        // 1. 在隔离临时目录构造模拟 App 副本、独立 App、沙盒容器、共享组件目录及混入异常收据的目录
+        // 1. 纯正常隔离临时夹具：模拟 App 副本、独立 App、沙盒容器、共享组件目录与合法收据
         let copy1URL = try sandbox.createMockApp(
             relativePath: "Apps/Copy1/NotesPro.app",
             bundleID: "com.example.notespro",
@@ -1162,12 +1162,6 @@ struct OwnershipGraphTests {
             ],
             to: receiptsDir.appendingPathComponent("com.example.beta.plist")
         )
-        // 混入损坏 plist 与逃逸符号链接，验证覆盖度降级但不削弱共享/副本 R4 阻断
-        try Data("invalid-plist-body".utf8).write(to: receiptsDir.appendingPathComponent("corrupt.plist"))
-        try FileManager.default.createSymbolicLink(
-            at: receiptsDir.appendingPathComponent("escape.plist"),
-            withDestinationURL: outsidePlistURL
-        )
 
         // 2. 显式组合全部 4 个生产只读作用域信号读取器
         let collector = AppIdentitySignalCollector(
@@ -1178,7 +1172,7 @@ struct OwnershipGraphTests {
         )
         let receiptBatch = try collector.loadReceipts(fromDirectoryURL: receiptsDir)
         #expect(receiptBatch.receipts.count == 2)
-        #expect(receiptBatch.readFailures.count == 2)
+        #expect(receiptBatch.readFailures.isEmpty)
 
         let copy1ID = try sandbox.root.inspectDirectoryIdentity(at: copy1URL).identity
         let copy2ID = try sandbox.root.inspectDirectoryIdentity(at: copy2URL).identity
@@ -1203,7 +1197,7 @@ struct OwnershipGraphTests {
         #expect(copy1Result.record.identity.teamID == nil)
         #expect(alphaResult.record.containers.count == 1)
 
-        // 3. 构建反向共享冲突阻断图
+        // 3. 构建反向共享冲突阻断图（正常完整覆盖）
         var builder = OwnershipGraphBuilder(
             discoveryCoverage: .complete,
             denylist: HardcodedDenylist(homeDirectory: virtualHome)
@@ -1213,21 +1207,9 @@ struct OwnershipGraphTests {
             builder.addCollectionResult(result)
         }
         let graph = builder.build()
+        #expect(graph.discoveryCoverage == .complete)
+        #expect(!graph.hasCoverageGap)
 
-        // 损坏/逃逸收据必须导致覆盖度降级，未知项保守落入 uncertainDueToCoverageGap
-        #expect(graph.discoveryCoverage == .incomplete)
-        #expect(graph.hasCoverageGap)
-        let unknownCacheAssessment = graph.assess(
-            target: CandidateTargetInput(
-                path: "\(sandbox.root.canonicalPath)/Library/Caches/com.example.unknown",
-                isDirectory: true, kind: .caches, baseRisk: .r1
-            ),
-            at: fixedDate
-        )
-        #expect(unknownCacheAssessment.ownershipClassification == .uncertainDueToCoverageGap)
-        #expect(!unknownCacheAssessment.defaultSelected)
-
-        // 即使覆盖度不完整，同 Bundle 副本与收据共享组件依然必须触发 R4 强制阻断
         let duplicateAssessment = graph.assess(
             target: CandidateTargetInput(
                 path: "\(virtualHome)/Library/Caches/com.example.notespro",
@@ -1264,7 +1246,7 @@ struct OwnershipGraphTests {
         )
         #expect(!containerAssessment.defaultSelected)
 
-        // 4. 临时 SQLite 幂等双写落库并显式关闭后跨连接重开复核
+        // 4. 临时 SQLite 幂等双写落库并显式关闭后跨连接重开复核精确 appIdentityID 归属
         let sharedIdentity = try sandbox.root.inspectDirectoryIdentity(at: sharedComponentURL).identity
         let containerIdentity = try sandbox.root.inspectDirectoryIdentity(at: alphaContainerURL).identity
         let pathToNodeID = try await sandbox.seedFileNodes([
@@ -1294,20 +1276,125 @@ struct OwnershipGraphTests {
             #expect(persistedCopies.count == 2)
             #expect(Set(persistedCopies.map(\.app.installation.fileID)) == Set([copy1ID.fileID, copy2ID.fileID]))
 
+            let alphaAppID = try #require(firstIDs[AppInstallationKey(installation: alphaID, bundleID: "com.example.alpha")])
+            let betaAppID = try #require(firstIDs[AppInstallationKey(installation: betaID, bundleID: "com.example.beta")])
+            #expect(try await ledger2.appIdentities(bundleID: "com.example.alpha").first?.id == alphaAppID)
+            #expect(try await ledger2.appIdentities(bundleID: "com.example.beta").first?.id == betaAppID)
+
             let sharedNodeID = try #require(pathToNodeID[canonicalSharedPath])
             let sharedEdges = try await ledger2.ownershipEdges(fileNodeID: sharedNodeID)
             #expect(sharedEdges.count == 2)
             #expect(sharedEdges.allSatisfy { $0.evidence == .references })
+            #expect(Set(sharedEdges.map(\.appIdentityID)) == Set([alphaAppID, betaAppID]))
 
             let containerNodeID = try #require(pathToNodeID[canonicalAlphaContainerPath])
             let containerEdges = try await ledger2.ownershipEdges(fileNodeID: containerNodeID)
             #expect(containerEdges.count == 1)
             #expect(containerEdges.first?.evidence == .ownedBy)
+            #expect(containerEdges.map(\.appIdentityID) == [alphaAppID])
             try await ledger2.close()
         } catch {
             try? await ledger2.close()
             throw error
         }
+    }
+
+    @Test("异常收据导致的覆盖缺失降级绝不削弱共享组件与副本的 R4 强制阻断（#69）")
+    func tempDirectoryProductionScopedReadersDegradeCoverageWithoutWeakeningBlocking() throws {
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardE2EOutside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+        let outsidePlistURL = outsideDir.appendingPathComponent("outside-receipt.plist")
+        try sandbox.writePlist(
+            [
+                "PackageIdentifier": "com.example.outside",
+                "InstallPrefixPath": outsideDir.path,
+                "OwnedPaths": ["Library/Caches/com.example.outside"]
+            ],
+            to: outsidePlistURL
+        )
+
+        let copy1URL = try sandbox.createMockApp(relativePath: "Apps/Copy1/NotesPro.app", bundleID: "com.example.notespro", displayName: "NotesPro")
+        let copy2URL = try sandbox.createMockApp(relativePath: "Apps/Copy2/NotesPro.app", bundleID: "com.example.notespro", displayName: "NotesPro")
+        let alphaURL = try sandbox.createMockApp(relativePath: "Apps/Alpha.app", bundleID: "com.example.alpha", displayName: "Alpha")
+        let betaURL = try sandbox.createMockApp(relativePath: "Apps/Beta.app", bundleID: "com.example.beta", displayName: "Beta")
+        let sharedComponentURL = try sandbox.createDirectory(relativePath: "Library/Application Support/SharedCore/Engine.framework")
+
+        let receiptsDir = try sandbox.createDirectory(relativePath: "Receipts")
+        for pkg in ["com.example.alpha", "com.example.beta"] {
+            try sandbox.writePlist(
+                [
+                    "PackageIdentifier": pkg,
+                    "InstallPrefixPath": sandbox.root.canonicalPath,
+                    "OwnedPaths": ["Library/Application Support/SharedCore/Engine.framework"]
+                ],
+                to: receiptsDir.appendingPathComponent("\(pkg).plist")
+            )
+        }
+        try Data("invalid-plist-body".utf8).write(to: receiptsDir.appendingPathComponent("corrupt.plist"))
+        try FileManager.default.createSymbolicLink(
+            at: receiptsDir.appendingPathComponent("escape.plist"),
+            withDestinationURL: outsidePlistURL
+        )
+
+        let collector = sandbox.makeFixtureCollector()
+        let receiptBatch = try collector.loadReceipts(fromDirectoryURL: receiptsDir)
+        #expect(receiptBatch.receipts.count == 2)
+        #expect(receiptBatch.readFailures.count == 2)
+
+        var builder = OwnershipGraphBuilder(
+            discoveryCoverage: .complete,
+            denylist: HardcodedDenylist(homeDirectory: virtualHome)
+        )
+        builder.addReceiptBatchFailures(receiptBatch)
+        for appURL in [copy1URL, copy2URL, alphaURL, betaURL] {
+            let appID = try sandbox.root.inspectDirectoryIdentity(at: appURL).identity
+            builder.addCollectionResult(
+                try collector.collectAppRecord(
+                    installation: appID, atAppURL: appURL, receipts: receiptBatch.receipts, observedAt: fixedDate
+                )
+            )
+        }
+        let graph = builder.build()
+
+        #expect(graph.discoveryCoverage == .incomplete)
+        #expect(graph.hasCoverageGap)
+        let unknownAssessment = graph.assess(
+            target: CandidateTargetInput(
+                path: "\(sandbox.root.canonicalPath)/Library/Caches/com.example.unknown",
+                isDirectory: true, kind: .caches, baseRisk: .r1
+            ),
+            at: fixedDate
+        )
+        #expect(unknownAssessment.ownershipClassification == .uncertainDueToCoverageGap)
+        #expect(!unknownAssessment.defaultSelected)
+
+        let duplicateAssessment = graph.assess(
+            target: CandidateTargetInput(
+                path: "\(virtualHome)/Library/Caches/com.example.notespro",
+                isDirectory: true, kind: .caches, associatedBundleID: "com.example.notespro", baseRisk: .r1
+            ),
+            at: fixedDate
+        )
+        #expect(duplicateAssessment.conflictState == .duplicateBundleCopy)
+        #expect(duplicateAssessment.effectiveRisk == .r4)
+        #expect(duplicateAssessment.isBlockedFromSelection)
+
+        let canonicalSharedPath = try sandbox.root.resolveRelativeComponents(for: sharedComponentURL).canonicalTargetPath
+        let sharedAssessment = graph.assess(
+            target: CandidateTargetInput(
+                path: canonicalSharedPath, isDirectory: true, kind: .applicationSupport, baseRisk: .r1
+            ),
+            at: fixedDate
+        )
+        #expect(sharedAssessment.conflictState == .sharedComponent)
+        #expect(sharedAssessment.effectiveRisk == .r4)
+        #expect(sharedAssessment.isBlockedFromSelection)
+        #expect(sharedAssessment.referencingApps.count == 2)
     }
 
     @Test func tempDirectoryCorruptAndEscapingFixturesDegradeCoverageToIncomplete() throws {
