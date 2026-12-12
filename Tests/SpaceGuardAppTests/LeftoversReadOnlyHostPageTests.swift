@@ -595,6 +595,13 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertEqual(confirmed, 1)
         XCTAssertEqual(samples.loadState, .unselected)
 
+        cache.clear()
+        guard case .idle = cache.phase else { return XCTFail("清除后不能显示旧结果") }
+        XCTAssertNotNil(app.appInfo, "清除目录结果不应撤销已确认的 App")
+        XCTAssertNil(cache.confirm(), "清除后不能复用先前目录的确认")
+        let countAfterClear = await cacheProbe.count
+        XCTAssertEqual(countAfterClear, 1, "清除结果不能再读一次")
+
         try switchCacheSource(in: host, to: 0)
         XCTAssertNil(app.appInfo)
         try switchCacheSource(in: host, to: 1)
@@ -660,6 +667,11 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                 .empty, .incomplete, .cancelled, .unavailable, .invalidated, match
             ]
             XCTAssertEqual(Set(outcomes.map(page.cacheEvidenceMessage)).count, outcomes.count)
+            XCTAssertEqual(LeftoversReadOnlyHostPage.localCacheFolderHint, "~/Library/Caches")
+            XCTAssertTrue(page.cacheFolderNavigationMessage.contains("⌘⇧G"))
+            XCTAssertEqual(page.cacheEvidenceMessage(.unavailable), language == .en
+                ? "This check could not be completed. You can choose the folder again."
+                : "本次检查未完成，可以重新选择目录")
             XCTAssertTrue(page.visibleRows.isEmpty)
         }
     }

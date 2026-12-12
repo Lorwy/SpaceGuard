@@ -786,10 +786,17 @@ struct LeftoversReadOnlyHostPage: View {
         active?.cancel(nil)
     }
 
+    static let localCacheFolderHint = "~/Library/Caches"
+
+    var cacheFolderNavigationMessage: String {
+        isEnglish ? "In the folder picker, press ⌘⇧G, enter the path below, and choose that folder."
+                  : "在目录选择框按 ⌘⇧G，输入下方路径并选择该文件夹。"
+    }
+
     private var localCacheSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(isEnglish ? "Read only: inspect names one level below your local Library/Caches folder after two confirmations. No file contents, ownership check or cleanup."
-                 : "只读：分别确认应用与本机 Library/Caches 目录后，仅查看一层名称。不读取文件内容，不判断归属，不提供清理。")
+            Text(isEnglish ? "Read only: confirm the app and your own cache folder to inspect one level of names. No file contents, ownership check or cleanup."
+                 : "只读：分别确认应用与当前用户的缓存目录后，仅查看一层名称。不读取文件内容，不判断归属，不提供清理。")
                 .foregroundStyle(.secondary)
 
             SelectedLocalAppPreviewPage(controller: cachePreview.app, embedded: true) {
@@ -797,6 +804,8 @@ struct LeftoversReadOnlyHostPage: View {
                 cachePreview.clear()
             }
             if cachePreview.app.appInfo != nil {
+                Text(verbatim: cacheFolderNavigationMessage).foregroundStyle(.secondary)
+                Text(verbatim: Self.localCacheFolderHint).font(.body.monospaced()).textSelection(.enabled)
                 Button(isEnglish ? "Choose local cache folder" : "选择本机缓存目录", action: pickCache)
                     .disabled(cachePanel != nil)
                 switch cachePreview.phase {
@@ -814,6 +823,7 @@ struct LeftoversReadOnlyHostPage: View {
                     Button(isEnglish ? "Cancel check" : "取消检查") { cachePreview.cancel() }
                 case let .observed(outcome):
                     localCacheEvidence(outcome)
+                    Button(isEnglish ? "Clear check result" : "清除检查结果") { cachePreview.clear() }
                 }
             }
         }
@@ -828,7 +838,7 @@ struct LeftoversReadOnlyHostPage: View {
         case .incomplete: isEnglish ? "The folder could not be checked completely." : "目录观测不完整"
         case .cancelled: isEnglish ? "Check cancelled." : "已取消检查"
         case .invalidated: isEnglish ? "The selected scope changed. Choose the folder again." : "所选范围已失效，请重新选择目录"
-        case .unavailable: isEnglish ? "Check unavailable. Choose your local Library/Caches folder." : "无法检查，请选择本机 Library/Caches 目录"
+        case .unavailable: isEnglish ? "This check could not be completed. You can choose the folder again." : "本次检查未完成，可以重新选择目录"
         }
     }
 
