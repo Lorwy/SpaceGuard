@@ -48,6 +48,18 @@ struct OverviewExamplePage: View {
         }
     }
 
+    /// 示例总览页固定使用被动只读说明模式，不暴露 FDA 操作入口。
+    static let fdaPresentationMode: LocalFDAPresentationMode = .passiveNoticeOnly
+
+    /// 生产渲染实际消费的本机权限被动说明组件。
+    var fdaNoticeSection: LocalFDAGuideSection {
+        LocalFDAGuideSection(
+            fdaChecker: fdaChecker,
+            localization: localization,
+            mode: Self.fdaPresentationMode
+        )
+    }
+
     private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
 
     private var exampleContent: some View {
@@ -59,10 +71,7 @@ struct OverviewExamplePage: View {
 
             OverviewDashboardView(viewModel: viewModel, presentation: .example) {
                 VStack(alignment: .leading, spacing: 14) {
-                    LocalFDAGuideSection(
-                        fdaChecker: fdaChecker,
-                        localization: localization
-                    )
+                    fdaNoticeSection
                     Divider()
                 }
             }

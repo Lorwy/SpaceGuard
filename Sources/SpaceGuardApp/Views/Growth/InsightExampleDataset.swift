@@ -462,11 +462,62 @@ struct InsightExampleBanner: View {
     }
 }
 
-/// 本机权限与覆盖范围只读说明容器：严格区分本机 FDA 权限状态与下方内存合成示例数据，
-/// 在示例页仅提供被动说明，不展示任何权限跳转或重新检测操作入口。
+/// 本机权限卡片展示模式：显式区分「被动只读说明」与「可操作引导」，由生产渲染唯一消费。
+enum LocalFDAPresentationMode: Sendable, Equatable {
+    /// 仅展示本机权限状态、扫描范围与覆盖缺口，不暴露任何操作按钮或权限副作用入口。
+    case passiveNoticeOnly
+    /// 展示完整引导与受控操作按钮（重新检测 / 未授权时前往系统设置）。
+    case interactiveGuide
+}
+
+/// 本机权限卡片允许暴露的操作动作。
+enum LocalFDAAction: String, Sendable, Equatable, Hashable, Identifiable {
+    case recheck
+    case openSystemSettings
+
+    var id: String { rawValue }
+}
+
+/// 本机权限卡片已本地化的覆盖缺口条目。
+struct LocalFDACoverageGapItem: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let description: String
+}
+
+/// 本机权限卡片生产渲染快照（唯一事实来源，便于跨平台/无 AX 依赖验证）。
+struct LocalFDAPresentation: Sendable, Equatable {
+    let mode: LocalFDAPresentationMode
+    let headerTitle: String
+    let passiveScopeDisclosure: String
+    let statusLabel: String
+    let statusText: String
+    let scopeLabel: String
+    let scopeText: String
+    let coverageBanner: String
+    let coverageGaps: [LocalFDACoverageGapItem]
+    let actions: [LocalFDAAction]
+    let hasCoverageGap: Bool
+    let isAuthorizationGranted: Bool
+    let isFullCoverageConfirmed: Bool
+}
+
+/// 本机权限与覆盖范围说明容器：严格区分本机 FDA 权限状态与下方内存合成示例数据。
+/// 在 `.passiveNoticeOnly` 模式下唯一消费空的 `actions` 集合，不渲染任何权限跳转或重新检测操作入口。
 struct LocalFDAGuideSection: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
+    let mode: LocalFDAPresentationMode
+
+    init(
+        fdaChecker: FDAChecker,
+        localization: LocalizationController,
+        mode: LocalFDAPresentationMode = .passiveNoticeOnly
+    ) {
+        self.fdaChecker = fdaChecker
+        self.localization = localization
+        self.mode = mode
+    }
 
     /// 是否当前界面使用英文文案。
     private var isEnglish: Bool {
@@ -487,52 +538,104 @@ struct LocalFDAGuideSection: View {
             : "本机权限与覆盖范围说明（只读）"
     }
 
-    private var isAuthorizationGranted: Bool {
-        fdaChecker.status == .granted
+    /// 生产 `body` 唯一消费的渲染模型。
+    var presentation: LocalFDAPresentation {
+        let isGranted = fdaChecker.status == .granted
+        let hasGap = fdaChecker.hasCoverageGap
+        let actions: [LocalFDAAction]
+        switch mode {
+        case .passiveNoticeOnly:
+            actions = []
+        case .interactiveGuide:
+            actions = isGranted ? [.recheck] : [.recheck, .openSystemSettings]
+        }
+        let gaps: [LocalFDACoverageGapItem] = hasGap
+            ? fdaChecker.coverageGaps.map { gap in
+                LocalFDACoverageGapItem(
+                    id: gap.id,
+                    title: localization.text(gap.titleKey),
+                    description: localization.text(gap.descriptionKey)
+                )
+            }
+            : []
+
+        return LocalFDAPresentation(
+            mode: mode,
+            headerTitle: headerTitle,
+            passiveScopeDisclosure: passiveScopeDisclosure,
+            statusLabel: localization.text("fda.status.label"),
+            statusText: localization.text(fdaChecker.statusTitleKey),
+            scopeLabel: localization.text("fda.scope.label"),
+            scopeText: localization.text(fdaChecker.observableScope.titleKey),
+            coverageBanner: localization.text(fdaChecker.coverageBannerKey),
+            coverageGaps: gaps,
+            actions: actions,
+            hasCoverageGap: hasGap,
+            isAuthorizationGranted: isGranted,
+            isFullCoverageConfirmed: fdaChecker.isFullCoverageConfirmed
+        )
+    }
+
+    /// 显式副作用边界：仅允许执行当前 `presentation.actions` 中已开放的动作。
+    @MainActor
+    @discardableResult
+    func perform(_ action: LocalFDAAction) -> Bool {
+        guard presentation.actions.contains(action) else {
+            return false
+        }
+        switch action {
+        case .recheck:
+            fdaChecker.refresh()
+            return true
+        case .openSystemSettings:
+            fdaChecker.openSystemSettings()
+            return true
+        }
     }
 
     var body: some View {
+        let model = presentation
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: fdaChecker.hasCoverageGap ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                Image(systemName: model.hasCoverageGap ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
                     .font(.title3)
-                    .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+                    .foregroundStyle(model.hasCoverageGap ? Color.orange : Color.green)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(headerTitle)
+                    Text(model.headerTitle)
                         .font(.headline)
 
-                    Text(passiveScopeDisclosure)
+                    Text(model.passiveScopeDisclosure)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 6) {
-                        Text("\(localization.text("fda.status.label")):")
+                        Text("\(model.statusLabel):")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(localization.text(fdaChecker.statusTitleKey))
+                        Text(model.statusText)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
+                            .foregroundStyle(model.isAuthorizationGranted ? Color.green : Color.orange)
                     }
 
                     HStack(spacing: 6) {
-                        Text("\(localization.text("fda.scope.label")):")
+                        Text("\(model.scopeLabel):")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(localization.text(fdaChecker.observableScope.titleKey))
+                        Text(model.scopeText)
                             .font(.caption)
-                            .foregroundStyle(fdaChecker.isFullCoverageConfirmed ? Color.green : Color.secondary)
+                            .foregroundStyle(model.isFullCoverageConfirmed ? Color.green : Color.secondary)
                     }
                 }
             }
 
-            Text(localization.text(fdaChecker.coverageBannerKey))
+            Text(model.coverageBanner)
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            if fdaChecker.hasCoverageGap {
+            if model.hasCoverageGap {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(fdaChecker.coverageGaps) { gap in
+                    ForEach(model.coverageGaps) { gap in
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "lock.fill")
                                 .font(.caption)
@@ -540,9 +643,9 @@ struct LocalFDAGuideSection: View {
                                 .padding(.top, 3)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(localization.text(gap.titleKey))
+                                Text(gap.title)
                                     .font(.subheadline.weight(.medium))
-                                Text(localization.text(gap.descriptionKey))
+                                Text(gap.description)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -553,6 +656,30 @@ struct LocalFDAGuideSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
+
+            if !model.actions.isEmpty {
+                HStack(spacing: 10) {
+                    ForEach(model.actions) { action in
+                        switch action {
+                        case .recheck:
+                            Button(localization.text("fda.action.recheck")) {
+                                perform(.recheck)
+                            }
+                            .buttonStyle(.bordered)
+                        case .openSystemSettings:
+                            Button {
+                                perform(.openSystemSettings)
+                            } label: {
+                                Label(
+                                    localization.text("fda.action.open_settings"),
+                                    systemImage: "gearshape.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -560,7 +687,7 @@ struct LocalFDAGuideSection: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(
-                    fdaChecker.hasCoverageGap ? Color.orange.opacity(0.45) : Color.green.opacity(0.35),
+                    model.hasCoverageGap ? Color.orange.opacity(0.45) : Color.green.opacity(0.35),
                     lineWidth: 1
                 )
         )

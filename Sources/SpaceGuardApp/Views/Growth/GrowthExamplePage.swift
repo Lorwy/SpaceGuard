@@ -57,6 +57,21 @@ struct GrowthExamplePage: View {
         .onDisappear { dismissSelection() }
     }
 
+    /// 示例增长页固定使用被动只读说明模式，不暴露 FDA 操作入口。
+    static let fdaPresentationMode: LocalFDAPresentationMode = .passiveNoticeOnly
+
+    /// 生产渲染实际消费的本机权限被动说明组件（无覆盖缺口时为 `nil`）。
+    var fdaNoticeSection: LocalFDAGuideSection? {
+        guard MainWindowView.shouldShowFDAGuide(for: .growth, fdaChecker: fdaChecker) else {
+            return nil
+        }
+        return LocalFDAGuideSection(
+            fdaChecker: fdaChecker,
+            localization: localization,
+            mode: Self.fdaPresentationMode
+        )
+    }
+
     private var exampleContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             InsightExampleBanner(
@@ -64,13 +79,10 @@ struct GrowthExamplePage: View {
                 scenario: $scenario
             )
 
-            if MainWindowView.shouldShowFDAGuide(for: .growth, fdaChecker: fdaChecker) {
-                LocalFDAGuideSection(
-                    fdaChecker: fdaChecker,
-                    localization: localization
-                )
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
+            if let fdaNoticeSection {
+                fdaNoticeSection
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
                 Divider()
                     .padding(.top, 10)
             }
