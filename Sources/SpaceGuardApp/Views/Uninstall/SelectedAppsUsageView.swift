@@ -19,6 +19,7 @@ final class SelectedAppsUsageController {
             let installation: AppLastUseInstallation
             let version: String?
             let hasAnotherCopy: Bool
+            var hasCaseDifferentCopy: Bool = false
 
             func versionText(isEnglish: Bool) -> String {
                 version ?? (isEnglish ? "Unknown" : "未知")
@@ -30,6 +31,40 @@ final class SelectedAppsUsageController {
                     ? "Another selected copy has this Bundle ID. Ownership of related settings and caches is unverified."
                     : "本次所选中还有同标识副本，相关设置与缓存归属未核实。"
             }
+
+            func caseConflictNotice(isEnglish: Bool) -> String? {
+                guard hasCaseDifferentCopy else { return nil }
+                return isEnglish
+                    ? "Another selected app has a Bundle ID differing only in letter case. Ownership of related settings and caches is unverified."
+                    : "本批还有一个大小写不同的标识，相关设置与缓存归属仍未核实。"
+            }
+        }
+
+        /// 仅接受符合 Apple CFBundleIdentifier 规范的有效 ASCII 标识（A-Z、a-z、0-9、'-'、'.'，非空且无空段）。
+        private static func asciiLowercasedBundleID(_ bundleID: String) -> [UInt8]? {
+            let bytes = Array(bundleID.utf8)
+            guard (1...255).contains(bytes.count), bytes.first != 46, bytes.last != 46 else {
+                return nil
+            }
+            var folded: [UInt8] = []
+            folded.reserveCapacity(bytes.count)
+            var previousWasDot = false
+            for byte in bytes {
+                if byte == 46 {
+                    if previousWasDot { return nil }
+                    previousWasDot = true
+                    folded.append(byte)
+                } else if (65...90).contains(byte) {
+                    previousWasDot = false
+                    folded.append(byte + 32)
+                } else if (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 {
+                    previousWasDot = false
+                    folded.append(byte)
+                } else {
+                    return nil
+                }
+            }
+            return folded
         }
 
         private let detailsByPath: [Data: Details]
@@ -57,8 +92,20 @@ final class SelectedAppsUsageController {
                     continue
                 }
                 let another = trusted.contains { !result.sameObject(as: $0) && result.sameIdentifier(as: $0) }
+                let selfFolded = Self.asciiLowercasedBundleID(result.installation.installation.bundleID)
+                let caseConflict = selfFolded.map { folded in
+                    trusted.contains { other in
+                        !result.sameObject(as: other)
+                            && !result.installation.path.utf8.elementsEqual(other.installation.path.utf8)
+                            && !result.sameIdentifier(as: other)
+                            && Self.asciiLowercasedBundleID(other.installation.installation.bundleID) == folded
+                    }
+                } ?? false
                 details[Data(url.path.utf8)] = Details(
-                    installation: result.installation, version: result.version, hasAnotherCopy: another
+                    installation: result.installation,
+                    version: result.version,
+                    hasAnotherCopy: another,
+                    hasCaseDifferentCopy: caseConflict
                 )
                 // 同一对象以多个位置出现时保留各位置的基本信息，但不跨位置合并或借用日期。
                 guard observations.count(where: { result.sameObject(as: $0) }) == 1 else {
@@ -195,6 +242,9 @@ struct SelectedAppsUsageView: View {
                 Text(verbatim: "Bundle ID: " + details.installation.installation.bundleID).textSelection(.enabled)
                 if let notice = details.notice(isEnglish: english) {
                     Text(verbatim: notice).font(.callout.bold())
+                }
+                if let caseNotice = details.caseConflictNotice(isEnglish: english) {
+                    Text(verbatim: caseNotice).font(.callout.bold())
                 }
             }
             path(location)
