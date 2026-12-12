@@ -2545,6 +2545,541 @@ final class ExecutionTests: XCTestCase {
         }
     }
 
+    // MARK: - 持久化证据三态恢复分类契约与跨重启/重提测试 (#330)
+
+    func testPersistedTransactionRecoveryNotRecordedCompletedAndTerminalIncomplete() {
+        let item1ID = UUID()
+        let item2ID = UUID()
+        let item1 = OperationManifestItem(
+            id: item1ID,
+            identity: FileIdentity(volumeID: 1, fileID: 101),
+            canonicalPath: "/Users/alice/Library/Caches/com.example/a.bin",
+            fileType: .regularFile,
+            logicalBytes: 128,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let item2 = OperationManifestItem(
+            id: item2ID,
+            identity: FileIdentity(volumeID: 1, fileID: 102),
+            canonicalPath: "/Users/alice/Library/Caches/com.example/b.bin",
+            fileType: .regularFile,
+            logicalBytes: 256,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let manifest = OperationManifest(
+            createdAt: Self.baseDate,
+            operationType: .cleanup,
+            items: [item1, item2],
+            estimatedReclaimableBytes: 384
+        )
+
+        // 1. 未登记：无清单 -> notRecorded；带合法清单 -> acceptFreshSubmission；空/重复/错 ID 清单 -> unknown
+        let emptyReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: nil,
+            reconciliationRecords: []
+        )
+        XCTAssertEqual(emptyReport.classification, .notRecorded)
+        XCTAssertEqual(emptyReport.disposition, .notRecorded)
+        XCTAssertFalse(emptyReport.allowsAutomaticRetryMove)
+        XCTAssertTrue(emptyReport.forbidsMove(for: item1ID))
+
+        let freshReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: nil,
+            reconciliationRecords: [],
+            submittedManifest: manifest
+        )
+        XCTAssertEqual(freshReport.classification, .notRecorded)
+        XCTAssertEqual(freshReport.disposition, .acceptFreshSubmission)
+        XCTAssertFalse(freshReport.allowsAutomaticRetryMove)
+
+        let emptySubmitted = OperationManifest(id: manifest.id, createdAt: Self.baseDate, operationType: .cleanup, items: [])
+        XCTAssertEqual(
+            PersistedTransactionRecovery.classify(
+                operationID: manifest.id,
+                storedOperation: nil,
+                reconciliationRecords: [],
+                submittedManifest: emptySubmitted
+            ).classification,
+            .unknown
+        )
+
+        let mismatchedSubmitted = OperationManifest(createdAt: Self.baseDate, operationType: .cleanup, items: [item1])
+        XCTAssertEqual(
+            PersistedTransactionRecovery.classify(
+                operationID: manifest.id,
+                storedOperation: nil,
+                reconciliationRecords: [],
+                submittedManifest: mismatchedSubmitted
+            ).conflicts,
+            [.submittedManifestOperationIDMismatch(expected: manifest.id, actual: mismatchedSubmitted.id)]
+        )
+
+        // 2. 已完成（含 .completed 与 .restored）重复提交 -> idempotentAlreadyCompleted，绝不重移
+        let completedOp = StoredOperation(
+            manifest: manifest,
+            status: .completed,
+            actualFreedBytes: nil,
+            outcomes: [
+                OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/Users/alice/.Trash/a.bin"),
+                OperationItemOutcome(itemID: item2ID, status: .restored, trashPath: "/Users/alice/.Trash/b.bin")
+            ]
+        )
+        let completedReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: completedOp,
+            reconciliationRecords: [],
+            submittedManifest: manifest
+        )
+        XCTAssertEqual(completedReport.classification, .completed)
+        XCTAssertEqual(completedReport.disposition, .idempotentAlreadyCompleted)
+        XCTAssertEqual(completedReport.completedItemIDs, [item1ID, item2ID])
+        XCTAssertFalse(completedReport.allowsAutomaticRetryMove)
+        XCTAssertTrue(completedReport.forbidsMove(for: item1ID))
+        XCTAssertTrue(completedReport.forbidsMove(for: item2ID))
+        XCTAssertEqual(completedReport.itemState(for: item1ID), .completed(.movedToTrash(trashPath: "/Users/alice/.Trash/a.bin")))
+        XCTAssertEqual(completedReport.itemState(for: item2ID), .completed(.restored(previousTrashPath: "/Users/alice/.Trash/b.bin")))
+
+        // 3. 终态未完成（partiallyCompleted / cancelled / failed）-> idempotentAlreadyTerminalIncomplete
+        let terminalCases: [StoredOperation] = [
+            StoredOperation(
+                manifest: manifest,
+                status: .partiallyCompleted,
+                actualFreedBytes: nil,
+                outcomes: [
+                    OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/Users/alice/.Trash/a.bin"),
+                    OperationItemOutcome(itemID: item2ID, status: .toctouMismatch)
+                ]
+            ),
+            StoredOperation(
+                manifest: manifest,
+                status: .cancelled,
+                actualFreedBytes: nil,
+                outcomes: [
+                    OperationItemOutcome(itemID: item1ID, status: .skipped),
+                    OperationItemOutcome(itemID: item2ID, status: .skipped)
+                ]
+            ),
+            StoredOperation(
+                manifest: manifest,
+                status: .failed,
+                actualFreedBytes: nil,
+                outcomes: [
+                    OperationItemOutcome(itemID: item1ID, status: .failed),
+                    OperationItemOutcome(itemID: item2ID, status: .failed)
+                ]
+            )
+        ]
+        for op in terminalCases {
+            let report = PersistedTransactionRecovery.classify(
+                operationID: manifest.id,
+                storedOperation: op,
+                reconciliationRecords: [],
+                submittedManifest: manifest
+            )
+            XCTAssertEqual(report.classification, .incomplete)
+            XCTAssertEqual(report.disposition, .idempotentAlreadyTerminalIncomplete)
+            XCTAssertFalse(report.allowsAutomaticRetryMove)
+            XCTAssertTrue(report.forbidsMove(for: item1ID))
+            XCTAssertTrue(report.forbidsMove(for: item2ID))
+        }
+
+        // 4. 干净中断（.pending 头 + 条目 1 已完成 + 条目 2 未开始）与收口前崩溃窗口
+        let interruptedOp = StoredOperation(
+            manifest: manifest,
+            status: .pending,
+            actualFreedBytes: nil,
+            outcomes: [
+                OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/Users/alice/.Trash/a.bin"),
+                OperationItemOutcome(itemID: item2ID, status: .pending)
+            ]
+        )
+        let interruptedReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: interruptedOp,
+            reconciliationRecords: [],
+            submittedManifest: manifest
+        )
+        XCTAssertEqual(interruptedReport.classification, .incomplete)
+        XCTAssertEqual(interruptedReport.disposition, .incompleteRequiresExplicitResume(notStartedItemIDs: [item2ID]))
+        XCTAssertFalse(interruptedReport.allowsAutomaticRetryMove)
+        XCTAssertTrue(interruptedReport.forbidsMove(for: item1ID))
+        XCTAssertFalse(interruptedReport.forbidsMove(for: item2ID))
+
+        let pendingFinalizeOp = StoredOperation(
+            manifest: manifest,
+            status: .pending,
+            actualFreedBytes: nil,
+            outcomes: [
+                OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/Users/alice/.Trash/a.bin"),
+                OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/Users/alice/.Trash/b.bin")
+            ]
+        )
+        let pendingFinalizeReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: pendingFinalizeOp,
+            reconciliationRecords: []
+        )
+        XCTAssertEqual(pendingFinalizeReport.classification, .incomplete)
+        XCTAssertEqual(pendingFinalizeReport.disposition, .pendingFinalizationNoMoveNeeded)
+        XCTAssertTrue(pendingFinalizeReport.forbidsMove(for: item1ID))
+        XCTAssertTrue(pendingFinalizeReport.forbidsMove(for: item2ID))
+    }
+
+    func testPersistedTransactionRecoveryClassifiesAllReconciliationStatesAndConflictsAsUnknown() {
+        let item1ID = UUID()
+        let item2ID = UUID()
+        let nfdPath = "/Users/alice/Library/Caches/com.example/Cafe\u{0301}.bin"
+        let nfcPath = "/Users/alice/Library/Caches/com.example/Café.bin"
+        let item1 = OperationManifestItem(
+            id: item1ID,
+            identity: FileIdentity(volumeID: 1, fileID: 201),
+            canonicalPath: nfdPath,
+            fileType: .regularFile,
+            logicalBytes: 128,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let item2 = OperationManifestItem(
+            id: item2ID,
+            identity: FileIdentity(volumeID: 1, fileID: 202),
+            canonicalPath: "/Users/alice/Library/Caches/com.example/two.bin",
+            fileType: .regularFile,
+            logicalBytes: 256,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let manifest = OperationManifest(createdAt: Self.baseDate, operationType: .cleanup, items: [item1, item2])
+        let pendingOp = StoredOperation(
+            manifest: manifest,
+            status: .pending,
+            actualFreedBytes: nil,
+            outcomes: [
+                OperationItemOutcome(itemID: item1ID, status: .pending),
+                OperationItemOutcome(itemID: item2ID, status: .pending)
+            ]
+        )
+
+        // 1. 全部 7 种 ReconciliationState 必须把对应条目归为 unknown，并阻断整笔操作
+        let allStates: [ReconciliationState] = [
+            .inFlight,
+            .movedPendingLedger,
+            .unresolvedDestination,
+            .unresolvedExecution,
+            .undoInFlight,
+            .restoredPendingLedger,
+            .unresolvedUndo
+        ]
+        for state in allStates {
+            let record = ReconciliationRecord(
+                operationID: manifest.id,
+                itemID: item1ID,
+                originalPath: nfdPath,
+                trashPath: state == .movedPendingLedger ? "/Users/alice/.Trash/1" : nil,
+                state: state,
+                errorReason: "synthetic",
+                updatedAt: Self.baseDate
+            )
+            let report = PersistedTransactionRecovery.classify(
+                operationID: manifest.id,
+                storedOperation: pendingOp,
+                reconciliationRecords: [record],
+                submittedManifest: manifest
+            )
+            XCTAssertEqual(report.classification, .unknown)
+            XCTAssertEqual(report.disposition, .blockedUnknownRequiresReconciliation)
+            XCTAssertEqual(report.unknownItemIDs, [item1ID])
+            XCTAssertEqual(report.incompleteItemIDs, [item2ID])
+            XCTAssertTrue(report.forbidsMove(for: item1ID))
+            XCTAssertTrue(report.forbidsMove(for: item2ID))
+            XCTAssertFalse(report.allowsAutomaticRetryMove)
+        }
+
+        // 2. 无账本孤立对账记录
+        let orphanRecord = ReconciliationRecord(
+            operationID: manifest.id,
+            itemID: item1ID,
+            originalPath: nfdPath,
+            trashPath: "/Users/alice/.Trash/orphan",
+            state: .movedPendingLedger,
+            errorReason: nil,
+            updatedAt: Self.baseDate
+        )
+        let orphanReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: nil,
+            reconciliationRecords: [orphanRecord],
+            submittedManifest: manifest
+        )
+        XCTAssertEqual(orphanReport.classification, .unknown)
+        XCTAssertEqual(orphanReport.disposition, .blockedUnknownRequiresReconciliation)
+        XCTAssertTrue(orphanReport.conflicts.contains(.orphanReconciliationWithoutLedger(itemID: item1ID, state: .movedPendingLedger)))
+
+        // 3. 跨操作污染 / 清单外孤立记录 / 单条目重复对账记录
+        let otherOpID = UUID()
+        let strayItemID = UUID()
+        let mixedRecords = [
+            ReconciliationRecord(operationID: otherOpID, itemID: item1ID, originalPath: nfdPath, state: .inFlight, updatedAt: Self.baseDate),
+            ReconciliationRecord(operationID: manifest.id, itemID: strayItemID, originalPath: "/x", state: .unresolvedExecution, updatedAt: Self.baseDate),
+            ReconciliationRecord(operationID: manifest.id, itemID: item1ID, originalPath: nfdPath, state: .inFlight, updatedAt: Self.baseDate),
+            ReconciliationRecord(operationID: manifest.id, itemID: item1ID, originalPath: nfdPath, state: .movedPendingLedger, updatedAt: Self.baseDate)
+        ]
+        let mixedReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: pendingOp,
+            reconciliationRecords: mixedRecords
+        )
+        XCTAssertEqual(mixedReport.classification, .unknown)
+        XCTAssertTrue(mixedReport.conflicts.contains(.crossOperationReconciliationRecord(recordOperationID: otherOpID, itemID: item1ID)))
+        XCTAssertTrue(mixedReport.conflicts.contains(.orphanReconciliationItemNotInManifest(itemID: strayItemID, state: .unresolvedExecution)))
+        XCTAssertTrue(mixedReport.conflicts.contains(.duplicateReconciliationRecords(itemID: item1ID)))
+        XCTAssertEqual(mixedReport.unknownItemIDs, [item1ID, strayItemID])
+
+        // 4. 重提清单字节级篡改（NFD vs NFC）
+        let nfcItem1 = OperationManifestItem(
+            id: item1ID,
+            identity: item1.identity,
+            canonicalPath: nfcPath,
+            fileType: item1.fileType,
+            logicalBytes: item1.logicalBytes,
+            modifiedAt: item1.modifiedAt,
+            riskLevel: item1.riskLevel
+        )
+        let nfcManifest = OperationManifest(
+            id: manifest.id,
+            createdAt: Self.baseDate,
+            operationType: .cleanup,
+            items: [nfcItem1, item2]
+        )
+        let completedOp = StoredOperation(
+            manifest: manifest,
+            status: .completed,
+            actualFreedBytes: nil,
+            outcomes: [
+                OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/Users/alice/.Trash/1"),
+                OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/Users/alice/.Trash/2")
+            ]
+        )
+        let tamperReport = PersistedTransactionRecovery.classify(
+            operationID: manifest.id,
+            storedOperation: completedOp,
+            reconciliationRecords: [],
+            submittedManifest: nfcManifest
+        )
+        XCTAssertEqual(tamperReport.classification, .unknown)
+        XCTAssertTrue(tamperReport.conflicts.contains(.submittedManifestMismatch))
+
+        // 5. 结果矛盾：completed 缺 trashPath / skipped 携带 trashPath / 终态操作含 pending / 头与明细矛盾 / 缺 outcome
+        let badOutcomes: [(StoredOperation, PersistedEvidenceConflict)] = [
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "   "),
+                        OperationItemOutcome(itemID: item2ID, status: .completed, trashPath: "/t/2")
+                    ]
+                ),
+                .completedOutcomeMissingTrashPath(itemID: item1ID)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .cancelled,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .skipped, trashPath: "/t/1"),
+                        OperationItemOutcome(itemID: item2ID, status: .skipped)
+                    ]
+                ),
+                .nonCompletedOutcomeHasTrashPath(itemID: item1ID, status: .skipped)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/t/1"),
+                        OperationItemOutcome(itemID: item2ID, status: .pending)
+                    ]
+                ),
+                .pendingItemInTerminalOperation(itemID: item2ID, operationStatus: .completed)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .completed,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/t/1"),
+                        OperationItemOutcome(itemID: item2ID, status: .failed)
+                    ]
+                ),
+                .operationStatusConflictsWithItems(operationStatus: .completed)
+            ),
+            (
+                StoredOperation(
+                    manifest: manifest,
+                    status: .pending,
+                    actualFreedBytes: nil,
+                    outcomes: [
+                        OperationItemOutcome(itemID: item1ID, status: .completed, trashPath: "/t/1")
+                    ]
+                ),
+                .missingOutcomeForManifestItem(itemID: item2ID)
+            )
+        ]
+        for (badOp, expectedConflict) in badOutcomes {
+            let report = PersistedTransactionRecovery.classify(
+                operationID: manifest.id,
+                storedOperation: badOp,
+                reconciliationRecords: []
+            )
+            XCTAssertEqual(report.classification, .unknown)
+            XCTAssertEqual(report.disposition, .blockedUnknownRequiresReconciliation)
+            XCTAssertTrue(report.conflicts.contains(expectedConflict), "期望冲突 \(expectedConflict)，实际为: \(report.conflicts)")
+        }
+    }
+
+    func testPersistedTransactionRecoveryAcrossRestartAndDuplicateSubmissionWithSQLiteLedger() async throws {
+        func makeIsolatedEnv(_ label: String) throws -> TestEnvironment {
+            guard let root = tempRootURL else {
+                throw SpaceGuardError.storageError(reason: "临时测试根目录未初始化")
+            }
+            let dir = root.appendingPathComponent("recovery-\(label)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fs = InMemoryFileSystem()
+            return TestEnvironment(
+                databaseURL: dir.appendingPathComponent("ledger.sqlite"),
+                fs: fs,
+                probe: InMemoryTargetProbe(fs: fs),
+                trashAdapter: InMemoryTrashAdapter(fs: fs),
+                undoAdapter: InMemoryUndoRestoreAdapter(fs: fs),
+                destinationChecker: InMemoryDestinationChecker(fs: fs),
+                denylist: HardcodedDenylist(homeDirectory: Self.testHome)
+            )
+        }
+
+        // 场景 A：stepLimit: 1 干净中断 -> 重开账本 -> 区分已完成/未开始且不自动移动
+        let envA = try makeIsolatedEnv("A")
+        let pathA1 = "/Users/alice/Library/Caches/com.example/rec-a1.bin"
+        let pathA2 = "/Users/alice/Library/Caches/com.example/rec-a2.bin"
+        envA.fs.putFile(path: pathA1, fileID: 3001, size: 128, modifiedAt: Self.baseDate)
+        envA.fs.putFile(path: pathA2, fileID: 3002, size: 256, modifiedAt: Self.baseDate)
+        let manifestA = try buildManifest(from: envA.fs, paths: [pathA1, pathA2], estimatedBytes: [128, 256])
+        let authorityA = AuthorizationAuthority()
+        let authA = try await issueR1Authorization(authority: authorityA, manifest: manifestA)
+
+        let executorA = try makeExecutor(env: envA, authority: authorityA)
+        _ = try await executorA.execute(manifest: manifestA, authorization: authA, stepLimit: 1)
+        try await executorA.close()
+
+        let journalA = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: envA.databaseURL))
+        let ledgerA = try FeatureLedger(databaseURL: envA.databaseURL)
+        let storedA = try await ledgerA.operation(id: manifestA.id)
+        try await ledgerA.close()
+        let reportA = PersistedTransactionRecovery.classify(
+            operationID: manifestA.id,
+            storedOperation: storedA,
+            reconciliationRecords: try journalA.allRecordsSnapshot(),
+            submittedManifest: manifestA
+        )
+        XCTAssertEqual(reportA.classification, .incomplete)
+        XCTAssertEqual(reportA.disposition, .incompleteRequiresExplicitResume(notStartedItemIDs: [manifestA.items[1].id]))
+        XCTAssertTrue(reportA.forbidsMove(for: manifestA.items[0].id))
+        XCTAssertFalse(reportA.forbidsMove(for: manifestA.items[1].id))
+        XCTAssertFalse(reportA.allowsAutomaticRetryMove)
+        XCTAssertEqual(envA.trashAdapter.movedPaths, [pathA1])
+
+        // 场景 B：移动后账本失败进入 movedPendingLedger -> 重开账本 -> 判为 unknown 且重提零重复移动
+        let envB = try makeIsolatedEnv("B")
+        let pathB = "/Users/alice/Library/Caches/com.example/rec-b.bin"
+        envB.fs.putFile(path: pathB, fileID: 3003, size: 128, modifiedAt: Self.baseDate)
+        let manifestB = try buildManifest(from: envB.fs, paths: [pathB], estimatedBytes: [128])
+        let authorityB = AuthorizationAuthority()
+        let authB = try await issueR1Authorization(authority: authorityB, manifest: manifestB)
+        let journalB = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: envB.databaseURL))
+
+        let failingExecutorB = try DeletionExecutorActor(
+            databaseURL: envB.databaseURL,
+            authority: authorityB,
+            probe: envB.probe,
+            trashAdapter: envB.trashAdapter,
+            capacityMeasurer: UnavailableCapacityMeasurer(),
+            reconciliationJournal: journalB,
+            denylist: envB.denylist,
+            clock: { Self.baseDate },
+            beforeLedgerCommitHook: { outcome in
+                if outcome.status == .completed {
+                    throw SpaceGuardError.storageError(reason: "模拟移动后账本提交失败")
+                }
+            }
+        )
+        await assertThrowsStorageError {
+            _ = try await failingExecutorB.execute(manifest: manifestB, authorization: authB)
+        }
+        try await failingExecutorB.close()
+        XCTAssertEqual(envB.trashAdapter.movedPaths.count, 1)
+
+        let ledgerB = try FeatureLedger(databaseURL: envB.databaseURL)
+        let storedB = try await ledgerB.operation(id: manifestB.id)
+        try await ledgerB.close()
+        let reportB = PersistedTransactionRecovery.classify(
+            operationID: manifestB.id,
+            storedOperation: storedB,
+            reconciliationRecords: try journalB.allRecordsSnapshot(),
+            submittedManifest: manifestB
+        )
+        XCTAssertEqual(reportB.classification, .unknown)
+        XCTAssertEqual(reportB.disposition, .blockedUnknownRequiresReconciliation)
+        XCTAssertTrue(reportB.forbidsMove(for: manifestB.items[0].id))
+
+        let reopenedB = try makeExecutor(env: envB, authority: authorityB)
+        await assertThrowsStorageError {
+            _ = try await reopenedB.execute(manifest: manifestB, authorization: authB)
+        }
+        try await reopenedB.close()
+        XCTAssertEqual(envB.trashAdapter.movedPaths.count, 1)
+
+        // 场景 C：完整执行完成后重开账本并重复提交 -> completed 幂等且零重复移动
+        let envC = try makeIsolatedEnv("C")
+        let pathC = "/Users/alice/Library/Caches/com.example/rec-c.bin"
+        envC.fs.putFile(path: pathC, fileID: 3004, size: 128, modifiedAt: Self.baseDate)
+        let manifestC = try buildManifest(from: envC.fs, paths: [pathC], estimatedBytes: [128])
+        let authorityC = AuthorizationAuthority()
+        let authC = try await issueR1Authorization(authority: authorityC, manifest: manifestC)
+
+        let executorC1 = try makeExecutor(env: envC, authority: authorityC)
+        _ = try await executorC1.execute(manifest: manifestC, authorization: authC)
+        try await executorC1.close()
+        XCTAssertEqual(envC.trashAdapter.movedPaths.count, 1)
+
+        let journalC = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: envC.databaseURL))
+        let ledgerC = try FeatureLedger(databaseURL: envC.databaseURL)
+        let storedC = try await ledgerC.operation(id: manifestC.id)
+        try await ledgerC.close()
+        let reportC = PersistedTransactionRecovery.classify(
+            operationID: manifestC.id,
+            storedOperation: storedC,
+            reconciliationRecords: try journalC.allRecordsSnapshot(),
+            submittedManifest: manifestC
+        )
+        XCTAssertEqual(reportC.classification, .completed)
+        XCTAssertEqual(reportC.disposition, .idempotentAlreadyCompleted)
+        XCTAssertTrue(reportC.forbidsMove(for: manifestC.items[0].id))
+
+        let executorC2 = try makeExecutor(env: envC, authority: authorityC)
+        let dupResult = try await executorC2.execute(manifest: manifestC, authorization: authC)
+        try await executorC2.close()
+        XCTAssertEqual(dupResult.operation.status, .completed)
+        XCTAssertEqual(envC.trashAdapter.movedPaths.count, 1)
+    }
+
     // MARK: - 夹具辅助
 
     private struct TestEnvironment {
