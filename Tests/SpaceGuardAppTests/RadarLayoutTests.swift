@@ -2079,4 +2079,159 @@ extension RadarLayoutTests {
         XCTAssertNil(treeModel.lastQuickLookDecision)
         XCTAssertFalse(window.isVisible)
     }
+
+    @MainActor
+    func testScannerQuickLookLiveVerifierFailClosesOnEmptyOrMismatchedCanonicalPath() {
+        final class CanonicalStubSampler: FileSystemSampling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var canonicalResult: String
+            private var metadataResult: PosixSampledMetadata
+            private(set) var sampleCallCount = 0
+
+            init(canonicalResult: String, metadataResult: PosixSampledMetadata) {
+                self.canonicalResult = canonicalResult
+                self.metadataResult = metadataResult
+            }
+
+            func reset(canonical: String, metadata: PosixSampledMetadata) {
+                lock.lock()
+                defer { lock.unlock() }
+                canonicalResult = canonical
+                metadataResult = metadata
+                sampleCallCount = 0
+            }
+
+            func canonicalizeRootPath(_ path: String) -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return canonicalResult
+            }
+
+            func sampleMetadata(at path: String, observedAt: Date) -> Result<PosixSampledMetadata, SpaceGuardError> {
+                lock.lock()
+                defer { lock.unlock() }
+                sampleCallCount += 1
+                return .success(metadataResult)
+            }
+
+            func listDirectory(at path: String, observedAt: Date) -> Result<[PosixSampledMetadata], SpaceGuardError> {
+                .success([])
+            }
+
+            func volumeUUID(for path: String) -> UUID? { nil }
+        }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let basePath = "/Users/test/live-check.txt"
+        let baseIdentity = FileIdentity(volumeID: 1, fileID: 9001)
+
+        func makeNode(path: String = basePath) -> RadarTreeNode {
+            RadarTreeNode(
+                id: "ql-node",
+                identity: baseIdentity,
+                name: "live-check.txt",
+                path: path,
+                entryType: .regularFile,
+                size: SizeMetrics(logicalBytes: 4096, allocatedBytes: 4096),
+                timestamps: TimestampSet(firstSeenAt: now),
+                permissionState: .accessible,
+                datalessState: .local,
+                cloneStatus: .exclusive,
+                isResolvedFileURLConfirmed: true
+            )
+        }
+
+        func makeMetadata(
+            path: String = basePath,
+            identity: FileIdentity = baseIdentity,
+            fileType: FileEntryType = .regularFile,
+            permissionState: PermissionState = .accessible,
+            datalessState: DatalessState = .local
+        ) -> PosixSampledMetadata {
+            PosixSampledMetadata(
+                path: path,
+                name: "live-check.txt",
+                identity: identity,
+                fileType: fileType,
+                logicalBytes: 4096,
+                allocatedBytes: 4096,
+                linkCount: 1,
+                timestamps: TimestampSet(firstSeenAt: now),
+                flags: 0,
+                datalessState: datalessState,
+                cloneStatus: .exclusive,
+                permissionState: permissionState
+            )
+        }
+
+        let sampler = CanonicalStubSampler(canonicalResult: basePath, metadataResult: makeMetadata())
+        let verifier = ScannerQuickLookLiveVerifier(sampler: sampler)
+
+        // 1. 规范路径字节一致且元数据匹配时允许，默认协调器仍保守禁用系统面板
+        let allowed = verifier.verify(node: makeNode())
+        XCTAssertEqual(allowed, .allowed(url: URL(fileURLWithPath: basePath, isDirectory: false)))
+        XCTAssertEqual(sampler.sampleCallCount, 1)
+
+        let conservativeCoordinator = QuickLookCoordinator(liveVerifier: verifier)
+        XCTAssertFalse(conservativeCoordinator.isSystemPanelEnabled)
+        XCTAssertTrue(conservativeCoordinator.previewIfAllowed(makeNode()).isAllowed)
+        XCTAssertNil(conservativeCoordinator.currentPreviewURL)
+
+        // 2. 空串与不一致规范路径（含未记录的系统别名）均拒绝且不继续采样
+        for mismatched in ["", "/Users/test/other.txt", "/private/Users/test/live-check.txt"] {
+            sampler.reset(canonical: mismatched, metadata: makeMetadata())
+            let decision = verifier.verify(node: makeNode())
+            guard case let .denied(reasons, summary) = decision else {
+                return XCTFail("规范路径不一致(\(mismatched))必须拒绝")
+            }
+            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
+            XCTAssertEqual(summary, QuickLookDenialReason.resolvedURLNotConfirmed.localizedReason)
+            XCTAssertEqual(sampler.sampleCallCount, 0)
+        }
+
+        // 3. 路径结构不规范（..、双斜杠、末尾斜杠、空字符），即使原样回传也拒绝
+        let malformedPaths = [
+            "/Users/test/../live-check.txt",
+            "/Users/test//live-check.txt",
+            "/Users/test/live-check.txt/",
+            "/Users/test/live\0check.txt"
+        ]
+        for malformed in malformedPaths {
+            sampler.reset(canonical: malformed, metadata: makeMetadata(path: malformed))
+            let decision = verifier.verify(node: makeNode(path: malformed))
+            guard case let .denied(reasons, _) = decision else {
+                return XCTFail("不规范路径(\(malformed))必须拒绝")
+            }
+            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
+            XCTAssertEqual(sampler.sampleCallCount, 0)
+        }
+
+        // 4. 规范路径一致但 sampleMetadata 返回的 live.path 不一致
+        sampler.reset(canonical: basePath, metadata: makeMetadata(path: "/Users/test/swapped.txt"))
+        let swappedDecision = verifier.verify(node: makeNode())
+        guard case let .denied(swappedReasons, _) = swappedDecision else {
+            return XCTFail("live.path 不一致必须拒绝")
+        }
+        XCTAssertEqual(swappedReasons, [.resolvedURLNotConfirmed])
+        XCTAssertEqual(sampler.sampleCallCount, 1)
+
+        // 5. 规范路径一致时，既有实时元数据拒绝原因保持准确
+        let driftedIdentity = FileIdentity(volumeID: 1, fileID: 9999)
+        let failureCases: [(PosixSampledMetadata, QuickLookDenialReason)] = [
+            (makeMetadata(fileType: .symbolicLink), .notRegularFile(.symbolicLink)),
+            (makeMetadata(datalessState: .dataless), .notLocallyResident(.dataless)),
+            (makeMetadata(permissionState: .denied), .permissionNotAccessible(.denied)),
+            (makeMetadata(identity: driftedIdentity), .identityDrifted(expected: baseIdentity, actual: driftedIdentity))
+        ]
+        for (metadata, expectedReason) in failureCases {
+            sampler.reset(canonical: basePath, metadata: metadata)
+            let decision = verifier.verify(node: makeNode())
+            guard case let .denied(reasons, summary) = decision else {
+                return XCTFail("应返回拒绝原因 \(expectedReason)")
+            }
+            XCTAssertEqual(reasons, [expectedReason])
+            XCTAssertEqual(summary, expectedReason.localizedReason)
+            XCTAssertEqual(sampler.sampleCallCount, 1)
+        }
+    }
 }

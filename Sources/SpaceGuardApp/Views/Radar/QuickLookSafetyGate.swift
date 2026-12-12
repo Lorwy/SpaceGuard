@@ -114,6 +114,17 @@ public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
         self.sampler = sampler
     }
 
+    /// 严格校验规范路径结构：必须为绝对路径、非根、不含 `\0`、无空段（双斜杠/末尾斜杠）或 `.` / `..` 段。
+    private static func hasConfirmedCanonicalStructure(_ path: String) -> Bool {
+        guard !path.isEmpty, path.hasPrefix("/"), path != "/", !path.utf8.contains(0) else {
+            return false
+        }
+        let segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        return !segments.isEmpty && segments.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    /// 交付前只读复核：严格要求规范路径与已记录路径字节一致（不做字符串重写绕过）；
+    /// 该门禁仅用于防止误判，不等同于开启系统面板或证明交付阶段同一对象原子性。
     public func verify(node: RadarTreeNode) -> QuickLookPreviewDecision {
         let staticDecision = QuickLookPreviewPolicy.evaluate(node)
         guard case .allowed = staticDecision else {
@@ -121,18 +132,23 @@ public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
         }
 
         let canonicalPath = sampler.canonicalizeRootPath(node.path)
-        guard canonicalPath == node.path || !canonicalPath.isEmpty else {
+        guard Self.hasConfirmedCanonicalStructure(node.path),
+              !canonicalPath.isEmpty,
+              canonicalPath.utf8.elementsEqual(node.path.utf8) else {
             let reason = QuickLookDenialReason.resolvedURLNotConfirmed
             return .denied(reasons: [reason], summary: reason.localizedReason)
         }
 
-        switch sampler.sampleMetadata(at: node.path, observedAt: Date()) {
+        switch sampler.sampleMetadata(at: canonicalPath, observedAt: Date()) {
         case .failure(let error):
             let reason = QuickLookDenialReason.liveVerificationFailed(error.localizedDescription)
             return .denied(reasons: [reason], summary: reason.localizedReason)
 
         case .success(let live):
             var reasons: [QuickLookDenialReason] = []
+            if !live.path.utf8.elementsEqual(canonicalPath.utf8) {
+                reasons.append(.resolvedURLNotConfirmed)
+            }
             if live.fileType != .regularFile {
                 reasons.append(.notRegularFile(live.fileType))
             }
@@ -147,7 +163,7 @@ public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
             }
 
             if reasons.isEmpty {
-                return .allowed(url: URL(fileURLWithPath: node.path, isDirectory: false))
+                return .allowed(url: URL(fileURLWithPath: canonicalPath, isDirectory: false))
             }
             let summary = reasons.map(\.localizedReason).joined(separator: " ")
             return .denied(reasons: reasons, summary: summary)
