@@ -582,12 +582,12 @@ struct StorageTests {
         to store: StorageActor, root: String, volume: UUID, end: Date, children: Int = 0
     ) async throws -> Int64 {
         let base = directory(root, identity: identity)
-        let nodes = [base] + (0..<children).map { index in
-            directory(
-                root + "/" + String(repeating: "d", count: 180) + "\(index)",
-                identity: FileIdentity(volumeID: identity.volumeID, fileID: UInt64(index + 100))
-            )
+        let prefix = root + "/" + String(repeating: "d", count: 180)
+        let childNodes: [FileNode] = (0..<children).map { index in
+            let childIdentity = FileIdentity(volumeID: identity.volumeID, fileID: UInt64(index + 100))
+            return directory("\(prefix)\(index)", identity: childIdentity)
         }
+        let nodes: [FileNode] = [base] + childNodes
         let coverage = ScanSnapshotCoverage(
             volumeUUID: volume, rootIdentity: identity, rootAllocatedBytes: 1, minimumAllocatedBytes: 0,
             directoryCount: nodes.count
