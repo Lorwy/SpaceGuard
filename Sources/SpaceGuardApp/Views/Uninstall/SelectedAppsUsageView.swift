@@ -12,8 +12,9 @@ final class SelectedAppsUsageController {
     }
 
     struct Comparison: Equatable {
-        let known: [AppLastUseRow]
-        let unknownPaths: [String]
+        let generation: UUID
+        private(set) var known: [AppLastUseRow]
+        private(set) var unknownPaths: [String]
 
         struct Details: Equatable {
             let installation: AppLastUseInstallation
@@ -67,11 +68,37 @@ final class SelectedAppsUsageController {
             return folded
         }
 
-        private let detailsByPath: [Data: Details]
+        private var detailsByPath: [Data: Details]
 
         func details(at path: String) -> Details? { detailsByPath[Data(path.utf8)] }
 
-        init(_ results: [(URL, SelectedAppSpotlightReader.Result?)], now: Date, calendar: Calendar) {
+        /// 折叠值只用于找候选；不改写安装身份，也不把相同对象的别名算作额外副本。
+        func copies(at path: String) -> Self? {
+            let anchor = Data(path.utf8)
+            guard let detail = detailsByPath[anchor],
+                  let folded = Self.asciiLowercasedBundleID(detail.installation.installation.bundleID)
+            else { return nil }
+            var seen = Set([detail.installation.installation])
+            var paths = Set([anchor])
+            // 已有重复对象的日期都已归为未知。优先保留点击的路径，其余按原展示顺序各取一个。
+            for location in known.map(\.path) + unknownPaths {
+                let bytes = Data(location.utf8)
+                guard let key = detailsByPath[bytes]?.installation.installation,
+                      Self.asciiLowercasedBundleID(key.bundleID) == folded,
+                      seen.insert(key).inserted else { continue }
+                paths.insert(bytes)
+            }
+            guard paths.count > 1 else { return nil }
+            var result = self
+            result.known = known.filter { paths.contains(Data($0.path.utf8)) }
+            result.unknownPaths = unknownPaths.filter { paths.contains(Data($0.utf8)) }
+            result.detailsByPath = detailsByPath.filter { paths.contains($0.key) }
+            return result
+        }
+
+        init(_ results: [(URL, SelectedAppSpotlightReader.Result?)], now: Date, calendar: Calendar,
+             generation: UUID = UUID()) {
+            self.generation = generation
             var apps: [AppLastUseInstallation] = []
             var evidence: [AppLastUseEvidence] = []
             var unknown: [String] = []
@@ -126,6 +153,19 @@ final class SelectedAppsUsageController {
     enum Phase: Equatable { case idle, invalid, pending(Batch), reading, loaded(Comparison) }
 
     private(set) var phase = Phase.idle
+    private(set) var focused: Comparison?
+
+    func showCopies(at path: String, generation: UUID) {
+        guard case .loaded(let comparison) = phase, comparison.generation == generation,
+              focused == nil, let copies = comparison.copies(at: path) else { return }
+        focused = copies
+    }
+
+    func showAll(generation: UUID) {
+        guard focused?.generation == generation else { return }
+        focused = nil
+    }
+
     @ObservationIgnored private var current: UUID?
     @ObservationIgnored private var worker: Task<Void, Never>?
     private let reader: SelectedAppSpotlightReader
@@ -163,7 +203,7 @@ final class SelectedAppsUsageController {
                 let results = batch.urls.map { ($0, reader.read($0)) }
                 // 整批读取可能跨越午夜；在最后一次核对后统一确定日期和相对天数的参照。
                 let (now, calendar) = reference()
-                return Comparison(results, now: now, calendar: calendar)
+                return Comparison(results, now: now, calendar: calendar, generation: batch.id)
             }
             let comparison = await withTaskCancellationHandler {
                 await job.value
@@ -177,6 +217,7 @@ final class SelectedAppsUsageController {
     }
 
     func cancel() {
+        focused = nil
         current = nil
         worker?.cancel()
         worker = nil
@@ -211,7 +252,13 @@ struct SelectedAppsUsageView: View {
                         Button(word("确认只读比较这些 App", "Confirm read-only comparison")) { controller.confirm(batch) }
                     case .reading:
                         ProgressView(word("正在读取…", "Reading…"))
-                    case .loaded(let comparison):
+                    case .loaded(let original):
+                        let comparison = controller.focused ?? original
+                        if controller.focused != nil {
+                            Button(word("返回全部", "Show all selected apps")) {
+                                controller.showAll(generation: original.generation)
+                            }
+                        }
                         if !comparison.known.isEmpty {
                             Text(word("系统在该位置上次记录打开 · 最早在前", "Last system-recorded open at this location · Oldest first")).bold()
                             ForEach(comparison.known) { row in
@@ -255,6 +302,13 @@ struct SelectedAppsUsageView: View {
                 }
             }
             path(location)
+            if controller.focused == nil, comparison.copies(at: location) != nil {
+                let title = word("只看这些副本", "Show only these copies")
+                Button(title) {
+                    controller.showCopies(at: location, generation: comparison.generation)
+                }
+                .accessibilityLabel(Text(verbatim: title + " · " + location))
+            }
         }
     }
 
