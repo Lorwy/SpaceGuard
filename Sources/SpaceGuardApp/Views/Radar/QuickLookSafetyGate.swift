@@ -106,24 +106,51 @@ public protocol QuickLookLiveVerifier: Sendable {
     func verify(node: RadarTreeNode) -> QuickLookPreviewDecision
 }
 
+/// 规范路径正面确认结果：明确区分「已正面确认」与「无法确认」。
+/// 现有 `FileSystemSampling.canonicalizeRootPath(_:)` 返回非可选 `String`，解析失败时会静默回退原路径，
+/// 无法提供正面确认证据；待共享扫描器补充显式成功/失败契约后再接入默认采样器。
+enum CanonicalPathConfirmation: Sendable, Equatable {
+    case confirmed(String)
+    case unconfirmed
+}
+
 /// 基于 `SpaceGuardScanner.FileSystemSampling` 的实时复核实现（在 TN3150 防实体化护栏下执行 `lstat` 不跟随符号链接）。
 public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
-    private let sampler: any FileSystemSampling
+    typealias CanonicalPathResolver = @Sendable (String) -> CanonicalPathConfirmation
 
+    private let sampler: any FileSystemSampling
+    private let resolveCanonicalPath: CanonicalPathResolver
+
+    /// 默认构造：由于现有 `FileSystemSampling.canonicalizeRootPath(_:)` 在解析失败时仍可能回传原路径，
+    /// 缺少显式成功/失败契约前默认保持 `.unconfirmed`（fail-closed），绝不把相同字符串当作已确认证据。
     public init(sampler: any FileSystemSampling = LocalPosixFileSystemSampler()) {
         self.sampler = sampler
+        self.resolveCanonicalPath = { _ in .unconfirmed }
     }
 
-    /// 严格校验规范路径结构：必须为绝对路径、非根、不含 `\0`、无空段（双斜杠/末尾斜杠）或 `.` / `..` 段。
+    /// 供具备正面规范路径确认证据的调用方与测试注入。
+    init(
+        sampler: any FileSystemSampling,
+        resolveCanonicalPath: @escaping CanonicalPathResolver
+    ) {
+        self.sampler = sampler
+        self.resolveCanonicalPath = resolveCanonicalPath
+    }
+
+    /// 严格校验规范路径结构：必须为绝对路径、非根、不含 `\0` 或控制字符、无空段（双斜杠/末尾斜杠）或 `.` / `..` 段。
     private static func hasConfirmedCanonicalStructure(_ path: String) -> Bool {
-        guard !path.isEmpty, path.hasPrefix("/"), path != "/", !path.utf8.contains(0) else {
+        guard !path.isEmpty,
+              path.hasPrefix("/"),
+              path != "/",
+              !path.utf8.contains(0),
+              path.rangeOfCharacter(from: .controlCharacters) == nil else {
             return false
         }
         let segments = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         return !segments.isEmpty && segments.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
-    /// 交付前只读复核：严格要求规范路径与已记录路径字节一致（不做字符串重写绕过）；
+    /// 交付前只读复核：先校验路径结构，再要求正面确认的规范路径与记录路径字节一致（不做字符串重写绕过）；
     /// 该门禁仅用于防止误判，不等同于开启系统面板或证明交付阶段同一对象原子性。
     public func verify(node: RadarTreeNode) -> QuickLookPreviewDecision {
         let staticDecision = QuickLookPreviewPolicy.evaluate(node)
@@ -131,9 +158,14 @@ public struct ScannerQuickLookLiveVerifier: QuickLookLiveVerifier, Sendable {
             return staticDecision
         }
 
-        let canonicalPath = sampler.canonicalizeRootPath(node.path)
-        guard Self.hasConfirmedCanonicalStructure(node.path),
-              !canonicalPath.isEmpty,
+        // 先验结构，不合格路径在调用任何路径解析或元数据采样前直接拒绝。
+        guard Self.hasConfirmedCanonicalStructure(node.path) else {
+            let reason = QuickLookDenialReason.resolvedURLNotConfirmed
+            return .denied(reasons: [reason], summary: reason.localizedReason)
+        }
+
+        guard case let .confirmed(canonicalPath) = resolveCanonicalPath(node.path),
+              Self.hasConfirmedCanonicalStructure(canonicalPath),
               canonicalPath.utf8.elementsEqual(node.path.utf8) else {
             let reason = QuickLookDenialReason.resolvedURLNotConfirmed
             return .denied(reasons: [reason], summary: reason.localizedReason)

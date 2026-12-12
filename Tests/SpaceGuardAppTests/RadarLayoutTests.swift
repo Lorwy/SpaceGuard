@@ -603,7 +603,8 @@ final class RadarLayoutTests: XCTestCase {
             )
         )
 
-        let coordinator = QuickLookCoordinator(liveVerifier: ScannerQuickLookLiveVerifier(sampler: sampler))
+        let verifier = ScannerQuickLookLiveVerifier(sampler: sampler) { .confirmed(sampler.canonicalizeRootPath($0)) }
+        let coordinator = QuickLookCoordinator(liveVerifier: verifier)
 
         // 默认系统面板保守禁用，不登记真实 URL
         XCTAssertFalse(coordinator.isSystemPanelEnabled)
@@ -621,7 +622,7 @@ final class RadarLayoutTests: XCTestCase {
 
         let mockPanel = MockPanelController()
         let panelCoordinator = QuickLookCoordinator(
-            liveVerifier: ScannerQuickLookLiveVerifier(sampler: sampler),
+            liveVerifier: verifier,
             isSystemPanelEnabled: true,
             panelController: mockPanel
         )
@@ -1477,19 +1478,27 @@ final class RadarLayoutTests: XCTestCase {
         let symlinkNode = try XCTUnwrap(findNode(named: "alias-link", in: rootNode))
         let driftNode = try XCTUnwrap(findNode(named: "drift-target.txt", in: rootNode))
 
-        // 1. 默认保守协调器（isSystemPanelEnabled == false）应运行真实 POSIX lstat 校验但绝不交付系统面板
+        // 1. 默认保守协调器（isSystemPanelEnabled == false，且缺少正面规范路径确认契约）必须 fail-closed
         let conservativeCoordinator = try XCTUnwrap(viewModel.quickLookCoordinator)
         XCTAssertFalse(conservativeCoordinator.isSystemPanelEnabled)
         viewModel.selectNode(id: reportNode.id)
         pumpMainRunLoop(window: window)
         viewModel.triggerQuickLookForSelected(using: conservativeCoordinator)
-        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, true)
+        XCTAssertEqual(viewModel.lastQuickLookDecision?.isAllowed, false)
+        if case let .denied(reasons, _) = viewModel.lastQuickLookDecision {
+            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
+        } else {
+            XCTFail("缺少正面规范路径确认契约时必须返回 .resolvedURLNotConfirmed")
+        }
         XCTAssertNil(conservativeCoordinator.currentPreviewURL)
 
-        // 2. 注入假面板协调器：验证实时 POSIX 复核放行、目录/符号链接拦截、与磁盘 inode 漂移自动撤销
+        // 2. 注入假面板协调器与已知扫描路径正面确认：验证实时 POSIX 复核放行、目录/符号链接拦截、与磁盘 inode 漂移自动撤销
         let fakePanel = RecordingQuickLookPanelController()
+        let confirmedPaths: Set<String> = [reportNode.path, driftNode.path]
         let activeCoordinator = QuickLookCoordinator(
-            liveVerifier: ScannerQuickLookLiveVerifier(),
+            liveVerifier: ScannerQuickLookLiveVerifier(sampler: LocalPosixFileSystemSampler()) { path in
+                confirmedPaths.contains(path) ? .confirmed(path) : .unconfirmed
+            },
             isSystemPanelEnabled: true,
             panelController: fakePanel
         )
@@ -2086,6 +2095,7 @@ extension RadarLayoutTests {
             private let lock = NSLock()
             private var canonicalResult: String
             private var metadataResult: PosixSampledMetadata
+            private(set) var samplerCanonicalizeCallCount = 0
             private(set) var sampleCallCount = 0
 
             init(canonicalResult: String, metadataResult: PosixSampledMetadata) {
@@ -2098,12 +2108,14 @@ extension RadarLayoutTests {
                 defer { lock.unlock() }
                 canonicalResult = canonical
                 metadataResult = metadata
+                samplerCanonicalizeCallCount = 0
                 sampleCallCount = 0
             }
 
             func canonicalizeRootPath(_ path: String) -> String {
                 lock.lock()
                 defer { lock.unlock() }
+                samplerCanonicalizeCallCount += 1
                 return canonicalResult
             }
 
@@ -2119,6 +2131,30 @@ extension RadarLayoutTests {
             }
 
             func volumeUUID(for path: String) -> UUID? { nil }
+        }
+
+        final class ResolverProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var nextResult: CanonicalPathConfirmation
+            private(set) var callCount = 0
+
+            init(_ initial: CanonicalPathConfirmation) {
+                self.nextResult = initial
+            }
+
+            func reset(_ next: CanonicalPathConfirmation) {
+                lock.lock()
+                defer { lock.unlock() }
+                nextResult = next
+                callCount = 0
+            }
+
+            func resolve(_ path: String) -> CanonicalPathConfirmation {
+                lock.lock()
+                defer { lock.unlock() }
+                callCount += 1
+                return nextResult
+            }
         }
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -2165,11 +2201,80 @@ extension RadarLayoutTests {
         }
 
         let sampler = CanonicalStubSampler(canonicalResult: basePath, metadataResult: makeMetadata())
-        let verifier = ScannerQuickLookLiveVerifier(sampler: sampler)
 
-        // 1. 规范路径字节一致且元数据匹配时允许，默认协调器仍保守禁用系统面板
+        // 1. 默认构造缺少正面确认契约时必须 fail-closed，即使 sampler 返回相同字符串也不能放行
+        let defaultVerifier = ScannerQuickLookLiveVerifier(sampler: sampler)
+        guard case let .denied(defaultReasons, defaultSummary) = defaultVerifier.verify(node: makeNode()) else {
+            return XCTFail("默认构造缺少正面确认契约时必须拒绝")
+        }
+        XCTAssertEqual(defaultReasons, [.resolvedURLNotConfirmed])
+        XCTAssertEqual(defaultSummary, QuickLookDenialReason.resolvedURLNotConfirmed.localizedReason)
+        XCTAssertEqual(sampler.samplerCanonicalizeCallCount, 0)
+        XCTAssertEqual(sampler.sampleCallCount, 0)
+
+        let resolver = ResolverProbe(.confirmed(basePath))
+        let verifier = ScannerQuickLookLiveVerifier(sampler: sampler) { resolver.resolve($0) }
+
+        // 2. 结构不规范（..、.、双斜杠、末尾斜杠、空字符、控制字符）必须在任何解析或采样前拒绝
+        let malformedPaths = [
+            "/Users/test/../live-check.txt",
+            "/Users/test/./live-check.txt",
+            "/Users/test//live-check.txt",
+            "/Users/test/live-check.txt/",
+            "/Users/test/live\0check.txt",
+            "/Users/test/live\ncheck.txt"
+        ]
+        for malformed in malformedPaths {
+            sampler.reset(canonical: malformed, metadata: makeMetadata(path: malformed))
+            resolver.reset(.confirmed(malformed))
+            guard case let .denied(reasons, _) = verifier.verify(node: makeNode(path: malformed)) else {
+                return XCTFail("不规范路径(\(malformed))必须拒绝")
+            }
+            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
+            XCTAssertEqual(resolver.callCount, 0)
+            XCTAssertEqual(sampler.samplerCanonicalizeCallCount, 0)
+            XCTAssertEqual(sampler.sampleCallCount, 0)
+        }
+
+        // 3. 显式返回 .unconfirmed 时必须在采样前拒绝
+        sampler.reset(canonical: basePath, metadata: makeMetadata())
+        resolver.reset(.unconfirmed)
+        guard case let .denied(unconfirmedReasons, _) = verifier.verify(node: makeNode()) else {
+            return XCTFail(".unconfirmed 必须拒绝")
+        }
+        XCTAssertEqual(unconfirmedReasons, [.resolvedURLNotConfirmed])
+        XCTAssertEqual(resolver.callCount, 1)
+        XCTAssertEqual(sampler.sampleCallCount, 0)
+
+        // 4. 显式返回 .confirmed 但为空或路径不一致（含未记录的系统别名）必须在采样前拒绝
+        for mismatched in ["", "/Users/test/other.txt", "/private/Users/test/live-check.txt"] {
+            sampler.reset(canonical: mismatched, metadata: makeMetadata())
+            resolver.reset(.confirmed(mismatched))
+            guard case let .denied(reasons, summary) = verifier.verify(node: makeNode()) else {
+                return XCTFail("规范路径不一致(\(mismatched))必须拒绝")
+            }
+            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
+            XCTAssertEqual(summary, QuickLookDenialReason.resolvedURLNotConfirmed.localizedReason)
+            XCTAssertEqual(resolver.callCount, 1)
+            XCTAssertEqual(sampler.sampleCallCount, 0)
+        }
+
+        // 5. 规范路径已正面确认且一致，但 sampleMetadata 返回的 live.path 不一致
+        sampler.reset(canonical: basePath, metadata: makeMetadata(path: "/Users/test/swapped.txt"))
+        resolver.reset(.confirmed(basePath))
+        guard case let .denied(swappedReasons, _) = verifier.verify(node: makeNode()) else {
+            return XCTFail("live.path 不一致必须拒绝")
+        }
+        XCTAssertEqual(swappedReasons, [.resolvedURLNotConfirmed])
+        XCTAssertEqual(resolver.callCount, 1)
+        XCTAssertEqual(sampler.sampleCallCount, 1)
+
+        // 6. 规范路径已正面确认且元数据匹配时放行；默认协调器仍保守禁用系统面板
+        sampler.reset(canonical: basePath, metadata: makeMetadata())
+        resolver.reset(.confirmed(basePath))
         let allowed = verifier.verify(node: makeNode())
         XCTAssertEqual(allowed, .allowed(url: URL(fileURLWithPath: basePath, isDirectory: false)))
+        XCTAssertEqual(resolver.callCount, 1)
         XCTAssertEqual(sampler.sampleCallCount, 1)
 
         let conservativeCoordinator = QuickLookCoordinator(liveVerifier: verifier)
@@ -2177,45 +2282,7 @@ extension RadarLayoutTests {
         XCTAssertTrue(conservativeCoordinator.previewIfAllowed(makeNode()).isAllowed)
         XCTAssertNil(conservativeCoordinator.currentPreviewURL)
 
-        // 2. 空串与不一致规范路径（含未记录的系统别名）均拒绝且不继续采样
-        for mismatched in ["", "/Users/test/other.txt", "/private/Users/test/live-check.txt"] {
-            sampler.reset(canonical: mismatched, metadata: makeMetadata())
-            let decision = verifier.verify(node: makeNode())
-            guard case let .denied(reasons, summary) = decision else {
-                return XCTFail("规范路径不一致(\(mismatched))必须拒绝")
-            }
-            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
-            XCTAssertEqual(summary, QuickLookDenialReason.resolvedURLNotConfirmed.localizedReason)
-            XCTAssertEqual(sampler.sampleCallCount, 0)
-        }
-
-        // 3. 路径结构不规范（..、双斜杠、末尾斜杠、空字符），即使原样回传也拒绝
-        let malformedPaths = [
-            "/Users/test/../live-check.txt",
-            "/Users/test//live-check.txt",
-            "/Users/test/live-check.txt/",
-            "/Users/test/live\0check.txt"
-        ]
-        for malformed in malformedPaths {
-            sampler.reset(canonical: malformed, metadata: makeMetadata(path: malformed))
-            let decision = verifier.verify(node: makeNode(path: malformed))
-            guard case let .denied(reasons, _) = decision else {
-                return XCTFail("不规范路径(\(malformed))必须拒绝")
-            }
-            XCTAssertEqual(reasons, [.resolvedURLNotConfirmed])
-            XCTAssertEqual(sampler.sampleCallCount, 0)
-        }
-
-        // 4. 规范路径一致但 sampleMetadata 返回的 live.path 不一致
-        sampler.reset(canonical: basePath, metadata: makeMetadata(path: "/Users/test/swapped.txt"))
-        let swappedDecision = verifier.verify(node: makeNode())
-        guard case let .denied(swappedReasons, _) = swappedDecision else {
-            return XCTFail("live.path 不一致必须拒绝")
-        }
-        XCTAssertEqual(swappedReasons, [.resolvedURLNotConfirmed])
-        XCTAssertEqual(sampler.sampleCallCount, 1)
-
-        // 5. 规范路径一致时，既有实时元数据拒绝原因保持准确
+        // 7. 规范路径一致时，既有实时元数据拒绝原因保持准确
         let driftedIdentity = FileIdentity(volumeID: 1, fileID: 9999)
         let failureCases: [(PosixSampledMetadata, QuickLookDenialReason)] = [
             (makeMetadata(fileType: .symbolicLink), .notRegularFile(.symbolicLink)),
@@ -2225,12 +2292,13 @@ extension RadarLayoutTests {
         ]
         for (metadata, expectedReason) in failureCases {
             sampler.reset(canonical: basePath, metadata: metadata)
-            let decision = verifier.verify(node: makeNode())
-            guard case let .denied(reasons, summary) = decision else {
+            resolver.reset(.confirmed(basePath))
+            guard case let .denied(reasons, summary) = verifier.verify(node: makeNode()) else {
                 return XCTFail("应返回拒绝原因 \(expectedReason)")
             }
             XCTAssertEqual(reasons, [expectedReason])
             XCTAssertEqual(summary, expectedReason.localizedReason)
+            XCTAssertEqual(resolver.callCount, 1)
             XCTAssertEqual(sampler.sampleCallCount, 1)
         }
     }
