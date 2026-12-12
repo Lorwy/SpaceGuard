@@ -90,16 +90,43 @@ package struct InstalledAppDataReview: Sendable {
         self.selection = selection
         let paths = Dictionary(grouping: inputs, by: { $0.target.path })
         let identities = Dictionary(grouping: inputs.compactMap(\.observation), by: \.identity)
+        let caseConflict = Self.hasCaseConflict(for: selection.installation.bundleID, in: graph)
         self.rows = inputs.map { input in
             let object = input.observation
             let unique = paths[input.target.path]?.count == 1
                 && object.map { identities[$0.identity]?.count == 1 } == true
-            return Self.row(for: input, selection: selection, graph: graph, unique: unique)
+            return Self.row(for: input, selection: selection, graph: graph,
+                            unique: unique, caseConflict: caseConflict)
         }
     }
 
+    /// 仅标记当前图中的矛盾；相同物理对象也可能报告两个拼写，不改写安装键或共享索引。
+    private static func hasCaseConflict(for bundleID: String, in graph: OwnershipGraph) -> Bool {
+        guard let selected = foldedIdentifier(bundleID) else { return false }
+        return graph.appsByKey.keys.contains { key in
+            key.isValid && key.bundleID != bundleID && foldedIdentifier(key.bundleID) == selected
+        }
+    }
+
+    /// 与手选比较页一致：只接受 1…255 字节、无空段的 ASCII 标识，不做 Unicode 折叠。
+    private static func foldedIdentifier(_ identifier: String) -> [UInt8]? {
+        let bytes = identifier.utf8
+        guard (1...255).contains(bytes.count) else { return nil }
+        var result: [UInt8] = []
+        result.reserveCapacity(bytes.count)
+        for byte in bytes {
+            switch byte {
+            case 65...90: result.append(byte + 32)
+            case 97...122, 48...57, 45: result.append(byte)
+            case 46 where !result.isEmpty && result.last != 46: result.append(byte)
+            default: return nil
+            }
+        }
+        return result.last == 46 ? nil : result
+    }
+
     private static func row(
-        for input: Input, selection: Selection, graph: OwnershipGraph, unique: Bool
+        for input: Input, selection: Selection, graph: OwnershipGraph, unique: Bool, caseConflict: Bool
     ) -> Row {
         let target = input.target
         let key = selection.installation
@@ -170,6 +197,9 @@ package struct InstalledAppDataReview: Sendable {
             }
             guard boundSelection == selection, boundObject == observed else {
                 return result(.unverified, "安装副本、观察批次、卷或对象已变化，不能沿用原有证据。")
+            }
+            if caseConflict {
+                return result(.unverified, "当前记录中存在仅大小写不同的应用标识，无法确认独占归属。")
             }
             return result(.exclusive, "本次核验的对象仅关联此安装副本，未发现共享冲突。")
         }
