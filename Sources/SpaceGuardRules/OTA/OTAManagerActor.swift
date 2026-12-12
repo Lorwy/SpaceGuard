@@ -769,8 +769,8 @@ public actor OTAManagerActor {
     }
 
     /// 在回滚首次落盘前核对目标版本在 `FeatureLedger` 中的内容与签名一致性。
-    /// 任何协作取消（`CancellationError`、`SpaceGuardError.cancelled` 或 `Task.isCancelled`）
-    /// 均直接收敛为 `CancellationError`，绝不误触发分歧锁。
+    /// 仅显式取消信号（`CancellationError`、`SpaceGuardError.cancelled` 或等待前后协作检查 `Task.checkCancellation()`）
+    /// 收敛为 `CancellationError` 且不触发分歧锁；真实账本校验失败即使伴随取消仍保留原有诊断并锁定。
     private func verifyRollbackTargetInLedger(
         version targetVersion: String,
         archiveRecord: OTASignedArchiveRecord,
@@ -789,9 +789,6 @@ public actor OTAManagerActor {
         } catch SpaceGuardError.cancelled {
             throw CancellationError()
         } catch {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
             enterLedgerDivergenceLock(
                 reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
                 observedWatermark: archiveState.highestPublishedAt
@@ -817,6 +814,7 @@ public actor OTAManagerActor {
 
         if let onLedgerWait {
             try await onLedgerWait()
+            try Task.checkCancellation()
         }
 
         let parsedPack = try RulePackParser.parse(archiveRecord.rulesData, source: .ota)

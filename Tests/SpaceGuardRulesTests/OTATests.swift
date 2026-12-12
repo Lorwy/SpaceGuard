@@ -3930,6 +3930,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
             case suspendCooperative(BoundedOTAGate<Void>)
             case suspendNonCooperative(AsyncGate)
             case throwError(any Error & Sendable)
+            case cancelThenThrow(any Error & Sendable)
         }
 
         private var verifyMode: Mode = .pass
@@ -3966,6 +3967,9 @@ struct OTARecoveryAndSyncCoordinatorTests {
             case let .suspendNonCooperative(gate):
                 await gate.enterAndWait()
             case let .throwError(error):
+                throw error
+            case let .cancelThenThrow(error):
+                withUnsafeCurrentTask { $0?.cancel() }
                 throw error
             }
         }
@@ -4252,21 +4256,29 @@ struct OTARecoveryAndSyncCoordinatorTests {
 
         // 3b. 首次落盘后账本同步失败：保持抛出 storageError 并进入分歧锁
         let lockFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
-        do {
-            await lockFixture.hookState.setSyncMode(
-                .throwError(SpaceGuardError.storageError(reason: "模拟双写同步失败"))
-            )
-            await #expect(throws: SpaceGuardError.self) {
-                try await lockFixture.manager.rollback(to: "1.0.0")
-            }
-            let snap = await lockFixture.manager.currentStatusSnapshot()
-            #expect(snap.isArchiveLocked)
-            #expect(snap.activeVersion == nil)
-            await lockFixture.cleanup()
-        } catch {
-            await lockFixture.cleanup()
-            throw error
+        await lockFixture.hookState.setSyncMode(
+            .throwError(SpaceGuardError.storageError(reason: "模拟双写同步失败"))
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await lockFixture.manager.rollback(to: "1.0.0")
         }
+        let lockSnap = await lockFixture.manager.currentStatusSnapshot()
+        #expect(lockSnap.isArchiveLocked)
+        #expect(lockSnap.activeVersion == nil)
+        await lockFixture.cleanup()
+
+        // 3c. 查账抛出真实账本一致性错误且此刻 Task.isCancelled == true：保留原错误诊断并进入分歧锁，绝不被取消覆盖
+        let mismatchFixture = try await makeRollbackFixture(versions: ["1.0.0", "2.0.0"])
+        await mismatchFixture.hookState.setVerifyMode(
+            .cancelThenThrow(SpaceGuardError.storageError(reason: "模拟并发取消下真实账本校验失败"))
+        )
+        await #expect(throws: SpaceGuardError.self) {
+            try await mismatchFixture.manager.rollback(to: "1.0.0")
+        }
+        let mismatchSnap = await mismatchFixture.manager.currentStatusSnapshot()
+        #expect(mismatchSnap.isArchiveLocked)
+        #expect(mismatchSnap.activeVersion == nil)
+        await mismatchFixture.cleanup()
     }
 
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
