@@ -456,9 +456,10 @@ struct SelectedDirectoryDedupeView: View {
                         }
                     }
                 } else {
+                    let showUnknownSize = showsUnknownSizeForGroups(result)
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(result.groups.enumerated()), id: \.offset) { index, paths in
-                            groupWithPaths(index, paths: paths)
+                            groupWithPaths(index, paths: paths, showUnknownSize: showUnknownSize)
                         }
                     }
                 }
@@ -527,6 +528,11 @@ struct SelectedDirectoryDedupeView: View {
                 displayPaths(copy.aliases)
             }
         }
+    }
+
+    func showsUnknownSizeForGroups(_ result: SelectedDirectoryDedupeResult) -> Bool {
+        if case .complete = result { return true }
+        return false
     }
 
     func singleCopyLogicalSizeText(_ bytes: Int64?) -> String {

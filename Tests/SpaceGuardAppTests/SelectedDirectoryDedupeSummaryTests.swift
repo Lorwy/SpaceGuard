@@ -145,6 +145,14 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
         XCTAssertEqual(enView.singleCopyLogicalSizeText(-1), "Single-copy logical size: Unknown")
         XCTAssertEqual(zhView.singleCopyLogicalSizeText(1_024), "单份逻辑大小：\(GrowthDiffViewModel.formatBytes(1_024))")
         XCTAssertEqual(enView.singleCopyLogicalSizeText(1_024), "Single-copy logical size: \(GrowthDiffViewModel.formatBytes(1_024))")
+
+        // 完整结果但所有重复组都未核验（.complete）应显示未知大小，部分覆盖（.partial）保持仅列路径
+        XCTAssertTrue(zhView.showsUnknownSizeForGroups(.complete([["a", "b"]])))
+        XCTAssertTrue(enView.showsUnknownSizeForGroups(.complete([["a", "b"]])))
+        XCTAssertFalse(zhView.showsUnknownSizeForGroups(.partial([["a", "b"]])))
+        XCTAssertFalse(zhView.showsUnknownSizeForGroups(.overBudget))
+        XCTAssertFalse(zhView.showsUnknownSizeForGroups(.unavailable))
+        XCTAssertFalse(zhView.showsUnknownSizeForGroups(.cancelled))
     }
 
     @MainActor
