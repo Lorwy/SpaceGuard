@@ -228,6 +228,14 @@ final class SelectedLocalAppPreviewController {
         case idle, awaitingConfirmation(URL), reading, loaded(UUID, SelectedLocalAppInfo), unavailable
     }
 
+    /// 确认时展示的路径和当次选择代次；不代表已核实的文件身份。
+    struct Confirmation: Equatable {
+        let url: URL
+        fileprivate let generation: UUID
+
+        var path: String { url.path }
+    }
+
     private(set) var phase: Phase = .idle
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -252,6 +260,11 @@ final class SelectedLocalAppPreviewController {
         return info
     }
 
+    var pendingConfirmation: Confirmation? {
+        guard case let .awaitingConfirmation(url) = phase else { return nil }
+        return Confirmation(url: url, generation: generation)
+    }
+
     func choose(_ url: URL?) {
         cancel()
         guard let url else { return }
@@ -264,8 +277,16 @@ final class SelectedLocalAppPreviewController {
 
     @discardableResult
     func confirm() -> Task<Void, Never>? {
-        guard case let .awaitingConfirmation(url) = phase else { return nil }
-        let captured = generation
+        guard let pendingConfirmation else { return nil }
+        return confirm(pendingConfirmation)
+    }
+
+    @discardableResult
+    func confirm(_ confirmation: Confirmation) -> Task<Void, Never>? {
+        // UI 传入显示时的确认；即使重新选的是相同路径，旧代次也没有效力。
+        guard pendingConfirmation == confirmation else { return nil }
+        let url = confirmation.url
+        let captured = confirmation.generation
         phase = .reading
         let operation = Task { [weak self, read] in
             guard !Task.isCancelled else { return }
@@ -338,10 +359,15 @@ struct SelectedLocalAppPreviewPage: View {
                 Text(word("仅在再次确认后读取这个包的应用名称、Bundle ID 和版本。不会核验签名、归属或执行卸载。",
                           "After confirmation, read only this bundle’s name, Bundle ID and version. No signature or ownership verification and no uninstall."))
                     .foregroundStyle(.secondary)
-                if case let .awaitingConfirmation(url) = controller.phase {
-                    Text(verbatim: url.lastPathComponent)
+                if let confirmation = controller.pendingConfirmation {
+                    Text(word("所选 App 位置", "Selected app location")).font(.caption.bold())
+                    Text(verbatim: confirmation.path)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
                     HStack {
-                        Button(word("确认只读应用信息", "Confirm read-only app info")) { controller.confirm() }
+                        Button(word("确认只读应用信息", "Confirm read-only app info")) {
+                            controller.confirm(confirmation)
+                        }
                         Button(word("取消", "Cancel"), action: controller.cancel)
                     }
                 } else if case .reading = controller.phase {
