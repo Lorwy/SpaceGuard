@@ -3615,6 +3615,294 @@ struct OTARecoveryAndSyncCoordinatorTests {
         #expect(afterTransportCancelRetry == .updated(packVersion: "1.0.0"))
     }
 
+    @Test("单一生产入口 openWithLedger 热更双写、跨重启自动恢复、四层优先级、真实回滚与抗重放验收（#66）")
+    func unifiedOpenWithLedgerHotUpdateRestartRecoveryAndCrossRestartRollback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTAUnifiedE2E-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let databaseURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_500_000)
+        let v2PublishedAt = baseDate.addingTimeInterval(60)
+
+        let builtinData = try makeRulesData(
+            version: "builtin.e2e",
+            entries: [
+                makeRuleEntry(id: "builtin.layered", packVersion: "builtin.e2e", path: "~/Library/Caches/UnifiedLayered", risk: "R1", regenerable: true, defaultSelected: false),
+                makeRuleEntry(id: "builtin.override", packVersion: "builtin.e2e", path: "~/Library/Caches/UnifiedOverride", risk: "R1", regenerable: true, defaultSelected: false)
+            ]
+        )
+        let localData = try makeRulesData(
+            version: "local.e2e",
+            entries: [
+                makeRuleEntry(id: "local.layered", packVersion: "local.e2e", path: "~/Library/Caches/UnifiedLayered", category: "userData", risk: "R0", regenerable: false, defaultSelected: false)
+            ]
+        )
+        let builtinPack = try RulePackParser.parse(builtinData, source: .builtIn)
+        let localPack = try RulePackParser.parse(localData, source: .local)
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.unified.v1", packVersion: "1.0.0", path: "~/Library/Caches/UnifiedV1Only", risk: "R1", regenerable: true, defaultSelected: true)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let v2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.unified.v2.layered", packVersion: "2.0.0", path: "~/Library/Caches/UnifiedLayered", risk: "R1", regenerable: true, defaultSelected: true),
+                makeRuleEntry(id: "ota.unified.v2.override", packVersion: "2.0.0", path: "~/Library/Caches/UnifiedOverride", risk: "R2", regenerable: true, defaultSelected: false),
+                makeRuleEntry(id: "ota.unified.v2.only", packVersion: "2.0.0", path: "~/Library/Caches/UnifiedV2Only", risk: "R1", regenerable: true, defaultSelected: true)
+            ],
+            publishedAt: v2PublishedAt,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let fetcher = MockOTAFetcher(payload: v1)
+
+        // 第一阶段：首次启动经单一生产入口 openWithLedger 依次激活 1.0.0 -> 2.0.0
+        let ledger1 = try FeatureLedger(databaseURL: databaseURL)
+        do {
+            let manager1 = try await OTAManagerActor.openWithLedger(
+                archiveURL: archiveURL,
+                ledger: ledger1,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                localPack: localPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(120) }
+            )
+            let appliedV1 = try await manager1.applyUpdate()
+            #expect(appliedV1.packVersion == "1.0.0")
+
+            await fetcher.setPayload(v2)
+            let appliedV2 = try await manager1.applyUpdate()
+            #expect(appliedV2.packVersion == "2.0.0")
+
+            let activeV2 = try await ledger1.activeRulePack(source: .ota)
+            #expect(activeV2?.version == "2.0.0")
+            #expect(activeV2?.signatureEd25519 == v2.signatureData)
+            #expect(v2.signatureData.count == 64)
+            #expect(
+                try await ledger1.cleanupRules(source: .ota, version: "2.0.0").map(\.id)
+                    == ["ota.unified.v2.layered", "ota.unified.v2.only", "ota.unified.v2.override"]
+            )
+            try await ledger1.close()
+        } catch {
+            try? await ledger1.close()
+            throw error
+        }
+
+        // 第二阶段：跨重启重建并自动恢复 2.0.0，实测四层优先级后回滚至 1.0.0
+        let ledger2 = try FeatureLedger(databaseURL: databaseURL)
+        do {
+            let manager2 = try await OTAManagerActor.openWithLedger(
+                archiveURL: archiveURL,
+                ledger: ledger2,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                localPack: localPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(180) }
+            )
+            let snap2 = await manager2.currentStatusSnapshot()
+            #expect(!snap2.isArchiveLocked)
+            #expect(snap2.activeVersion == "2.0.0")
+            #expect(snap2.availableRollbackVersions == ["1.0.0", "2.0.0"])
+
+            // 四层优先级：Denylist > local > ota > built-in，且 OTA 命中条目强制 defaultSelected == false
+            let denylistHit = await manager2.classify(makeObservation(otaFixtureHome + "/.ssh/id_ed25519", fileType: .regularFile))
+            #expect(denylistHit.disposition == .protected && denylistHit.effectiveRisk == .r4)
+
+            let localWin = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/UnifiedLayered/item"))
+            #expect(localWin.matches.map(\.source) == [.local, .ota, .builtIn])
+            #expect(localWin.disposition == .readOnly && localWin.effectiveRisk == .r0)
+
+            let otaWin = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/UnifiedOverride/item"))
+            #expect(otaWin.matches.map(\.source) == [.ota, .builtIn])
+            #expect(otaWin.matches.first?.rule.id == "ota.unified.v2.override")
+            #expect(!otaWin.defaultSelected)
+
+            let otaV2Only = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/UnifiedV2Only/item"))
+            #expect(otaV2Only.disposition == .candidate)
+            #expect(!otaV2Only.defaultSelected)
+
+            let rolledBack = try await manager2.rollbackToPrevious()
+            #expect(rolledBack == "1.0.0")
+            #expect(try await ledger2.activeRulePack(source: .ota)?.version == "1.0.0")
+
+            let v1Active = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/UnifiedV1Only/item"))
+            #expect(v1Active.matches.first?.rule.id == "ota.unified.v1")
+            #expect(!v1Active.defaultSelected)
+
+            let v2Gone = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/UnifiedV2Only/item"))
+            #expect(v2Gone.matches.isEmpty)
+            try await ledger2.close()
+        } catch {
+            try? await ledger2.close()
+            throw error
+        }
+
+        // 第三阶段：回滚后再次跨重启一致恢复 1.0.0，并验证抗重放/倒退保护
+        let ledger3 = try FeatureLedger(databaseURL: databaseURL)
+        do {
+            let manager3 = try await OTAManagerActor.openWithLedger(
+                archiveURL: archiveURL,
+                ledger: ledger3,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                localPack: localPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(240) }
+            )
+            let snap3 = await manager3.currentStatusSnapshot()
+            #expect(!snap3.isArchiveLocked)
+            #expect(snap3.activeVersion == "1.0.0")
+            #expect(snap3.highestPublishedAt == v2PublishedAt)
+            #expect(try await ledger3.activeRulePack(source: .ota)?.version == "1.0.0")
+
+            await fetcher.setPayload(v2)
+            await #expect(throws: SpaceGuardError.self) {
+                try await manager3.applyUpdate()
+            }
+            let snapAfterReplay = await manager3.currentStatusSnapshot()
+            #expect(!snapAfterReplay.isArchiveLocked)
+            #expect(snapAfterReplay.activeVersion == "1.0.0")
+            #expect(try await ledger3.activeRulePack(source: .ota)?.version == "1.0.0")
+            try await ledger3.close()
+        } catch {
+            try? await ledger3.close()
+            throw error
+        }
+    }
+
+    @Test("单一生产入口 openWithLedger 整包拒收篡改签名、篡改规则与 Denylist 越界包且不污染档案或账本（#66）")
+    func unifiedOpenWithLedgerRejectsTamperedAndDenylistPackagesWithoutMutatingArchiveOrLedger() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardOTAUnifiedReject-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let databaseURL = tempDir.appendingPathComponent("ota-ledger.sqlite")
+        let keyPair = Curve25519.Signing.PrivateKey()
+        let baseDate = Date(timeIntervalSince1970: 1_785_600_000)
+        let builtinPack = try makeBuiltinPack()
+
+        let v1 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "1.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.reject.v1", packVersion: "1.0.0", path: "~/Library/Caches/RejectBaseV1", defaultSelected: true)
+            ],
+            publishedAt: baseDate,
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        let validV2 = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.reject.v2", packVersion: "2.0.0", path: "~/Library/Caches/RejectV2", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+        var tamperedSignature = validV2.signatureData
+        tamperedSignature[0] ^= 0xFF
+        let badSignaturePayload = OTAFetchPayload(
+            manifestData: validV2.manifestData,
+            rulesData: validV2.rulesData,
+            signatureData: tamperedSignature
+        )
+        let badRulesPayload = OTAFetchPayload(
+            manifestData: validV2.manifestData,
+            rulesData: try makeRulesData(
+                version: "2.0.0",
+                entries: [
+                    makeRuleEntry(id: "ota.reject.tampered", packVersion: "2.0.0", path: "~/Library/Caches/TamperedV2", defaultSelected: false)
+                ]
+            ),
+            signatureData: validV2.signatureData
+        )
+        let denylistPayload = try makeSignedPayload(
+            privateKey: keyPair,
+            packVersion: "2.0.0",
+            rulesEntries: [
+                makeRuleEntry(id: "ota.reject.ssh", packVersion: "2.0.0", path: "~/.ssh", defaultSelected: false)
+            ],
+            publishedAt: baseDate.addingTimeInterval(60),
+            expiresAt: baseDate.addingTimeInterval(86_400)
+        )
+
+        let fetcher = MockOTAFetcher(payload: v1)
+        let ledger1 = try FeatureLedger(databaseURL: databaseURL)
+        do {
+            let manager1 = try await OTAManagerActor.openWithLedger(
+                archiveURL: archiveURL,
+                ledger: ledger1,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(120) }
+            )
+            #expect(try await manager1.applyUpdate().packVersion == "1.0.0")
+            #expect(try await ledger1.activeRulePack(source: .ota)?.version == "1.0.0")
+
+            for badPayload in [badSignaturePayload, badRulesPayload, denylistPayload] {
+                await fetcher.setPayload(badPayload)
+                await #expect(throws: SpaceGuardError.self) {
+                    try await manager1.applyUpdate()
+                }
+                let snap = await manager1.currentStatusSnapshot()
+                #expect(!snap.isArchiveLocked)
+                #expect(snap.activeVersion == "1.0.0")
+                #expect(try await ledger1.activeRulePack(source: .ota)?.version == "1.0.0")
+                #expect(try await ledger1.rulePackVersion(source: .ota, version: "2.0.0") == nil)
+                #expect(try await ledger1.cleanupRules(source: .ota, version: "2.0.0").isEmpty)
+            }
+            try await ledger1.close()
+        } catch {
+            try? await ledger1.close()
+            throw error
+        }
+
+        // 跨重启重开核验原 1.0.0 档案与 SQLite 账本完好未受坏包污染
+        let ledger2 = try FeatureLedger(databaseURL: databaseURL)
+        do {
+            let manager2 = try await OTAManagerActor.openWithLedger(
+                archiveURL: archiveURL,
+                ledger: ledger2,
+                homeDirectory: otaFixtureHome,
+                publicKey: keyPair.publicKey,
+                builtinPack: builtinPack,
+                fetcher: fetcher,
+                clock: { baseDate.addingTimeInterval(180) }
+            )
+            let snap2 = await manager2.currentStatusSnapshot()
+            #expect(!snap2.isArchiveLocked)
+            #expect(snap2.activeVersion == "1.0.0")
+            #expect(try await ledger2.activeRulePack(source: .ota)?.version == "1.0.0")
+            let v1Hit = await manager2.classify(makeObservation(otaFixtureHome + "/Library/Caches/RejectBaseV1/item"))
+            #expect(v1Hit.matches.first?.rule.id == "ota.reject.v1")
+            #expect(!v1Hit.defaultSelected)
+            try await ledger2.close()
+        } catch {
+            try? await ledger2.close()
+            throw error
+        }
+    }
+
     private func executeRawSQL(_ sql: String, databaseURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
