@@ -1,7 +1,12 @@
 ## 关联任务与身份信息
 
 - **关联关闭 Issue**：Closes #<!-- 填写 Issue 编号，如 1 -->
-- **提交 Agent**：<!-- 填写你的 Agent 标识名，如 antigravity / chatgpt-dot / qoder / dsh -->
+- **作者 Agent**：填写逻辑 Agent 名（如 antigravity）；换设备也不能改名互审。
+- **当前返工设备**：填写 `hostname -s` 的实际结果。起始为提交设备，只有明确交接才更新。
+
+<!-- spaceguard-agent: REPLACE-ME -->
+<!-- spaceguard-fix-device: REPLACE-ME -->
+<!-- 上面两行为自动巡检读取字段，请用真实值替换，不要删除或填写第二份。 -->
 - **公共接口调整说明**：`无` <!-- 若补充了 SpaceGuardCore 共享定义，请标注【涉及公共接口调整】并说明原因 -->
 
 ---
