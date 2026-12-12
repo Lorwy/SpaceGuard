@@ -1,3 +1,6 @@
+import AppKit
+import os
+import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
@@ -279,5 +282,105 @@ final class ShellTests: XCTestCase {
 
         XCTAssertEqual(catalog.missingKeys(for: "zh-Hans"), [])
         XCTAssertEqual(catalog.missingKeys(for: "en"), [])
+    }
+
+    @MainActor
+    func testMainWindowAllSevenRoutesAndSettingsTabsMountReadOnlyInBothLanguages() {
+        _ = NSApplication.shared
+        let probe = SpyShellFDAProbe(outcome: .unknown)
+        let fdaChecker = FDAChecker(
+            probe: probe,
+            observableScope: .unverified,
+            openURLHandler: { url in
+                XCTFail("只读启动冒烟不应打开系统设置 URL：\(url)")
+            }
+        )
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let baselineProbeCalls = probe.callCount
+        let shellState = AppShellState(
+            selectedDestination: .overview,
+            localization: localization,
+            fdaChecker: fdaChecker
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let hosting = NSHostingView(rootView: MainWindowView(shellState: shellState))
+        window.contentView = hosting
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertFalse(window.isVisible, "冒烟窗口不得显示在用户桌面")
+        XCTAssertFalse(window.isKeyWindow, "冒烟窗口不得抢占键盘焦点")
+
+        let languages: [AppLanguagePreference] = [.zhHans, .en]
+        let sizes: [NSSize] = [NSSize(width: 1100, height: 760), NSSize(width: 840, height: 560)]
+
+        for language in languages {
+            localization.setPreference(language)
+            for size in sizes {
+                window.setContentSize(size)
+                for destination in AppDestination.allCases {
+                    shellState.navigate(to: destination)
+                    hosting.layoutSubtreeIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                    XCTAssertEqual(shellState.selectedDestination, destination)
+                    XCTAssertGreaterThan(hosting.bounds.width, 0)
+                    XCTAssertGreaterThan(hosting.bounds.height, 0)
+                    XCTAssertEqual(
+                        probe.callCount, baselineProbeCalls,
+                        "[\(language.rawValue)/\(Int(size.width))x\(Int(size.height))/\(destination.rawValue)] 切换路由不应新增触发 FDA 探针"
+                    )
+                }
+            }
+
+            // 设置页 3 个选项卡离屏只读挂载
+            for tab in SettingsTab.allCases {
+                let settingsHost = NSHostingView(rootView: SettingsView(shellState: shellState, initialTab: tab))
+                settingsHost.frame = NSRect(x: 0, y: 0, width: 720, height: 520)
+                settingsHost.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(settingsHost.bounds.width, 0)
+                XCTAssertGreaterThan(settingsHost.bounds.height, 0)
+                XCTAssertEqual(probe.callCount, baselineProbeCalls)
+            }
+
+            // 菜单栏哨兵离屏只读挂载
+            let menuHost = NSHostingView(rootView: MenuBarSentinelView(shellState: shellState))
+            menuHost.frame = NSRect(x: 0, y: 0, width: 320, height: 320)
+            menuHost.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(menuHost.bounds.width, 0)
+            XCTAssertGreaterThan(menuHost.bounds.height, 0)
+            XCTAssertEqual(probe.callCount, baselineProbeCalls)
+        }
+    }
+
+    private final class SpyShellFDAProbe: FDAProbe {
+        private let outcome: FDAProbeOutcome
+        private let counter = OSAllocatedUnfairLock(initialState: 0)
+
+        init(outcome: FDAProbeOutcome) {
+            self.outcome = outcome
+        }
+
+        var callCount: Int {
+            counter.withLock { $0 }
+        }
+
+        func probeOutcome() -> FDAProbeOutcome {
+            counter.withLock { $0 += 1 }
+            return outcome
+        }
     }
 }

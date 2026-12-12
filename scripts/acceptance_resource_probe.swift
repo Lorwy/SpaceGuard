@@ -11,17 +11,33 @@ enum AcceptanceResourceProbe {
         }
         let catalog = LocalizedCatalog.load()
         guard !catalog.allKeys.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        let keys = ["app.name", "nav.radar.title", "nav.growth.title", "menubar.radar.not_enabled"]
+        let keys = [
+            "app.name",
+            "app.readonly.badge",
+            "nav.overview.title",
+            "nav.radar.title",
+            "nav.growth.title",
+            "nav.clean.title",
+            "nav.uninstall.title",
+            "nav.leftovers.title",
+            "nav.operations.title",
+            "settings.title",
+            "settings.button.open",
+            "menubar.radar.not_enabled",
+        ]
         for language in ["zh-Hans", "en"] {
             let missing = catalog.missingKeys(for: language)
+            guard missing.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             for key in keys {
                 let value = catalog.string(forKey: key, localeIdentifier: language)
-                guard catalog.allKeys.contains(key), !missing.contains(key), !value.isEmpty, value != key else {
+                guard catalog.allKeys.contains(key), !value.isEmpty, value != key else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
             }
         }
-        print("Bundle.module → Contents/Resources; LocalizedCatalog: \(catalog.allKeys.count) entries; zh-Hans/en smoke passed")
+        print("Bundle.module → Contents/Resources; LocalizedCatalog: \(catalog.allKeys.count) entries; checked \(keys.count) core/route keys; zh-Hans/en zero-missing smoke passed")
     }
 
     private static func require<T>(_ value: T?) throws -> T {
