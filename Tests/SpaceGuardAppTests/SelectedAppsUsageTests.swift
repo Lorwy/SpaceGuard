@@ -391,6 +391,111 @@ final class SelectedAppsUsageTests: XCTestCase {
         XCTAssertEqual(calls.withLock { $0.count }, 12)
     }
 
+    func testOffscreenFocusAcrossGroupsRestoresOrderAndRejectsOldActions() async throws {
+        _ = NSApplication.shared
+        let urls = ["Recent", "Other", "Oldest", "NoDate"].map {
+            URL(fileURLWithPath: "/Synthetic/\($0).app", isDirectory: true)
+        }
+        let ids = ["com.Editor", "other.editor", "com.Editor", "com.editor"]
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let reader = Reader(observe: { url in
+            guard let i = urls.firstIndex(of: url) else { throw TestError.unexpectedPhase }
+            reads.withLock { $0 += 1 }
+            return (.init(name: "Editor", bundleID: ids[i], version: "v\(i)"),
+                    .init(volumeID: 1, fileID: UInt64(i + 1), bundleID: ids[i]))
+        }, lookup: { [date] url in
+            reads.withLock { $0 += 1 }
+            guard let i = urls.firstIndex(of: url), i != 3 else { return nil }
+            return .init(path: url.path, bundleID: ids[i], lastOpened: date.addingTimeInterval(-Double(i)))
+        })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 650),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for language in ["zh-Hans", "en"] {
+            let controller = Controller(reader: reader)
+            let view = SelectedAppsUsageView(controller: controller, close: {})
+                .environment(\.locale, Locale(identifier: language))
+            let host = NSHostingView(rootView: AnyView(view))
+            window.contentView = host
+            controller.choose(urls)
+            await controller.confirm(try batch(controller))?.value
+            window.layoutIfNeeded()
+            guard case .loaded(let original) = controller.phase else { return XCTFail("未加载") }
+            let generation = original.generation
+            XCTAssertEqual(original.known.map(\.path), [urls[2].path, urls[1].path, urls[0].path])
+            let count = reads.withLock { $0 }
+            XCTAssertNil(original.copies(at: urls[1].path))
+            controller.showCopies(at: urls[1].path, generation: generation)
+            XCTAssertNil(controller.focused)
+            for i in [0, 2, 3] {
+                controller.showCopies(at: urls[i].path, generation: generation)
+                window.layoutIfNeeded()
+                let group = try XCTUnwrap(controller.focused)
+                XCTAssertEqual(group.known, original.known.filter { $0.path != urls[1].path })
+                XCTAssertEqual(group.unknownPaths, [urls[3].path])
+                XCTAssertNil(group.details(at: urls[1].path))
+                for j in [0, 2, 3] {
+                    let details = try XCTUnwrap(group.details(at: urls[j].path))
+                    XCTAssertEqual(details.version, "v\(j)")
+                    XCTAssertEqual(details.installation.installation.bundleID, ids[j])
+                    XCTAssertEqual(details.installation.path, urls[j].path)
+                }
+                controller.showAll(generation: generation)
+                XCTAssertNil(controller.focused)
+                XCTAssertEqual(controller.phase, .loaded(original))
+            }
+            XCTAssertEqual(count, reads.withLock { $0 })
+            controller.showCopies(at: urls[0].path, generation: generation)
+            controller.choose(urls)
+            XCTAssertNil(controller.focused)
+            await controller.confirm(try batch(controller))?.value
+            controller.showCopies(at: urls[0].path, generation: generation)
+            XCTAssertNil(controller.focused)
+            guard case .loaded(let next) = controller.phase else { return XCTFail("未替换") }
+            controller.showCopies(at: urls[3].path, generation: next.generation)
+            controller.showAll(generation: generation)
+            XCTAssertNotNil(controller.focused)
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(controller.phase, .idle)
+            XCTAssertNil(controller.focused)
+            XCTAssertFalse(window.isVisible)
+        }
+        XCTAssertEqual(reads.withLock { $0 }, 48)
+    }
+
+    func testFocusKeepsExactAliasWithoutBorrowingDateOrNormalizingPath() throws {
+        let composed = URL(fileURLWithPath: "/Synthetic/é.app", isDirectory: true)
+        let alias = URL(fileURLWithPath: "/Synthetic/Alias.app", isDirectory: true)
+        let other = URL(fileURLWithPath: "/Synthetic/Other.app", isDirectory: true)
+        func row(_ url: URL, _ file: UInt64, _ id: String = "com.Editor") -> (URL, Reader.Result?) {
+            (url, .init(installation: .init(installation: .init(volumeID: 1, fileID: file, bundleID: id),
+                                           displayName: "Editor", path: url.path), version: "1", date: date))
+        }
+        let aliases = [row(composed, 1), row(alias, 1)]
+        func compare(_ rows: [(URL, Reader.Result?)]) -> Controller.Comparison {
+            .init(rows, now: date, calendar: .current)
+        }
+        XCTAssertNil(compare(aliases).copies(at: composed.path))
+        let original = compare(aliases + [row(other, 2)])
+        for url in [composed, alias] {
+            let group = try XCTUnwrap(original.copies(at: url.path))
+            XCTAssertEqual(group.unknownPaths, [url.path])
+            XCTAssertEqual(group.known.map(\.path), [other.path])
+        }
+        // URL 可能自行分解组合字符，以该设备实际返回的 UTF-8 选择另一种等价拼写。
+        let raw = composed.path
+        let nfc = raw.precomposedStringWithCanonicalMapping
+        let alternate = raw.utf8.elementsEqual(nfc.utf8) ? raw.decomposedStringWithCanonicalMapping : nfc
+        XCTAssertEqual(raw, alternate)
+        XCTAssertFalse(raw.utf8.elementsEqual(alternate.utf8))
+        XCTAssertNil(original.copies(at: alternate))
+        XCTAssertNil(compare([row(app, 1, "bad_id"), row(other, 2, "bad_id")]).copies(at: app.path))
+        XCTAssertNil(compare([row(app, 1), (other, row(alias, 2).1)]).copies(at: app.path))
+    }
+
     func testCaseConflictIgnoresAliasesDuplicatesInvalidIDsAndNonASCII() throws {
         let firstURL = URL(fileURLWithPath: "/Synthetic/First.app", isDirectory: true)
         let secondURL = URL(fileURLWithPath: "/Synthetic/Second.app", isDirectory: true)
