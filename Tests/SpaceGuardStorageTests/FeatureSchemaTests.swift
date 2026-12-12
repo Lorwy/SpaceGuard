@@ -89,6 +89,22 @@ private struct FeatureFixture {
         try db.close()
     }
 
+    func versionFiveWithUntimedApp() throws {
+        try versionThree()
+        let db = try openRaw()
+        try db.enableConnectionOptions()
+        try db.transaction {
+            try db.execute(StorageSchema.createVersion4)
+            try db.execute(StorageSchema.createVersion5)
+            try db.execute("""
+                INSERT INTO AppIdentity (id, bundle_id, team_id, app_name, version, signature_state, volume_id, file_id)
+                VALUES (60, 'com.fixture.legacy-app', 'TEAMOLD', 'Legacy App', '5', 'signed', 1, 9);
+                PRAGMA user_version = 5;
+                """)
+        }
+        try db.close()
+    }
+
     func openRaw() throws -> SQLiteDatabase { try SQLiteDatabase(url: url) }
 }
 
@@ -135,6 +151,57 @@ private func burstObservation(
 
 @Suite
 struct FeatureSchemaTests {
+    @Test func v6MigrationRollsBackFirstColumnIfSecondCannotBeAdded() throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionFiveWithUntimedApp()
+        let before = try fixture.openRaw()
+        try before.execute("ALTER TABLE AppIdentity ADD COLUMN identity_conflicted INTEGER NOT NULL DEFAULT 0")
+        try before.close()
+
+        #expect(throws: SpaceGuardError.self) { _ = try FeatureLedger(databaseURL: fixture.url) }
+
+        let after = try fixture.openRaw()
+        #expect(try sqliteNumber(after, "PRAGMA user_version") == 5)
+        #expect(try sqliteNumber(after, """
+            SELECT COUNT(*) FROM pragma_table_info('AppIdentity') WHERE name = 'identity_observed_at'
+            """) == 0)
+        #expect(try sqliteNumber(after, "SELECT COUNT(*) FROM AppIdentity WHERE id = 60 AND version = '5'") == 1)
+        try after.close()
+    }
+
+    @Test func v6KeepsLegacyAppWithoutInventingAnObservationTime() async throws {
+        let fixture = try FeatureFixture()
+        defer { fixture.remove() }
+        try fixture.versionFiveWithUntimedApp()
+        let ledger = try FeatureLedger(databaseURL: fixture.url)
+        let legacy = try #require(await ledger.appIdentities(bundleID: "com.fixture.legacy-app").first)
+        #expect(legacy.id == 60)
+        #expect(legacy.app.teamID == "TEAMOLD")
+        #expect(legacy.app.version == "5")
+        #expect(legacy.app.signatureState == .signed)
+
+        let raw = try fixture.openRaw()
+        #expect(try sqliteNumber(raw, "PRAGMA user_version") == 6)
+        #expect(try sqliteNumber(raw, """
+            SELECT COUNT(*) FROM AppIdentity
+            WHERE id = 60 AND identity_observed_at IS NULL AND identity_conflicted = 0
+            """) == 1)
+        try raw.close()
+
+        let timelessWrite = AppIdentity(
+            installation: legacy.app.installation, bundleID: legacy.app.bundleID,
+            teamID: "TEAMFRESH", name: "Fixture App", version: "6", signatureState: .signed
+        )
+        _ = try await ledger.recordOwnershipSnapshot(
+            apps: [AppIdentityObservation(identity: timelessWrite, observedAt: clock)],
+            makeEdges: { _ in [] }
+        )
+        #expect(try await ledger.recordAppIdentity(legacy.app) == legacy.id)
+        #expect(try await ledger.appIdentities(bundleID: legacy.app.bundleID).first?.app == timelessWrite)
+        try await ledger.close()
+    }
+
     @Test func upgradesActualV1AndPreservesCommittedIndexAcrossBothActors() async throws {
         let fixture = try FeatureFixture()
         defer { fixture.remove() }

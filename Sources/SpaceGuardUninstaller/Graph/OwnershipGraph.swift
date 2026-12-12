@@ -103,7 +103,10 @@ public struct OwnershipGraph: Sendable {
     /// 硬编码 Denylist 护栏（Layer 0 最高优先级拦截）
     public let denylist: HardcodedDenylist
 
-    /// 由 Builder 注入；公开初始化及持久化仍只使用已选定的当前记录。
+    /// 同一批次中冲突的身份只写时间与未知状态，不进入当前应用索引或产生归属边。
+    var conflictedObservationDates: [AppInstallationKey: Date] = [:]
+
+    /// 由 Builder 注入，仅用于发现需保守阻断的共享线索。
     var retainedProtection = OwnershipProtectionEvidence()
 
     /// 当前图是否存在覆盖缺口（覆盖状态非 `.complete`、存在读取失败或存在未验证根）。
@@ -280,17 +283,28 @@ public struct OwnershipGraph: Sendable {
         to ledger: FeatureLedger,
         fileNodeIDsByPath: [String: Int64]
     ) async throws -> [AppInstallationKey: Int64] {
-        let sortedRecords = appsByKey.sorted { lhs, rhs in
+        var observations = appsByKey.mapValues { record in
+            AppIdentityObservation(identity: record.identity, observedAt: record.observedAt)
+        }
+        for (key, observedAt) in conflictedObservationDates {
+            let unknown = AppIdentity(
+                installation: FileIdentity(volumeID: key.volumeID, fileID: key.fileID),
+                bundleID: key.bundleID, name: key.bundleID, signatureState: .unknown
+            )
+            observations[key] = AppIdentityObservation(identity: unknown, observedAt: observedAt, isConflicted: true)
+        }
+        let sorted = observations.sorted { lhs, rhs in
             if lhs.key.bundleID != rhs.key.bundleID { return lhs.key.bundleID < rhs.key.bundleID }
             if lhs.key.volumeID != rhs.key.volumeID { return lhs.key.volumeID < rhs.key.volumeID }
             return lhs.key.fileID < rhs.key.fileID
         }
-        guard !sortedRecords.isEmpty else { return [:] }
-        let keys = sortedRecords.map(\.key)
-        let appIDs = try await ledger.recordOwnershipSnapshot(apps: sortedRecords.map { $0.value.identity }) { ids in
+        guard !sorted.isEmpty else { return [:] }
+        let keys = sorted.map(\.key)
+        let appIDs = try await ledger.recordOwnershipSnapshot(apps: sorted.map(\.value)) { ids in
             let appRowIDs = Dictionary(uniqueKeysWithValues: zip(keys, ids))
             return edges.compactMap { edge in
-                guard let fileNodeID = fileNodeIDsByPath[edge.targetPath],
+                guard appsByKey[edge.appInstallationKey] != nil,
+                      let fileNodeID = fileNodeIDsByPath[edge.targetPath],
                       let appIdentityID = appRowIDs[edge.appInstallationKey] else {
                     return nil
                 }
@@ -304,7 +318,7 @@ public struct OwnershipGraph: Sendable {
                 )
             }
         }
-        return Dictionary(uniqueKeysWithValues: zip(keys, appIDs))
+        return Dictionary(uniqueKeysWithValues: zip(keys, appIDs)).filter { appsByKey[$0.key] != nil }
     }
 
     // MARK: - 内部冲突检测与边收集辅助

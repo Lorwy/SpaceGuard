@@ -7,7 +7,8 @@ enum StorageSchema {
         (createVersion2, version2Tables),
         (createVersion3, version3Tables),
         (createVersion4, []),
-        (createVersion5, ["ScanSnapshotBatch"])
+        (createVersion5, ["ScanSnapshotBatch"]),
+        (createVersion6, [])
     ]
     static let currentVersion = Int64(migrations.count)
 

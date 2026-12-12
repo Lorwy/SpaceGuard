@@ -234,6 +234,7 @@ public struct OwnershipGraphBuilder: Sendable {
             unverifiedRoots: allUnverifiedRoots,
             denylist: denylist
         )
+        graph.conflictedObservationDates = current.compactMapValues { $0.candidate == nil ? $0.date : nil }
         graph.retainedProtection = retainedProtection
         graph.retainedProtection.hasConflictingCurrentObservation = !conflictPaths.isEmpty
         return graph

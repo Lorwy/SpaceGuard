@@ -375,6 +375,85 @@ struct OwnershipGraphTests {
         )
     }
 
+    private func graphForPersistence(_ records: [InstalledAppRecord]) -> OwnershipGraph {
+        var builder = OwnershipGraphBuilder(denylist: HardcodedDenylist(homeDirectory: virtualHome))
+        builder.addApps(records)
+        return builder.build()
+    }
+
+    @Test func lateAppObservationsAreOrderIndependentAcrossConnectionsAndReopen() async throws {
+        let bundle = "com.example.ordered-identity"
+        let old = try observation(bundle, id: 604, version: "1", at: -1, team: "TEAMOLD")
+        let newer = try observation(bundle, id: 604, version: "2", at: 1, team: "TEAMNEW")
+        let secondCopy = try observation(bundle, id: 605, version: "3", at: 0, team: "TEAMCOPY")
+        for pair in [[old, newer], [newer, old]] {
+            let sandbox = try TempFixtureSandbox()
+            defer { sandbox.cleanup() }
+            let first = try FeatureLedger(databaseURL: sandbox.databaseURL)
+            let second = try FeatureLedger(databaseURL: sandbox.databaseURL)
+            // 无归属边时仍须判定出正确更新顺序。
+            let ids = try await graphForPersistence([pair[0], secondCopy]).persist(to: first, fileNodeIDsByPath: [:])
+            let otherIDs = try await graphForPersistence([pair[1]]).persist(to: second, fileNodeIDsByPath: [:])
+            #expect(ids[old.installationKey] == otherIDs[old.installationKey])
+            try await first.close()
+            try await second.close()
+
+            let reopened = try FeatureLedger(databaseURL: sandbox.databaseURL)
+            _ = try await graphForPersistence([old]).persist(to: reopened, fileNodeIDsByPath: [:])
+            let rows = try await reopened.appIdentities(bundleID: bundle)
+            #expect(rows.count == 2)
+            #expect(rows.first { $0.app.installation == newer.identity.installation }?.app == newer.identity)
+            #expect(rows.first { $0.app.installation == secondCopy.identity.installation }?.app == secondCopy.identity)
+            try await reopened.close()
+        }
+    }
+
+    @Test func concurrentOwnershipWritersKeepLatestObservation() async throws {
+        let sandbox = try TempFixtureSandbox()
+        defer { sandbox.cleanup() }
+        let bundle = "com.example.concurrent-identity"
+        let old = try observation(bundle, id: 607, version: "1", at: -1, team: "TEAMOLD")
+        let newer = try observation(bundle, id: 607, version: "2", at: 1, team: "TEAMNEW")
+        let writerA = try FeatureLedger(databaseURL: sandbox.databaseURL)
+        let writerB = try FeatureLedger(databaseURL: sandbox.databaseURL)
+        async let oldIDs = graphForPersistence([old]).persist(to: writerA, fileNodeIDsByPath: [:])
+        async let newIDs = graphForPersistence([newer]).persist(to: writerB, fileNodeIDsByPath: [:])
+        let (first, second) = try await (oldIDs, newIDs)
+        #expect(first == second)
+        #expect(try await writerA.appIdentities(bundleID: bundle).first?.app == newer.identity)
+        try await writerA.close()
+        try await writerB.close()
+    }
+
+    @Test func sameTimeConflictRemainsUnknownAcrossBatchesUntilNewerObservation() async throws {
+        let bundle = "com.example.conflicted-identity"
+        let first = try observation(bundle, id: 606, version: "1", at: 1, team: "TEAMA")
+        let second = try observation(bundle, id: 606, version: "2", at: 1, team: "TEAMB")
+        let resolved = try observation(bundle, id: 606, version: "3", at: 2, team: "TEAMC")
+        for batches in [[[first], [second]], [[second], [first]], [[first, second]]] {
+            let sandbox = try TempFixtureSandbox()
+            defer { sandbox.cleanup() }
+            let writer = try FeatureLedger(databaseURL: sandbox.databaseURL)
+            for batch in batches {
+                _ = try await graphForPersistence(batch).persist(to: writer, fileNodeIDsByPath: [:])
+            }
+            try await writer.close()
+
+            let reopened = try FeatureLedger(databaseURL: sandbox.databaseURL)
+            let conflicted = try #require(await reopened.appIdentities(bundleID: bundle).first)
+            #expect(conflicted.app.name == bundle)
+            #expect(conflicted.app.teamID == nil && conflicted.app.version == nil)
+            #expect(conflicted.app.signatureState == .unknown)
+            _ = try await graphForPersistence([first]).persist(to: reopened, fileNodeIDsByPath: [:])
+            #expect(try await reopened.appIdentities(bundleID: bundle).first?.app == conflicted.app)
+
+            let ids = try await graphForPersistence([resolved]).persist(to: reopened, fileNodeIDsByPath: [:])
+            #expect(ids[resolved.installationKey] == conflicted.id)
+            #expect(try await reopened.appIdentities(bundleID: bundle).first?.app == resolved.identity)
+            try await reopened.close()
+        }
+    }
+
     @Test func persistRollsBackWholeOwnershipBatchWhenMappedNodeIsMissing() async throws {
         let sandbox = try TempFixtureSandbox()
         defer { sandbox.cleanup() }

@@ -27,6 +27,26 @@ public struct AppIdentity: Sendable, Equatable {
     }
 }
 
+/// 应用身份快照所用的真实观测时点；冲突记录只保留安装键与保守占位身份。
+package struct AppIdentityObservation: Sendable {
+    package let identity: AppIdentity
+    package let observedAt: Date?
+    package let isConflicted: Bool
+
+    package init(identity: AppIdentity, observedAt: Date?, isConflicted: Bool = false) {
+        self.identity = identity
+        self.observedAt = observedAt
+        self.isConflicted = isConflicted
+    }
+
+    var conservativeIdentity: AppIdentity {
+        AppIdentity(
+            installation: identity.installation, bundleID: identity.bundleID,
+            name: identity.bundleID, signatureState: .unknown
+        )
+    }
+}
+
 public enum OwnershipEvidence: String, Sendable, Equatable {
     case installedBy, ownedBy, references, sharedBy, observedWith
 }
