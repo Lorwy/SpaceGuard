@@ -549,12 +549,12 @@ final class GrowthHistoryController {
         guard let token = commitGate.acquire() else { phase = .failed; return }
         let session = generation
         phase = .saving
-        let existing = self.store
         let open = openStore
         var keepStore: StorageActor?
         var succeeded = false
         do {
             // 非 ready（失败记录）或会话已切换时，在释放单飞闸门前退出作用域销毁临时写连接，避免阻塞后续只读打开。
+            let existing = self.store
             let committed = try await Task.detached {
                 let target = try existing ?? open()
                 try await change(target)
@@ -568,6 +568,7 @@ final class GrowthHistoryController {
             succeeded = false
         }
         guard succeeded else {
+            keepStore = nil
             if session == generation, phase == .saving {
                 self.store = nil
                 self.savedScope = nil
@@ -581,17 +582,21 @@ final class GrowthHistoryController {
             commitGate.release(token)
             return
         }
-        if ready, let keepStore {
+        let shouldRefresh = ready && keepStore != nil
+        if shouldRefresh {
             self.store = keepStore
             self.savedScope = scope
             phase = .saved
-            commitGate.release(token)
-            await refresh()
         } else {
             self.store = nil
             self.savedScope = nil
             phase = .failed
-            commitGate.release(token)
+        }
+        // 在挂起于 await refresh() 之前显式清空局部引用，避免保存自带首次刷新结束唤醒重选只读时写租约仍被本栈帧持有。
+        keepStore = nil
+        commitGate.release(token)
+        if shouldRefresh {
+            await refresh()
         }
     }
 

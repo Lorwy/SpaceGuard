@@ -2970,7 +2970,8 @@ extension GrowthDiffTests {
         controller.window = .oneHour
         let firstRead = Task { await controller.viewSavedHistory() }
         // 确认旧刷新释放前尚未提前触发只读打开导致自阻塞
-        await XCTWaiter.fulfillment(of: [readOnlyOpened], timeout: 0.1)
+        let blockedResult = await XCTWaiter.fulfillment(of: [readOnlyOpened], timeout: 0.1)
+        XCTAssertEqual(blockedResult, .completed, "旧刷新释放自有写连接前不得提前触发只读打开")
 
         // 放行旧刷新，无需再次点击即可在同一次 viewSavedHistory() 中成功读到 A 的已保存历史
         gateState.withLock { $0 = true }
@@ -2989,6 +2990,67 @@ extension GrowthDiffTests {
         await controller.viewSavedHistory()
         XCTAssertEqual(controller.phase, .historyNoRecords)
         XCTAssertNil(controller.result)
+    }
+
+    @MainActor
+    func testReselectingDuringInitialSaveRefreshWaitsAndReadsSavedHistoryInOneClick() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+
+        let initialRefreshHold = HistoryTestHold("保存后自带的首次 refresh 仍在持有自有写连接")
+        let didHold = OSAllocatedUnfairLock(initialState: false)
+        let readOnlyOpened = XCTestExpectation(description: "首次 refresh 释放自有写连接前不得触发只读打开")
+        readOnlyOpened.isInverted = true
+        let released = OSAllocatedUnfairLock(initialState: false)
+
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: {
+                if !released.withLock({ $0 }) { readOnlyOpened.fulfill() }
+                return try GrowthHistoryLocalStore.openReadOnly(in: f.support)
+            },
+            readHistory: { store, root, seconds in
+                let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                if root == f.root.path, seconds == GrowthTimeWindow.oneHour.timeInterval {
+                    let shouldHold = didHold.withLock { held -> Bool in
+                        if held { return false }
+                        held = true
+                        return true
+                    }
+                    if shouldHold {
+                        try await Task.detached { try initialRefreshHold.hold() }.value
+                    }
+                }
+                return read
+            }
+        )
+
+        // 保存进入 .saved 后自带的首次 refresh() 挂起在持有写连接的读取中
+        controller.select(f.root)
+        let saveTask = Task { await controller.captureAndSave() }
+        let started = await XCTWaiter.fulfillment(of: [initialRefreshHold.reached], timeout: 3)
+        if started != .completed {
+            initialRefreshHold.release()
+            await saveTask.value
+            return XCTFail("保存自带的首次刷新未进入同步门")
+        }
+        XCTAssertEqual(controller.phase, .saved)
+
+        // 此时界面已允许重选：立刻同页重选 A 并发起一次 viewSavedHistory()
+        controller.select(f.root)
+        let readTask = Task { await controller.viewSavedHistory() }
+        let waitResult = await XCTWaiter.fulfillment(of: [readOnlyOpened], timeout: 0.1)
+        XCTAssertEqual(waitResult, .completed, "首次刷新释放自有写连接前不得提前触发只读打开")
+
+        released.withLock { $0 = true }
+        initialRefreshHold.release()
+        await saveTask.value
+        await readTask.value
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        guard case let .baselineUnavailable(batch, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("首次刷新释放后同一次重选读取应直接返回 A 的已保存批次")
+        }
+        XCTAssertEqual(batch.scan.rootPath, f.root.path)
     }
 
     @MainActor
