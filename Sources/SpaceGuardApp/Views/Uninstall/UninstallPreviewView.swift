@@ -347,6 +347,7 @@ struct SelectedLocalAppPreviewPage: View {
     @State private var controller: SelectedLocalAppPreviewController
     @State private var panel: NSOpenPanel?
 
+    @State private var comparison: SelectedAppsUsageController?
     private let embedded: Bool
     private let appSelectionWillChange: () -> Void
 
@@ -361,11 +362,32 @@ struct SelectedLocalAppPreviewPage: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !embedded, let comparison {
+                SelectedAppsUsageView(controller: comparison) { self.comparison = nil }
+            } else {
+                singleAppPage
+            }
+        }
+        .onDisappear {
+            comparison?.cancel()
+            comparison = nil
+        }
+    }
+
+    private var singleAppPage: some View {
         VStack(alignment: .leading, spacing: 10) {
             Group {
                 HStack {
                     Button(word("选择一个本机 App", "Choose one local app"), action: pickApp)
                         .disabled(panel != nil)
+                    if !embedded {
+                        Button(word("比较所选 App", "Compare selected apps")) {
+                            controller.cancel()
+                            comparison = SelectedAppsUsageController()
+                        }
+                        .disabled(panel != nil)
+                    }
                     if case .reading = controller.phase { ProgressView().controlSize(.small) }
                 }
                 Text(word("仅在再次确认后读取这个包的应用名称、Bundle ID 和版本。不会核验签名、归属或执行卸载。",
