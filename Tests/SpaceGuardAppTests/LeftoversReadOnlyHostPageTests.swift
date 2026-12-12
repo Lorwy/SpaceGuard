@@ -575,7 +575,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         let root = URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true)
         app.choose(fixture)
         XCTAssertNil(cache.prepareDirectorySelection())
-        XCTAssertNil(cache.confirm())
+        guard case .idle = cache.phase else { return XCTFail("App 尚未确认时不会显示目录确认") }
         let initiallyRead = await appProbe.count
         XCTAssertEqual(initiallyRead, 0)
         await app.confirm()?.value
@@ -585,8 +585,10 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         cache.chooseDirectory(root, request: selection)
         let beforeConfirm = await cacheProbe.count
         XCTAssertEqual(beforeConfirm, 0)
-        let observing = try XCTUnwrap(cache.confirm())
-        XCTAssertNil(cache.confirm())
+        guard case let .awaiting(displayed) = cache.phase else { return XCTFail("应显示当前目录确认") }
+        XCTAssertEqual(displayed.root, root)
+        let observing = try XCTUnwrap(cache.confirm(displayed))
+        XCTAssertNil(cache.confirm(displayed))
         await observing.value
         guard case .observed(.empty) = cache.phase else {
             return XCTFail("正式区块应接收单次空观察，不投放到候选列表")
@@ -598,7 +600,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         cache.clear()
         guard case .idle = cache.phase else { return XCTFail("清除后不能显示旧结果") }
         XCTAssertNotNil(app.appInfo, "清除目录结果不应撤销已确认的 App")
-        XCTAssertNil(cache.confirm(), "清除后不能复用先前目录的确认")
         let countAfterClear = await cacheProbe.count
         XCTAssertEqual(countAfterClear, 1, "清除结果不能再读一次")
 
@@ -607,7 +608,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         try switchCacheSource(in: host, to: 1)
         guard case .idle = cache.phase else { return XCTFail("离开后不能显示旧结果") }
         cache.chooseDirectory(root, request: selection)
-        XCTAssertNil(cache.confirm())
+        guard case .idle = cache.phase else { return XCTFail("重新进入后应等待新目录选择") }
         XCTAssertFalse(window.isKeyWindow || window.isVisible)
     }
 
@@ -628,18 +629,59 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         await app.confirm()?.value
         let first = try XCTUnwrap(cache.prepareDirectorySelection())
         cache.chooseDirectory(root, request: first)
-        let inFlight = try XCTUnwrap(cache.confirm())
+        guard case let .awaiting(displayed) = cache.phase else { return XCTFail("应显示当前目录确认") }
+        let inFlight = try XCTUnwrap(cache.confirm(displayed))
         try await awaitBoundedLeftoversGate(gate: called, timeoutMessage: "等待观察开始", timeoutSeconds: 2) { nil }
 
         let replace = try XCTUnwrap(cache.prepareDirectorySelection())
         cache.chooseDirectory(root, request: first)
-        XCTAssertNil(cache.confirm())
+        guard case .idle = cache.phase else { return XCTFail("新选择只接受本次选择回调") }
         cache.chooseDirectory(root, request: replace)
         cache.leave()
         gate.complete(with: .success(.empty))
         await inFlight.value
         guard case .idle = cache.phase else { return XCTFail("迟到结果不能恢复已离开的旧会话") }
         XCTAssertNil(app.appInfo)
+    }
+
+    @MainActor
+    func testCacheSelectionGetsFreshIdentityAfterCancelAndAppChange() async throws {
+        let app = SelectedLocalAppPreviewController { url in
+            .init(name: url.lastPathComponent, bundleID: "com.example.fixture", version: nil)
+        }
+        let probe = CachePageProbe()
+        let cache = LeftoversCachePreviewController(app: app) { _, _ in
+            await probe.record()
+            return .empty
+        }
+        let root = URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true)
+        app.choose(URL(fileURLWithPath: "/Fixture/First.app", isDirectory: true))
+        await app.confirm()?.value
+        let firstRequest = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: firstRequest)
+        guard case let .awaiting(first) = cache.phase else { return XCTFail("应显示第一轮选择") }
+        cache.cancel(first)
+        guard case .observed(.cancelled) = cache.phase else { return XCTFail("当前选择应可取消") }
+
+        let secondRequest = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: secondRequest)
+        guard case let .awaiting(second) = cache.phase else { return XCTFail("应显示重选目录") }
+        XCTAssertEqual(first.root, second.root)
+        XCTAssertNotEqual(first.directoryGeneration, second.directoryGeneration)
+
+        app.choose(URL(fileURLWithPath: "/Fixture/Second.app", isDirectory: true))
+        await app.confirm()?.value
+        guard case .idle = cache.phase else { return XCTFail("换 App 后应等待新的目录选择") }
+        let thirdRequest = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: thirdRequest)
+        guard case let .awaiting(third) = cache.phase else { return XCTFail("应显示新 App 的目录") }
+        XCTAssertNotEqual(second.appGeneration, third.appGeneration)
+        let before = await probe.count
+        XCTAssertEqual(before, 0)
+        let observing = try XCTUnwrap(cache.confirm(third))
+        await observing.value
+        let after = await probe.count
+        XCTAssertEqual(after, 1)
     }
 
     @MainActor
