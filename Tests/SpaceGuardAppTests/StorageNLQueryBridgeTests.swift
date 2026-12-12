@@ -158,7 +158,11 @@ struct StorageNLQueryBridgeTests {
             inaccessibleCount: 0
         )
 
-        let adapter = StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
+        let adapter = StorageNLQueryIndexAdapter(
+            storage: storage,
+            source: .scan(scanID: scanID),
+            homeDirectory: "/Synthetic/Users/alice"
+        )
         let executor = NLQueryReadOnlyExecutor(indexProvider: adapter)
         await executor.setEnabled(true)
 
@@ -265,7 +269,11 @@ struct StorageNLQueryBridgeTests {
         )
 
         let executor = NLQueryReadOnlyExecutor(
-            indexProvider: StorageNLQueryIndexAdapter(storage: storage, source: .scan(scanID: scanID))
+            indexProvider: StorageNLQueryIndexAdapter(
+                storage: storage,
+                source: .scan(scanID: scanID),
+                homeDirectory: "/Synthetic/Users/alice"
+            )
         )
         await executor.setEnabled(true)
 
@@ -368,13 +376,14 @@ struct StorageNLQueryBridgeTests {
         }
     }
 
-    @Test("范围未知时保守归类为系统位置且显式用户根支持深层子目录精确归类（#295）")
+    @Test("未提供显式可信用户根时保守归类为系统位置，绝不从扫描根反推（#295）")
     func unknownHomeRootClassifiesConservativelyAndExplicitHomePreservesExactBoundary() async throws {
-        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil, scanRootPath: "/Library/Caches") == nil)
-        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil, scanRootPath: "/Volumes/ExternalDisk/Projects/Demo") == nil)
-        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/", scanRootPath: "/Users/alice") == nil)
-        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil, scanRootPath: "/Users/alice/Projects/Demo") == "/Users/alice")
-        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil, scanRootPath: "/Synthetic/Users/alice/Projects") == "/Synthetic/Users/alice")
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: nil) == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "relative/path") == nil)
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/Users/alice") == "/Users/alice")
+        #expect(StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: "/Synthetic/Users/alice") == "/Synthetic/Users/alice")
 
         let context = try TempStorageContext()
         defer { context.cleanup() }
@@ -424,7 +433,7 @@ struct StorageNLQueryBridgeTests {
             #expect(!record.displayLabel.contains("secret"))
         }
 
-        // 2. 显式传入 homeDirectory 时，深层目录按用户根精确区分同名 Library/Caches 与真实 .build
+        // 2. 即使扫描根形似 /Synthetic/Users/alice/Projects/Demo，未显式传入 homeDirectory 时仍须保守归类为 systemOrRootLocation
         let explicitScanID = try await storage.beginScan(
             rootPath: "/Synthetic/Users/alice/Projects/Demo",
             volumeUUID: UUID(),
@@ -459,6 +468,16 @@ struct StorageNLQueryBridgeTests {
         )
         try await storage.finishScan(id: explicitScanID, status: .completed, finishedAt: context.referenceDate, inaccessibleCount: 0)
 
+        let implicitAdapter = StorageNLQueryIndexAdapter(
+            storage: storage,
+            source: .scan(scanID: explicitScanID)
+        )
+        let implicitSnapshot = try await implicitAdapter.loadReadOnlySnapshot(maxRecords: 20)
+        #expect(implicitSnapshot.records.count == 2)
+        #expect(implicitSnapshot.records.allSatisfy { $0.category == .systemOrRootLocation })
+        assertStrictlyRedacted(implicitSnapshot.records)
+
+        // 3. 显式传入 homeDirectory 时，深层目录按用户根精确区分同名 Library/Caches 与真实 .build
         let explicitAdapter = StorageNLQueryIndexAdapter(
             storage: storage,
             source: .scan(scanID: explicitScanID),

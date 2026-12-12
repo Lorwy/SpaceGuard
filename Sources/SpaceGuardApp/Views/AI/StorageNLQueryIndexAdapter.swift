@@ -66,10 +66,7 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         guard let scan, scan.status == .completed else {
             return NLQueryIndexSnapshot(coverage: .unknown, records: [])
         }
-        let knownHomeDirectory = Self.resolveKnownHomeDirectory(
-            explicitHome: homeDirectory,
-            scanRootPath: scan.rootPath
-        )
+        let knownHomeDirectory = Self.resolveKnownHomeDirectory(explicitHome: homeDirectory)
 
         var hasPermissionGap = scan.inaccessibleCount > 0
         var records: [NLQueryIndexRecord] = []
@@ -176,44 +173,15 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         )
     }
 
-    /// 解析本次只读快照可信的用户根目录（纯字符串规范化，零磁盘 I/O）：
-    /// - 显式传入时仅接受规范化后非 `"/"` 的目录；非法时保守返回 `nil`，绝不回退猜测；
-    /// - 未显式传入时仅从 `/Users/<name>(/...)` 或 `/Synthetic/Users/<name>(/...)` 提取用户根，其余一律视为未知（`nil`）。
-    internal static func resolveKnownHomeDirectory(
-        explicitHome: String?,
-        scanRootPath: String
-    ) -> String? {
-        if let explicitHome {
-            guard let normalized = HardcodedDenylist(homeDirectory: explicitHome).homeDirectory,
-                  normalized != "/" else {
-                return nil
-            }
-            return normalized
-        }
-
-        guard scanRootPath.hasPrefix("/"),
-              !scanRootPath.contains("\0") else {
+    /// 仅接受调用方明确提供的可信用户根目录（纯字符串规范化，零磁盘 I/O）：
+    /// 缺失或规范化失败（或等于 `"/"`）时一律保守返回 `nil`，绝不从 `scan.rootPath` 字符串反推用户目录或识别测试前缀。
+    internal static func resolveKnownHomeDirectory(explicitHome: String?) -> String? {
+        guard let explicitHome,
+              let normalized = HardcodedDenylist(homeDirectory: explicitHome).homeDirectory,
+              normalized != "/" else {
             return nil
         }
-        var normalizedSegments: [String] = []
-        for component in scanRootPath.split(separator: "/", omittingEmptySubsequences: true) {
-            if component == "." {
-                continue
-            } else if component == ".." {
-                if !normalizedSegments.isEmpty {
-                    normalizedSegments.removeLast()
-                }
-            } else {
-                normalizedSegments.append(String(component))
-            }
-        }
-        if normalizedSegments.count >= 2 && normalizedSegments[0].lowercased() == "users" {
-            return "/\(normalizedSegments[0])/\(normalizedSegments[1])"
-        }
-        if normalizedSegments.count >= 3 && normalizedSegments[0].lowercased() == "synthetic" && normalizedSegments[1].lowercased() == "users" {
-            return "/\(normalizedSegments[0])/\(normalizedSegments[1])/\(normalizedSegments[2])"
-        }
-        return nil
+        return normalized
     }
 
     /// 统一委托给 `ProtocolV1Codec.classifyAndMaskPath` 按已知用户根与精确路径组件归类；
