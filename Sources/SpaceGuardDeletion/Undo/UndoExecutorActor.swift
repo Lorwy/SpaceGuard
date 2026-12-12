@@ -188,7 +188,7 @@ public actor UndoExecutorActor {
             )
         }
 
-        guard let operation = try await activeLedger.operation(id: operationID) else {
+        guard let operation = try await readForUndo(from: activeLedger, id: operationID) else {
             throw SpaceGuardError.storageError(reason: "未找到操作记录: \(operationID.uuidString)")
         }
 
@@ -249,7 +249,7 @@ public actor UndoExecutorActor {
                 if let afterClaimBeforeReloadHook {
                     try await afterClaimBeforeReloadHook()
                 }
-                return try await activeLedger.operation(id: operationID)
+                return try await readForUndo(from: activeLedger, id: operationID)
             } catch {
                 try reconciliationJournal.settle(operationID: operationID, itemID: itemID)
                 throw error
@@ -327,6 +327,15 @@ public actor UndoExecutorActor {
     }
 
     // MARK: - 私有安全检查辅助
+
+    /// 首次读取和领取后重读都只信任账本类型。重读拒绝时由原异常分支结清尚未执行的领取。
+    private func readForUndo(from source: FeatureLedger, id: UUID) async throws -> StoredOperation? {
+        let operation = try await source.operation(id: id)
+        guard operation?.manifest.operationType != .uninstall else {
+            throw SpaceGuardError.storageError(reason: "应用卸载不支持应用内撤销")
+        }
+        return operation
+    }
 
     private func requireLedger() throws -> FeatureLedger {
         guard let activeLedger = ledger else {

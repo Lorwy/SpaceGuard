@@ -179,7 +179,8 @@ public struct OperationExecutionSummary: Sendable, Identifiable, Equatable {
 
     /// 判断指定条目当前是否允许触发安全不覆盖撤销。
     public func canUndo(itemID: UUID) -> Bool {
-        guard supportsUndoByOperationStatus else { return false }
+        // 卸载保留历史，即使有废纸篓位置也不提供应用内撤销。
+        guard manifest.operationType != .uninstall, supportsUndoByOperationStatus else { return false }
         guard pendingReconciliationRecords.isEmpty else { return false }
         guard let outcome = outcomes.first(where: { $0.itemID == itemID }) else {
             return false

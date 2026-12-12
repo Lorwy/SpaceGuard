@@ -4142,6 +4142,34 @@ final class CleanFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testUninstallSummaryKeepsHistoryWithoutOfferingOrDispatchingUndo() async throws {
+        let sample = try makeSampleManifest(fileName: "example.bin", fileID: 9910)
+        let item = try XCTUnwrap(sample.items.first)
+        let outcome = OperationItemOutcome(itemID: item.id, status: .completed, trashPath: "/virtual-trash/example.bin")
+        for kind in OperationType.allCases {
+            let manifest = OperationManifest(operationType: kind, items: [item])
+            let summary = OperationExecutionSummary(
+                operation: StoredOperation(manifest: manifest, status: .completed,
+                                           actualFreedBytes: nil, outcomes: [outcome]),
+                observedVolumeDeltaBytes: nil
+            )
+            let service = PendingUndoTestService(snapshots: [summary])
+            let model = OpsCenterViewModel(service: service, clock: { Self.baseDate })
+            await model.loadPersistedHistory()
+            XCTAssertEqual(model.history.first?.outcomes, [outcome])
+            XCTAssertEqual(summary.canUndo(itemID: item.id), kind != .uninstall)
+            XCTAssertEqual(model.canUndoItem(operationID: manifest.id, itemID: item.id), kind != .uninstall)
+            if kind == .uninstall {
+                let accepted = await model.undoItem(operationID: manifest.id, itemID: item.id)
+                let calls = await service.restoredTargetsSnapshot()
+                XCTAssertFalse(accepted)
+                XCTAssertTrue(calls.isEmpty)
+                XCTAssertEqual(model.history.first?.outcomes, [outcome])
+            }
+        }
+    }
+
+    @MainActor
     func testPendingOperationRejectsUndoWithoutCallingRestoreOrLockingTerminalOperations() async throws {
         let pendingManifest = try makeSampleManifest(fileName: "pending-item.bin", fileID: 9911)
         let pendingItemID = pendingManifest.items[0].id
