@@ -67,6 +67,7 @@ public actor OTAManagerActor {
     private let clock: @Sendable () -> Date
     private let ledger: FeatureLedger?
     private let beforeLedgerSyncHook: (@Sendable () async throws -> Void)?
+    private let rollbackLedgerVerifyHook: (@Sendable () async throws -> Void)?
 
     private var archiveState: OTASignedArchiveState
     private var currentEngine: RuleEngine
@@ -94,6 +95,7 @@ public actor OTAManagerActor {
             archiveURL: archiveURL,
             ledger: nil,
             beforeLedgerSyncHook: nil,
+            rollbackLedgerVerifyHook: nil,
             homeDirectory: homeDirectory,
             publicKey: publicKey,
             builtinPack: builtinPack,
@@ -118,6 +120,7 @@ public actor OTAManagerActor {
             archiveURL: archiveURL,
             ledger: ledger,
             beforeLedgerSyncHook: nil,
+            rollbackLedgerVerifyHook: nil,
             homeDirectory: homeDirectory,
             publicKey: publicKey,
             builtinPack: builtinPack,
@@ -131,6 +134,7 @@ public actor OTAManagerActor {
         archiveURL: URL,
         ledger: FeatureLedger,
         beforeLedgerSyncHook: (@Sendable () async throws -> Void)? = nil,
+        rollbackLedgerVerifyHook: (@Sendable () async throws -> Void)? = nil,
         homeDirectory: String,
         publicKey: Curve25519.Signing.PublicKey,
         builtinPack: DeclarativeRulePack,
@@ -142,6 +146,7 @@ public actor OTAManagerActor {
             archiveURL: archiveURL,
             ledger: ledger,
             beforeLedgerSyncHook: beforeLedgerSyncHook,
+            rollbackLedgerVerifyHook: rollbackLedgerVerifyHook,
             homeDirectory: homeDirectory,
             publicKey: publicKey,
             builtinPack: builtinPack,
@@ -157,6 +162,7 @@ public actor OTAManagerActor {
         archiveURL: URL,
         ledger: FeatureLedger?,
         beforeLedgerSyncHook: (@Sendable () async throws -> Void)?,
+        rollbackLedgerVerifyHook: (@Sendable () async throws -> Void)?,
         homeDirectory: String,
         publicKey: Curve25519.Signing.PublicKey,
         builtinPack: DeclarativeRulePack,
@@ -220,6 +226,7 @@ public actor OTAManagerActor {
         self.clock = clock
         self.ledger = ledger
         self.beforeLedgerSyncHook = beforeLedgerSyncHook
+        self.rollbackLedgerVerifyHook = rollbackLedgerVerifyHook
         self.archiveState = restoredState
         self.currentEngine = restoredEngine
         self.currentOTAPack = restoredPack
@@ -352,6 +359,9 @@ public actor OTAManagerActor {
         isTransitioning = true
         defer { isTransitioning = false }
 
+        // 提交前检查 1：预取消任务绝不触发缓存淘汰、查账或状态变更
+        try Task.checkCancellation()
+
         evictExpiredOTACacheIfNeeded()
 
         let currentVersion = archiveState.activeVersion
@@ -364,6 +374,7 @@ public actor OTAManagerActor {
         }
 
         for targetVersion in candidateVersions {
+            try Task.checkCancellation()
             guard let record = archiveState.records[targetVersion],
                   let verified = Self.verifyRecord(
                       record,
@@ -377,19 +388,11 @@ public actor OTAManagerActor {
             }
 
             if let ledger {
-                do {
-                    try await verifyLedgerMatchesArchiveRecord(
-                        version: targetVersion,
-                        archiveRecord: record,
-                        in: ledger
-                    )
-                } catch {
-                    enterLedgerDivergenceLock(
-                        reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
-                        observedWatermark: archiveState.highestPublishedAt
-                    )
-                    throw error
-                }
+                try await verifyRollbackTargetInLedger(
+                    version: targetVersion,
+                    archiveRecord: record,
+                    in: ledger
+                )
             }
 
             var nextState = archiveState
@@ -397,6 +400,8 @@ public actor OTAManagerActor {
             if let idx = nextState.rollbackStack.lastIndex(of: targetVersion) {
                 nextState.rollbackStack = Array(nextState.rollbackStack.prefix(idx + 1))
             }
+            // 提交前检查 2：首次落盘前拦截取消；落盘后保持双写完整语义
+            try Task.checkCancellation()
             try archiveStore.save(nextState)
 
             if let ledger {
@@ -432,6 +437,8 @@ public actor OTAManagerActor {
         var nextState = archiveState
         nextState.activeVersion = nil
         nextState.rollbackStack = []
+        // 基线回退首次落盘前拦截取消；落盘后保持双写完整语义
+        try Task.checkCancellation()
         try archiveStore.save(nextState)
 
         if let ledger {
@@ -465,6 +472,9 @@ public actor OTAManagerActor {
         isTransitioning = true
         defer { isTransitioning = false }
 
+        // 提交前检查 1：预取消任务绝不触发验签、查账或状态变更
+        try Task.checkCancellation()
+
         guard let record = archiveState.records[targetVersion] else {
             throw SpaceGuardError.invalidRulePack(reason: "目标回滚版本 \(targetVersion) 不存在于持久化档案")
         }
@@ -486,19 +496,11 @@ public actor OTAManagerActor {
         )
 
         if let ledger {
-            do {
-                try await verifyLedgerMatchesArchiveRecord(
-                    version: targetVersion,
-                    archiveRecord: record,
-                    in: ledger
-                )
-            } catch {
-                enterLedgerDivergenceLock(
-                    reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
-                    observedWatermark: archiveState.highestPublishedAt
-                )
-                throw error
-            }
+            try await verifyRollbackTargetInLedger(
+                version: targetVersion,
+                archiveRecord: record,
+                in: ledger
+            )
         }
 
         var nextState = archiveState
@@ -508,6 +510,8 @@ public actor OTAManagerActor {
         } else {
             nextState.rollbackStack.append(targetVersion)
         }
+        // 提交前检查 2：首次落盘前拦截取消；落盘后保持双写完整语义
+        try Task.checkCancellation()
         try archiveStore.save(nextState)
 
         if let ledger {
@@ -764,10 +768,41 @@ public actor OTAManagerActor {
         }
     }
 
+    /// 在回滚首次落盘前核对目标版本在 `FeatureLedger` 中的内容与签名一致性。
+    /// 仅显式取消信号（`CancellationError`、`SpaceGuardError.cancelled` 或等待前后协作检查 `Task.checkCancellation()`）
+    /// 收敛为 `CancellationError` 且不触发分歧锁；真实账本校验失败即使伴随取消仍保留原有诊断并锁定。
+    private func verifyRollbackTargetInLedger(
+        version targetVersion: String,
+        archiveRecord: OTASignedArchiveRecord,
+        in ledger: FeatureLedger
+    ) async throws {
+        try Task.checkCancellation()
+        do {
+            try await verifyLedgerMatchesArchiveRecord(
+                version: targetVersion,
+                archiveRecord: archiveRecord,
+                in: ledger,
+                onLedgerWait: rollbackLedgerVerifyHook
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch SpaceGuardError.cancelled {
+            throw CancellationError()
+        } catch {
+            enterLedgerDivergenceLock(
+                reason: "回滚目标版本 \(targetVersion) 的 FeatureLedger 规则内容或签名与档案不一致，已锁定切换: \(error.localizedDescription)",
+                observedWatermark: archiveState.highestPublishedAt
+            )
+            throw error
+        }
+        try Task.checkCancellation()
+    }
+
     private func verifyLedgerMatchesArchiveRecord(
         version: String,
         archiveRecord: OTASignedArchiveRecord,
-        in ledger: FeatureLedger
+        in ledger: FeatureLedger,
+        onLedgerWait: (@Sendable () async throws -> Void)? = nil
     ) async throws {
         guard let ledgerVersion = try await ledger.rulePackVersion(source: .ota, version: version),
               ledgerVersion.rollbackEligible,
@@ -775,6 +810,11 @@ public actor OTAManagerActor {
             throw SpaceGuardError.storageError(
                 reason: "OTA 版本 \(version) 在 FeatureLedger 中缺失、无回滚资格或签名字节不一致"
             )
+        }
+
+        if let onLedgerWait {
+            try await onLedgerWait()
+            try Task.checkCancellation()
         }
 
         let parsedPack = try RulePackParser.parse(archiveRecord.rulesData, source: .ota)
