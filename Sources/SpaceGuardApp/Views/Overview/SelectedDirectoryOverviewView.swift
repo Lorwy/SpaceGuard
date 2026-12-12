@@ -39,10 +39,89 @@ final class SelectedDirectoryOverviewController {
     }
 
     struct Summary: Equatable {
+        /// 总览摘要四口径只读展示模型，严格区分已记录占用、未知逻辑大小与无估算/实测释放记录。
+        struct SpaceMetric: Identifiable, Equatable, Sendable {
+            enum Kind: String, Equatable, Sendable {
+                case logicalSize
+                case recordedAllocated
+                case estimatedReclaimable
+                case actualReclaimed
+            }
+
+            enum Value: Equatable, Sendable {
+                case measuredBytes(Int64)
+                case unknown
+            }
+
+            let kind: Kind
+            let label: String
+            let value: Value
+            let valueText: String
+            let note: String
+
+            var id: Kind { kind }
+        }
+
         let allocatedBytes: Int64
         let capturedAt: Date
         let comparison: Comparison
         let period: ComparisonPeriod?
+
+        func spaceMetrics(isEnglish: Bool) -> [SpaceMetric] {
+            let unknownText = isEnglish ? "Unknown" : "未知"
+            let recordedValue: SpaceMetric.Value
+            let recordedText: String
+            let recordedNote: String
+            if allocatedBytes >= 0 {
+                recordedValue = .measuredBytes(allocatedBytes)
+                recordedText = allocatedBytes == 0 ? "0 B" : GrowthDiffViewModel.formatBytes(allocatedBytes)
+                recordedNote = isEnglish
+                    ? "Verified folder snapshot usage only, not volume capacity."
+                    : "仅代表该次已核实目录快照的已记录占用，不是整卷容量。"
+            } else {
+                recordedValue = .unknown
+                recordedText = unknownText
+                recordedNote = isEnglish
+                    ? "No verified allocated usage record for this snapshot."
+                    : "缺少该次快照的已核实占用记录。"
+            }
+            return [
+                SpaceMetric(
+                    kind: .logicalSize,
+                    label: isEnglish ? "Logical size" : "逻辑大小",
+                    value: .unknown,
+                    valueText: unknownText,
+                    note: isEnglish
+                        ? "Saved history does not include logical size."
+                        : "当前历史记录不包含逻辑大小。"
+                ),
+                SpaceMetric(
+                    kind: .recordedAllocated,
+                    label: isEnglish ? "Recorded allocated usage" : "已记录占用",
+                    value: recordedValue,
+                    valueText: recordedText,
+                    note: recordedNote
+                ),
+                SpaceMetric(
+                    kind: .estimatedReclaimable,
+                    label: isEnglish ? "Estimated reclaimable" : "预计可释放",
+                    value: .unknown,
+                    valueText: unknownText,
+                    note: isEnglish
+                        ? "No estimation evidence. Folder history changes are not reclaimable estimates."
+                        : "没有估算证据；目录历史净变化不能作为可释放估算。"
+                ),
+                SpaceMetric(
+                    kind: .actualReclaimed,
+                    label: isEnglish ? "Measured reclaimed" : "实测已释放",
+                    value: .unknown,
+                    valueText: unknownText,
+                    note: isEnglish
+                        ? "No measured reclaim data for this snapshot. A drop in usage does not establish how much space was reclaimed."
+                        : "没有该次实测记录；目录占用下降不代表实测释放。"
+                )
+            ]
+        }
 
         func rootChangeText(isEnglish: Bool) -> String {
             guard let delta = period?.rootDeltaBytes else { return isEnglish ? "Unknown" : "未知" }
@@ -302,12 +381,17 @@ struct SelectedDirectoryOverviewView: View {
         let precise = controller.recent || summary.period?.isRecent == true
         return VStack(alignment: .leading, spacing: 8) {
             LabeledContent(word("快照观测时间", "Snapshot observed")) { observationTime(summary.capturedAt, precise: precise) }
-            LabeledContent(word("目录已分配用量", "Folder allocated usage")) {
-                Text(GrowthDiffViewModel.formatBytes(summary.allocatedBytes))
+            ForEach(summary.spaceMetrics(isEnglish: isEnglish)) { metric in
+                VStack(alignment: .leading, spacing: 2) {
+                    LabeledContent(metric.label) {
+                        Text(verbatim: metric.valueText)
+                            .foregroundStyle(metric.value == .unknown ? .secondary : .primary)
+                    }
+                    Text(verbatim: metric.note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            LabeledContent(word("逻辑用量", "Logical usage"), value: word("未知", "Unknown"))
-            LabeledContent(word("估计可释放", "Estimated reclaimable"), value: word("未知", "Unknown"))
-            LabeledContent(word("实际已释放", "Actually reclaimed"), value: word("未知", "Unknown"))
             LabeledContent(word("所选目录已分配用量净变化", "Net change in folder allocated usage"),
                            value: summary.rootChangeText(isEnglish: isEnglish))
             if let period = summary.period {
