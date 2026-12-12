@@ -71,6 +71,48 @@ struct InstalledAppDataReviewTests {
         #expect(review.rows.allSatisfy { !$0.reason.isEmpty })
     }
 
+    @Test func caseOnlyConflictVetoesExclusiveEvenOnSamePhysicalObject() throws {
+        for id: UInt64 in [1, 2] {
+            let snapshot = graph([try app(id, bundle: "ORG.Example.dEMo"), try app()])
+            #expect(snapshot.appsByKey.count == 2)
+            #expect(snapshot.bundleIndex[appID]?.count == 1)
+            let report = Review(selection: selected, graph: snapshot, inputs: [
+                input(object(cache)), input(object("/Virtual/Protected", id: 101), risk: .r4)
+            ])
+            #expect(report.rows.map(\.ownership) == [.unverified, .protected])
+            #expect(report.rows.first?.reason.contains("大小写") == true)
+            #expect(report.rows.first?.allocatedBytes == 250)
+        }
+    }
+
+    @Test func unrelatedAndInvalidIdentifiersDoNotManufactureCaseConflicts() throws {
+        for other in ["org.example.other", "ORG..example.demo", "org.example.dＥmo", "org.example.demo."] {
+            let snapshot = graph([try app(), try app(2, bundle: other)])
+            let report = Review(selection: selected, graph: snapshot, inputs: [input(object(cache))])
+            #expect(report.rows.first?.ownership == .exclusive)
+        }
+    }
+
+    @Test func foldOnlyAppliesToWellFormedASCIIOnBothSides() throws {
+        let longID = String(repeating: "a", count: 256)
+        for (original, other) in [("org.k", "org.K"), ("org..app", "ORG..APP"),
+                                  ("org.bad_id", "org.BAD_ID"), (longID, longID.uppercased())] {
+            let current = try app(bundle: original)
+            let selection = Review.Selection(installation: current.installationKey,
+                                             generation: generation, observedAt: now)
+            let item = object(cache)
+            let entry = Review.Input(
+                target: .init(path: cache, kind: .caches, associatedBundleID: original, baseRisk: .r2),
+                observation: item, association: .verifiedExclusive(selection: selection, object: item),
+                purpose: .rebuildableCache, allocatedBytes: 250
+            )
+            let snapshot = graph([current, try app(2, bundle: other)])
+            let baseline = Review(selection: selection, graph: graph([current]), inputs: [entry])
+            let result = Review(selection: selection, graph: snapshot, inputs: [entry])
+            #expect(result.rows == baseline.rows)
+        }
+    }
+
     @Test func nameHistoryAndBundleAssociationAreNeverProof() throws {
         let current = graph([try app()])
         for association in [Review.Association.nameOnly, .historical, .unknown] {
@@ -97,11 +139,11 @@ struct InstalledAppDataReviewTests {
     @Test func sharedGroupAndAdditionalCopyOverrideClaimEvenWithGaps() throws {
         let group = "group.org.example"
         let installed = try app(groups: [group])
-        let both = graph([installed, try app(2)], .partialVolumes)
+        let both = graph([installed, try app(2), try app(3, bundle: "Org.Example.Demo")], .partialVolumes)
         let duplicate = Review(selection: selected, graph: both, inputs: [input(object(cache))])
         #expect(duplicate.rows.first?.ownership == .shared)
 
-        let shared = graph([installed, try app(2, bundle: "org.example.other", groups: [group])])
+        let shared = graph([installed, try app(2, bundle: "org.example.DEMO", groups: [group])])
         let folder = object("/Virtual/Library/Group Containers/shared")
         let entry = Review.Input(
             target: .init(path: folder.path, kind: .groupContainer, associatedAppGroupID: group),
