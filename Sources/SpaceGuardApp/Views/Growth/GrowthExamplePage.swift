@@ -373,11 +373,13 @@ final class GrowthHistoryController {
     func select(_ url: URL?) {
         guard let url, canSelect else { return }
         generation &+= 1
+        refreshGeneration &+= 1
         activeHistoryRead?.cancel()
         activeHistoryRead = nil
         selection = nil
         historySampler = nil
         historyStore = nil
+        store = nil
         savedScope = nil
         result = nil
         selectedRootPath = nil
@@ -396,12 +398,14 @@ final class GrowthHistoryController {
     func cancel() {
         guard canCancel else { return }
         generation &+= 1
+        refreshGeneration &+= 1
         activeCapture?.cancel()
         activeHistoryRead?.cancel()
         activeHistoryRead = nil
         selection = nil
         historySampler = nil
         historyStore = nil
+        store = nil
         savedScope = nil
         result = nil
         phase = activeCapture == nil ? .cancelled : .cancelling
@@ -541,21 +545,47 @@ final class GrowthHistoryController {
         phase = .saving
         let existing = self.store
         let open = openStore
+        var keepStore: StorageActor?
+        var succeeded = false
         do {
-            let store = try await Task.detached {
+            // 非 ready（失败记录）或会话已切换时，在释放单飞闸门前退出作用域销毁临时写连接，避免阻塞后续只读打开。
+            let committed = try await Task.detached {
                 let target = try existing ?? open()
                 try await change(target)
                 return target
             }.value
-            commitGate.release(token)
-            guard session == generation, phase == .saving else { return }
-            self.store = store
-            self.savedScope = ready ? scope : nil
-            phase = ready ? .saved : .failed
-            if ready { await refresh() }
+            if ready, session == generation, phase == .saving {
+                keepStore = committed
+            }
+            succeeded = true
         } catch {
+            succeeded = false
+        }
+        guard succeeded else {
+            if session == generation, phase == .saving {
+                self.store = nil
+                self.savedScope = nil
+                phase = .failed
+            }
             commitGate.release(token)
-            if session == generation, phase == .saving { phase = .failed }
+            return
+        }
+        guard session == generation, phase == .saving else {
+            keepStore = nil
+            commitGate.release(token)
+            return
+        }
+        if ready, let keepStore {
+            self.store = keepStore
+            self.savedScope = scope
+            phase = .saved
+            commitGate.release(token)
+            await refresh()
+        } else {
+            self.store = nil
+            self.savedScope = nil
+            phase = .failed
+            commitGate.release(token)
         }
     }
 

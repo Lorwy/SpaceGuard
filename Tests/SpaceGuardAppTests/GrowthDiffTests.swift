@@ -2738,6 +2738,190 @@ extension GrowthDiffTests {
     }
 
     @MainActor
+    func testReselectingSamePageAfterSaveReleasesWriterAndReadsSavedHistory() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("reselect-empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let nested = f.root.appendingPathComponent("saved-child", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try Data(repeating: 19, count: 8_192).write(to: nested.appendingPathComponent("sample.bin"))
+
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) }
+        )
+
+        // 保存 A 后不调用 leaveHistory()，同页直接重选 A 立即读取已保存历史
+        controller.select(f.root)
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .saved)
+        guard case let .baselineUnavailable(savedBatch, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("首次保存 A 应返回完整批次且无历史基线")
+        }
+        XCTAssertEqual(savedBatch.scan.rootPath, f.root.path)
+
+        controller.select(f.root)
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertEqual(controller.selectedRootPath, f.root.path)
+        XCTAssertNil(controller.result)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        guard case let .baselineUnavailable(loadedBatch, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("不离页重选 A 后应能立即读取刚保存的历史批次")
+        }
+        XCTAssertEqual(loadedBatch.scan.rootPath, f.root.path)
+        XCTAssertEqual(Set(loadedBatch.directories.map(\.path)), Set(savedBatch.directories.map(\.path)))
+        XCTAssertEqual(loadedBatch.coverage.rootAllocatedBytes, savedBatch.coverage.rootAllocatedBytes)
+
+        // 同页改选无记录的 B，不应显示 A 的历史
+        controller.select(other)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertEqual(controller.selectedRootPath, other.path)
+        XCTAssertNil(controller.result)
+
+        // 失败记录提交完成后不残留写租约，同页重选 A 仍可正常只读打开
+        let failedController = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+            prepareCapture: { capture in
+                let prepared = await capture.prepare()
+                guard case let .ready(observation) = prepared else { return prepared }
+                return .failed(
+                    observation.scope,
+                    startedAt: observation.startedAt,
+                    finishedAt: observation.finishedAt
+                )
+            }
+        )
+        failedController.select(f.root)
+        await failedController.captureAndSave()
+        XCTAssertEqual(failedController.phase, .failed)
+        failedController.select(f.root)
+        await failedController.viewSavedHistory()
+        XCTAssertEqual(failedController.phase, .historyLoaded)
+    }
+
+    @MainActor
+    func testReselectingAfterSaveStillRejectsWhenExternalWriterIsActive() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) }
+        )
+
+        controller.select(f.root)
+        await controller.captureAndSave()
+        XCTAssertEqual(controller.phase, .saved)
+
+        // 模拟另一连接仍持有写租约：只读打开仍须拒绝
+        var externalWriter: StorageActor? = try GrowthHistoryLocalStore.open(in: f.support)
+        controller.select(f.root)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyUnavailable)
+        XCTAssertNil(controller.result)
+
+        // 外部写连接显式关闭并释放租约后，恢复可读
+        try await externalWriter?.close()
+        externalWriter = nil
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyLoaded)
+        guard case let .baselineUnavailable(batch, _) = controller.result else {
+            return XCTFail("外部写连接释放后应能正常读出已保存批次")
+        }
+        XCTAssertEqual(batch.scan.rootPath, f.root.path)
+    }
+
+    @MainActor
+    func testLateCallbacksCannotRevivePreviousRootAfterSamePageReselect() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let other = f.home.appendingPathComponent("reselect-late", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+
+        // 场景 A：同页保存 A 后触发 viewSavedHistory() 在途中挂起，重选 B 后放行旧读取
+        let readHold = HistoryTestHold("同页重选前的只读查询已进入同步门")
+        let readController = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: {
+                let database = try GrowthHistoryLocalStore.openReadOnly(in: f.support)
+                try readHold.hold()
+                return database
+            }
+        )
+        readController.select(f.root)
+        await readController.captureAndSave()
+        XCTAssertEqual(readController.phase, .saved)
+
+        readController.select(f.root)
+        let lateRead = Task { await readController.viewSavedHistory() }
+        let readStarted = await XCTWaiter.fulfillment(of: [readHold.reached], timeout: 3)
+        if readStarted != .completed {
+            readHold.release()
+            await lateRead.value
+            return XCTFail("旧只读查询未进入同步门")
+        }
+        readController.select(other)
+        XCTAssertEqual(readController.selectedRootPath, other.path)
+        XCTAssertEqual(readController.phase, .selected)
+        XCTAssertNil(readController.result)
+
+        readHold.release()
+        await lateRead.value
+        XCTAssertEqual(readController.selectedRootPath, other.path)
+        XCTAssertEqual(readController.phase, .selected)
+        XCTAssertNil(readController.result)
+
+        // 场景 B：同页保存 A 后触发 refresh() 在途中挂起，不离页重选 B 后放行旧刷新
+        let refreshHold = HistoryTestHold("同页重选前的刷新已进入同步门")
+        let refreshController = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: f.support) },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: f.support) },
+            readHistory: { store, root, seconds in
+                let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                if root == f.root.path, seconds == GrowthTimeWindow.twentyFourHours.timeInterval {
+                    try await Task.detached { try refreshHold.hold() }.value
+                }
+                return read
+            }
+        )
+        refreshController.select(f.root)
+        await refreshController.captureAndSave()
+        XCTAssertEqual(refreshController.phase, .saved)
+
+        refreshController.window = .twentyFourHours
+        let lateRefresh = Task { await refreshController.refresh() }
+        let refreshStarted = await XCTWaiter.fulfillment(of: [refreshHold.reached], timeout: 3)
+        if refreshStarted != .completed {
+            refreshHold.release()
+            await lateRefresh.value
+            return XCTFail("旧刷新查询未进入同步门")
+        }
+        refreshController.select(other)
+        XCTAssertEqual(refreshController.selectedRootPath, other.path)
+        XCTAssertEqual(refreshController.phase, .selected)
+        XCTAssertNil(refreshController.result)
+
+        refreshHold.release()
+        await lateRefresh.value
+        XCTAssertEqual(refreshController.selectedRootPath, other.path)
+        XCTAssertEqual(refreshController.phase, .selected)
+        XCTAssertNil(refreshController.result)
+
+        // 确认旧刷新结束后，B 仍为空记录且 A 仍可完整读出
+        await refreshController.viewSavedHistory()
+        XCTAssertEqual(refreshController.phase, .historyNoRecords)
+        XCTAssertNil(refreshController.result)
+        refreshController.window = .oneHour
+        refreshController.select(f.root)
+        await refreshController.viewSavedHistory()
+        XCTAssertEqual(refreshController.phase, .historyLoaded)
+        XCTAssertNotNil(refreshController.result)
+    }
+
+    @MainActor
     private func assertHistorySessionIsEmpty(
         _ controller: GrowthHistoryController, file: StaticString = #filePath, line: UInt = #line
     ) {
