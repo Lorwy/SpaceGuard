@@ -1102,58 +1102,159 @@ final class GrowthDiffTests: XCTestCase {
 
     @MainActor
     func testMainWindowPreservesFDAGuideCardForOverviewAndGrowthWithInjectedStates() throws {
-        let deniedChecker = FDAChecker(
-            probe: StaticFDAProbe(outcome: .denied),
-            observableScope: .unverified,
-            openURLHandler: { _ in }
+        let openURLs = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        let expectedSettingsURL = try XCTUnwrap(FDAChecker.systemSettingsPrivacyURL)
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
         )
+        let recheckTitle = localization.text("fda.action.recheck")
+        let settingsTitle = localization.text("fda.action.open_settings")
+
+        // 1. 阳性对照（可移植）：使用同一套 LocalFDAGuideSection(.interactiveGuide) 验证动作开放与副作用真实触发
+        let deniedProbe = SpyFDAProbe(outcome: .denied)
+        let deniedChecker = FDAChecker(
+            probe: deniedProbe,
+            observableScope: .unverified,
+            openURLHandler: { url in
+                openURLs.withLock { $0.append(url) }
+            }
+        )
+        let deniedPositiveBaseline = deniedProbe.callCount
+        let positiveDenied = LocalFDAGuideSection(
+            fdaChecker: deniedChecker,
+            localization: localization,
+            mode: .interactiveGuide
+        )
+        XCTAssertEqual(positiveDenied.presentation.actions, [.recheck, .openSystemSettings])
+        XCTAssertTrue(positiveDenied.perform(.recheck))
+        XCTAssertEqual(deniedProbe.callCount, deniedPositiveBaseline + 1)
+        XCTAssertTrue(positiveDenied.perform(.openSystemSettings))
+        XCTAssertEqual(openURLs.withLock { $0 }, [expectedSettingsURL])
+        openURLs.withLock { $0.removeAll() }
+
+        // 2. 示例页在未授权/有缺口状态下必须只消费 .passiveNoticeOnly，零操作动作、零副作用
+        let deniedAfterPositive = deniedProbe.callCount
+        XCTAssertEqual(OverviewExamplePage.fdaPresentationMode, .passiveNoticeOnly)
+        XCTAssertEqual(GrowthExamplePage.fdaPresentationMode, .passiveNoticeOnly)
+
+        let deniedOverviewPage = OverviewExamplePage(
+            fdaChecker: deniedChecker,
+            localization: localization,
+            onGuideNavigate: { _ in }
+        )
+        let deniedOverviewNotice = deniedOverviewPage.fdaNoticeSection
+        XCTAssertEqual(deniedOverviewNotice.mode, .passiveNoticeOnly)
+        XCTAssertTrue(deniedOverviewNotice.presentation.actions.isEmpty)
+        XCTAssertFalse(deniedOverviewNotice.perform(.recheck))
+        XCTAssertFalse(deniedOverviewNotice.perform(.openSystemSettings))
+        XCTAssertTrue(deniedOverviewNotice.presentation.passiveScopeDisclosure.contains("无需开启「完全磁盘访问权限」"))
+        XCTAssertEqual(deniedOverviewNotice.presentation.coverageGaps.map(\.id), deniedChecker.coverageGaps.map(\.id))
+
+        let deniedGrowthPage = GrowthExamplePage(
+            fdaChecker: deniedChecker,
+            localization: localization
+        )
+        let deniedGrowthNotice = try XCTUnwrap(deniedGrowthPage.fdaNoticeSection)
+        XCTAssertEqual(deniedGrowthNotice.mode, .passiveNoticeOnly)
+        XCTAssertTrue(deniedGrowthNotice.presentation.actions.isEmpty)
+        XCTAssertFalse(deniedGrowthNotice.perform(.recheck))
+        XCTAssertFalse(deniedGrowthNotice.perform(.openSystemSettings))
+        XCTAssertEqual(deniedGrowthNotice.presentation.coverageGaps.map(\.id), deniedChecker.coverageGaps.map(\.id))
+        XCTAssertEqual(deniedProbe.callCount, deniedAfterPositive)
+        XCTAssertTrue(openURLs.withLock { $0.isEmpty })
+
+        // 3. 离屏主窗口挂载烟雾验证（不依赖进程级 AX 窗口发现）
         let deniedState = AppShellState(
             selectedDestination: .overview,
+            localization: localization,
             fdaChecker: deniedChecker
         )
-        let guideTitle = deniedState.localization.text("fda.guide.title")
-        let recheckTitle = deniedState.localization.text("fda.action.recheck")
-        let settingsTitle = deniedState.localization.text("fda.action.open_settings")
-
         let deniedTitle = "SpaceGuard-Test-Denied-\(UUID().uuidString)"
         let (deniedWindow, deniedHosting) = mountMainWindow(shellState: deniedState, title: deniedTitle, size: NSSize(width: 1100, height: 760))
         defer {
             deniedWindow.orderOut(nil)
             deniedWindow.contentView = nil
         }
-        let deniedAX = try XCTUnwrap(findAXWindow(title: deniedTitle))
-
-        // 1. 有缺口/未授权时，总览必须同时呈现原有 FDA 引导与示例数据标识
-        var texts = collectAXTexts(in: deniedAX)
-        var segments = collectSegmentedControls(in: deniedHosting)
-        XCTAssertTrue(texts.contains(guideTitle), "总览页应呈现 FDA 引导标题")
-        XCTAssertTrue(texts.contains(recheckTitle), "总览页应呈现重新检测按钮")
-        XCTAssertTrue(texts.contains(settingsTitle), "未授权总览页应呈现前往系统设置按钮")
-        XCTAssertTrue(texts.contains("本机权限状态（与下方内存示例数据独立，未自动探测或改动系统权限）"))
-        XCTAssertTrue(texts.contains("示例数据"))
-        XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
-
-        // 2. 有缺口/未授权时，切到增长页必须保留原有 FDA 引导卡片
         deniedState.navigate(to: .growth)
         pumpWindow(deniedWindow, hostingView: deniedHosting)
-        texts = collectAXTexts(in: deniedAX)
-        segments = collectSegmentedControls(in: deniedHosting)
-        XCTAssertTrue(texts.contains(guideTitle), "存在覆盖缺口时增长页应呈现 FDA 引导标题")
-        XCTAssertTrue(texts.contains(recheckTitle), "存在覆盖缺口时增长页应呈现重新检测按钮")
-        XCTAssertTrue(texts.contains(settingsTitle), "未授权且有覆盖缺口时增长页应呈现前往系统设置按钮")
-        XCTAssertTrue(texts.contains("示例数据"))
-        XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
-        XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+        deniedState.navigate(to: .overview)
+        pumpWindow(deniedWindow, hostingView: deniedHosting)
 
-        // 3. 已授权且完整覆盖时，总览仍显示 FDA 引导（无系统设置按钮），增长页则按原条件隐藏 FDA 引导
+        // 可选额外证据：桌面 AX 可用时叠加文本与无操作按钮文案核验
+        if let deniedAX = findAXWindow(title: deniedTitle) {
+            var texts = collectAXTexts(in: deniedAX)
+            var segments = collectSegmentedControls(in: deniedHosting)
+            XCTAssertTrue(texts.contains(deniedOverviewNotice.presentation.headerTitle))
+            XCTAssertTrue(texts.contains(deniedOverviewNotice.presentation.passiveScopeDisclosure))
+            for gap in deniedOverviewNotice.presentation.coverageGaps {
+                XCTAssertTrue(texts.contains(gap.title))
+            }
+            XCTAssertFalse(texts.contains(recheckTitle))
+            XCTAssertFalse(texts.contains(settingsTitle))
+            XCTAssertTrue(texts.contains("示例数据"))
+            XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
+
+            deniedState.navigate(to: .growth)
+            pumpWindow(deniedWindow, hostingView: deniedHosting)
+            texts = collectAXTexts(in: deniedAX)
+            segments = collectSegmentedControls(in: deniedHosting)
+            XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.headerTitle))
+            XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.passiveScopeDisclosure))
+            for gap in deniedGrowthNotice.presentation.coverageGaps {
+                XCTAssertTrue(texts.contains(gap.title))
+            }
+            XCTAssertFalse(texts.contains(recheckTitle))
+            XCTAssertFalse(texts.contains(settingsTitle))
+            XCTAssertTrue(texts.contains("示例数据"))
+            XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
+            XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+        }
+
+        // 4. 已授权且完整覆盖时：阳性对照仅开放 recheck；示例总览保留被动说明，增长页按原门控隐藏为 nil
+        let grantedProbe = SpyFDAProbe(outcome: .explicitlyConfirmedGranted)
         let grantedChecker = FDAChecker(
-            probe: StaticFDAProbe(outcome: .explicitlyConfirmedGranted),
+            probe: grantedProbe,
             observableScope: .verifiedComplete,
-            openURLHandler: { _ in }
+            openURLHandler: { url in
+                openURLs.withLock { $0.append(url) }
+            }
         )
+        let grantedPositiveBaseline = grantedProbe.callCount
         XCTAssertFalse(grantedChecker.hasCoverageGap)
+        let positiveGranted = LocalFDAGuideSection(
+            fdaChecker: grantedChecker,
+            localization: localization,
+            mode: .interactiveGuide
+        )
+        XCTAssertEqual(positiveGranted.presentation.actions, [.recheck])
+        XCTAssertTrue(positiveGranted.perform(.recheck))
+        XCTAssertEqual(grantedProbe.callCount, grantedPositiveBaseline + 1)
+        XCTAssertFalse(positiveGranted.perform(.openSystemSettings))
+        XCTAssertTrue(openURLs.withLock { $0.isEmpty })
+
+        let grantedAfterPositive = grantedProbe.callCount
+        let grantedOverviewPage = OverviewExamplePage(
+            fdaChecker: grantedChecker,
+            localization: localization,
+            onGuideNavigate: { _ in }
+        )
+        let grantedOverviewNotice = grantedOverviewPage.fdaNoticeSection
+        XCTAssertEqual(grantedOverviewNotice.mode, .passiveNoticeOnly)
+        XCTAssertTrue(grantedOverviewNotice.presentation.actions.isEmpty)
+        XCTAssertFalse(grantedOverviewNotice.perform(.recheck))
+        XCTAssertFalse(grantedOverviewNotice.perform(.openSystemSettings))
+        XCTAssertTrue(grantedOverviewNotice.presentation.coverageGaps.isEmpty)
+
+        let grantedGrowthPage = GrowthExamplePage(
+            fdaChecker: grantedChecker,
+            localization: localization
+        )
+        XCTAssertNil(grantedGrowthPage.fdaNoticeSection, "已授权且无覆盖缺口时增长页应隐藏被动说明")
+
         let grantedState = AppShellState(
             selectedDestination: .overview,
+            localization: localization,
             fdaChecker: grantedChecker
         )
         let grantedTitle = "SpaceGuard-Test-Granted-\(UUID().uuidString)"
@@ -1162,22 +1263,192 @@ final class GrowthDiffTests: XCTestCase {
             grantedWindow.orderOut(nil)
             grantedWindow.contentView = nil
         }
-        let grantedAX = try XCTUnwrap(findAXWindow(title: grantedTitle))
-
-        texts = collectAXTexts(in: grantedAX)
-        XCTAssertTrue(texts.contains(guideTitle), "已授权且完整覆盖时总览仍应保留 FDA 引导卡片")
-        XCTAssertTrue(texts.contains(recheckTitle))
-        XCTAssertFalse(texts.contains(settingsTitle), "已授权时总览不应显示前往系统设置按钮")
-
         grantedState.navigate(to: .growth)
         pumpWindow(grantedWindow, hostingView: grantedHosting)
-        texts = collectAXTexts(in: grantedAX)
-        segments = collectSegmentedControls(in: grantedHosting)
-        XCTAssertFalse(texts.contains(guideTitle), "已授权且无覆盖缺口时增长页不应显示 FDA 引导卡片")
-        XCTAssertFalse(texts.contains(recheckTitle))
-        XCTAssertFalse(texts.contains(settingsTitle))
-        XCTAssertTrue(texts.contains("示例数据"))
-        XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+
+        if let grantedAX = findAXWindow(title: grantedTitle) {
+            grantedState.navigate(to: .overview)
+            pumpWindow(grantedWindow, hostingView: grantedHosting)
+            var texts = collectAXTexts(in: grantedAX)
+            XCTAssertTrue(texts.contains(grantedOverviewNotice.presentation.headerTitle))
+            XCTAssertTrue(texts.contains(grantedOverviewNotice.presentation.passiveScopeDisclosure))
+            XCTAssertFalse(texts.contains(recheckTitle))
+            XCTAssertFalse(texts.contains(settingsTitle))
+
+            grantedState.navigate(to: .growth)
+            pumpWindow(grantedWindow, hostingView: grantedHosting)
+            texts = collectAXTexts(in: grantedAX)
+            let segments = collectSegmentedControls(in: grantedHosting)
+            XCTAssertFalse(texts.contains(grantedOverviewNotice.presentation.headerTitle))
+            XCTAssertFalse(texts.contains(recheckTitle))
+            XCTAssertFalse(texts.contains(settingsTitle))
+            XCTAssertTrue(texts.contains("示例数据"))
+            XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
+        }
+
+        XCTAssertEqual(deniedProbe.callCount, deniedAfterPositive, "示例页不应新增触发 denied probe")
+        XCTAssertEqual(grantedProbe.callCount, grantedAfterPositive, "示例页不应新增触发 granted probe")
+        XCTAssertTrue(openURLs.withLock { $0.isEmpty }, "示例页不应触发系统设置 URL 打开")
+    }
+
+    @MainActor
+    func testExampleOverviewAndGrowthOmitFDAActionsAcrossAllStatesInBothLanguages() throws {
+        let expectedSettingsURL = try XCTUnwrap(FDAChecker.systemSettingsPrivacyURL)
+        let locales: [AppLanguagePreference] = [.zhHans, .en]
+        let states: [(name: String, outcome: FDAProbeOutcome, scope: ObservableScanScope)] = [
+            ("unknown", .unknown, .unverified),
+            ("denied", .denied, .unverified),
+            ("granted", .explicitlyConfirmedGranted, .verifiedComplete),
+        ]
+
+        XCTAssertEqual(OverviewExamplePage.fdaPresentationMode, .passiveNoticeOnly)
+        XCTAssertEqual(GrowthExamplePage.fdaPresentationMode, .passiveNoticeOnly)
+
+        for locale in locales {
+            let localization = LocalizationController(
+                store: InMemoryLanguagePreferenceStore(initial: locale),
+                catalog: LocalizedCatalog.load()
+            )
+            let recheckTitle = localization.text("fda.action.recheck")
+            let settingsTitle = localization.text("fda.action.open_settings")
+            let requiredDisclosureFragment = locale == .en
+                ? "Full Disk Access is not required"
+                : "无需开启「完全磁盘访问权限」"
+
+            for state in states {
+                let openedURLs = OSAllocatedUnfairLock<[URL]>(initialState: [])
+                let probe = SpyFDAProbe(outcome: state.outcome)
+                let checker = FDAChecker(
+                    probe: probe,
+                    observableScope: state.scope,
+                    openURLHandler: { url in
+                        openedURLs.withLock { $0.append(url) }
+                    }
+                )
+                let positiveBaselineCalls = probe.callCount
+
+                // 1. 阳性对照（绝不跳过）：同一组件在 .interactiveGuide 下必须暴露动作并真实触发副作用
+                let positiveSection = LocalFDAGuideSection(
+                    fdaChecker: checker,
+                    localization: localization,
+                    mode: .interactiveGuide
+                )
+                if state.outcome == .explicitlyConfirmedGranted {
+                    XCTAssertEqual(positiveSection.presentation.actions, [.recheck])
+                    XCTAssertTrue(positiveSection.perform(.recheck))
+                    XCTAssertEqual(probe.callCount, positiveBaselineCalls + 1)
+                    XCTAssertFalse(positiveSection.perform(.openSystemSettings))
+                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
+                } else {
+                    XCTAssertEqual(positiveSection.presentation.actions, [.recheck, .openSystemSettings])
+                    XCTAssertTrue(positiveSection.perform(.recheck))
+                    XCTAssertEqual(probe.callCount, positiveBaselineCalls + 1)
+                    XCTAssertTrue(positiveSection.perform(.openSystemSettings))
+                    XCTAssertEqual(openedURLs.withLock { $0 }, [expectedSettingsURL])
+                }
+                openedURLs.withLock { $0.removeAll() }
+
+                // 2. 示例页生产配置与副作用阴性断言（可移植，零 NSButton 私有桥接依赖）
+                let pageBaselineCalls = probe.callCount
+                let overviewPage = OverviewExamplePage(
+                    fdaChecker: checker,
+                    localization: localization,
+                    onGuideNavigate: { _ in }
+                )
+                let growthPage = GrowthExamplePage(
+                    fdaChecker: checker,
+                    localization: localization
+                )
+
+                var noticesToCheck: [(pageName: String, notice: LocalFDAGuideSection)] = [
+                    ("overview", overviewPage.fdaNoticeSection),
+                ]
+                if checker.hasCoverageGap {
+                    let growthNotice = try XCTUnwrap(
+                        growthPage.fdaNoticeSection,
+                        "[\(locale.rawValue)/\(state.name)/growth] 存在覆盖缺口时应保留被动说明"
+                    )
+                    noticesToCheck.append(("growth", growthNotice))
+                } else {
+                    XCTAssertNil(
+                        growthPage.fdaNoticeSection,
+                        "[\(locale.rawValue)/\(state.name)/growth] 无覆盖缺口时应隐藏被动说明"
+                    )
+                }
+
+                for (pageName, notice) in noticesToCheck {
+                    let model = notice.presentation
+                    XCTAssertEqual(
+                        model.mode, .passiveNoticeOnly,
+                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 示例页必须固定使用被动只读模式"
+                    )
+                    XCTAssertTrue(
+                        model.actions.isEmpty,
+                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 被动说明不允许暴露任何操作动作"
+                    )
+                    XCTAssertFalse(notice.perform(.recheck))
+                    XCTAssertFalse(notice.perform(.openSystemSettings))
+                    XCTAssertEqual(probe.callCount, pageBaselineCalls)
+                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
+
+                    XCTAssertTrue(
+                        model.passiveScopeDisclosure.contains(requiredDisclosureFragment),
+                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 被动说明应明确无需开启完全磁盘访问权限"
+                    )
+                    XCTAssertFalse(model.headerTitle.contains(recheckTitle))
+                    XCTAssertFalse(model.headerTitle.contains(settingsTitle))
+                    XCTAssertFalse(model.passiveScopeDisclosure.contains(recheckTitle))
+                    XCTAssertFalse(model.passiveScopeDisclosure.contains(settingsTitle))
+                    XCTAssertEqual(model.statusText, localization.text(checker.statusTitleKey))
+                    XCTAssertEqual(model.scopeText, localization.text(checker.observableScope.titleKey))
+                    XCTAssertEqual(model.coverageBanner, localization.text(checker.coverageBannerKey))
+
+                    if state.outcome != .explicitlyConfirmedGranted {
+                        XCTAssertTrue(model.hasCoverageGap)
+                        XCTAssertFalse(model.coverageGaps.isEmpty)
+                        XCTAssertEqual(
+                            model.coverageGaps.map(\.id),
+                            checker.coverageGaps.map(\.id)
+                        )
+                    } else {
+                        XCTAssertFalse(model.hasCoverageGap)
+                        XCTAssertTrue(model.coverageGaps.isEmpty)
+                    }
+                }
+
+                // 3. 离屏主窗口挂载烟雾验证（可选叠加 AX 文本与无操作按钮文案断言）
+                for destination in [AppDestination.overview, AppDestination.growth] {
+                    let shellState = AppShellState(
+                        selectedDestination: destination,
+                        localization: localization,
+                        fdaChecker: checker
+                    )
+                    let title = "SpaceGuard-FDA-Matrix-\(locale.rawValue)-\(state.name)-\(destination.rawValue)-\(UUID().uuidString)"
+                    let (window, _) = mountMainWindow(
+                        shellState: shellState,
+                        title: title,
+                        size: NSSize(width: 1100, height: 760)
+                    )
+                    defer {
+                        window.orderOut(nil)
+                        window.contentView = nil
+                    }
+                    XCTAssertEqual(probe.callCount, pageBaselineCalls)
+                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
+
+                    if let axWindow = findAXWindow(title: title) {
+                        let texts = collectAXTexts(in: axWindow)
+                        let shouldShowNotice = destination == .overview || checker.hasCoverageGap
+                        XCTAssertFalse(texts.contains(settingsTitle))
+                        XCTAssertFalse(texts.contains(recheckTitle))
+                        XCTAssertEqual(
+                            texts.contains(overviewPage.fdaNoticeSection.presentation.passiveScopeDisclosure),
+                            shouldShowNotice
+                        )
+                    }
+                }
+            }
+        }
     }
 
     @MainActor
@@ -1510,6 +1781,24 @@ final class GrowthDiffTests: XCTestCase {
             }
         }
         return false
+    }
+
+    private final class SpyFDAProbe: FDAProbe {
+        private let outcome: FDAProbeOutcome
+        private let counter = OSAllocatedUnfairLock(initialState: 0)
+
+        init(outcome: FDAProbeOutcome) {
+            self.outcome = outcome
+        }
+
+        var callCount: Int {
+            counter.withLock { $0 }
+        }
+
+        func probeOutcome() -> FDAProbeOutcome {
+            counter.withLock { $0 += 1 }
+            return outcome
+        }
     }
 
     @MainActor

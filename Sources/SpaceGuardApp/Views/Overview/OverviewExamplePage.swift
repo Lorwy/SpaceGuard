@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 主窗口总览页只读示例容器（保留本机 FDA 权限引导并与确定性内存合成快照严格区隔）。
+/// 主窗口总览页只读示例容器（保留本机权限与覆盖范围被动说明，不提供 FDA 操作入口，并与确定性内存合成快照严格区隔）。
 struct OverviewExamplePage: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
@@ -48,6 +48,18 @@ struct OverviewExamplePage: View {
         }
     }
 
+    /// 示例总览页固定使用被动只读说明模式，不暴露 FDA 操作入口。
+    static let fdaPresentationMode: LocalFDAPresentationMode = .passiveNoticeOnly
+
+    /// 生产渲染实际消费的本机权限被动说明组件。
+    var fdaNoticeSection: LocalFDAGuideSection {
+        LocalFDAGuideSection(
+            fdaChecker: fdaChecker,
+            localization: localization,
+            mode: Self.fdaPresentationMode
+        )
+    }
+
     private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
 
     private var exampleContent: some View {
@@ -59,10 +71,7 @@ struct OverviewExamplePage: View {
 
             OverviewDashboardView(viewModel: viewModel, presentation: .example) {
                 VStack(alignment: .leading, spacing: 14) {
-                    LocalFDAGuideSection(
-                        fdaChecker: fdaChecker,
-                        localization: localization
-                    )
+                    fdaNoticeSection
                     Divider()
                 }
             }
