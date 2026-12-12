@@ -314,8 +314,17 @@ struct SelectedLocalAppPreviewPage: View {
     @State private var controller: SelectedLocalAppPreviewController
     @State private var panel: NSOpenPanel?
 
-    init(controller: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController()) {
+    private let embedded: Bool
+    private let appSelectionWillChange: () -> Void
+
+    init(
+        controller: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
+        embedded: Bool = false,
+        appSelectionWillChange: @escaping () -> Void = {}
+    ) {
         _controller = State(initialValue: controller)
+        self.embedded = embedded
+        self.appSelectionWillChange = appSelectionWillChange
     }
 
     var body: some View {
@@ -344,15 +353,16 @@ struct SelectedLocalAppPreviewPage: View {
             }
             .padding(.horizontal, 16)
             if let info = controller.appInfo {
-                ScrollView {
-                    reportView(SelectedLocalAppPreviewReport(
-                        info: info,
-                        isEnglish: locale.language.languageCode?.identifier == "en"
-                    ))
-                    .padding(.horizontal, 16)
+                let report = SelectedLocalAppPreviewReport(
+                    info: info, isEnglish: locale.language.languageCode?.identifier == "en"
+                )
+                if embedded {
+                    reportView(report).padding(.horizontal, 16)
+                } else {
+                    ScrollView { reportView(report).padding(.horizontal, 16) }
                 }
             }
-            Spacer(minLength: 0)
+            if !embedded { Spacer(minLength: 0) }
         }
         .padding(.top, 16)
         .onDisappear {
@@ -373,14 +383,16 @@ struct SelectedLocalAppPreviewPage: View {
             LabeledContent(report.versionLabel) { Text(verbatim: report.version).textSelection(.enabled) }
             Text(verbatim: report.signatureStatus)
                 .foregroundStyle(.secondary)
-            Text(verbatim: report.ownershipStatus)
-                .foregroundStyle(.secondary)
+            if !embedded {
+                Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func pickApp() {
         guard panel == nil else { return }
+        appSelectionWillChange()
         controller.cancel()
         let picker = NSOpenPanel()
         picker.canChooseFiles = true
