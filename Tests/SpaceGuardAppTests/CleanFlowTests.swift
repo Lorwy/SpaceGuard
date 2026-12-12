@@ -1686,12 +1686,22 @@ final class CleanFlowTests: XCTestCase {
         }
     }
 
-    private func axAttribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+    private enum AXReadFailure: Error, Equatable {
+        case axError(AXError, attribute: String)
+        case invalidType(attribute: String, actual: String)
+    }
+
+    private func axAttributeResult(_ name: String, of element: AXUIElement) -> Result<CFTypeRef, AXReadFailure> {
         var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &valueRef) == .success else {
-            return nil
+        let status = AXUIElementCopyAttributeValue(element, name as CFString, &valueRef)
+        guard status == .success, let valueRef else {
+            return .failure(.axError(status, attribute: name))
         }
-        return valueRef
+        return .success(valueRef)
+    }
+
+    private func axAttribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        try? axAttributeResult(name, of: element).get()
     }
 
     @MainActor
@@ -1777,30 +1787,100 @@ final class CleanFlowTests: XCTestCase {
         return sortedAXElements(matches)
     }
 
-    private func isAXEnabled(_ element: AXUIElement) -> Bool {
-        (axAttribute(kAXEnabledAttribute, of: element) as? NSNumber)?.boolValue ?? false
+    private func readAXEnabled(_ element: AXUIElement) -> Result<Bool, AXReadFailure> {
+        switch axAttributeResult(kAXEnabledAttribute, of: element) {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(value):
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return .success(CFBooleanGetValue((value as! CFBoolean)))
+            }
+            if let boolVal = value as? Bool {
+                return .success(boolVal)
+            }
+            return .failure(.invalidType(attribute: kAXEnabledAttribute, actual: String(describing: type(of: value))))
+        }
     }
 
-    private func isAXCheckboxChecked(_ element: AXUIElement) -> Bool {
-        guard let value = axAttribute(kAXValueAttribute, of: element) else {
-            return false
+    private func readAXCheckboxChecked(_ element: AXUIElement) -> Result<Bool, AXReadFailure> {
+        switch axAttributeResult(kAXValueAttribute, of: element) {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(value):
+            if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                return .success(CFBooleanGetValue((value as! CFBoolean)))
+            }
+            if let boolVal = value as? Bool {
+                return .success(boolVal)
+            }
+            if let number = value as? NSNumber {
+                let intValue = number.intValue
+                if intValue == 0 || intValue == 1 {
+                    return .success(intValue == 1)
+                }
+            }
+            return .failure(.invalidType(attribute: kAXValueAttribute, actual: String(describing: type(of: value))))
         }
-        if let number = value as? NSNumber {
-            return number.intValue != 0
+    }
+
+    /// 失败时返回 nil 而非 false，确保 XCTAssertEqual(..., false) 绝不把读取失败误判为「已禁用 / 未勾选」。
+    private func isAXEnabled(_ element: AXUIElement) -> Bool? {
+        try? readAXEnabled(element).get()
+    }
+
+    /// 失败时返回 nil 而非 false，确保 XCTAssertEqual(..., false) 绝不把读取失败误判为「未勾选」。
+    private func isAXCheckboxChecked(_ element: AXUIElement) -> Bool? {
+        try? readAXCheckboxChecked(element).get()
+    }
+
+    private static func validateAXPressOutcome(
+        preEnabled: Result<Bool, AXReadFailure>,
+        status: AXError,
+        postEnabled: Result<Bool, AXReadFailure>,
+        expectEnabled: Bool
+    ) -> String? {
+        if expectEnabled {
+            guard case .success(true) = preEnabled else {
+                return "期望控件启用，但点击前读取状态为: \(preEnabled)"
+            }
+            guard status == .success else {
+                return "启用控件 AXUIElementPerformAction(kAXPressAction) 失败: \(status.rawValue)"
+            }
+            return nil
         }
-        if let boolVal = value as? Bool {
-            return boolVal
+        guard case .success(false) = preEnabled else {
+            return "期望控件禁用，但点击前读取状态为: \(preEnabled)"
         }
-        return false
+        let allowedRefusal: Set<AXError> = [.success, .actionUnsupported, .cannotComplete]
+        guard allowedRefusal.contains(status) else {
+            return "禁用控件 AXUIElementPerformAction(kAXPressAction) 返回非预期错误: \(status.rawValue)"
+        }
+        guard case .success(false) = postEnabled else {
+            return "禁用控件尝试点击后复读状态未确认保持禁用: \(postEnabled)"
+        }
+        return nil
     }
 
     @MainActor
-    private func pressAXControl(_ element: AXUIElement, in window: NSWindow) {
+    private func pressAXControl(
+        _ element: AXUIElement,
+        expectEnabled: Bool = true,
+        in window: NSWindow,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let preEnabled = readAXEnabled(element)
         let status = AXUIElementPerformAction(element, kAXPressAction as CFString)
-        if status != .success && isAXEnabled(element) {
-            XCTFail("AXUIElementPerformAction(kAXPressAction) 失败: \(status.rawValue)")
-        }
         pumpCleanWindow(window)
+        let postEnabled: Result<Bool, AXReadFailure> = expectEnabled ? preEnabled : readAXEnabled(element)
+        if let errorMessage = Self.validateAXPressOutcome(
+            preEnabled: preEnabled,
+            status: status,
+            postEnabled: postEnabled,
+            expectEnabled: expectEnabled
+        ) {
+            XCTFail(errorMessage, file: file, line: line)
+        }
     }
 
     @MainActor
@@ -2041,20 +2121,20 @@ final class CleanFlowTests: XCTestCase {
         guard let checkboxes = requireAXElements(findAXCheckboxes(in: cleanWindow), expectedCount: 6, label: "候选 CheckBox") else {
             return
         }
-        XCTAssertTrue(isAXEnabled(checkboxes[0]))
-        XCTAssertTrue(isAXCheckboxChecked(checkboxes[0]))
-        XCTAssertTrue(isAXEnabled(checkboxes[1]))
-        XCTAssertFalse(isAXCheckboxChecked(checkboxes[1]))
-        XCTAssertTrue(isAXEnabled(checkboxes[2]))
-        XCTAssertFalse(isAXCheckboxChecked(checkboxes[2]))
+        XCTAssertEqual(isAXEnabled(checkboxes[0]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[0]), true)
+        XCTAssertEqual(isAXEnabled(checkboxes[1]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[1]), false)
+        XCTAssertEqual(isAXEnabled(checkboxes[2]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[2]), false)
 
         for (index, blocked) in zip(3...5, [r0Item, r4Item, sshItem]) {
             XCTAssertFalse(blocked.isSelectable)
             XCTAssertNotNil(blocked.selectionDisabledReason)
-            XCTAssertFalse(isAXEnabled(checkboxes[index]))
-            XCTAssertFalse(isAXCheckboxChecked(checkboxes[index]))
-            pressAXControl(checkboxes[index], in: cleanWindow)
-            XCTAssertFalse(isAXCheckboxChecked(checkboxes[index]))
+            XCTAssertEqual(isAXEnabled(checkboxes[index]), false)
+            XCTAssertEqual(isAXCheckboxChecked(checkboxes[index]), false)
+            pressAXControl(checkboxes[index], expectEnabled: false, in: cleanWindow)
+            XCTAssertEqual(isAXCheckboxChecked(checkboxes[index]), false)
             XCTAssertEqual(cleanVM.selectedCount, 1)
         }
 
@@ -2069,20 +2149,20 @@ final class CleanFlowTests: XCTestCase {
         // 触发「全部取消」→「进入事务预览」禁用且点击不触发回调
         pressAXControl(clearAllButton, in: cleanWindow)
         XCTAssertEqual(cleanVM.selectedCount, 0)
-        XCTAssertFalse(isAXEnabled(prepareButton))
-        pressAXControl(prepareButton, in: cleanWindow)
+        XCTAssertEqual(isAXEnabled(prepareButton), false)
+        pressAXControl(prepareButton, expectEnabled: false, in: cleanWindow)
         XCTAssertNil(capturedManifest)
 
         // 触发「默认安全勾选」→ 重新勾选 R1 并启用预览按钮
         pressAXControl(defaultSelectButton, in: cleanWindow)
         XCTAssertEqual(cleanVM.selectedCount, 1)
-        XCTAssertTrue(isAXEnabled(prepareButton))
+        XCTAssertEqual(isAXEnabled(prepareButton), true)
 
         // 触发 R2 与 R3 checkbox（总估算因 R3 未知而保持 nil），然后点击「进入事务预览」
         pressAXControl(checkboxes[1], in: cleanWindow)
         pressAXControl(checkboxes[2], in: cleanWindow)
-        XCTAssertTrue(isAXCheckboxChecked(checkboxes[1]))
-        XCTAssertTrue(isAXCheckboxChecked(checkboxes[2]))
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[1]), true)
+        XCTAssertEqual(isAXCheckboxChecked(checkboxes[2]), true)
         XCTAssertEqual(cleanVM.selectedCount, 3)
         XCTAssertNil(cleanVM.selectedEstimatedReclaimableBytes)
 
@@ -2154,31 +2234,31 @@ final class CleanFlowTests: XCTestCase {
         }
 
         // 逐级通过进程内无障碍控件事件验证分层确认门禁
-        XCTAssertFalse(isAXEnabled(confirmButton))
-        pressAXControl(confirmButton, in: opsWindow)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
+        pressAXControl(confirmButton, expectEnabled: false, in: opsWindow)
         if case .previewing = opsVM.phase {} else { XCTFail("未确认时点击确认按钮不得离开 .previewing") }
 
         pressAXControl(r1Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR1Confirmed)
-        XCTAssertFalse(isAXEnabled(confirmButton))
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
         pressAXControl(r2Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR2ExplicitlyConfirmed)
-        XCTAssertFalse(isAXEnabled(confirmButton))
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
         pressAXControl(r3Checkbox, in: opsWindow)
         XCTAssertTrue(opsVM.confirmationDraft.isR3ExtraConfirmed)
-        XCTAssertFalse(isAXEnabled(confirmButton))
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
 
         try setReasonText("   ", placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow)
         XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "   ")
-        XCTAssertFalse(isAXEnabled(confirmButton))
-        pressAXControl(confirmButton, in: opsWindow)
+        XCTAssertEqual(isAXEnabled(confirmButton), false)
+        pressAXControl(confirmButton, expectEnabled: false, in: opsWindow)
         if case .previewing = opsVM.phase {} else { XCTFail("R3 原因仅空格时点击确认按钮不得离开 .previewing") }
 
         try setReasonText("实窗验收 R3 二次确认", placeholder: "请填写 R3 二次确认原因（必填）", in: opsWindow)
         XCTAssertEqual(opsVM.confirmationDraft.r3ConfirmationReason, "实窗验收 R3 二次确认")
-        XCTAssertTrue(isAXEnabled(confirmButton))
+        XCTAssertEqual(isAXEnabled(confirmButton), true)
 
         // 执行前制造 R3 的 TOCTOU 大小漂移，并触发「确认并移入废纸篓」按钮执行
         env.fs.mutateSize(path: r3Path, newSize: 8192)
@@ -2273,7 +2353,7 @@ final class CleanFlowTests: XCTestCase {
             return
         }
         pressAXControl(r1Checkbox, in: opsWindow)
-        XCTAssertTrue(isAXEnabled(confirmButton))
+        XCTAssertEqual(isAXEnabled(confirmButton), true)
 
         let auth = DeletionAuthorization(
             manifestID: manifest.id,
@@ -2303,13 +2383,13 @@ final class CleanFlowTests: XCTestCase {
             await controller.resumeHeldAuthorization(with: .success(auth))
             return
         }
-        XCTAssertTrue(isAXEnabled(abortButton))
+        XCTAssertEqual(isAXEnabled(abortButton), true)
         pressAXControl(abortButton, in: opsWindow)
         let cancelRequested = await pumpUntil(window: opsWindow) {
             guard let currentAbort = self.findAXButtons(in: opsWindow, titled: "中止执行").first else {
                 return false
             }
-            return opsVM.isCancellingExecution && !self.isAXEnabled(currentAbort)
+            return opsVM.isCancellingExecution && self.isAXEnabled(currentAbort) == false
         }
         XCTAssertTrue(cancelRequested, "点击中止执行后应立即进入取消请求态并禁用中止按钮")
 
@@ -2324,6 +2404,53 @@ final class CleanFlowTests: XCTestCase {
         let revoked = await controller.revokedAuthorizationIDs()
         XCTAssertEqual(revoked, [auth.id])
         XCTAssertTrue(opsVM.history.isEmpty)
+    }
+
+    @MainActor
+    func testAXReadFailureIsNotTreatedAsDisabledOrUnchecked() {
+        let probeWindow = mountRealCleanWindow(rootView: VStack {
+            Button("AX探针按钮") {}
+                .disabled(true)
+        })
+        guard let button = findAXButtons(in: probeWindow, titled: "AX探针按钮").first else {
+            probeWindow.orderOut(nil)
+            probeWindow.close()
+            XCTFail("未能定位 AX 探针按钮")
+            return
+        }
+        XCTAssertEqual(isAXEnabled(button), false)
+        // 按钮没有勾选值属性，读取必须失败并返回 nil，绝不能默认为 false
+        XCTAssertNil(isAXCheckboxChecked(button))
+        if case .success = readAXCheckboxChecked(button) {
+            XCTFail("无 AXValue 的按钮不应返回成功的勾选布尔值")
+        }
+
+        // 使用无内容离屏探针窗口与无效 AX 句柄，确保读取失败确定性返回 .failure 与 nil（不依赖 autorelease 释放时机）
+        probeWindow.contentView = nil
+        probeWindow.orderOut(nil)
+        probeWindow.close()
+        pumpCleanWindow(probeWindow)
+        let invalidHandle = AXUIElementCreateApplication(0)
+        XCTAssertNil(isAXEnabled(invalidHandle))
+        XCTAssertNil(isAXCheckboxChecked(invalidHandle))
+        guard case .failure = readAXEnabled(invalidHandle) else {
+            XCTFail("无效 AX 句柄读取启用状态必须返回 .failure")
+            return
+        }
+        guard case .failure = readAXCheckboxChecked(invalidHandle) else {
+            XCTFail("无效 AX 句柄读取勾选状态必须返回 .failure")
+            return
+        }
+
+        // 点击结果校验：读取失败或非预期错误都必须产出错误，绝不静默通过
+        let readFail: Result<Bool, AXReadFailure> = .failure(.axError(.invalidUIElement, attribute: kAXEnabledAttribute))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: readFail, status: .actionUnsupported, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .success, postEnabled: readFail, expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .illegalArgument, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .actionUnsupported, postEnabled: .success(false), expectEnabled: false))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(false), status: .success, postEnabled: .success(false), expectEnabled: true))
+        XCTAssertNotNil(Self.validateAXPressOutcome(preEnabled: .success(true), status: .cannotComplete, postEnabled: .success(true), expectEnabled: true))
+        XCTAssertNil(Self.validateAXPressOutcome(preEnabled: .success(true), status: .success, postEnabled: .success(true), expectEnabled: true))
     }
 
     /// 跨版本 SQLite + ViewModel + 实窗渲染回归（macOS 15/26 均无跳过运行；不宣称按钮点击验证）。
