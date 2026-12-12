@@ -36,6 +36,57 @@ enum SelectedDirectoryDedupeResult: Equatable, Sendable {
     }
 }
 
+/// 只使用投影后的相对路径。保留末尾的分隔符，使字节前缀比较同时满足目录边界。
+private struct DedupePreferenceIndex {
+    let directories: [Data]
+    private let groups: [UUID: [SelectedDedupePhysicalCopy]]
+
+    init(_ result: SelectedDirectoryDedupeResult? = nil) {
+        var choices = Set<Data>()
+        var eligible: [UUID: [SelectedDedupePhysicalCopy]] = [:]
+        if case let .completeWithPhysicalCopies(displayed) = result {
+            for group in displayed where group.copies.count >= 2 {
+                let paths = group.copies.flatMap(\.aliases)
+                guard Set(group.copies.map(\.id)).count == group.copies.count,
+                      group.copies.allSatisfy({ !$0.aliases.isEmpty }),
+                      paths.map({ Data($0.utf8) }) == group.paths.map({ Data($0.utf8) }),
+                      Set(paths.map { Data($0.utf8) }).count == paths.count,
+                      paths.allSatisfy(Self.validRelativePath) else { continue }
+                eligible[group.id] = group.copies
+                for path in paths {
+                    let bytes = path.utf8
+                    for index in bytes.indices where bytes[index] == 47 {
+                        choices.insert(Data(bytes[...index]))
+                    }
+                }
+            }
+        }
+        groups = eligible
+        directories = choices.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
+    private static func validRelativePath(_ path: String) -> Bool {
+        !path.isEmpty && !path.utf8.contains(0) &&
+            path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+                !$0.isEmpty && $0 != "." && $0 != ".."
+            }
+    }
+
+    func recommendation(groupID: UUID, directory: Data) -> DedupeRecommendation? {
+        guard let copies = groups[groupID] else { return nil }
+        // 硬链接在物理副本内做任一匹配，不把多个别名计成平局。
+        let matches = copies.filter { copy in
+            copy.aliases.contains { $0.utf8.starts(with: directory) }
+        }
+        guard let first = matches.first else { return .noMatch }
+        return matches.count == 1 ? .keep(first.id) : .multiple
+    }
+}
+
+enum DedupeRecommendation: Equatable {
+    case keep(UUID), multiple, noMatch
+}
+
 @MainActor @Observable
 final class SelectedDirectoryDedupeController {
     typealias Analyzer = @Sendable (URL) async -> SelectedDirectoryDedupeResult
@@ -44,6 +95,8 @@ final class SelectedDirectoryDedupeController {
     private(set) var confirmation: UUID?
     private(set) var isRunning = false
     private(set) var result: SelectedDirectoryDedupeResult?
+    private var preferenceIndex = DedupePreferenceIndex()
+    private(set) var preferredDirectory: Data?
     private var excludedCopyIDs: [UUID: Set<UUID>] = [:]
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<SelectedDirectoryDedupeResult, Never>?
@@ -58,6 +111,7 @@ final class SelectedDirectoryDedupeController {
 
     func requestConfirmation() {
         guard selectedDirectory != nil, !isRunning else { return }
+        preferredDirectory = nil
         confirmation = UUID()
     }
 
@@ -78,6 +132,7 @@ final class SelectedDirectoryDedupeController {
             guard let self, self.generation == generation, !worker.isCancelled else { return }
             self.worker = nil
             self.isRunning = false
+            self.preferenceIndex = DedupePreferenceIndex(outcome)
             self.result = outcome
         }
     }
@@ -97,6 +152,21 @@ final class SelectedDirectoryDedupeController {
         guard !isRunning, confirmation == nil, selectedDirectory != nil,
               case .completeWithPhysicalCopies = result else { return nil }
         return generation
+    }
+
+    var directoryChoices: [Data] {
+        retentionRevision == nil ? [] : preferenceIndex.directories
+    }
+
+    func prefer(_ directory: Data?, revision: UUID) {
+        guard revision == retentionRevision else { return }
+        if let directory, !directoryChoices.contains(directory) { return }
+        preferredDirectory = directory
+    }
+
+    func recommendation(in groupID: UUID) -> DedupeRecommendation? {
+        guard retentionRevision != nil, let preferredDirectory else { return nil }
+        return preferenceIndex.recommendation(groupID: groupID, directory: preferredDirectory)
     }
 
     func isRetained(_ copyID: UUID, in groupID: UUID) -> Bool {
@@ -127,6 +197,8 @@ final class SelectedDirectoryDedupeController {
 
     private func invalidate() {
         generation = UUID()
+        preferenceIndex = DedupePreferenceIndex()
+        preferredDirectory = nil
         excludedCopyIDs = [:]
         confirmation = nil
         worker?.cancel()
@@ -321,6 +393,21 @@ struct SelectedDirectoryDedupeView: View {
                         "保留策略预览（仅本次分析）｜默认全保留，每组至少留一份，不移动、删除或生成清单。",
                         "Retention preview for this analysis only. Keep all by default and at least one copy per group. No files are moved or deleted, and no plan is created."
                     )).font(.caption).foregroundStyle(.secondary)
+                    if let revision = controller.retentionRevision, !controller.directoryChoices.isEmpty {
+                        Picker(word("优先保留目录", "Preferred folder"), selection: Binding(
+                            get: { controller.preferredDirectory },
+                            set: { controller.prefer($0, revision: revision) }
+                        )) {
+                            Text(word("不指定", "No preference")).tag(nil as Data?)
+                            ForEach(controller.directoryChoices, id: \.self) { path in
+                                Text(verbatim: String(decoding: path, as: UTF8.self)).tag(Optional(path))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        Text(word("含子目录。仅提供建议，不会自动更改勾选。",
+                                  "Includes subfolders. Suggestions do not change your selections."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                             if group.copies.isEmpty {
@@ -367,16 +454,20 @@ struct SelectedDirectoryDedupeView: View {
     private func retentionGroup(_ index: Int, group: SelectedDedupeDisplayGroup) -> some View {
         let revision = controller.retentionRevision
         let retainedCount = controller.retainedCount(in: group)
+        let suggestion = controller.recommendation(in: group.id)
         return VStack(alignment: .leading, spacing: 5) {
             groupHeading(index)
             Text(word(
                 "保留 \(retainedCount)／\(group.copies.count) 份独立副本",
                 "Keeping \(retainedCount) of \(group.copies.count) physical copies"
             )).font(.caption)
+            if let message = manualDecision(suggestion) {
+                Text(verbatim: message).font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(Array(group.copies.enumerated()), id: \.element.id) { offset, copy in
                 DedupeRetentionCheckbox(
                     identifier: retentionControlID(copy.id),
-                    title: word("保留物理副本 \(offset + 1)", "Keep physical copy \(offset + 1)"),
+                    title: copyTitle(offset + 1, suggested: suggestion == .keep(copy.id)),
                     isRetained: controller.isRetained(copy.id, in: group.id),
                     isEnabled: controller.canChangeRetention(copy.id, in: group)
                 ) { retained in
@@ -391,6 +482,19 @@ struct SelectedDirectoryDedupeView: View {
                 }
                 displayPaths(copy.aliases)
             }
+        }
+    }
+
+    func copyTitle(_ number: Int, suggested: Bool) -> String {
+        let label = word("保留物理副本 \(number)", "Keep physical copy \(number)")
+        return suggested ? label + word(" · 建议保留", " · Suggested to keep") : label
+    }
+
+    func manualDecision(_ recommendation: DedupeRecommendation?) -> String? {
+        switch recommendation {
+        case .multiple: word("优先目录中有多份副本，请手动判断。", "Multiple copies in this folder. Choose manually.")
+        case .noMatch: word("优先目录中没有副本，请手动判断。", "No copy in this folder. Choose manually.")
+        case .keep, nil: nil
         }
     }
 

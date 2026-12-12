@@ -297,6 +297,121 @@ final class SelectedDirectoryDedupeFlowTests: XCTestCase {
         XCTAssertNil(chineseController.result)
     }
 
+    private func preferredGroup(_ aliases: [[String]]) -> SelectedDedupeDisplayGroup {
+        .init(paths: aliases.flatMap { $0 }, copies: aliases.map { .init(aliases: $0) })
+    }
+
+    func testPreferenceMatchesExactComponentsAndCountsPhysicalCopiesWithoutRescanning() async throws {
+        let group = preferredGroup([["Projects/A/a", "Projects/B/b"], ["Projects-Old/b"]])
+        let tie = preferredGroup([["Projects/one"], ["Projects/two"]])
+        let outside = preferredGroup([["Elsewhere/a"], ["b"]])
+        let unverified = SelectedDedupeDisplayGroup(paths: ["Hidden/a", "Hidden/b"], copies: [])
+        let probe = AnalysisProbe()
+        let controller = SelectedDirectoryDedupeController { url in
+            _ = await probe.analyze(url)
+            return .completeWithPhysicalCopies([group, tie, outside, unverified])
+        }
+        controller.select(URL(fileURLWithPath: "/Synthetic", isDirectory: true))
+        try await confirm(controller)
+        let revision = try XCTUnwrap(controller.retentionRevision)
+        let first = try XCTUnwrap(group.copies.first)
+        XCTAssertEqual(controller.directoryChoices.map { String(decoding: $0, as: UTF8.self) },
+                       ["Elsewhere/", "Projects-Old/", "Projects/", "Projects/A/", "Projects/B/"])
+        XCTAssertNil(controller.recommendation(in: group.id))
+        controller.setRetained(false, copyID: first.id, groupID: group.id, revision: revision)
+        controller.prefer(Data("Projects/".utf8), revision: revision)
+        XCTAssertEqual(controller.recommendation(in: group.id), .keep(first.id))
+        XCTAssertEqual(controller.recommendation(in: tie.id), .multiple)
+        XCTAssertEqual(controller.recommendation(in: outside.id), .noMatch)
+        XCTAssertNil(controller.recommendation(in: unverified.id))
+        XCTAssertFalse(controller.isRetained(first.id, in: group.id))
+        XCTAssertEqual(controller.retainedCount(in: group), 1)
+        controller.prefer(Data("Projects/A/".utf8), revision: revision)
+        XCTAssertEqual(controller.recommendation(in: group.id), .keep(first.id))
+        controller.prefer(Data("NotAChoice/".utf8), revision: revision)
+        XCTAssertEqual(controller.preferredDirectory, Data("Projects/A/".utf8))
+        controller.prefer(nil, revision: revision)
+        XCTAssertNil(controller.recommendation(in: group.id))
+        XCTAssertFalse(controller.isRetained(first.id, in: group.id))
+        let visits = await probe.visits
+        XCTAssertEqual(visits.count, 1)
+    }
+
+    func testPreferenceCannotSurviveRerunReplacementLeaveOrIncompleteResults() async throws {
+        let group = preferredGroup([["a/1"], ["a/2"]])
+        let invalid = preferredGroup([["a/../b"], ["b/3"]])
+        let selected = URL(fileURLWithPath: "/Synthetic", isDirectory: true)
+        let controller = SelectedDirectoryDedupeController { _ in .completeWithPhysicalCopies([group, invalid]) }
+        controller.select(selected)
+        try await confirm(controller)
+        let old = try XCTUnwrap(controller.retentionRevision)
+        let directory = Data("a/".utf8)
+        XCTAssertEqual(controller.directoryChoices, [directory])
+        controller.prefer(directory, revision: old)
+        XCTAssertNil(controller.recommendation(in: invalid.id))
+        try await confirm(controller)
+        controller.prefer(directory, revision: old)
+        XCTAssertNil(controller.preferredDirectory)
+        controller.prefer(directory, revision: try XCTUnwrap(controller.retentionRevision))
+        controller.select(selected)
+        XCTAssertNil(controller.preferredDirectory)
+        try await confirm(controller)
+        controller.prefer(directory, revision: try XCTUnwrap(controller.retentionRevision))
+        controller.leave()
+        XCTAssertTrue(controller.directoryChoices.isEmpty)
+        XCTAssertNil(controller.preferredDirectory)
+        let results: [SelectedDirectoryDedupeResult] = [
+            .partial([group.paths]), .complete([group.paths]), .overBudget, .cancelled, .unavailable
+        ]
+        for result in results {
+            let unavailable = SelectedDirectoryDedupeController { _ in result }
+            unavailable.select(selected)
+            try await confirm(unavailable)
+            unavailable.prefer(directory, revision: old)
+            XCTAssertTrue(unavailable.directoryChoices.isEmpty)
+            XCTAssertNil(unavailable.recommendation(in: group.id))
+        }
+    }
+
+    func testPreferredCopyLabelRefreshesOffscreenWithoutChangingCheckboxes() async throws {
+        _ = NSApplication.shared
+        let group = preferredGroup([["é/a"], ["e\u{301}/b"]])
+        let first = try XCTUnwrap(group.copies.first)
+        let second = try XCTUnwrap(group.copies.last)
+        for english in [true, false] {
+            let controller = SelectedDirectoryDedupeController { _ in .completeWithPhysicalCopies([group]) }
+            controller.select(URL(fileURLWithPath: "/Synthetic", isDirectory: true))
+            try await confirm(controller)
+            XCTAssertEqual(controller.directoryChoices.count, 2)
+            let revision = try XCTUnwrap(controller.retentionRevision)
+            let view = SelectedDirectoryDedupeView(isEnglish: english, controller: controller)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 790, height: 680),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let host = NSHostingView(rootView: view)
+            window.contentView = host
+            let identifier = view.retentionControlID(first.id)
+            await updateOffscreenLayout(host, until: { self.retentionButton(in: host, identifier: identifier) != nil })
+            let button = try XCTUnwrap(retentionButton(in: host, identifier: identifier))
+            XCTAssertEqual(button.state, .on)
+            controller.prefer(Data("é/".utf8), revision: revision)
+            let suffix = english ? "Suggested to keep" : "建议保留"
+            await updateOffscreenLayout(host, until: { button.title.hasSuffix(suffix) })
+            XCTAssertTrue(button.title.hasSuffix(suffix))
+            XCTAssertEqual(button.state, .on)
+            controller.prefer(Data("e\u{301}/".utf8), revision: revision)
+            await updateOffscreenLayout(host, until: { !button.title.hasSuffix(suffix) })
+            XCTAssertFalse(button.title.hasSuffix(suffix))
+            XCTAssertEqual(controller.recommendation(in: group.id), .keep(second.id))
+            XCTAssertEqual(controller.retainedCount(in: group), 2)
+            for reason in [DedupeRecommendation.noMatch, .multiple] {
+                XCTAssertTrue(try XCTUnwrap(view.manualDecision(reason)).contains(english ? "Choose manually" : "手动判断"))
+            }
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        }
+    }
+
     private func confirm(_ controller: SelectedDirectoryDedupeController) async throws {
         controller.requestConfirmation()
         let token = try XCTUnwrap(controller.confirmation)
