@@ -583,18 +583,65 @@ public struct SpaceRadarMapView: View {
             .padding(.vertical, 8)
     }
 
+    /// 选定目录只读入口的统一展示投影（由生产渲染唯一消费，便于跨环境验证）。
+    struct SelectedDirectoryEntryPresentation: Equatable {
+        let actionTitle: String
+        let emptyTitle: String
+        let emptyDescription: String
+        let statusNotice: String?
+        let allowsFileActions: Bool
+    }
+
+    /// 将选定目录扫描提示映射为本地化只读文案。
+    static func selectedDirectoryStatusNotice(
+        for notice: RadarViewModel.SelectedDirectoryNotice?,
+        isEnglish: Bool
+    ) -> String? {
+        switch notice {
+        case .none:
+            return nil
+        case .cancelled:
+            return isEnglish ? "Scan cancelled." : "扫描已取消。"
+        case .permissionDenied:
+            return isEnglish
+                ? "No read access to the selected directory. Choose another directory."
+                : "没有所选目录的读取权限。请选择其他目录。"
+        case .unavailable:
+            return isEnglish
+                ? "Could not read the selected directory. Choose another local directory."
+                : "无法读取所选目录。请选择其他本地目录。"
+        }
+    }
+
+    /// 产出选定目录只读入口的标题、空态文案、状态提示及文件动作门控。
+    var selectedDirectoryEntryPresentation: SelectedDirectoryEntryPresentation {
+        SelectedDirectoryEntryPresentation(
+            actionTitle: isEnglish ? "Choose Directory & Scan" : "选择目录只读扫描",
+            emptyTitle: isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果",
+            emptyDescription: isEnglish
+                ? "Choose a local directory to view its space map. Nothing is scanned until you choose."
+                : "选择一个本地目录查看空间地图。确认前不会扫描任何内容。",
+            statusNotice: Self.selectedDirectoryStatusNotice(
+                for: viewModel.selectedDirectoryNotice,
+                isEnglish: isEnglish
+            ),
+            allowsFileActions: mode.allowsFileActions
+        )
+    }
+
     private var emptyContent: some View {
+        let selectedPresentation = selectedDirectoryEntryPresentation
         let title = if mode == .example {
             isEnglish ? "No Example Items" : "没有示例条目"
+        } else if mode == .selectedDirectory {
+            selectedPresentation.emptyTitle
         } else {
             isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果"
         }
         let description = if mode == .example {
             isEnglish ? "No disk was scanned." : "没有执行磁盘扫描。"
         } else if mode == .selectedDirectory {
-            isEnglish
-                ? "Choose a local directory to view its space map. Nothing is scanned until you choose."
-                : "选择一个本地目录查看空间地图。确认前不会扫描任何内容。"
+            selectedPresentation.emptyDescription
         } else {
             isEnglish
                 ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
@@ -610,18 +657,24 @@ public struct SpaceRadarMapView: View {
     }
 
     private var selectedDirectoryHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let entryPresentation = selectedDirectoryEntryPresentation
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Button {
                     showSelectedDirectoryPicker()
                 } label: {
                     Label(
-                        isEnglish ? "Choose Directory & Scan" : "选择目录只读扫描",
+                        entryPresentation.actionTitle,
                         systemImage: "folder.badge.magnifyingglass"
                     )
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedDirectoryPicker != nil)
+                .accessibilityHint(
+                    isEnglish
+                        ? "Opens a folder picker for a read-only map scan"
+                        : "打开目录选择器以发起只读空间地图扫描"
+                )
 
                 if viewModel.isScanning {
                     ProgressView().controlSize(.small)
@@ -635,22 +688,10 @@ public struct SpaceRadarMapView: View {
             if let path = viewModel.selectedDirectoryPath {
                 Text(path).font(.caption).lineLimit(1).truncationMode(.middle).help(path)
             }
-            if let notice = viewModel.selectedDirectoryNotice {
-                switch notice {
-                case .cancelled:
-                    Text(isEnglish ? "Scan cancelled." : "扫描已取消。")
-                        .font(.caption).foregroundStyle(.secondary)
-                case .permissionDenied:
-                    Text(isEnglish
-                         ? "No read access to the selected directory. Choose another directory."
-                         : "没有所选目录的读取权限。请选择其他目录。")
-                        .font(.caption).foregroundStyle(.orange)
-                case .unavailable:
-                    Text(isEnglish
-                         ? "Could not read the selected directory. Choose another local directory."
-                         : "无法读取所选目录。请选择其他本地目录。")
-                        .font(.caption).foregroundStyle(.orange)
-                }
+            if let notice = viewModel.selectedDirectoryNotice, let text = entryPresentation.statusNotice {
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(notice == .cancelled ? Color.secondary : Color.orange)
             } else if let summary = viewModel.coverageSummary {
                 Text(summary.selectedDirectoryBanner(isEnglish: isEnglish))
                     .font(.caption).foregroundStyle(summary.isComplete ? Color.secondary : Color.orange)
