@@ -161,7 +161,13 @@ struct GrowthExamplePage: View {
         case .currentUnavailable:
             unavailableNotice
         case nil:
-            Text(text("reading"))
+            if history.savedReadFailed {
+                GrowthSavedReadFeedback(isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")) {
+                    Task { await history.retrySavedRead() }
+                }
+            } else {
+                Text(text("reading"))
+            }
         }
         if let changes = history.presenceChanges {
             SelectedDirectoryPresenceChangesView(
@@ -223,6 +229,23 @@ struct GrowthExamplePage: View {
     }
 
     private func text(_ key: String) -> String { localization.text("growth.history." + key) }
+}
+
+/// 保存成功后的回读异常，与缺少历史快照分开显示。
+struct GrowthSavedReadFeedback: View {
+    let isEnglish: Bool
+    let onRetry: () -> Void
+
+    var message: String {
+        isEnglish ? "Snapshot saved, but it could not be read." : "快照已保存，暂时无法读取。"
+    }
+
+    var retryTitle: String { isEnglish ? "Retry reading" : "重试读取" }
+
+    var body: some View {
+        Text(message).foregroundStyle(.secondary)
+        Button(retryTitle, action: onRetry)
+    }
 }
 
 /// 历史已读出的结构化证据，不等于账本打不开。这里只解释比较状态，不修改读取流程。
@@ -306,6 +329,7 @@ final class GrowthHistoryController {
     private(set) var phase: Phase = .idle
     private(set) var selectedRootPath: String?
     private(set) var result: ScanSnapshotHistoryRead?
+    private(set) var savedReadFailed = false
     var isCommitInFlight: Bool { commitGate.isInFlight }
     var window: GrowthTimeWindow = .oneHour {
         didSet {
@@ -376,6 +400,7 @@ final class GrowthHistoryController {
         guard let url, canSelect else { return }
         generation &+= 1
         refreshGeneration &+= 1
+        savedReadFailed = false
         activeHistoryRead?.cancel()
         activeHistoryRead = nil
         selection = nil
@@ -401,6 +426,7 @@ final class GrowthHistoryController {
         guard canCancel else { return }
         generation &+= 1
         refreshGeneration &+= 1
+        savedReadFailed = false
         activeCapture?.cancel()
         activeHistoryRead?.cancel()
         activeHistoryRead = nil
@@ -417,6 +443,7 @@ final class GrowthHistoryController {
     func leaveHistory() {
         generation &+= 1
         refreshGeneration &+= 1
+        savedReadFailed = false
         activeCapture?.cancel()
         activeCapture = nil
         activeCaptureID = nil
@@ -600,6 +627,12 @@ final class GrowthHistoryController {
         }
     }
 
+    /// 重试只重新查询已经保存的快照，不重新采集、打开写库或提交。
+    func retrySavedRead() async {
+        guard phase == .saved, savedReadFailed else { return }
+        await refresh()
+    }
+
     func refresh() async {
         guard phase == .saved || phase == .historyLoaded, let savedScope else { return }
         let isWriterBacked = phase == .saved
@@ -611,7 +644,10 @@ final class GrowthHistoryController {
         let requested = window
         result = nil
         // refresh() 本身不跨 await 持有写连接引用，确保 executeRefresh 返回后写租约立即释放再唤醒等待的只读打开。
-        if isWriterBacked { inFlightWriterReads += 1 }
+        if isWriterBacked {
+            savedReadFailed = false
+            inFlightWriterReads += 1
+        }
         await executeRefresh(
             savedScope: savedScope,
             current: current,
@@ -620,7 +656,13 @@ final class GrowthHistoryController {
             requested: requested,
             isWriterBacked: isWriterBacked
         )
-        if isWriterBacked { finishWriterRead() }
+        if isWriterBacked {
+            finishWriterRead()
+            // 取消的读取不复活旧目录；同一会话仍可重试，不悬在“读取中”。
+            if current == generation, reading == refreshGeneration, phase == .saved, Task.isCancelled {
+                savedReadFailed = true
+            }
+        }
     }
 
     private func executeRefresh(
@@ -659,7 +701,7 @@ final class GrowthHistoryController {
             if current == generation, reading == refreshGeneration, requested == window,
                phase == expectedPhase, !Task.isCancelled {
                 if expectedPhase == .historyLoaded { phase = .historyUnavailable }
-                else { result = .currentUnavailable(.noScan) }
+                else { savedReadFailed = true }
             }
         }
     }

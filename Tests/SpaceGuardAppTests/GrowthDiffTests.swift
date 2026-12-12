@@ -3054,6 +3054,103 @@ extension GrowthDiffTests {
     }
 
     @MainActor
+    func testSavedHistoryReadFailureCopySeparatesSaveAndReadInBothLanguages() {
+        let chinese = GrowthSavedReadFeedback(isEnglish: false, onRetry: {})
+        let english = GrowthSavedReadFeedback(isEnglish: true, onRetry: {})
+        XCTAssertEqual(chinese.message, "快照已保存，暂时无法读取。")
+        XCTAssertEqual(chinese.retryTitle, "重试读取")
+        XCTAssertEqual(english.message, "Snapshot saved, but it could not be read.")
+        XCTAssertEqual(english.retryTitle, "Retry reading")
+    }
+
+    @MainActor
+    func testSavedHistoryReadFailureAllowsRetryWithoutCaptureOrStoreReopen() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let counts = OSAllocatedUnfairLock(initialState: (opens: 0, captures: 0, reads: 0))
+        let controller = GrowthHistoryController(
+            openStore: {
+                counts.withLock { $0.opens += 1 }
+                return try GrowthHistoryLocalStore.open(in: fixture.support)
+            },
+            prepareCapture: { capture in
+                counts.withLock { $0.captures += 1 }
+                return await capture.prepare()
+            },
+            readHistory: { store, root, seconds in
+                let read = counts.withLock { value in
+                    value.reads += 1
+                    return value.reads
+                }
+                if read == 1 { throw SpaceGuardError.storageError(reason: "测试用的临时回读错误") }
+                return try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+            }
+        )
+        controller.select(fixture.root)
+        await controller.captureAndSave()
+
+        XCTAssertEqual(controller.phase, .saved)
+        XCTAssertTrue(controller.savedReadFailed)
+        XCTAssertNil(controller.result, "读取失败不能冒充没有快照")
+
+        await controller.retrySavedRead()
+        XCTAssertEqual(controller.phase, .saved)
+        XCTAssertFalse(controller.savedReadFailed)
+        guard case let .baselineUnavailable(batch, .noAttemptAtCutoff) = controller.result else {
+            return XCTFail("重试应读到刚才保存的那批")
+        }
+        XCTAssertEqual(batch.scan.rootPath, fixture.root.path)
+        let finalCounts = counts.withLock { $0 }
+        XCTAssertEqual(finalCounts.opens, 1)
+        XCTAssertEqual(finalCounts.captures, 1)
+        XCTAssertEqual(finalCounts.reads, 2)
+
+        // 另一个正常目录确实没有快照时，仍显示为空，不提示刚保存失败。
+        let other = fixture.home.appendingPathComponent("no-saved-history", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        controller.select(other)
+        await controller.viewSavedHistory()
+        XCTAssertEqual(controller.phase, .historyNoRecords)
+        XCTAssertFalse(controller.savedReadFailed)
+        XCTAssertNil(controller.result)
+    }
+
+    @MainActor
+    func testSavedHistoryRetryDiscardsFailureAfterReselect() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let retryHold = HistoryTestHold("切换目录前重试读取进入同步门")
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let controller = GrowthHistoryController(
+            openStore: { try GrowthHistoryLocalStore.open(in: fixture.support) },
+            readHistory: { _, _, _ in
+                let attempt = count.withLock { value in
+                    value += 1
+                    return value
+                }
+                if attempt > 1 { try await Task.detached { try retryHold.hold() }.value }
+                throw SpaceGuardError.storageError(reason: "测试用的回读错误")
+            }
+        )
+        controller.select(fixture.root)
+        await controller.captureAndSave()
+        XCTAssertTrue(controller.savedReadFailed)
+        let retry = Task { await controller.retrySavedRead() }
+        let started = await XCTWaiter.fulfillment(of: [retryHold.reached], timeout: 3)
+        guard started == .completed else {
+            retryHold.release()
+            await retry.value
+            return XCTFail("重试未开始")
+        }
+        controller.select(fixture.root)
+        retryHold.release()
+        await retry.value
+        XCTAssertEqual(controller.phase, .selected)
+        XCTAssertFalse(controller.savedReadFailed)
+        XCTAssertNil(controller.result)
+    }
+
+    @MainActor
     private func assertHistorySessionIsEmpty(
         _ controller: GrowthHistoryController, file: StaticString = #filePath, line: UInt = #line
     ) {
