@@ -128,6 +128,158 @@ struct RadarLiveTests {
         }
     }
 
+    @Test("密集观测保留未过期最早基线且样本数严格有界（#294）")
+    func denseObservationsKeepUnexpiredBaselineWithinSampleLimit() throws {
+        var window = RadarGrowthWindow(.standard)
+        let path = "/fixtures/dense"
+
+        // 复现 #294：标准配置（120s / 64 点 / 200_000_000 B），每秒增长 3_000_000 B，持续 67 秒
+        for second in 0...66 {
+            let result = window.add(
+                sample(path, seconds: second, bytes: Int64(second) * 3_000_000),
+                attribution: .unknown
+            )
+            #expect(result == nil)
+            #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+        }
+        let rawBurst = window.add(sample(path, seconds: 67, bytes: 67 * 3_000_000), attribution: .unknown)
+        let burst = try #require(rawBurst)
+        #expect(burst.increaseBytes == 201_000_000)
+        #expect(burst.windowStartedAt == clock)
+        #expect(burst.observedAt == clock.addingTimeInterval(67))
+        #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+
+        // 长时间高频滑窗：t=0...27 过期后，基线必须落在未过期范围内且绝不使用过期点
+        var sliding = RadarGrowthWindow(.standard)
+        let slidingPath = "/fixtures/dense-sliding"
+        for second in 0...80 {
+            #expect(sliding.add(sample(slidingPath, seconds: second, bytes: 0), attribution: .unknown) == nil)
+            #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
+        }
+        for second in 81...146 {
+            let bytes = Int64(second - 80) * 3_000_000
+            #expect(sliding.add(sample(slidingPath, seconds: second, bytes: bytes), attribution: .unknown) == nil)
+            #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
+        }
+        let rawSlidingBurst = sliding.add(sample(slidingPath, seconds: 147, bytes: 67 * 3_000_000), attribution: .unknown)
+        let slidingBurst = try #require(rawSlidingBurst)
+        #expect(slidingBurst.increaseBytes == 201_000_000)
+        #expect(slidingBurst.windowStartedAt >= clock.addingTimeInterval(27))
+        #expect(slidingBurst.windowStartedAt <= clock.addingTimeInterval(80))
+        #expect(sliding.sampleCount(for: slidingPath) <= RadarWindowConfiguration.standard.samplesPerPath)
+    }
+
+    @Test("稀疏观测严格遵守恰等阈值与过期边界（#294）")
+    func sparseThresholdAndExpirationBoundariesAreExact() throws {
+        let path = "/fixtures/sparse"
+
+        var withinWindow = RadarGrowthWindow(.standard)
+        #expect(withinWindow.add(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == nil)
+        #expect(withinWindow.add(sample(path, seconds: 119, bytes: 200_000_000), attribution: .unknown) == nil)
+        let rawExactBoundary = withinWindow.add(sample(path, seconds: 120, bytes: 200_000_001), attribution: .unknown)
+        let exactBoundary = try #require(rawExactBoundary)
+        #expect(exactBoundary.windowStartedAt == clock)
+        #expect(exactBoundary.increaseBytes == 200_000_001)
+
+        // 基线严格过期（121 > 120）后绝不延长旧基线，仅剩单点覆盖不足返回 nil
+        var expiredWindow = RadarGrowthWindow(.standard)
+        #expect(expiredWindow.add(sample(path, seconds: 0, bytes: 0), attribution: .unknown) == nil)
+        #expect(expiredWindow.add(sample(path, seconds: 121, bytes: 200_000_001), attribution: .unknown) == nil)
+        #expect(expiredWindow.sampleCount(for: path) == 1)
+    }
+
+    @Test("缩小再增长不累加单次上涨且最小样本上限不延长过期基线（#294）")
+    func shrinkThenGrowUsesNetBaselineAndHandlesMinimumSampleLimit() throws {
+        var window = RadarGrowthWindow(.standard)
+        let path = "/fixtures/shrink-grow"
+        #expect(window.add(sample(path, seconds: 0, bytes: 100_000_000), attribution: .unknown) == nil)
+        for second in 1...64 {
+            let bytes: Int64 = second <= 30 ? 100_000_000 - Int64(second) * 3_000_000 : Int64(second - 30) * 5_000_000
+            #expect(window.add(sample(path, seconds: second, bytes: max(0, bytes)), attribution: .unknown) == nil)
+        }
+        // 相对 t=30 的低点已涨 250M，但相对未过期最早基线 t=0（100M）仅净增 150M
+        #expect(window.add(sample(path, seconds: 65, bytes: 250_000_000), attribution: .unknown) == nil)
+        #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+        let rawNetBurst = window.add(sample(path, seconds: 67, bytes: 300_000_001), attribution: .unknown)
+        let netBurst = try #require(rawNetBurst)
+        #expect(netBurst.windowStartedAt == clock)
+        #expect(netBurst.increaseBytes == 200_000_001)
+
+        // t=0 过期后以未过期的 t=50 低点作为最早基线重新起算
+        var rolled = RadarGrowthWindow(.standard)
+        #expect(rolled.add(sample(path, seconds: 0, bytes: 100_000_000), attribution: .unknown) == nil)
+        #expect(rolled.add(sample(path, seconds: 50, bytes: 0), attribution: .unknown) == nil)
+        let rawRolledBurst = rolled.add(sample(path, seconds: 121, bytes: 200_000_001), attribution: .unknown)
+        let rolledBurst = try #require(rawRolledBurst)
+        #expect(rolledBurst.windowStartedAt == clock.addingTimeInterval(50))
+        #expect(rolledBurst.increaseBytes == 200_000_001)
+
+        // samplesPerPath == 2：未过期期间始终保留最早基线，过期后仅剩最近两点不延长旧基线
+        let minSettings = try RadarWindowConfiguration(
+            thresholdBytes: 200_000_000, windowSeconds: 120, maximumPaths: 4, samplesPerPath: 2
+        )
+        var minWindow = RadarGrowthWindow(minSettings)
+        for second in 0...66 {
+            #expect(minWindow.add(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown) == nil)
+            #expect(minWindow.sampleCount(for: path) <= 2)
+        }
+        let rawMinBurst = minWindow.add(sample(path, seconds: 67, bytes: 67 * 3_000_000), attribution: .unknown)
+        let minBurst = try #require(rawMinBurst)
+        #expect(minBurst.windowStartedAt == clock)
+        #expect(minBurst.increaseBytes == 201_000_000)
+
+        var minExpired = RadarGrowthWindow(minSettings)
+        for second in 0...120 {
+            #expect(minExpired.add(sample(path, seconds: second, bytes: Int64(second) * 1_500_000), attribution: .unknown) == nil)
+        }
+        #expect(minExpired.add(sample(path, seconds: 121, bytes: 121 * 1_500_000), attribution: .unknown) == nil)
+        #expect(minExpired.sampleCount(for: path) == 2)
+    }
+
+    @Test("密集观测下冷却期与设备隔离保持准确（#294）")
+    func denseObservationsPreserveCooldownAndDeviceIsolation() throws {
+        var window = RadarGrowthWindow(.standard)
+        let path = "/fixtures/cooldown-device"
+
+        // t=67 触发首次报警后，t=68...186 持续上涨均受 120s 冷却抑制，t=187 再次触发
+        for second in 0...66 {
+            #expect(window.add(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown) == nil)
+        }
+        let rawFirstBurst = window.add(sample(path, seconds: 67, bytes: 67 * 3_000_000), attribution: .unknown)
+        let firstBurst = try #require(rawFirstBurst)
+        #expect(firstBurst.windowStartedAt == clock)
+        for second in 68...186 {
+            #expect(window.add(sample(path, seconds: second, bytes: Int64(second) * 3_000_000), attribution: .unknown) == nil)
+            #expect(window.sampleCount(for: path) <= RadarWindowConfiguration.standard.samplesPerPath)
+        }
+        let rawSecondBurst = window.add(sample(path, seconds: 187, bytes: 187 * 3_000_000), attribution: .unknown)
+        let secondBurst = try #require(rawSecondBurst)
+        #expect(secondBurst.observedAt == clock.addingTimeInterval(187))
+
+        // 设备隔离：同一路径不同 originalDevice（nil / 1 / 2）互不借用基线也不互相挤占样本上限
+        var isolated = RadarGrowthWindow(.standard)
+        let sharedPath = "/fixtures/shared-device-path"
+        let devices: [Int32?] = [nil, 1, 2]
+        for second in 0...66 {
+            for device in devices {
+                let factor: Int64 = device == 1 ? 3_000_000 : (device == 2 ? 1_000_000 : 0)
+                let result = isolated.add(
+                    sample(sharedPath, seconds: second, bytes: Int64(second) * factor),
+                    attribution: .unknown,
+                    originalDevice: device
+                )
+                #expect(result == nil)
+                #expect(isolated.sampleCount(for: sharedPath, originalDevice: device) <= RadarWindowConfiguration.standard.samplesPerPath)
+            }
+        }
+        #expect(isolated.add(sample(sharedPath, seconds: 67, bytes: 0), attribution: .unknown, originalDevice: nil) == nil)
+        let rawDev1Burst = isolated.add(sample(sharedPath, seconds: 67, bytes: 67 * 3_000_000), attribution: .unknown, originalDevice: 1)
+        let dev1Burst = try #require(rawDev1Burst)
+        #expect(dev1Burst.windowStartedAt == clock)
+        #expect(dev1Burst.increaseBytes == 201_000_000)
+        #expect(isolated.add(sample(sharedPath, seconds: 67, bytes: 67 * 1_000_000), attribution: .unknown, originalDevice: 2) == nil)
+    }
+
     @Test func sameIDFrontierResumesInclusivelyAndAckCannotRemoveNewerPendingObservation() async throws {
         let fixture = try RadarFixture()
         defer { fixture.cleanup() }
