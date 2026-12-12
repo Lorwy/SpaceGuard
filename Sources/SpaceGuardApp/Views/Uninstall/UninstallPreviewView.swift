@@ -265,6 +265,14 @@ final class SelectedLocalAppPreviewController {
         }
     }
 
+    /// 注入完整观察；快照和代次仍只能由现有确认流程产生。
+    init(observe: @escaping @Sendable (URL) async throws -> (SelectedLocalAppInfo, AppInstallationKey)) {
+        self.read = { url in
+            let (info, key) = try await observe(url)
+            return (info, key)
+        }
+    }
+
     var appInfo: SelectedLocalAppInfo? {
         guard case let .loaded(_, info) = phase else { return nil }
         return info
