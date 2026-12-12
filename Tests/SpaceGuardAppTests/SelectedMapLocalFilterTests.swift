@@ -221,6 +221,12 @@ final class SelectedMapLocalFilterTests: XCTestCase {
 
     func testRevealCollapsedZeroByteFileSynchronizesOutlineAndInspectorInBothLanguages() async throws {
         _ = NSApplication.shared
+        // 离屏布局不会保证 SwiftUI 的模型更新已交给 AppKit，显式推进一次主循环。
+        func flushMapUpdates(_ window: NSWindow) {
+            window.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            window.layoutIfNeeded()
+        }
         func outline(in view: NSView) -> NSOutlineView? {
             if let tree = view as? NSOutlineView { return tree }
             for child in view.subviews {
@@ -243,21 +249,24 @@ final class SelectedMapLocalFilterTests: XCTestCase {
             window.isReleasedWhenClosed = false
             defer { window.close() }
             window.contentView = host
-            host.layoutSubtreeIfNeeded()
+            flushMapUpdates(window)
             let rows = try await hits(model)
             let hit = try XCTUnwrap(rows.first { $0.relativePath == "A/B/video.mov" })
             XCTAssertEqual(SelectedMapLocalFilterView(model: model, isEnglish: english).revealTitle,
                            english ? "Locate on map" : "在地图中定位")
             model.localFilter.locate(hit.id, on: model)
-            host.layoutSubtreeIfNeeded()
+            flushMapUpdates(window)
             XCTAssertEqual(model.currentDepth, 0)
             XCTAssertTrue(model.localFilter.isOpen)
+            XCTAssertEqual(model.selectedNodeID, hit.nodeID)
             model.revealFilterHit(hit)
-            host.layoutSubtreeIfNeeded()
+            flushMapUpdates(window)
             let tree = try XCTUnwrap(outline(in: host))
             XCTAssertGreaterThanOrEqual(tree.selectedRow, 0)
             let selected = try XCTUnwrap(tree.item(atRow: tree.selectedRow) as? RadarOutlineRowItem)
             XCTAssertEqual(selected.node.identity.fileID, 4)
+            XCTAssertEqual(selected.node.id, hit.nodeID)
+            XCTAssertEqual(model.selectedNodeID, hit.nodeID)
             XCTAssertEqual(model.currentRootNode?.identity.fileID, 3)
             XCTAssertEqual(view.evidenceInspector(for: model.selectedNode).selectedNode?.id, selected.node.id)
             XCTAssertEqual(model.selectedNode?.size.allocatedBytes, 0)
