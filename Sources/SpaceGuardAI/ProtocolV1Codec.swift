@@ -66,36 +66,52 @@ public enum ProtocolV1Codec {
         return (normalizedTarget, normalizedHome)
     }
 
+    /// 仅在用户主目录直属首段生效的 Agent 工作区目录组件（全小写精确匹配）
+    private static let agentWorkspaceRootSegments: Set<String> = [
+        ".agent", ".codex", ".claude", ".gemini"
+    ]
+
+    /// 仅在已知用户主目录内按精确路径组件匹配的开发构建产物目录名（全小写精确匹配）
+    private static let buildArtifactSegments: Set<String> = [
+        "deriveddata", ".build", "target", "node_modules"
+    ]
+
     /// 将输入路径映射为受控结构化路径类别（`AIPathCategory`），彻底剥离个人用户名、项目名与具体子目录名。
+    /// 仅在已知 `homeDirectory` 边界内按精确路径组件匹配；系统路径、其他用户路径与越界穿越一律归类为 `.systemOrRootLocation`。
     public static func classifyAndMaskPath(_ rawPath: String, homeDirectory: String) throws -> AIPathCategory {
         let (normalizedTarget, normalizedHome) = try normalizeTargetAndHome(rawPath, homeDirectory: homeDirectory)
-
-        let relativeToHome: String?
-        if normalizedTarget == normalizedHome {
-            relativeToHome = ""
-        } else if normalizedTarget.hasPrefix(normalizedHome + "/") {
-            relativeToHome = String(normalizedTarget.dropFirst(normalizedHome.count + 1))
-        } else {
-            relativeToHome = nil
-        }
-
-        guard let rel = relativeToHome else {
+        guard normalizedHome != "/" else {
             return .systemOrRootLocation
         }
-        let lowered = rel.lowercased()
-        if lowered.hasPrefix("library/caches/") || lowered == "library/caches" {
-            return .userLibraryCache
+
+        if normalizedTarget == normalizedHome {
+            return .userSubdirectory
         }
-        if lowered.hasPrefix("library/logs/") || lowered == "library/logs" {
-            return .userLibraryLogs
+        guard normalizedTarget.hasPrefix(normalizedHome + "/") else {
+            return .systemOrRootLocation
         }
-        if lowered.hasPrefix("library/containers/") || lowered == "library/containers" {
-            return .userLibraryContainer
+
+        let rel = normalizedTarget.dropFirst(normalizedHome.count + 1)
+        let segments = rel
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.lowercased() }
+
+        if segments.count >= 2 && segments[0] == "library" {
+            switch segments[1] {
+            case "caches":
+                return .userLibraryCache
+            case "logs":
+                return .userLibraryLogs
+            case "containers":
+                return .userLibraryContainer
+            default:
+                break
+            }
         }
-        if lowered.hasPrefix(".codex") || lowered.hasPrefix(".claude") || lowered.hasPrefix(".gemini") {
+        if let first = segments.first, agentWorkspaceRootSegments.contains(first) {
             return .userAgentWorkspace
         }
-        if lowered.contains("target") || lowered.contains("deriveddata") || lowered.contains("node_modules") || lowered.hasPrefix("projects/") {
+        if segments.contains(where: { buildArtifactSegments.contains($0) }) {
             return .userDevBuildArtifact
         }
         return .userSubdirectory

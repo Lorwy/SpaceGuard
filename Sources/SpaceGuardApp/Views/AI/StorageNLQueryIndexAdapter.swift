@@ -25,10 +25,16 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
 
     private let storage: StorageActor
     private let source: StorageNLQueryIndexSource
+    private let homeDirectory: String?
 
-    init(storage: StorageActor, source: StorageNLQueryIndexSource) {
+    init(
+        storage: StorageActor,
+        source: StorageNLQueryIndexSource,
+        homeDirectory: String? = nil
+    ) {
         self.storage = storage
         self.source = source
+        self.homeDirectory = homeDirectory
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
@@ -60,6 +66,10 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         guard let scan, scan.status == .completed else {
             return NLQueryIndexSnapshot(coverage: .unknown, records: [])
         }
+        let knownHomeDirectory = Self.resolveKnownHomeDirectory(
+            explicitHome: homeDirectory,
+            scanRootPath: scan.rootPath
+        )
 
         var hasPermissionGap = scan.inaccessibleCount > 0
         var records: [NLQueryIndexRecord] = []
@@ -111,7 +121,7 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
                         }
                         parentQueue.append(indexed.id)
                     }
-                    records.append(try Self.makeRedactedRecord(from: indexed))
+                    records.append(try Self.makeRedactedRecord(from: indexed, knownHomeDirectory: knownHomeDirectory))
                     if records.count >= budgetCutoff {
                         let truncatedCoverage: NLQueryIndexCoverage = hasPermissionGap ? .partialPermissionGap : .unknown
                         return NLQueryIndexSnapshot(coverage: truncatedCoverage, records: records)
@@ -135,12 +145,15 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         return NLQueryIndexSnapshot(coverage: coverage, records: records)
     }
 
-    private static func makeRedactedRecord(from indexed: IndexedFileNode) throws -> NLQueryIndexRecord {
+    private static func makeRedactedRecord(
+        from indexed: IndexedFileNode,
+        knownHomeDirectory: String?
+    ) throws -> NLQueryIndexRecord {
         let node = indexed.node
         guard node.size.allocatedBytes >= 0 else {
             throw NLQueryExecutionError.corruptedIndex
         }
-        let category = classifyCategory(for: node.path)
+        let category = classifyCategory(for: node.path, knownHomeDirectory: knownHomeDirectory)
         let typeTag: String
         switch node.fileType {
         case .directory:
@@ -163,46 +176,57 @@ struct StorageNLQueryIndexAdapter: NLQueryReadOnlyIndexProviding, Sendable {
         )
     }
 
-    private static func classifyCategory(for path: String) -> AIPathCategory {
-        let segments = path
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map { $0.lowercased() }
+    /// 解析本次只读快照可信的用户根目录（纯字符串规范化，零磁盘 I/O）：
+    /// - 显式传入时仅接受规范化后非 `"/"` 的目录；非法时保守返回 `nil`，绝不回退猜测；
+    /// - 未显式传入时仅从 `/Users/<name>(/...)` 或 `/Synthetic/Users/<name>(/...)` 提取用户根，其余一律视为未知（`nil`）。
+    internal static func resolveKnownHomeDirectory(
+        explicitHome: String?,
+        scanRootPath: String
+    ) -> String? {
+        if let explicitHome {
+            guard let normalized = HardcodedDenylist(homeDirectory: explicitHome).homeDirectory,
+                  normalized != "/" else {
+                return nil
+            }
+            return normalized
+        }
 
-        if containsAdjacentSegments(segments, first: "library", second: "caches") {
-            return .userLibraryCache
+        guard scanRootPath.hasPrefix("/"),
+              !scanRootPath.contains("\0") else {
+            return nil
         }
-        if containsAdjacentSegments(segments, first: "library", second: "logs") {
-            return .userLibraryLogs
+        var normalizedSegments: [String] = []
+        for component in scanRootPath.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." {
+                continue
+            } else if component == ".." {
+                if !normalizedSegments.isEmpty {
+                    normalizedSegments.removeLast()
+                }
+            } else {
+                normalizedSegments.append(String(component))
+            }
         }
-        if containsAdjacentSegments(segments, first: "library", second: "containers") {
-            return .userLibraryContainer
+        if normalizedSegments.count >= 2 && normalizedSegments[0].lowercased() == "users" {
+            return "/\(normalizedSegments[0])/\(normalizedSegments[1])"
         }
-        if segments.contains(where: { $0 == ".agent" || $0 == ".codex" || $0 == ".gemini" }) {
-            return .userAgentWorkspace
+        if normalizedSegments.count >= 3 && normalizedSegments[0].lowercased() == "synthetic" && normalizedSegments[1].lowercased() == "users" {
+            return "/\(normalizedSegments[0])/\(normalizedSegments[1])/\(normalizedSegments[2])"
         }
-        if segments.contains(where: {
-            $0 == "deriveddata" || $0 == ".build" || $0 == "target" || $0 == "node_modules"
-        }) {
-            return .userDevBuildArtifact
-        }
-        if let first = segments.first,
-           first == "system" || first == "library" || first == "usr" || first == "var"
-        {
-            return .systemOrRootLocation
-        }
-        return .userSubdirectory
+        return nil
     }
 
-    private static func containsAdjacentSegments(
-        _ segments: [String],
-        first: String,
-        second: String
-    ) -> Bool {
-        guard segments.count >= 2 else { return false }
-        for index in 0..<(segments.count - 1) where segments[index] == first && segments[index + 1] == second {
-            return true
+    /// 统一委托给 `ProtocolV1Codec.classifyAndMaskPath` 按已知用户根与精确路径组件归类；
+    /// 范围未知或规范化失败时保守归类为 `.systemOrRootLocation`。
+    internal static func classifyCategory(
+        for path: String,
+        knownHomeDirectory: String?
+    ) -> AIPathCategory {
+        guard let knownHomeDirectory,
+              let category = try? ProtocolV1Codec.classifyAndMaskPath(path, homeDirectory: knownHomeDirectory) else {
+            return .systemOrRootLocation
         }
-        return false
+        return category
     }
 
     private static func deterministicUUID(scanID: Int64, rowID: Int64) -> UUID {
