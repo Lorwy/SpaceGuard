@@ -481,7 +481,7 @@ struct LocalFDAGuideSection: View {
         return "无需开启「完全磁盘访问权限」。下方仅展示内存合成示例数据，与本机权限状态独立；手选目录历史和已存目录摘要仅读取你显式选择的本地目录。"
     }
 
-    private var headerTitle: String {
+    var headerTitle: String {
         isEnglish
             ? "Local Permission & Coverage Notice (Read-Only)"
             : "本机权限与覆盖范围说明（只读）"
