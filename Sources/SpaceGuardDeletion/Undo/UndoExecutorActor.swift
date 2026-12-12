@@ -55,37 +55,110 @@ public struct DisabledUndoRestoreAdapter: UndoRestoreAdapting, Sendable {
 public protocol UndoDestinationChecking: Sendable {
     /// 校验目标路径不存在任何冲突条目，且其父目录真实存在、为非符号链接目录并具备写权限。
     func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws
+
+    /// 只读观测目标路径占用状态及其原父容器身份、真实路径、卷与可写性（绝不创建目录）。
+    func observeRestoreContainer(originalPath: String, trashPath: String) throws -> RestoreContainerObservation
 }
 
-/// 基于 POSIX `lstat` 与 `access` 的严格目的地安全性校验器（严禁使用 `fileExists`）。
+public extension UndoDestinationChecking {
+    /// 默认 Fail-Closed 实现：未覆写只读容器观测方法的实现者一律按未知父容器拒绝还原。
+    func observeRestoreContainer(originalPath: String, trashPath: String) throws -> RestoreContainerObservation {
+        RestoreContainerObservation.unknownParent()
+    }
+}
+
+/// 基于 POSIX `lstat`、`realpath` 与 `access` 的严格目的地与恢复容器只读校验器（严禁使用 `fileExists`）。
 public struct PosixUndoDestinationChecker: UndoDestinationChecking, Sendable {
     /// 创建 POSIX 目的地校验器。
     public init() {}
 
-    public func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {
-        // 1. 严禁使用 fileExists：仅当 lstat 明确返回 ENOENT 时确认无普通文件/目录/悬空符号链接冲突
-        var destStat = stat()
-        errno = 0
-        if lstat(originalPath, &destStat) == 0 {
-            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
-        }
-        let destErrno = errno
-        guard destErrno == ENOENT else {
-            throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
-        }
+    public func observeRestoreContainer(originalPath: String, trashPath: String) throws -> RestoreContainerObservation {
+        try PosixReadOnlyTargetProbe.withMaterializationDisabled {
+            // 1. 严禁使用 fileExists：仅当 lstat 明确返回 ENOENT 时确认无普通文件/目录/悬空符号链接冲突
+            let availability: RestoreDestinationAvailability
+            var destStat = stat()
+            errno = 0
+            if lstat(originalPath, &destStat) == 0 {
+                availability = .occupied
+            } else {
+                let destErrno = errno
+                if destErrno == ENOENT {
+                    availability = .absent
+                } else {
+                    availability = .indeterminate(errnoCode: destErrno)
+                }
+            }
 
-        // 2. 校验父目录真实存在、是实体目录（非符号链接）且当前进程可写可执行
-        let parentPath = URL(fileURLWithPath: originalPath).deletingLastPathComponent().path
-        var parentStat = stat()
-        errno = 0
-        guard lstat(parentPath, &parentStat) == 0 else {
+            // 2. 拆分原父目录，仅执行只读观测，绝不新建目录
+            guard let split = RestoreContainerValidator.splitCanonicalPath(originalPath) else {
+                return RestoreContainerObservation.unknownParent(destinationAvailability: availability)
+            }
+            let parentPath = split.parentPath
+
+            var parentStat = stat()
+            errno = 0
+            guard lstat(parentPath, &parentStat) == 0 else {
+                let err = errno
+                return RestoreContainerObservation(
+                    destinationAvailability: availability,
+                    parentExists: false,
+                    parentFileType: nil,
+                    resolvedParentPath: nil,
+                    parentIdentity: nil,
+                    parentIsWritable: false,
+                    parentAccessErrno: err
+                )
+            }
+
+            let parentFileType = PosixReadOnlyTargetProbe.mapPosixFileType(parentStat.st_mode)
+            let parentIdentity = PosixReadOnlyTargetProbe.fileIdentity(from: parentStat)
+            let resolvedParentPath: String?
+            if let cResolved = realpath(parentPath, nil) {
+                defer { free(cResolved) }
+                resolvedParentPath = String(cString: cResolved)
+            } else {
+                resolvedParentPath = nil
+            }
+
+            var accessErrno: Int32?
+            let isWritable: Bool
+            if parentFileType == .directory {
+                errno = 0
+                if access(parentPath, W_OK | X_OK) == 0 {
+                    isWritable = true
+                } else {
+                    isWritable = false
+                    accessErrno = errno
+                }
+            } else {
+                isWritable = false
+            }
+
+            return RestoreContainerObservation(
+                destinationAvailability: availability,
+                parentExists: true,
+                parentFileType: parentFileType,
+                resolvedParentPath: resolvedParentPath,
+                parentIdentity: parentIdentity,
+                parentIsWritable: isWritable,
+                parentAccessErrno: accessErrno
+            )
+        }
+    }
+
+    public func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {
+        let observation = try observeRestoreContainer(originalPath: originalPath, trashPath: trashPath)
+        guard observation.destinationAvailability == .absent else {
             throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
         }
-        guard (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+        guard observation.parentExists, observation.parentFileType == .directory else {
             throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
         }
-        guard access(parentPath, W_OK | X_OK) == 0 else {
-            throw SpaceGuardError.permissionDenied(path: parentPath, errnoCode: errno)
+        guard observation.parentIsWritable else {
+            throw SpaceGuardError.permissionDenied(
+                path: URL(fileURLWithPath: originalPath).deletingLastPathComponent().path,
+                errnoCode: observation.parentAccessErrno ?? EACCES
+            )
         }
     }
 }
@@ -94,9 +167,9 @@ public struct PosixUndoDestinationChecker: UndoDestinationChecking, Sendable {
 ///
 /// 在还原前强制执行：
 /// 1. 操作终态核验与未决对账记录拦截（未决时不重做）；
-/// 2. 通过只读探针核对废纸篓对象当前 `(volumeID, fileID)`、`fileType`、`logicalBytes` 与原账本记录一致；
-/// 3. `HardcodedDenylist` 对原路径、父目录与废纸篓真实路径的多重护栏校验；
-/// 4. 目的地严格无冲突（`ENOENT`）与实体可写父目录校验；
+/// 2. 对原目标本身执行完整 `HardcodedDenylist` 护栏校验、规范路径拆分与原卷身份确认（不将原父目录误当成待删除对象）；
+/// 3. 通过只读探针核对废纸篓对象当前 `(volumeID, fileID)`、`fileType`、`logicalBytes` 与原账本记录一致；
+/// 4. 通过独立「恢复容器验证」核对目标明确不存在（`ENOENT`），且原父目录真实存在、为非符号链接实体目录、路径解析可信、同卷一致并可写；
 /// 5. 还原前先在 `ReconciliationJournal` 独占领取 `undoInFlight`，若还原异常或账本更新失败均保留未决暂停，
 ///    仅在账本更新 `.restored` 成功后才结清未决记录。
 public actor UndoExecutorActor {
@@ -212,13 +285,13 @@ public actor UndoExecutorActor {
             throw SpaceGuardError.storageError(reason: "目标条目不是已移入废纸篓状态或缺少废纸篓路径，无法还原")
         }
 
-        let originalPath = manifestItem.canonicalPath
-        let isDirectory = (manifestItem.fileType == .directory)
-
-        // 2. 校验原路径、父目录与废纸篓路径均不命中硬编码 Denylist
-        let parentPath = URL(fileURLWithPath: originalPath).deletingLastPathComponent().path
-        try denylist.validateDeletable(path: originalPath, isDirectory: isDirectory)
-        try denylist.validateDeletable(path: parentPath, isDirectory: true)
+        // 2. 对原目标执行完整 Denylist 禁删校验、路径规范拆分与原卷身份确认（不再误将原父目录当成待删除对象）
+        let expectedDestination = try RestoreContainerValidator.parseAndValidateTarget(
+            manifestItem: manifestItem,
+            denylist: denylist
+        )
+        let originalPath = expectedDestination.originalPath
+        let isDirectory = expectedDestination.isDirectory
 
         // 3. 核对废纸篓中当前对象的真实身份（volumeID/fileID/fileType/logicalBytes）与原记录一致
         try verifyTrashObjectIdentity(
@@ -227,10 +300,16 @@ public actor UndoExecutorActor {
             isDirectory: isDirectory
         )
 
-        // 4. 校验目的地无冲突（ENOENT）且父目录为实体可写目录
-        try destinationChecker.validateDestinationSafeForRestore(
-            originalPath: originalPath,
+        // 4. 独立「恢复容器验证」：仅接受已有且可信的原父、原名、原卷、可写且目标明确不存在
+        let containerObservation = try destinationChecker.observeRestoreContainer(
+            originalPath: expectedDestination.originalPath,
             trashPath: trashPath
+        )
+        _ = try RestoreContainerValidator.validate(
+            manifestItem: manifestItem,
+            trashPath: trashPath,
+            observation: containerObservation,
+            denylist: denylist
         )
 
         // 5. 还原前先独占领取 undoInFlight；任何还原异常或记账失败均保留未决暂停
