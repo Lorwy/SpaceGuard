@@ -23,7 +23,6 @@ private struct FakeFileEntry: Sendable {
 private final class InMemoryFileSystem: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: FakeFileEntry] = [:]
-    private var parentVolumes: [String: UInt64] = [:]
     private(set) var trashCallCount: Int = 0
     private(set) var restoreCallCount: Int = 0
     var trashDestinationPrefix: String = "/Users/alice/.Trash"
@@ -44,13 +43,7 @@ private final class InMemoryFileSystem: @unchecked Sendable {
                 modifiedAt: modifiedAt,
                 resolvedPath: resolvedPath ?? path
             )
-            let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
-            parentVolumes[parentPath] = volumeID
         }
-    }
-
-    func parentVolumeID(at parentPath: String) -> UInt64? {
-        lock.withLock { parentVolumes[parentPath] }
     }
 
     func mutateSize(path: String, newSize: Int64) {
@@ -150,24 +143,6 @@ private struct InMemoryUndoDestinationChecker: UndoDestinationChecking {
         guard fs.exists(at: trashPath) else {
             throw SpaceGuardError.systemCallFailed(operation: "lstat", path: trashPath, errnoCode: ENOENT)
         }
-    }
-
-    func observeRestoreContainer(originalPath: String, trashPath: String) throws -> RestoreContainerObservation {
-        let availability: RestoreDestinationAvailability = fs.exists(at: originalPath) ? .occupied : .absent
-        guard let split = RestoreContainerValidator.splitCanonicalPath(originalPath),
-              let volumeID = fs.parentVolumeID(at: split.parentPath) else {
-            return RestoreContainerObservation.unknownParent(destinationAvailability: availability)
-        }
-        let parentFileID = UInt64(abs(split.parentPath.hashValue) & 0x7FFF_FFFF) + 1
-        return RestoreContainerObservation(
-            destinationAvailability: availability,
-            parentExists: true,
-            parentFileType: .directory,
-            resolvedParentPath: split.parentPath,
-            parentIdentity: FileIdentity(volumeID: volumeID, fileID: parentFileID),
-            parentIsWritable: true,
-            parentAccessErrno: nil
-        )
     }
 }
 

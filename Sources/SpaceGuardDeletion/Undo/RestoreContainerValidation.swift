@@ -1,23 +1,23 @@
-import Darwin
 import Foundation
 import SpaceGuardCore
 
 /// 还原目标路径当前占用状态观测结果。
 ///
 /// 仅当底层 `lstat` 明确返回 `ENOENT` 时才可记为 `.absent`；
-/// 其他任何错误（如权限拒绝、目录循环、`ENOTDIR` 或状态未知）一律归为 `.indeterminate` 并按 Fail-Closed 拒绝还原。
+/// 其他任何错误（如权限拒绝、目录循环、`ENOTDIR` 或状态未知）一律归为 `.indeterminate`。
 public enum RestoreDestinationAvailability: Sendable, Hashable {
     /// 已明确确认目标路径不存在（无普通文件、目录、符号链接或悬空符号链接）。
     case absent
     /// 目标路径当前已存在条目（禁止覆盖）。
     case occupied
-    /// 无法确认目标路径不存在（Fail-Closed 拒绝）。
+    /// 无法确认目标路径不存在（保持未核验状态，拒绝放行）。
     case indeterminate(errnoCode: Int32?)
 }
 
 /// 还原目标与其原父容器的纯只读观测快照。
 ///
-/// 本快照不触发任何目录创建或写入操作，仅用于验证「原父存在、为实体目录、已确认身份、原卷一致、路径可信且可写」。
+/// 本快照仅描述观测时刻的状态，**不包含**搬移前的历史父目录身份，
+/// 不能单独构成“已核验原父”结论，也不触发任何目录创建或写入操作。
 public struct RestoreContainerObservation: Sendable, Hashable {
     /// 目标路径占用状态。
     public let destinationAvailability: RestoreDestinationAvailability
@@ -25,9 +25,9 @@ public struct RestoreContainerObservation: Sendable, Hashable {
     public let parentExists: Bool
     /// 原父目录的 `lstat` 条目类型（必须为 `.directory`，符号链接或普通文件一律拒绝）。
     public let parentFileType: FileEntryType?
-    /// 原父目录经 `realpath` 解析后的真实路径（解析失败必须为 `nil`，绝不回退为原路径）。
+    /// 原父目录经 `realpath` 解析后的原始真实路径（解析失败必须为 `nil`，绝不回退或改写为 NFC）。
     public let resolvedParentPath: String?
-    /// 原父目录的底层文件系统身份（必须非零已确认，且 `volumeID` 与原清单条目一致）。
+    /// 当前观测到的父目录底层文件系统身份（仅用于与历史原父身份比对，不可补写成旧证据）。
     public let parentIdentity: FileIdentity?
     /// 原父目录当前进程是否可写可遍历（`W_OK | X_OK`）。
     public let parentIsWritable: Bool
@@ -53,7 +53,7 @@ public struct RestoreContainerObservation: Sendable, Hashable {
         self.parentAccessErrno = parentAccessErrno
     }
 
-    /// 构造默认 Fail-Closed 的未知父容器观测（用于未覆写观测方法的旧版测试替身或读取失败路径）。
+    /// 构造默认 Fail-Closed 的未知父容器观测。
     public static func unknownParent(
         destinationAvailability: RestoreDestinationAvailability = .indeterminate(errnoCode: nil),
         parentAccessErrno: Int32? = nil
@@ -70,125 +70,212 @@ public struct RestoreContainerObservation: Sendable, Hashable {
     }
 }
 
-/// 经原目标禁删门禁与路径规范化校验后解析出的期望恢复目的地。
+/// 保留原始 UTF-8 字节序列的期望恢复目的地描述。
+///
+/// 所有路径字段均为未经 NFC 改写的原始字节字符串；`HardcodedDenylist` 归一化仅用于安全策略判定，
+/// **绝不**替换此处的任何路径身份。
 public struct ExpectedRestoreDestination: Sendable, Hashable {
-    /// 期望还原的原规范化绝对路径。
-    public let originalPath: String
-    /// 期望的既有原父目录绝对路径。
-    public let originalParentPath: String
-    /// 期望的末端条目名称。
-    public let originalEntryName: String
+    /// 未经改写的原始目标绝对路径。
+    public let rawOriginalPath: String
+    /// 未经改写的原始父目录绝对路径。
+    public let rawParentPath: String
+    /// 未经改写的原始末端条目名称。
+    public let rawEntryName: String
     /// 原清单记录的期望卷标识。
     public let expectedVolumeID: UInt64
+    /// 搬移前持久化记录的历史原父目录身份（缺失时保持 `nil`，不得以现读身份替代）。
+    public let expectedParentIdentity: FileIdentity?
     /// 原目标是否为目录。
     public let isDirectory: Bool
 
     /// 创建期望恢复目的地描述。
     public init(
-        originalPath: String,
-        originalParentPath: String,
-        originalEntryName: String,
+        rawOriginalPath: String,
+        rawParentPath: String,
+        rawEntryName: String,
         expectedVolumeID: UInt64,
+        expectedParentIdentity: FileIdentity?,
         isDirectory: Bool
     ) {
-        self.originalPath = originalPath
-        self.originalParentPath = originalParentPath
-        self.originalEntryName = originalEntryName
+        self.rawOriginalPath = rawOriginalPath
+        self.rawParentPath = rawParentPath
+        self.rawEntryName = rawEntryName
         self.expectedVolumeID = expectedVolumeID
+        self.expectedParentIdentity = expectedParentIdentity
         self.isDirectory = isDirectory
     }
 }
 
-/// 已通过独立「恢复容器验证」的只读核验证据。
+/// 已通过纯预检/注入契约校验的恢复容器证据。
 ///
-/// 仅证明在采样时刻原目标未命中禁删规则、目标位置明确为空，且原父容器真实存在、可信、同卷并可写；
-/// 不构成真实文件系统原子还原许可。
+/// **重要安全边界**：本结构仅表示注入的历史原父身份与当前观测快照在契约层面一致，
+/// 仍不构成真实文件系统原子还原许可，也未接入 `UndoExecutorActor` 执行放行。
 public struct VerifiedRestoreContainer: Sendable, Hashable {
-    /// 原规范化绝对路径。
-    public let originalPath: String
-    /// 原父目录绝对路径。
-    public let originalParentPath: String
-    /// 经解析并校验可信后的真实父目录绝对路径。
-    public let resolvedParentPath: String
-    /// 原末端条目名称。
-    public let originalEntryName: String
-    /// 组合真实父目录与原末端条目名后的目标绝对路径。
-    public let resolvedTargetPath: String
-    /// 已确认的真实父目录底层身份。
-    public let parentIdentity: FileIdentity
+    /// 未经改写的原始目标绝对路径。
+    public let rawOriginalPath: String
+    /// 未经改写的原始父目录绝对路径。
+    public let rawParentPath: String
+    /// 未经改写的解析后真实父目录绝对路径。
+    public let rawResolvedParentPath: String
+    /// 未经改写的原始末端条目名称。
+    public let rawEntryName: String
+    /// 由原始真实父路径与原始末端条目名拼接得到的目标路径。
+    public let rawResolvedTargetPath: String
+    /// 与历史记录严格匹配的原父目录底层身份。
+    public let verifiedParentIdentity: FileIdentity
     /// 核验一致的卷标识。
     public let expectedVolumeID: UInt64
 
-    /// 创建恢复容器核验证据。
+    /// 创建纯预检恢复容器核验证据。
     public init(
-        originalPath: String,
-        originalParentPath: String,
-        resolvedParentPath: String,
-        originalEntryName: String,
-        resolvedTargetPath: String,
-        parentIdentity: FileIdentity,
+        rawOriginalPath: String,
+        rawParentPath: String,
+        rawResolvedParentPath: String,
+        rawEntryName: String,
+        rawResolvedTargetPath: String,
+        verifiedParentIdentity: FileIdentity,
         expectedVolumeID: UInt64
     ) {
-        self.originalPath = originalPath
-        self.originalParentPath = originalParentPath
-        self.resolvedParentPath = resolvedParentPath
-        self.originalEntryName = originalEntryName
-        self.resolvedTargetPath = resolvedTargetPath
-        self.parentIdentity = parentIdentity
+        self.rawOriginalPath = rawOriginalPath
+        self.rawParentPath = rawParentPath
+        self.rawResolvedParentPath = rawResolvedParentPath
+        self.rawEntryName = rawEntryName
+        self.rawResolvedTargetPath = rawResolvedTargetPath
+        self.verifiedParentIdentity = verifiedParentIdentity
         self.expectedVolumeID = expectedVolumeID
     }
 }
 
-/// 独立「恢复容器验证」契约校验器。
+/// 恢复容器预检处于「未核验」状态的原因（绝不等同于核验通过）。
+public enum RestoreContainerUnverifiedReason: Sendable, Hashable {
+    /// 未提供或未确认搬移前的历史原父目录身份（禁止将现读父身份补写成旧证据）。
+    case missingHistoricalParentIdentity
+    /// 原清单对象缺少已确认的卷或节点身份。
+    case unconfirmedTargetIdentity
+    /// 当前父目录真实路径或底层身份未观测到/未确认。
+    case unknownParentObservation
+    /// 目标路径占用状态不明。
+    case indeterminateDestination(errnoCode: Int32?)
+}
+
+/// 恢复容器预检被明确拒绝的原因。
+public enum RestoreContainerRejectionReason: Sendable, Hashable {
+    /// 原目标本身命中 `HardcodedDenylist`（绝不减弱目标保护）。
+    case targetBlockedByDenylist(path: String, matchedRule: String)
+    /// 真实父路径组合后的目标命中 `HardcodedDenylist`。
+    case resolvedTargetBlockedByDenylist(path: String, matchedRule: String)
+    /// 原始路径非法或非字节级规范绝对路径（或 `HardcodedDenylist` 主目录配置无效）。
+    case invalidOriginalPath(reason: String)
+    /// 禁止直接将系统根目录 `/` 作为恢复容器。
+    case rootContainerForbidden
+    /// 提供的历史原父身份与目标自身身份相同或不同卷。
+    case inconsistentHistoricalParentIdentity
+    /// 目标路径已存在占用条目。
+    case destinationOccupied
+    /// 原父目录不存在（绝不自动新建目录）。
+    case parentMissing
+    /// 原父目录不是实体目录（如符号链接或普通文件）。
+    case parentNotDirectory(observed: FileEntryType?)
+    /// 观测到的真实父路径非法或非字节级规范绝对路径。
+    case invalidResolvedParentPath
+    /// 真实父路径与期望原父路径在 UTF-8 字节级不一致（防符号链接重定向与 NFC/NFD 混淆）。
+    case untrustedParentRedirection
+    /// 当前父目录卷标识与历史原父不一致。
+    case parentVolumeMismatch(expected: UInt64, observed: UInt64)
+    /// 当前父目录节点身份与历史原父不一致（同卷 `fileID` 漂移，如原父被删重建）。
+    case parentIdentityMismatch(expected: FileIdentity, observed: FileIdentity)
+    /// 原父目录不可写可遍历。
+    case parentNotWritable(errnoCode: Int32?)
+}
+
+/// 独立「恢复容器验证」纯预检/注入结果（三态分离）。
+public enum RestoreContainerValidationResult: Sendable, Hashable {
+    /// 仅当提供可信历史原父身份且全部观测严格一致时返回。
+    case verified(VerifiedRestoreContainer)
+    /// 关键历史证据或当前观测缺失，保持未核验状态。
+    case unverified(RestoreContainerUnverifiedReason)
+    /// 命中保护规则、路径非法、身份漂移或容器不可用，明确拒绝。
+    case rejected(RestoreContainerRejectionReason)
+}
+
+/// 独立「恢复容器验证」纯预检/注入契约校验器。
 ///
-/// 与待删除对象的 `HardcodedDenylist.validateDeletable` 职责严格分离：
-/// 1. 对**原目标本身**继续完整执行 `HardcodedDenylist.validateDeletable`，绝不减弱任何目标保护；
-/// 2. 对**原父目录**不再误套“不可删除规则”（从而允许如 `/Applications/Demo.app`、`~/Applications/Demo.app` 等合法目标撤销），
-///    而是独立验证原父容器真实存在、为非符号链接实体目录、路径解析可信、身份已确认、同卷一致、目标无冲突且父目录可写；
-/// 3. 全程纯只读计算，绝不创建目录、绝不执行移动或启用生产适配器。
+/// 安全边界说明：
+/// 1. **纯预检/注入契约**：本阶段**不接入** `UndoExecutorActor` 执行放行，既有执行门禁与默认停用适配器保持不变；
+/// 2. **历史原父身份硬约束**：未提供搬移前历史原父身份（`expectedParentIdentity`）时，即便当前位置存在同卷非零实体目录，
+///    也必须返回 `.unverified(.missingHistoricalParentIdentity)`，绝不把现读身份补写成旧证据；
+/// 3. **字节级路径身份与禁删归一化分离**：`HardcodedDenylist` 归一化仅用于安全策略判定，绝不用 NFC 归一化结果替代或改写原始 UTF-8 字节路径；
+/// 4. **不减弱目标保护**：对原目标本身及真实父路径组合目标始终完整执行 `HardcodedDenylist.validateDeletable`。
 public struct RestoreContainerValidator: Sendable {
-    /// 将已规范化的绝对路径拆分为 `(parentPath, entryName)`。
-    ///
-    /// 拒绝非绝对路径、根目录 `/`、以 `/` 结尾的路径、包含 `\0` 的路径，以及空/`.`/`..`/含 `/` 的条目名。
-    public static func splitCanonicalPath(_ canonicalPath: String) -> (parentPath: String, entryName: String)? {
-        guard canonicalPath.hasPrefix("/"),
-              canonicalPath != "/",
-              !canonicalPath.hasSuffix("/"),
-              !canonicalPath.contains("\0") else {
+    private static let slashByte: UInt8 = 0x2F
+    private static let dotByte: UInt8 = 0x2E
+    private static let nulByte: UInt8 = 0x00
+
+    /// 按原始 UTF-8 字节校验是否为规范绝对非根路径（不做 NFC 转换）。
+    public static func isRawByteCanonicalAbsolutePath(_ rawPath: String) -> Bool {
+        let bytes = Array(rawPath.utf8)
+        guard bytes.count >= 2,
+              bytes.first == slashByte,
+              bytes.last != slashByte,
+              !bytes.contains(nulByte) else {
+            return false
+        }
+
+        var segmentStart = 1
+        var index = 1
+        while index <= bytes.count {
+            let atEnd = (index == bytes.count)
+            if atEnd || bytes[index] == slashByte {
+                let length = index - segmentStart
+                if length == 0 {
+                    return false
+                }
+                if length == 1 && bytes[segmentStart] == dotByte {
+                    return false
+                }
+                if length == 2 && bytes[segmentStart] == dotByte && bytes[segmentStart + 1] == dotByte {
+                    return false
+                }
+                segmentStart = index + 1
+            }
+            index += 1
+        }
+        return true
+    }
+
+    /// 按原始 UTF-8 字节拆分规范绝对路径，原样保留字节序列（绝不做 NFC 转换）。
+    public static func splitRawCanonicalPath(_ rawPath: String) -> (parentPath: String, entryName: String)? {
+        guard isRawByteCanonicalAbsolutePath(rawPath) else {
             return nil
         }
-        guard let lastSlash = canonicalPath.lastIndex(of: "/") else {
-            return nil
-        }
-        let entryName = String(canonicalPath[canonicalPath.index(after: lastSlash)...])
-        guard !entryName.isEmpty,
-              entryName != ".",
-              entryName != "..",
-              !entryName.contains("/"),
-              !entryName.contains("\0") else {
+        guard let lastSlash = rawPath.utf8.lastIndex(of: slashByte) else {
             return nil
         }
         let parentPath: String
-        if lastSlash == canonicalPath.startIndex {
+        if lastSlash == rawPath.utf8.startIndex {
             parentPath = "/"
         } else {
-            parentPath = String(canonicalPath[..<lastSlash])
+            parentPath = String(rawPath[..<lastSlash])
         }
+        let entryStart = rawPath.utf8.index(after: lastSlash)
+        let entryName = String(rawPath[entryStart...])
         return (parentPath: parentPath, entryName: entryName)
     }
 
-    /// 校验解析后的真实父目录路径是否与期望原父目录可信一致。
+    /// 严格按 UTF-8 字节校验真实父路径是否与原父路径可信一致。
     ///
-    /// 除精确相等外，仅放行 macOS 标准系统单向符号链接前缀（`/var -> /private/var`、`/tmp -> /private/tmp`）；
-    /// 其余任何祖先符号链接重定向一律拒绝。
+    /// 除原始 UTF-8 字节完全相等外，仅放行 macOS 标准系统单向映射（`/var` → `/private/var`、`/tmp` → `/private/tmp`）；
+    /// NFD 与 NFC 字节不同或任何其他重定向一律返回 `false`。
     public static func isTrustedResolvedParent(originalParentPath: String, resolvedParentPath: String) -> Bool {
-        if originalParentPath == resolvedParentPath {
+        if originalParentPath.utf8.elementsEqual(resolvedParentPath.utf8) {
             return true
         }
         let systemPrefixes = ["/var", "/tmp"]
         for prefix in systemPrefixes {
-            if originalParentPath == prefix || originalParentPath.hasPrefix(prefix + "/") {
-                if resolvedParentPath == "/private" + originalParentPath {
+            if originalParentPath.utf8.elementsEqual(prefix.utf8)
+                || originalParentPath.utf8.starts(with: (prefix + "/").utf8) {
+                let expectedMapped = "/private" + originalParentPath
+                if resolvedParentPath.utf8.elementsEqual(expectedMapped.utf8) {
                     return true
                 }
             }
@@ -196,160 +283,133 @@ public struct RestoreContainerValidator: Sendable {
         return false
     }
 
-    /// 对原目标执行完整禁删护栏校验、规范路径拆分与原卷身份确认，返回期望恢复目的地。
-    public static func parseAndValidateTarget(
-        manifestItem: OperationManifestItem,
-        denylist: HardcodedDenylist
-    ) throws -> ExpectedRestoreDestination {
-        let isDirectory = (manifestItem.fileType == .directory)
-
-        // 1. 原目标继续执行完整禁删护栏（绝不减弱 /Applications、~/Applications、/System、~/.ssh 等目标保护）
-        try denylist.validateDeletable(path: manifestItem.canonicalPath, isDirectory: isDirectory)
-
-        // 2. 校验原路径已严格规范化
-        guard let normalizedOriginal = denylist.normalizePath(manifestItem.canonicalPath),
-              manifestItem.canonicalPath.precomposedStringWithCanonicalMapping == normalizedOriginal,
-              normalizedOriginal != "/" else {
-            throw SpaceGuardError.invalidPath(
-                path: manifestItem.canonicalPath,
-                reason: "原路径未规范化或非法，拒绝恢复容器校验"
-            )
-        }
-
-        // 3. 拆分原父路径与原条目名称
-        guard let split = splitCanonicalPath(normalizedOriginal) else {
-            throw SpaceGuardError.invalidPath(
-                path: manifestItem.canonicalPath,
-                reason: "无法安全拆分原父目录与条目名称，拒绝恢复容器校验"
-            )
-        }
-
-        // 4. 拒绝系统根目录 `/` 直接作为恢复容器
-        guard split.parentPath != "/" else {
-            throw SpaceGuardError.denylistBlocked(path: "/", matchedRule: "/")
-        }
-
-        // 5. 原清单对象身份必须已确认（原卷已知）
-        guard manifestItem.identity.isConfirmed else {
-            throw SpaceGuardError.toctouMismatch(
-                path: manifestItem.canonicalPath,
-                reason: "原清单条目缺少已确认的卷或文件节点身份，无法核验原卷"
-            )
-        }
-
-        return ExpectedRestoreDestination(
-            originalPath: normalizedOriginal,
-            originalParentPath: split.parentPath,
-            originalEntryName: split.entryName,
-            expectedVolumeID: manifestItem.identity.volumeID,
-            isDirectory: isDirectory
-        )
-    }
-
-    /// 基于只读容器观测结果执行完整「恢复容器验证」。
+    /// 执行独立「恢复容器验证」纯预检（不抛出业务放行许可、不触碰磁盘、不改写原始路径）。
     public static func validate(
         manifestItem: OperationManifestItem,
-        trashPath: String,
+        expectedParentIdentity: FileIdentity?,
         observation: RestoreContainerObservation,
         denylist: HardcodedDenylist
-    ) throws -> VerifiedRestoreContainer {
-        let expected = try parseAndValidateTarget(manifestItem: manifestItem, denylist: denylist)
+    ) -> RestoreContainerValidationResult {
+        let rawOriginalPath = manifestItem.canonicalPath
+        let isDirectory = (manifestItem.fileType == .directory)
 
-        // 1. 若观测到真实父路径，先行组合目标路径并复核 Denylist，确保重定向至敏感子树时显式以 denylistBlocked 阻断
-        if let candidateParent = observation.resolvedParentPath {
-            guard let normalizedCandidateParent = denylist.normalizePath(candidateParent),
-                  candidateParent.precomposedStringWithCanonicalMapping == normalizedCandidateParent,
-                  normalizedCandidateParent != "/" else {
-                throw SpaceGuardError.restoreConflict(
-                    originalPath: expected.originalPath,
-                    trashPath: trashPath
-                )
+        // 1. 校验 Denylist 主目录配置与原始 UTF-8 字节规范路径（不做 NFC 改写）
+        guard denylist.hasValidHomeDirectory else {
+            return .rejected(.invalidOriginalPath(reason: "Denylist 主目录配置无效，已触发 Fail-Closed 关闸"))
+        }
+        guard let split = splitRawCanonicalPath(rawOriginalPath) else {
+            return .rejected(.invalidOriginalPath(reason: "原路径非法或不是原始 UTF-8 字节级规范绝对路径"))
+        }
+
+        // 2. 对原目标本身继续完整执行 HardcodedDenylist 保护（策略归一化仅用于判定，绝不替换 rawOriginalPath）
+        do {
+            try denylist.validateDeletable(path: rawOriginalPath, isDirectory: isDirectory)
+        } catch let SpaceGuardError.denylistBlocked(path, matchedRule) {
+            return .rejected(.targetBlockedByDenylist(path: path, matchedRule: matchedRule))
+        } catch let SpaceGuardError.invalidPath(_, reason) {
+            return .rejected(.invalidOriginalPath(reason: reason))
+        } catch {
+            return .rejected(.invalidOriginalPath(reason: "原目标禁删校验失败"))
+        }
+
+        // 3. 禁止将系统根目录 `/` 直接作为恢复容器
+        if split.parentPath == "/" {
+            return .rejected(.rootContainerForbidden)
+        }
+
+        // 4. 若观测到真实父路径，先做字节规范性与组合目标 Denylist 复核
+        if let rawCandidateParent = observation.resolvedParentPath {
+            guard isRawByteCanonicalAbsolutePath(rawCandidateParent) else {
+                return .rejected(.invalidResolvedParentPath)
             }
-            let candidateTarget = normalizedCandidateParent + "/" + expected.originalEntryName
-            try denylist.validateDeletable(
-                path: expected.originalPath,
-                resolvedPath: candidateTarget,
-                isDirectory: expected.isDirectory
-            )
+            let candidateTarget = rawCandidateParent + "/" + split.entryName
+            do {
+                try denylist.validateDeletable(
+                    path: rawOriginalPath,
+                    resolvedPath: candidateTarget,
+                    isDirectory: isDirectory
+                )
+            } catch let SpaceGuardError.denylistBlocked(path, matchedRule) {
+                return .rejected(.resolvedTargetBlockedByDenylist(path: path, matchedRule: matchedRule))
+            } catch {
+                return .rejected(.invalidResolvedParentPath)
+            }
         }
 
-        // 2. 校验原父目录真实存在且为实体目录（非符号链接）
-        guard observation.parentExists, observation.parentFileType == .directory else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
-            )
+        // 5. 检查当前容器实体状态与目标占用确定性冲突
+        guard observation.parentExists else {
+            return .rejected(.parentMissing)
+        }
+        guard observation.parentFileType == .directory else {
+            return .rejected(.parentNotDirectory(observed: observation.parentFileType))
+        }
+        if observation.destinationAvailability == .occupied {
+            return .rejected(.destinationOccupied)
         }
 
-        // 3. 校验真实父路径已规范确认且不为 `/`
+        // 6. 检查目标与搬移前历史原父身份绑定（绝不将现读父身份补写成旧证据）
+        guard manifestItem.identity.isConfirmed else {
+            return .unverified(.unconfirmedTargetIdentity)
+        }
+        guard let historicalParentIdentity = expectedParentIdentity,
+              historicalParentIdentity.isConfirmed else {
+            return .unverified(.missingHistoricalParentIdentity)
+        }
+        guard historicalParentIdentity.volumeID == manifestItem.identity.volumeID,
+              historicalParentIdentity != manifestItem.identity else {
+            return .rejected(.inconsistentHistoricalParentIdentity)
+        }
+
+        // 7. 检查当前父观测完整性与目标占用状态是否确定
         guard let rawResolvedParent = observation.resolvedParentPath,
-              let normalizedResolvedParent = denylist.normalizePath(rawResolvedParent),
-              rawResolvedParent.precomposedStringWithCanonicalMapping == normalizedResolvedParent,
-              normalizedResolvedParent != "/" else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
-            )
+              let observedParentIdentity = observation.parentIdentity,
+              observedParentIdentity.isConfirmed else {
+            return .unverified(.unknownParentObservation)
+        }
+        if case let .indeterminate(errnoCode) = observation.destinationAvailability {
+            return .unverified(.indeterminateDestination(errnoCode: errnoCode))
         }
 
-        // 4. 校验父目录底层身份已确认（volumeID != 0 && fileID != 0）
-        guard let parentIdentity = observation.parentIdentity, parentIdentity.isConfirmed else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
-            )
-        }
-
-        // 5. 再次对组合后的真实目标路径执行完整 Denylist 保护校验
-        let resolvedTargetPath = normalizedResolvedParent + "/" + expected.originalEntryName
-        try denylist.validateDeletable(
-            path: expected.originalPath,
-            resolvedPath: resolvedTargetPath,
-            isDirectory: expected.isDirectory
-        )
-
-        // 6. 校验原父路径可信一致（防祖先符号链接重定向）与原卷一致
+        // 8. 严格按 UTF-8 字节校验真实父路径可信一致，并核对历史原父卷与节点身份
         guard isTrustedResolvedParent(
-            originalParentPath: expected.originalParentPath,
-            resolvedParentPath: normalizedResolvedParent
+            originalParentPath: split.parentPath,
+            resolvedParentPath: rawResolvedParent
         ) else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
+            return .rejected(.untrustedParentRedirection)
+        }
+        guard observedParentIdentity.volumeID == historicalParentIdentity.volumeID else {
+            return .rejected(
+                .parentVolumeMismatch(
+                    expected: historicalParentIdentity.volumeID,
+                    observed: observedParentIdentity.volumeID
+                )
+            )
+        }
+        guard observedParentIdentity.fileID == historicalParentIdentity.fileID else {
+            return .rejected(
+                .parentIdentityMismatch(
+                    expected: historicalParentIdentity,
+                    observed: observedParentIdentity
+                )
             )
         }
 
-        guard parentIdentity.volumeID == expected.expectedVolumeID else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
-            )
-        }
-
-        // 7. 校验目标路径当前明确不存在（拒绝覆盖或状态不明）
-        guard observation.destinationAvailability == .absent else {
-            throw SpaceGuardError.restoreConflict(
-                originalPath: expected.originalPath,
-                trashPath: trashPath
-            )
-        }
-
-        // 8. 校验原父目录可写可遍历
+        // 9. 校验原父目录可写可遍历
         guard observation.parentIsWritable else {
-            throw SpaceGuardError.permissionDenied(
-                path: expected.originalParentPath,
-                errnoCode: observation.parentAccessErrno ?? EACCES
-            )
+            return .rejected(.parentNotWritable(errnoCode: observation.parentAccessErrno))
         }
 
-        return VerifiedRestoreContainer(
-            originalPath: expected.originalPath,
-            originalParentPath: expected.originalParentPath,
-            resolvedParentPath: normalizedResolvedParent,
-            originalEntryName: expected.originalEntryName,
-            resolvedTargetPath: resolvedTargetPath,
-            parentIdentity: parentIdentity,
-            expectedVolumeID: expected.expectedVolumeID
+        let rawResolvedTargetPath = rawResolvedParent + "/" + split.entryName
+        return .verified(
+            VerifiedRestoreContainer(
+                rawOriginalPath: rawOriginalPath,
+                rawParentPath: split.parentPath,
+                rawResolvedParentPath: rawResolvedParent,
+                rawEntryName: split.entryName,
+                rawResolvedTargetPath: rawResolvedTargetPath,
+                verifiedParentIdentity: observedParentIdentity,
+                expectedVolumeID: manifestItem.identity.volumeID
+            )
         )
     }
 }

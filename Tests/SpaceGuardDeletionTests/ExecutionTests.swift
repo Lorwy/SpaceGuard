@@ -2071,9 +2071,9 @@ final class ExecutionTests: XCTestCase {
         try await postTrashCancelExecutor.close()
     }
 
-    // MARK: - 独立「恢复容器验证」契约与合成测试 (#326)
+    // MARK: - 独立「恢复容器验证」纯预检/注入契约测试 (#326)
 
-    func testRestoreContainerValidatorAllowsProtectedParentContainersWhileKeepingTargetProtection() throws {
+    func testRestoreContainerValidatorVerifiesOnlyWithHistoricalParentIdentityAndKeepsTargetProtection() {
         let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
 
         // 1. 不减少目标保护：/Applications 与 ~/Applications 本身仍被 HardcodedDenylist 阻断
@@ -2090,7 +2090,7 @@ final class ExecutionTests: XCTestCase {
             }
         }
 
-        // 2. 合法目标位于受保护的精确父容器内：/Applications/Demo.app、~/Applications/Demo.app、Containers、~/.codex
+        // 2. 提供历史原父身份时，合法目标在受保护精确父容器下通过纯预检
         let allowedCases: [(path: String, parent: String, name: String, isDir: Bool, volumeID: UInt64, fileID: UInt64)] = [
             ("/Applications/Demo.app", "/Applications", "Demo.app", true, 10, 1001),
             ("/Users/alice/Applications/Demo.app", "/Users/alice/Applications", "Demo.app", true, 10, 1002),
@@ -2099,6 +2099,7 @@ final class ExecutionTests: XCTestCase {
         ]
 
         for entry in allowedCases {
+            let parentID = FileIdentity(volumeID: entry.volumeID, fileID: 99)
             let item = OperationManifestItem(
                 identity: FileIdentity(volumeID: entry.volumeID, fileID: entry.fileID),
                 canonicalPath: entry.path,
@@ -2112,25 +2113,30 @@ final class ExecutionTests: XCTestCase {
                 parentExists: true,
                 parentFileType: .directory,
                 resolvedParentPath: entry.parent,
-                parentIdentity: FileIdentity(volumeID: entry.volumeID, fileID: 99),
+                parentIdentity: parentID,
                 parentIsWritable: true
             )
-            let verified = try RestoreContainerValidator.validate(
+            let result = RestoreContainerValidator.validate(
                 manifestItem: item,
-                trashPath: "/Users/alice/.Trash/\(entry.name)",
+                expectedParentIdentity: parentID,
                 observation: observation,
                 denylist: denylist
             )
-            XCTAssertEqual(verified.originalPath, entry.path)
-            XCTAssertEqual(verified.originalParentPath, entry.parent)
-            XCTAssertEqual(verified.resolvedParentPath, entry.parent)
-            XCTAssertEqual(verified.originalEntryName, entry.name)
-            XCTAssertEqual(verified.resolvedTargetPath, entry.path)
-            XCTAssertEqual(verified.parentIdentity, FileIdentity(volumeID: entry.volumeID, fileID: 99))
+            guard case let .verified(verified) = result else {
+                XCTFail("期望 verified，实际为: \(result)")
+                continue
+            }
+            XCTAssertEqual(verified.rawOriginalPath, entry.path)
+            XCTAssertEqual(verified.rawParentPath, entry.parent)
+            XCTAssertEqual(verified.rawResolvedParentPath, entry.parent)
+            XCTAssertEqual(verified.rawEntryName, entry.name)
+            XCTAssertEqual(verified.rawResolvedTargetPath, entry.path)
+            XCTAssertEqual(verified.verifiedParentIdentity, parentID)
             XCTAssertEqual(verified.expectedVolumeID, entry.volumeID)
         }
 
-        // 3. macOS 系统前缀合法单向映射：/var/... -> /private/var/...
+        // 3. macOS 系统前缀单向映射：/var/... -> /private/var/...
+        let varParentID = FileIdentity(volumeID: 10, fileID: 2000)
         let varItem = OperationManifestItem(
             identity: FileIdentity(volumeID: 10, fileID: 2001),
             canonicalPath: "/var/folders/ab/demo.bin",
@@ -2144,23 +2150,243 @@ final class ExecutionTests: XCTestCase {
             parentExists: true,
             parentFileType: .directory,
             resolvedParentPath: "/private/var/folders/ab",
-            parentIdentity: FileIdentity(volumeID: 10, fileID: 2000),
+            parentIdentity: varParentID,
             parentIsWritable: true
         )
-        let varVerified = try RestoreContainerValidator.validate(
+        let varResult = RestoreContainerValidator.validate(
             manifestItem: varItem,
-            trashPath: "/Users/alice/.Trash/demo.bin",
+            expectedParentIdentity: varParentID,
             observation: varObservation,
             denylist: denylist
         )
-        XCTAssertEqual(varVerified.resolvedParentPath, "/private/var/folders/ab")
-        XCTAssertEqual(varVerified.resolvedTargetPath, "/private/var/folders/ab/demo.bin")
+        guard case let .verified(varVerified) = varResult else {
+            XCTFail("期望 verified，实际为: \(varResult)")
+            return
+        }
+        XCTAssertEqual(varVerified.rawResolvedParentPath, "/private/var/folders/ab")
+        XCTAssertEqual(varVerified.rawResolvedTargetPath, "/private/var/folders/ab/demo.bin")
     }
 
-    func testRestoreContainerValidatorRejectsProtectedTargetsInvalidPathsAndUntrustedContainers() throws {
+    func testRestoreContainerValidatorFailsClosedWithoutHistoricalParentOrOnIdentityDrift() {
         let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let item = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 500),
+            canonicalPath: "/Applications/Demo.app",
+            fileType: .directory,
+            logicalBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let observedParentID = FileIdentity(volumeID: 10, fileID: 99)
+        let goodObservation = RestoreContainerObservation(
+            destinationAvailability: .absent,
+            parentExists: true,
+            parentFileType: .directory,
+            resolvedParentPath: "/Applications",
+            parentIdentity: observedParentID,
+            parentIsWritable: true
+        )
 
-        // 1. 原目标本身受保护：全部阻断为 denylistBlocked
+        // 1. 缺失或未确认的历史原父身份：即使当前位置存在同卷非零实体目录，也必须返回 unverified
+        for missingParent in [nil, FileIdentity(volumeID: 0, fileID: 99), FileIdentity(volumeID: 10, fileID: 0)] {
+            let result = RestoreContainerValidator.validate(
+                manifestItem: item,
+                expectedParentIdentity: missingParent,
+                observation: goodObservation,
+                denylist: denylist
+            )
+            XCTAssertEqual(result, .unverified(.missingHistoricalParentIdentity))
+        }
+
+        // 2. 同卷但 fileID 漂移（例如原父被删重建）
+        let oldParentID = FileIdentity(volumeID: 10, fileID: 88)
+        let driftResult = RestoreContainerValidator.validate(
+            manifestItem: item,
+            expectedParentIdentity: oldParentID,
+            observation: goodObservation,
+            denylist: denylist
+        )
+        XCTAssertEqual(driftResult, .rejected(.parentIdentityMismatch(expected: oldParentID, observed: observedParentID)))
+
+        // 3. 换卷
+        let wrongVolumeObs = RestoreContainerObservation(
+            destinationAvailability: .absent,
+            parentExists: true,
+            parentFileType: .directory,
+            resolvedParentPath: "/Applications",
+            parentIdentity: FileIdentity(volumeID: 77, fileID: 99),
+            parentIsWritable: true
+        )
+        let volumeResult = RestoreContainerValidator.validate(
+            manifestItem: item,
+            expectedParentIdentity: observedParentID,
+            observation: wrongVolumeObs,
+            denylist: denylist
+        )
+        XCTAssertEqual(volumeResult, .rejected(.parentVolumeMismatch(expected: 10, observed: 77)))
+
+        // 4. 历史原父身份与目标自身一致或异卷
+        XCTAssertEqual(
+            RestoreContainerValidator.validate(
+                manifestItem: item,
+                expectedParentIdentity: item.identity,
+                observation: goodObservation,
+                denylist: denylist
+            ),
+            .rejected(.inconsistentHistoricalParentIdentity)
+        )
+        XCTAssertEqual(
+            RestoreContainerValidator.validate(
+                manifestItem: item,
+                expectedParentIdentity: FileIdentity(volumeID: 42, fileID: 99),
+                observation: goodObservation,
+                denylist: denylist
+            ),
+            .rejected(.inconsistentHistoricalParentIdentity)
+        )
+
+        // 5. 原清单对象身份未确认
+        let unconfirmedItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 0),
+            canonicalPath: "/Applications/Demo.app",
+            fileType: .directory,
+            logicalBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        XCTAssertEqual(
+            RestoreContainerValidator.validate(
+                manifestItem: unconfirmedItem,
+                expectedParentIdentity: observedParentID,
+                observation: goodObservation,
+                denylist: denylist
+            ),
+            .unverified(.unconfirmedTargetIdentity)
+        )
+    }
+
+    func testRestoreContainerValidatorPreservesRawUTF8BytesAndSeparatesDenylistNormalization() {
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let parentID = FileIdentity(volumeID: 10, fileID: 99)
+
+        // 1. NFD 文件名验证通过后，返回的原始路径字节必须保持 NFD，绝不被 NFC 替换
+        let nfdName = "Cafe\u{0301}.app"
+        let nfcName = "Café.app"
+        XCTAssertNotEqual(Array(nfdName.utf8), Array(nfcName.utf8))
+
+        let nfdPath = "/Applications/\(nfdName)"
+        let nfdItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 3001),
+            canonicalPath: nfdPath,
+            fileType: .directory,
+            logicalBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let nfdObs = RestoreContainerObservation(
+            destinationAvailability: .absent,
+            parentExists: true,
+            parentFileType: .directory,
+            resolvedParentPath: "/Applications",
+            parentIdentity: parentID,
+            parentIsWritable: true
+        )
+        let nfdResult = RestoreContainerValidator.validate(
+            manifestItem: nfdItem,
+            expectedParentIdentity: parentID,
+            observation: nfdObs,
+            denylist: denylist
+        )
+        guard case let .verified(verified) = nfdResult else {
+            XCTFail("期望 verified，实际为: \(nfdResult)")
+            return
+        }
+        XCTAssertEqual(Array(verified.rawOriginalPath.utf8), Array(nfdPath.utf8))
+        XCTAssertEqual(Array(verified.rawEntryName.utf8), Array(nfdName.utf8))
+        XCTAssertEqual(Array(verified.rawResolvedTargetPath.utf8), Array(nfdPath.utf8))
+
+        // 2. NFD 父路径与 NFC 解析父路径因 UTF-8 字节不等必须拒绝为 untrustedParentRedirection
+        let nfdParent = "/Users/alice/Cafe\u{0301}Dir"
+        let nfcParent = "/Users/alice/CaféDir"
+        XCTAssertFalse(
+            RestoreContainerValidator.isTrustedResolvedParent(
+                originalParentPath: nfdParent,
+                resolvedParentPath: nfcParent
+            )
+        )
+        let parentMismatchItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 3002),
+            canonicalPath: "\(nfdParent)/item.bin",
+            fileType: .regularFile,
+            logicalBytes: 64,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let parentMismatchObs = RestoreContainerObservation(
+            destinationAvailability: .absent,
+            parentExists: true,
+            parentFileType: .directory,
+            resolvedParentPath: nfcParent,
+            parentIdentity: parentID,
+            parentIsWritable: true
+        )
+        XCTAssertEqual(
+            RestoreContainerValidator.validate(
+                manifestItem: parentMismatchItem,
+                expectedParentIdentity: parentID,
+                observation: parentMismatchObs,
+                denylist: denylist
+            ),
+            .rejected(.untrustedParentRedirection)
+        )
+
+        // 3. NFD 形式受保护目标仍会被 HardcodedDenylist 阻断（策略归一化生效但不改写原始路径）
+        let nfdProtectedTarget = "/Users/alice/.ss\u{0068}/id_rsa"
+        let protectedItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 3003),
+            canonicalPath: nfdProtectedTarget,
+            fileType: .regularFile,
+            logicalBytes: 64,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        let protectedResult = RestoreContainerValidator.validate(
+            manifestItem: protectedItem,
+            expectedParentIdentity: parentID,
+            observation: RestoreContainerObservation.unknownParent(),
+            denylist: denylist
+        )
+        guard case .rejected(.targetBlockedByDenylist) = protectedResult else {
+            XCTFail("期望 targetBlockedByDenylist，实际为: \(protectedResult)")
+            return
+        }
+    }
+
+    func testRestoreContainerValidatorRejectsProtectedTargetsInvalidPathsAndBadObservations() {
+        let denylist = HardcodedDenylist(homeDirectory: Self.testHome)
+        let parentID = FileIdentity(volumeID: 10, fileID: 1)
+
+        // 1. 无效主目录 Denylist：Fail-Closed 拒绝
+        let invalidDenylist = HardcodedDenylist(homeDirectory: "relative/home")
+        let validItem = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 500),
+            canonicalPath: "/Applications/Demo.app",
+            fileType: .directory,
+            logicalBytes: 1024,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        guard case .rejected(.invalidOriginalPath) = RestoreContainerValidator.validate(
+            manifestItem: validItem,
+            expectedParentIdentity: parentID,
+            observation: RestoreContainerObservation.unknownParent(),
+            denylist: invalidDenylist
+        ) else {
+            XCTFail("无效主目录 Denylist 必须拒绝")
+            return
+        }
+
+        // 2. 原目标本身受保护：全部阻断
         let blockedTargets: [(String, FileEntryType)] = [
             ("/Applications", .directory),
             ("/Users/alice/Applications", .directory),
@@ -2168,27 +2394,49 @@ final class ExecutionTests: XCTestCase {
             ("/Users/alice/.ssh/id_rsa", .regularFile),
             ("/Users/alice/Library/Keychains/login.keychain-db", .regularFile),
             ("/Users/alice/.codex/auth.json", .regularFile),
-            ("/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Message/msg.db", .regularFile),
-            ("/RootItem.app", .directory)
+            ("/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Message/msg.db", .regularFile)
         ]
         for (path, fileType) in blockedTargets {
             let item = OperationManifestItem(
-                identity: FileIdentity(volumeID: 1, fileID: 10),
+                identity: FileIdentity(volumeID: 10, fileID: 10),
                 canonicalPath: path,
                 fileType: fileType,
                 logicalBytes: 16,
                 modifiedAt: Self.baseDate,
                 riskLevel: .r1
             )
-            XCTAssertThrowsError(try RestoreContainerValidator.parseAndValidateTarget(manifestItem: item, denylist: denylist)) { error in
-                guard case .denylistBlocked = error as? SpaceGuardError else {
-                    XCTFail("目标 \(path) 期望 denylistBlocked，实际为: \(error)")
-                    return
-                }
+            let result = RestoreContainerValidator.validate(
+                manifestItem: item,
+                expectedParentIdentity: parentID,
+                observation: RestoreContainerObservation.unknownParent(),
+                denylist: denylist
+            )
+            guard case .rejected(.targetBlockedByDenylist) = result else {
+                XCTFail("目标 \(path) 期望 targetBlockedByDenylist，实际为: \(result)")
+                continue
             }
         }
 
-        // 2. 非规范化路径 / 非法原名：全部拒绝为 invalidPath
+        // 3. 系统根目录 `/` 直接作为父容器
+        let rootChild = OperationManifestItem(
+            identity: FileIdentity(volumeID: 10, fileID: 10),
+            canonicalPath: "/RootItem.app",
+            fileType: .directory,
+            logicalBytes: 16,
+            modifiedAt: Self.baseDate,
+            riskLevel: .r1
+        )
+        XCTAssertEqual(
+            RestoreContainerValidator.validate(
+                manifestItem: rootChild,
+                expectedParentIdentity: parentID,
+                observation: RestoreContainerObservation.unknownParent(),
+                denylist: denylist
+            ),
+            .rejected(.rootContainerForbidden)
+        )
+
+        // 4. 非字节级规范路径
         let invalidPaths = [
             "/Applications/Demo.app/",
             "/Applications/./Demo.app",
@@ -2200,229 +2448,101 @@ final class ExecutionTests: XCTestCase {
         ]
         for path in invalidPaths {
             let item = OperationManifestItem(
-                identity: FileIdentity(volumeID: 1, fileID: 10),
+                identity: FileIdentity(volumeID: 10, fileID: 10),
                 canonicalPath: path,
                 fileType: .directory,
                 logicalBytes: 16,
                 modifiedAt: Self.baseDate,
                 riskLevel: .r1
             )
-            XCTAssertThrowsError(try RestoreContainerValidator.parseAndValidateTarget(manifestItem: item, denylist: denylist)) { error in
-                guard case .invalidPath = error as? SpaceGuardError else {
-                    XCTFail("路径 \(path) 期望 invalidPath，实际为: \(error)")
-                    return
-                }
-            }
-        }
-
-        // 3. 原清单身份未确认（volumeID == 0 或 fileID == 0）
-        for badIdentity in [FileIdentity(volumeID: 0, fileID: 10), FileIdentity(volumeID: 1, fileID: 0)] {
-            let item = OperationManifestItem(
-                identity: badIdentity,
-                canonicalPath: "/Applications/Demo.app",
-                fileType: .directory,
-                logicalBytes: 16,
-                modifiedAt: Self.baseDate,
-                riskLevel: .r1
+            let result = RestoreContainerValidator.validate(
+                manifestItem: item,
+                expectedParentIdentity: parentID,
+                observation: RestoreContainerObservation.unknownParent(),
+                denylist: denylist
             )
-            XCTAssertThrowsError(try RestoreContainerValidator.parseAndValidateTarget(manifestItem: item, denylist: denylist)) { error in
-                guard case .toctouMismatch = error as? SpaceGuardError else {
-                    XCTFail("未确认身份 \(badIdentity) 期望 toctouMismatch，实际为: \(error)")
-                    return
-                }
+            guard case .rejected(.invalidOriginalPath) = result else {
+                XCTFail("路径 \(path) 期望 invalidOriginalPath，实际为: \(result)")
+                continue
             }
         }
 
-        // 4. 容器观测异常矩阵
-        let validItem = OperationManifestItem(
-            identity: FileIdentity(volumeID: 10, fileID: 500),
-            canonicalPath: "/Applications/Demo.app",
-            fileType: .directory,
-            logicalBytes: 1024,
-            modifiedAt: Self.baseDate,
-            riskLevel: .r1
-        )
-        let trashPath = "/Users/alice/.Trash/Demo.app"
-
-        let conflictObservations: [RestoreContainerObservation] = [
-            // 目标已存在
-            RestoreContainerObservation(destinationAvailability: .occupied, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 目标占用状态不明
-            RestoreContainerObservation(destinationAvailability: .indeterminate(errnoCode: EACCES), parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 父目录不存在
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: false, parentFileType: nil, resolvedParentPath: nil, parentIdentity: nil, parentIsWritable: false),
-            // 父目录为符号链接
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .symbolicLink, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 父目录为普通文件
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .regularFile, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 父目录类型未知
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: nil, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 真实父路径解析失败
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: nil, parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true),
-            // 父目录身份缺失 / 未确认
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: nil, parentIsWritable: true),
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 0, fileID: 1), parentIsWritable: true),
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 10, fileID: 0), parentIsWritable: true),
-            // 父目录不同卷
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 99, fileID: 1), parentIsWritable: true),
-            // 祖先符号链接重定向至无关目录
-            RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Users/alice/Other/Sub", parentIdentity: FileIdentity(volumeID: 10, fileID: 1), parentIsWritable: true)
+        // 5. 观测异常矩阵
+        let cases: [(RestoreContainerObservation, RestoreContainerValidationResult)] = [
+            (
+                RestoreContainerObservation(destinationAvailability: .occupied, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: parentID, parentIsWritable: true),
+                .rejected(.destinationOccupied)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .indeterminate(errnoCode: EACCES), parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: parentID, parentIsWritable: true),
+                .unverified(.indeterminateDestination(errnoCode: EACCES))
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: false, parentFileType: nil, resolvedParentPath: nil, parentIdentity: nil, parentIsWritable: false),
+                .rejected(.parentMissing)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .symbolicLink, resolvedParentPath: "/Applications", parentIdentity: parentID, parentIsWritable: true),
+                .rejected(.parentNotDirectory(observed: .symbolicLink))
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .regularFile, resolvedParentPath: "/Applications", parentIdentity: parentID, parentIsWritable: true),
+                .rejected(.parentNotDirectory(observed: .regularFile))
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: nil, parentIdentity: parentID, parentIsWritable: true),
+                .unverified(.unknownParentObservation)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: nil, parentIsWritable: true),
+                .unverified(.unknownParentObservation)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: FileIdentity(volumeID: 0, fileID: 1), parentIsWritable: true),
+                .unverified(.unknownParentObservation)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Users/alice/Other/Sub", parentIdentity: parentID, parentIsWritable: true),
+                .rejected(.untrustedParentRedirection)
+            ),
+            (
+                RestoreContainerObservation(destinationAvailability: .absent, parentExists: true, parentFileType: .directory, resolvedParentPath: "/Applications", parentIdentity: parentID, parentIsWritable: false, parentAccessErrno: EACCES),
+                .rejected(.parentNotWritable(errnoCode: EACCES))
+            )
         ]
-
-        for obs in conflictObservations {
-            XCTAssertThrowsError(try RestoreContainerValidator.validate(manifestItem: validItem, trashPath: trashPath, observation: obs, denylist: denylist)) { error in
-                guard case .restoreConflict = error as? SpaceGuardError else {
-                    XCTFail("观测 \(obs) 期望 restoreConflict，实际为: \(error)")
-                    return
-                }
-            }
+        for (obs, expected) in cases {
+            XCTAssertEqual(
+                RestoreContainerValidator.validate(
+                    manifestItem: validItem,
+                    expectedParentIdentity: parentID,
+                    observation: obs,
+                    denylist: denylist
+                ),
+                expected
+            )
         }
 
-        // 5. 父目录被重定向至 Denylist 敏感子树：必须抛出 denylistBlocked
+        // 6. 重定向至敏感子树
         for sensitiveParent in ["/System/Library", "/Users/alice/.ssh"] {
             let obs = RestoreContainerObservation(
                 destinationAvailability: .absent,
                 parentExists: true,
                 parentFileType: .directory,
                 resolvedParentPath: sensitiveParent,
-                parentIdentity: FileIdentity(volumeID: 10, fileID: 1),
+                parentIdentity: parentID,
                 parentIsWritable: true
             )
-            XCTAssertThrowsError(try RestoreContainerValidator.validate(manifestItem: validItem, trashPath: trashPath, observation: obs, denylist: denylist)) { error in
-                guard case .denylistBlocked = error as? SpaceGuardError else {
-                    XCTFail("敏感重定向 \(sensitiveParent) 期望 denylistBlocked，实际为: \(error)")
-                    return
-                }
-            }
-        }
-
-        // 6. 父目录不可写：必须抛出 permissionDenied
-        let readOnlyObs = RestoreContainerObservation(
-            destinationAvailability: .absent,
-            parentExists: true,
-            parentFileType: .directory,
-            resolvedParentPath: "/Applications",
-            parentIdentity: FileIdentity(volumeID: 10, fileID: 1),
-            parentIsWritable: false,
-            parentAccessErrno: EACCES
-        )
-        XCTAssertThrowsError(try RestoreContainerValidator.validate(manifestItem: validItem, trashPath: trashPath, observation: readOnlyObs, denylist: denylist)) { error in
-            guard case .permissionDenied = error as? SpaceGuardError else {
-                XCTFail("不可写父容器期望 permissionDenied，实际为: \(error)")
-                return
-            }
-        }
-    }
-
-    func testUndoExecutorAllowsAppRestoreUnderApplicationsWhileRejectingDisabledAndBadContainers() async throws {
-        let env = try makeTestEnvironment()
-        let systemApp = "/Applications/Demo.app"
-        let userApp = "/Users/alice/Applications/Demo.app"
-        env.fs.putFile(path: systemApp, volumeID: 10, fileID: 7001, fileType: .directory, size: 4096, modifiedAt: Self.baseDate)
-        env.fs.putFile(path: userApp, volumeID: 10, fileID: 7002, fileType: .directory, size: 4096, modifiedAt: Self.baseDate)
-
-        let manifest = try buildManifest(from: env.fs, paths: [systemApp, userApp], estimatedBytes: [4096, 4096])
-        let authority = AuthorizationAuthority()
-        let auth = try await issueR1Authorization(authority: authority, manifest: manifest)
-
-        let executor = try makeExecutor(env: env, authority: authority)
-        let executed = try await executor.execute(manifest: manifest, authorization: auth)
-        try await executor.close()
-        XCTAssertEqual(executed.operation.status, .completed)
-
-        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
-
-        // 1. 仅实现旧方法的自定义 UndoDestinationChecking 必须走 Fail-Closed 默认实现，不调用适配器且不残留未决对账
-        let legacyCounter = CountingUndoRestoreAdapter(inner: env.undoAdapter)
-        let legacyUndo = try UndoExecutorActor(
-            databaseURL: env.databaseURL,
-            restoreAdapter: legacyCounter,
-            probe: env.probe,
-            destinationChecker: LegacyOnlyDestinationChecker(),
-            reconciliationJournal: journal,
-            denylist: env.denylist,
-            clock: { Self.baseDate }
-        )
-        do {
-            _ = try await legacyUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
-            XCTFail("未覆写 observeRestoreContainer 的校验器必须 Fail-Closed 拒绝")
-        } catch let error as SpaceGuardError {
-            guard case .restoreConflict = error else {
-                XCTFail("期望 restoreConflict，实际为: \(error)")
-                return
-            }
-        }
-        XCTAssertEqual(legacyCounter.restoreCount, 0)
-        XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
-        try await legacyUndo.close()
-
-        // 2. 负向容器矩阵：目标已占用 / 父目录消失 / 父目录变软链 / 父目录换卷 / 父目录身份缺失
-        let badContainers: [(String, () -> Void)] = [
-            ("目标已占用", { env.fs.setDestinationAvailabilityOverride(path: systemApp, availability: .occupied) }),
-            ("父目录消失", { env.fs.removeContainer(at: "/Applications") }),
-            ("父目录变软链", { env.fs.setContainer(path: "/Applications", fileType: .symbolicLink, resolvedPath: "/Applications", identity: FileIdentity(volumeID: 10, fileID: 99), isWritable: true) }),
-            ("父目录换卷", { env.fs.setContainer(path: "/Applications", fileType: .directory, resolvedPath: "/Applications", identity: FileIdentity(volumeID: 77, fileID: 99), isWritable: true) }),
-            ("父目录身份缺失", { env.fs.setContainer(path: "/Applications", fileType: .directory, resolvedPath: "/Applications", identity: nil, isWritable: true) })
-        ]
-        for (label, mutate) in badContainers {
-            env.fs.setDestinationAvailabilityOverride(path: systemApp, availability: nil)
-            env.fs.setContainer(path: "/Applications", fileType: .directory, resolvedPath: "/Applications", identity: FileIdentity(volumeID: 10, fileID: 99), isWritable: true)
-            mutate()
-
-            let counter = CountingUndoRestoreAdapter(inner: env.undoAdapter)
-            let guardedUndo = try UndoExecutorActor(
-                databaseURL: env.databaseURL,
-                restoreAdapter: counter,
-                probe: env.probe,
-                destinationChecker: env.destinationChecker,
-                reconciliationJournal: journal,
-                denylist: env.denylist,
-                clock: { Self.baseDate }
+            let result = RestoreContainerValidator.validate(
+                manifestItem: validItem,
+                expectedParentIdentity: parentID,
+                observation: obs,
+                denylist: denylist
             )
-            do {
-                _ = try await guardedUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
-                XCTFail("\(label) 必须被拒绝")
-            } catch let error as SpaceGuardError {
-                guard case .restoreConflict = error else {
-                    XCTFail("\(label) 期望 restoreConflict，实际为: \(error)")
-                    return
-                }
+            guard case .rejected(.resolvedTargetBlockedByDenylist) = result else {
+                XCTFail("敏感重定向 \(sensitiveParent) 期望 resolvedTargetBlockedByDenylist，实际为: \(result)")
+                continue
             }
-            XCTAssertEqual(counter.restoreCount, 0, "\(label) 不应调用 restoreAdapter")
-            XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty, "\(label) 不应残留未决对账")
-            try await guardedUndo.close()
         }
-
-        // 恢复合法容器状态
-        env.fs.setDestinationAvailabilityOverride(path: systemApp, availability: nil)
-        env.fs.setContainer(path: "/Applications", fileType: .directory, resolvedPath: "/Applications", identity: FileIdentity(volumeID: 10, fileID: 99), isWritable: true)
-
-        // 3. 合法容器下默认构造仍为 DisabledUndoRestoreAdapter，绝不启用生产适配器
-        let disabledUndo = try UndoExecutorActor(
-            databaseURL: env.databaseURL,
-            probe: env.probe,
-            destinationChecker: env.destinationChecker,
-            reconciliationJournal: journal,
-            denylist: env.denylist,
-            clock: { Self.baseDate }
-        )
-        await assertThrowsStorageError {
-            _ = try await disabledUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
-        }
-        XCTAssertEqual(try journal.records(forOperationID: manifest.id).first?.state, .unresolvedUndo)
-        try await disabledUndo.close()
-        try journal.settle(operationID: manifest.id, itemID: manifest.items[0].id)
-
-        // 4. 合法注入恢复适配器时，/Applications/Demo.app 与 ~/Applications/Demo.app 均可完成合成撤销
-        let enabledUndo = try makeUndoExecutor(env: env)
-        let r1 = try await enabledUndo.restore(operationID: manifest.id, itemID: manifest.items[0].id)
-        let r2 = try await enabledUndo.restore(operationID: manifest.id, itemID: manifest.items[1].id)
-        try await enabledUndo.close()
-
-        XCTAssertEqual(r1.status, .restored)
-        XCTAssertEqual(r2.status, .restored)
-        XCTAssertTrue(env.fs.exists(at: systemApp))
-        XCTAssertTrue(env.fs.exists(at: userApp))
     }
 
     // MARK: - 夹具辅助
@@ -2636,19 +2756,8 @@ private final class InMemoryFileSystem: @unchecked Sendable {
         var resolvedPath: String?
     }
 
-    struct Container {
-        let fileType: FileEntryType?
-        let resolvedPath: String?
-        let identity: FileIdentity?
-        let isWritable: Bool
-        let accessErrno: Int32?
-    }
-
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
-    private var containers: [String: Container] = [:]
-    private var destinationAvailabilityOverrides: [String: RestoreDestinationAvailability] = [:]
-    private var nextSyntheticParentFileID: UInt64 = 900_000
 
     func putFile(
         path: String,
@@ -2665,80 +2774,6 @@ private final class InMemoryFileSystem: @unchecked Sendable {
                 logicalBytes: size,
                 modifiedAt: modifiedAt,
                 resolvedPath: path
-            )
-            let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
-            if containers[parentPath] == nil {
-                let parentFileID = nextSyntheticParentFileID
-                nextSyntheticParentFileID += 1
-                containers[parentPath] = Container(
-                    fileType: .directory,
-                    resolvedPath: parentPath,
-                    identity: FileIdentity(volumeID: volumeID, fileID: parentFileID),
-                    isWritable: true,
-                    accessErrno: nil
-                )
-            }
-        }
-    }
-
-    func setContainer(
-        path: String,
-        fileType: FileEntryType?,
-        resolvedPath: String?,
-        identity: FileIdentity?,
-        isWritable: Bool,
-        accessErrno: Int32? = nil
-    ) {
-        lock.withLock {
-            containers[path] = Container(
-                fileType: fileType,
-                resolvedPath: resolvedPath,
-                identity: identity,
-                isWritable: isWritable,
-                accessErrno: accessErrno
-            )
-        }
-    }
-
-    func removeContainer(at path: String) {
-        lock.withLock {
-            _ = containers.removeValue(forKey: path)
-        }
-    }
-
-    func setDestinationAvailabilityOverride(path: String, availability: RestoreDestinationAvailability?) {
-        lock.withLock {
-            if let availability {
-                destinationAvailabilityOverrides[path] = availability
-            } else {
-                destinationAvailabilityOverrides.removeValue(forKey: path)
-            }
-        }
-    }
-
-    func observeContainer(for originalPath: String) -> RestoreContainerObservation {
-        lock.withLock {
-            let availability: RestoreDestinationAvailability = destinationAvailabilityOverrides[originalPath]
-                ?? (entries[originalPath] != nil ? .occupied : .absent)
-            guard let split = RestoreContainerValidator.splitCanonicalPath(originalPath),
-                  let container = containers[split.parentPath] else {
-                return RestoreContainerObservation(
-                    destinationAvailability: availability,
-                    parentExists: false,
-                    parentFileType: nil,
-                    resolvedParentPath: nil,
-                    parentIdentity: nil,
-                    parentIsWritable: false
-                )
-            }
-            return RestoreContainerObservation(
-                destinationAvailability: availability,
-                parentExists: true,
-                parentFileType: container.fileType,
-                resolvedParentPath: container.resolvedPath,
-                parentIdentity: container.identity,
-                parentIsWritable: container.isWritable,
-                parentAccessErrno: container.accessErrno
             )
         }
     }
@@ -2866,15 +2901,6 @@ private struct InMemoryDestinationChecker: UndoDestinationChecking {
             throw SpaceGuardError.restoreConflict(originalPath: originalPath, trashPath: trashPath)
         }
     }
-
-    func observeRestoreContainer(originalPath: String, trashPath: String) throws -> RestoreContainerObservation {
-        fs.observeContainer(for: originalPath)
-    }
-}
-
-/// 仅实现旧方法的测试替身，用于验证 `observeRestoreContainer` 默认实现严格 Fail-Closed。
-private struct LegacyOnlyDestinationChecker: UndoDestinationChecking {
-    func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {}
 }
 
 private final class SequenceCapacityMeasurer: VolumeCapacityMeasuring, @unchecked Sendable {
