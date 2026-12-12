@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 @testable import SpaceGuardApp
 import SpaceGuardCore
-import SpaceGuardUninstaller
+@testable import SpaceGuardUninstaller
 import SwiftUI
 import XCTest
 
@@ -539,6 +539,146 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
+    func testRealCacheHostSourceSwitchRequiresSeparateConfirmationsAndClearsOnReturn() async throws {
+        _ = NSApplication.shared
+        let settings = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .en), catalog: LocalizedCatalog.load()
+        )
+        let appProbe = CachePageProbe()
+        let cacheProbe = CachePageProbe()
+        let app = SelectedLocalAppPreviewController { _ in
+            await appProbe.record()
+            return .init(name: "Fixture App", bundleID: "com.example.fixture", version: nil)
+        }
+        let cache = LeftoversCachePreviewController(app: app) { bundle, _ in
+            guard bundle == "com.example.fixture" else { return .unavailable }
+            await cacheProbe.record()
+            return .empty
+        }
+        let samples = LeftoversReadOnlyHostViewModel()
+        await samples.loadSamplePreview()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 780),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let page = LeftoversReadOnlyHostPage(
+            fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)), localization: settings,
+            viewModel: samples, cachePreview: cache
+        )
+        let host = NSHostingView(rootView: page.environment(\.locale, settings.locale))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try switchCacheSource(in: host, to: 1)
+        XCTAssertEqual(samples.loadState, .unselected)
+
+        let fixture = URL(fileURLWithPath: "/Fixture/App.app", isDirectory: true)
+        let root = URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true)
+        app.choose(fixture)
+        XCTAssertNil(cache.prepareDirectorySelection())
+        XCTAssertNil(cache.confirm())
+        let initiallyRead = await appProbe.count
+        XCTAssertEqual(initiallyRead, 0)
+        await app.confirm()?.value
+        XCTAssertNotNil(app.appInfo)
+
+        let selection = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: selection)
+        let beforeConfirm = await cacheProbe.count
+        XCTAssertEqual(beforeConfirm, 0)
+        let observing = try XCTUnwrap(cache.confirm())
+        XCTAssertNil(cache.confirm())
+        await observing.value
+        guard case .observed(.empty) = cache.phase else {
+            return XCTFail("正式区块应接收单次空观察，不投放到候选列表")
+        }
+        let confirmed = await cacheProbe.count
+        XCTAssertEqual(confirmed, 1)
+        XCTAssertEqual(samples.loadState, .unselected)
+
+        try switchCacheSource(in: host, to: 0)
+        XCTAssertNil(app.appInfo)
+        try switchCacheSource(in: host, to: 1)
+        guard case .idle = cache.phase else { return XCTFail("离开后不能显示旧结果") }
+        cache.chooseDirectory(root, request: selection)
+        XCTAssertNil(cache.confirm())
+        XCTAssertFalse(window.isKeyWindow || window.isVisible)
+    }
+
+    @MainActor
+    func testCacheChangeAndLeaveDiscardLateObservation() async throws {
+        let app = SelectedLocalAppPreviewController { _ in
+            .init(name: "Fixture App", bundleID: "com.example.fixture", version: nil)
+        }
+        let gate = BoundedLeftoversGate<SelectedCacheNameObservation.Outcome>()
+        let called = BoundedLeftoversGate<Void>()
+        let cache = LeftoversCachePreviewController(app: app) { _, _ in
+            called.complete(with: .success(()))
+            return (try? await withCheckedThrowingContinuation { gate.register($0) }) ?? .unavailable
+        }
+        defer { gate.complete(with: .success(.empty)) }
+        let root = URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true)
+        app.choose(URL(fileURLWithPath: "/Fixture/App.app", isDirectory: true))
+        await app.confirm()?.value
+        let first = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: first)
+        let inFlight = try XCTUnwrap(cache.confirm())
+        try await awaitBoundedLeftoversGate(gate: called, timeoutMessage: "等待观察开始", timeoutSeconds: 2) { nil }
+
+        let replace = try XCTUnwrap(cache.prepareDirectorySelection())
+        cache.chooseDirectory(root, request: first)
+        XCTAssertNil(cache.confirm())
+        cache.chooseDirectory(root, request: replace)
+        cache.leave()
+        gate.complete(with: .success(.empty))
+        await inFlight.value
+        guard case .idle = cache.phase else { return XCTFail("迟到结果不能恢复已离开的旧会话") }
+        XCTAssertNil(app.appInfo)
+    }
+
+    @MainActor
+    func testCacheMessagesKeepUnknownAndEmptySeparateInBothLanguages() {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans), catalog: LocalizedCatalog.load()
+        )
+        let page = LeftoversReadOnlyHostPage(
+            fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)), localization: localization
+        )
+        let root = SelectedCacheNameObservation.RootObservation(
+            path: "/Fixture/Library/Caches", identity: .init(volumeID: 1, fileID: 2), volumeUUID: UUID()
+        )
+        let match = SelectedCacheNameObservation.Outcome.unverifiedNameMatch(
+            .init(generation: UUID(), root: root, name: "com.example.fixture", path: root.path + "/com.example.fixture")
+        )
+        for language in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(language)
+            XCTAssertEqual(page.cacheEvidenceMessage(.empty), language == .en
+                ? "No matching folder was shown in this check." : "本次未显示匹配目录")
+            XCTAssertEqual(page.cacheEvidenceMessage(match), language == .en
+                ? "Matching name only. Ownership and whether this is a leftover are unverified."
+                : "仅名称匹配，未核实归属或是否为残留。")
+            let outcomes: [SelectedCacheNameObservation.Outcome] = [
+                .empty, .incomplete, .cancelled, .unavailable, .invalidated, match
+            ]
+            XCTAssertEqual(Set(outcomes.map(page.cacheEvidenceMessage)).count, outcomes.count)
+            XCTAssertTrue(page.visibleRows.isEmpty)
+        }
+    }
+
+    @MainActor
+    private func switchCacheSource(in parent: NSView, to index: Int) throws {
+        func find(_ view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl, control.segmentCount == 2,
+               control.label(forSegment: 1) == "Local cache names" { return control }
+            return view.subviews.lazy.compactMap { find($0) }.first
+        }
+        let picker = try XCTUnwrap(find(parent))
+        picker.selectedSegment = index
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(picker.action), to: picker.target, from: picker))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        parent.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
     private func assertMountsOffscreen(_ page: LeftoversReadOnlyHostPage, file: StaticString = #filePath, line: UInt = #line) {
         let host = NSHostingView(rootView: page)
         host.frame = NSRect(x: 0, y: 0, width: 960, height: 640)
@@ -788,4 +928,10 @@ private final class SuspendingLeftoversSnapshotProvider: LeftoversReadOnlySnapsh
         }
         gate?.complete(with: .success(snapshot))
     }
+}
+
+
+private actor CachePageProbe {
+    private(set) var count = 0
+    func record() { count += 1 }
 }

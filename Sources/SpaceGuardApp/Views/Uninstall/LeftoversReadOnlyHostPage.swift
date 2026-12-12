@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import SpaceGuardCore
@@ -610,18 +611,115 @@ struct LeftoversReadOnlyRowPresentation: Identifiable, Equatable {
     }
 }
 
+/// 本页专用的双确认协调器。仅显示同名观察，不向分类快照写入。
+@MainActor @Observable
+final class LeftoversCachePreviewController {
+    enum Phase {
+        case idle, awaiting(URL), observing, observed(SelectedCacheNameObservation.Outcome)
+    }
+
+    let app: SelectedLocalAppPreviewController
+    private var currentPhase: Phase = .idle
+    private var selectedAppGeneration: UUID?
+    var phase: Phase {
+        guard let selectedAppGeneration, selectedAppGeneration == confirmedApp?.0 else { return .idle }
+        return currentPhase
+    }
+    private var generation = UUID()
+    @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private let observe: @Sendable (String, URL) async -> SelectedCacheNameObservation.Outcome
+
+    init(
+        app: SelectedLocalAppPreviewController = .init(),
+        observe: @escaping @Sendable (String, URL) async -> SelectedCacheNameObservation.Outcome = LeftoversCachePreviewController.observeNames
+    ) {
+        self.app = app
+        self.observe = observe
+    }
+
+    private nonisolated static func observeNames(
+        bundleID: String, root: URL
+    ) async -> SelectedCacheNameObservation.Outcome {
+        let source = SelectedCacheNameObservation(confirmedBundleID: bundleID, confirmedDirectory: root)
+        return await source.observe()
+    }
+
+    private var confirmedApp: (UUID, String)? {
+        guard case let .loaded(appGeneration, info) = app.phase else { return nil }
+        return (appGeneration, info.bundleID)
+    }
+
+    func prepareDirectorySelection() -> UUID? {
+        clear()
+        guard let (appGeneration, _) = confirmedApp else { return nil }
+        selectedAppGeneration = appGeneration
+        return generation
+    }
+
+    func chooseDirectory(_ root: URL?, request: UUID) {
+        guard request == generation, let selectedAppGeneration, selectedAppGeneration == confirmedApp?.0,
+              case .idle = phase else { return }
+        guard let root else { currentPhase = .observed(.cancelled); return }
+        // 选择回调只记录 URL；实际限定根的核验与元数据读取仅在确认后的来源执行。
+        currentPhase = .awaiting(root)
+    }
+
+    @discardableResult
+    func confirm() -> Task<Void, Never>? {
+        guard case let .awaiting(root) = phase, let (appGeneration, bundleID) = confirmedApp else { return nil }
+        let captured = generation
+        currentPhase = .observing
+        let task = Task { [weak self, observe] in
+            guard !Task.isCancelled else { return }
+            let result = await observe(bundleID, root)
+            guard !Task.isCancelled, let self, self.generation == captured,
+                  self.confirmedApp?.0 == appGeneration else { return }
+            self.worker = nil
+            self.currentPhase = .observed(result)
+        }
+        worker = task
+        return task
+    }
+
+    func cancel() {
+        clear()
+        selectedAppGeneration = confirmedApp?.0
+        currentPhase = .observed(.cancelled)
+    }
+
+    func clear() {
+        generation = UUID()
+        worker?.cancel()
+        worker = nil
+        selectedAppGeneration = nil
+        currentPhase = .idle
+    }
+
+    func leave() {
+        clear()
+        app.cancel()
+    }
+}
+
 struct LeftoversReadOnlyHostPage: View {
     let localization: LocalizationController
 
     @State private var viewModel: LeftoversReadOnlyHostViewModel
+    @State private var cachePreview: LeftoversCachePreviewController
+    @State private var source: Source = .example
+    @State private var cachePanel: NSOpenPanel?
+
+    private enum Source: Hashable { case example, local }
 
     init(
         fdaChecker _: FDAChecker, // 保留原入口兼容；离线残留页不读取或请求权限。
         localization: LocalizationController,
-        viewModel: LeftoversReadOnlyHostViewModel = LeftoversReadOnlyHostViewModel()
+        viewModel: LeftoversReadOnlyHostViewModel = LeftoversReadOnlyHostViewModel(),
+        cachePreview: LeftoversCachePreviewController = .init()
     ) {
         self.localization = localization
         self._viewModel = State(initialValue: viewModel)
+        self._cachePreview = State(initialValue: cachePreview)
     }
 
     private var isEnglish: Bool {
@@ -655,10 +753,106 @@ struct LeftoversReadOnlyHostPage: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
 
-                readOnlyGuardBanner
-                contentSection
+                Picker(isEnglish ? "Source" : "来源", selection: $source) {
+                    Text(isEnglish ? "Offline sample" : "离线示例").tag(Source.example)
+                    Text(isEnglish ? "Local cache names" : "本机缓存名称").tag(Source.local)
+                }
+                .pickerStyle(.segmented)
+
+                if source == .example {
+                    readOnlyGuardBanner
+                    contentSection
+                } else {
+                    localCacheSection
+                }
             }
             .padding(24)
+        }
+        .onChange(of: source) { _, newSource in
+            if newSource == .example { leaveLocalCache() }
+            else { viewModel.clearSelection() }
+        }
+        .onDisappear { leaveLocalCache() }
+    }
+
+    private func leaveLocalCache() {
+        closeCachePanel()
+        cachePreview.leave()
+    }
+
+    private func closeCachePanel() {
+        let active = cachePanel
+        cachePanel = nil
+        active?.cancel(nil)
+    }
+
+    private var localCacheSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isEnglish ? "Read only: inspect names one level below your local Library/Caches folder after two confirmations. No file contents, ownership check or cleanup."
+                 : "只读：分别确认应用与本机 Library/Caches 目录后，仅查看一层名称。不读取文件内容，不判断归属，不提供清理。")
+                .foregroundStyle(.secondary)
+
+            SelectedLocalAppPreviewPage(controller: cachePreview.app, embedded: true) {
+                closeCachePanel()
+                cachePreview.clear()
+            }
+            if cachePreview.app.appInfo != nil {
+                Button(isEnglish ? "Choose local cache folder" : "选择本机缓存目录", action: pickCache)
+                    .disabled(cachePanel != nil)
+                switch cachePreview.phase {
+                case .idle: EmptyView()
+                case let .awaiting(url):
+                    Text(verbatim: url.path).textSelection(.enabled)
+                    HStack {
+                        Button(isEnglish ? "Confirm read-only name check" : "确认只读名称检查") {
+                            cachePreview.confirm()
+                        }
+                        Button(isEnglish ? "Cancel" : "取消") { cachePreview.cancel() }
+                    }
+                case .observing:
+                    ProgressView().controlSize(.small)
+                    Button(isEnglish ? "Cancel check" : "取消检查") { cachePreview.cancel() }
+                case let .observed(outcome):
+                    localCacheEvidence(outcome)
+                }
+            }
+        }
+    }
+
+    func cacheEvidenceMessage(_ outcome: SelectedCacheNameObservation.Outcome) -> String {
+        switch outcome {
+        case .unverifiedNameMatch:
+            isEnglish ? "Matching name only. Ownership and whether this is a leftover are unverified."
+                      : "仅名称匹配，未核实归属或是否为残留。"
+        case .empty: isEnglish ? "No matching folder was shown in this check." : "本次未显示匹配目录"
+        case .incomplete: isEnglish ? "The folder could not be checked completely." : "目录观测不完整"
+        case .cancelled: isEnglish ? "Check cancelled." : "已取消检查"
+        case .invalidated: isEnglish ? "The selected scope changed. Choose the folder again." : "所选范围已失效，请重新选择目录"
+        case .unavailable: isEnglish ? "Check unavailable. Choose your local Library/Caches folder." : "无法检查，请选择本机 Library/Caches 目录"
+        }
+    }
+
+    @ViewBuilder
+    private func localCacheEvidence(_ outcome: SelectedCacheNameObservation.Outcome) -> some View {
+        Text(verbatim: cacheEvidenceMessage(outcome))
+        if case let .unverifiedNameMatch(match) = outcome {
+            Text(verbatim: match.path).textSelection(.enabled)
+        }
+    }
+
+    private func pickCache() {
+        guard cachePanel == nil, let request = cachePreview.prepareDirectorySelection() else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.treatsFilePackagesAsDirectories = false
+        picker.resolvesAliases = false
+        picker.allowsMultipleSelection = false
+        cachePanel = picker
+        picker.begin { response in
+            guard cachePanel === picker else { return }
+            cachePanel = nil
+            cachePreview.chooseDirectory(response == .OK ? picker.url : nil, request: request)
         }
     }
 
@@ -680,18 +874,20 @@ struct LeftoversReadOnlyHostPage: View {
 
             Spacer()
 
-            Button(isEnglish ? "Load Sample Leftovers" : "加载离线示例残留快照") {
-                Task { await viewModel.loadSamplePreview() }
-            }
-            .buttonStyle(.borderedProminent)
-
-            if case .unselected = viewModel.loadState {
-                EmptyView()
-            } else {
-                Button(isEnglish ? "Clear" : "清除预览") {
-                    viewModel.clearSelection()
+            if source == .example {
+                Button(isEnglish ? "Load Sample Leftovers" : "加载离线示例残留快照") {
+                    Task { await viewModel.loadSamplePreview() }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
+
+                if case .unselected = viewModel.loadState {
+                    EmptyView()
+                } else {
+                    Button(isEnglish ? "Clear" : "清除预览") {
+                        viewModel.clearSelection()
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
         }
     }
