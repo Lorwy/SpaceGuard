@@ -532,6 +532,65 @@ final class ExecutionTests: XCTestCase {
         try await undoActor.close()
     }
 
+    func testUndoRejectsUninstallBeforeAnyPathCheckAndPreservesHistory() async throws {
+        // 临时账本只登记合成终态；所有路径和还原均交给内存替身。
+        struct ForbiddenIO: ReadOnlyTargetProbing, UndoDestinationChecking, UndoRestoreAdapting {
+            func probe(item: OperationManifestItem) throws -> LiveTargetObservation? {
+                XCTFail("卸载记录不得探测路径")
+                return nil
+            }
+            func validateDestinationSafeForRestore(originalPath: String, trashPath: String) throws {
+                XCTFail("卸载记录不得检查还原目的地")
+            }
+            func restoreItem(from trashPath: String, to originalPath: String) throws {
+                XCTFail("卸载记录不得调用还原")
+            }
+        }
+        let env = try makeTestEnvironment()
+        let ledger = try FeatureLedger(databaseURL: env.databaseURL)
+        let journal = ReconciliationJournal(journalURL: ReconciliationJournal.defaultURL(forDatabaseURL: env.databaseURL))
+        for (index, kind) in OperationType.allCases.enumerated() {
+            let path = "\(Self.testHome)/Library/Caches/com.example/sample-\(index)"
+            let trash = "\(Self.testHome)/.Trash/sample-\(index)"
+            let identity = FileIdentity(volumeID: 1, fileID: UInt64(index + 100))
+            let item = OperationManifestItem(identity: identity, canonicalPath: path, fileType: .directory,
+                                             logicalBytes: 100, modifiedAt: Self.baseDate, riskLevel: .r2,
+                                             ruleID: "synthetic")
+            let manifest = OperationManifest(operationType: kind, items: [item])
+            let outcome = OperationItemOutcome(itemID: item.id, status: .completed, trashPath: trash)
+            try await ledger.storeOperationManifest(manifest)
+            try await ledger.recordOperationProgress(id: manifest.id, outcomes: [outcome],
+                                                     finalStatus: .completed, measuredFreedBytes: nil)
+            if kind == .uninstall {
+                let before = try await ledger.operation(id: manifest.id)
+                XCTAssertEqual(before?.outcomes, [outcome])
+                let undo = try UndoExecutorActor(
+                    databaseURL: env.databaseURL, restoreAdapter: ForbiddenIO(), probe: ForbiddenIO(),
+                    destinationChecker: ForbiddenIO(), reconciliationJournal: journal, denylist: env.denylist
+                )
+                do {
+                    _ = try await undo.restore(operationID: manifest.id, itemID: item.id)
+                    XCTFail("卸载事务不得进入通用还原")
+                } catch SpaceGuardError.storageError(let reason) {
+                    XCTAssertTrue(reason.contains("卸载"))
+                }
+                try await undo.close()
+                let after = try await ledger.operation(id: manifest.id)
+                XCTAssertEqual(after, before)
+            } else {
+                env.fs.putFile(path: trash, fileID: identity.fileID, fileType: .directory,
+                               size: 100, modifiedAt: Self.baseDate)
+                let undo = try makeUndoExecutor(env: env)
+                let result = try await undo.restore(operationID: manifest.id, itemID: item.id)
+                XCTAssertEqual(result.status, .restored)
+                XCTAssertTrue(env.fs.exists(at: path))
+                try await undo.close()
+            }
+            XCTAssertTrue(try journal.records(forOperationID: manifest.id).isEmpty)
+        }
+        try await ledger.close()
+    }
+
     func testUndoSuccessAndDestinationConflictChecks() async throws {
         let env = try makeTestEnvironment()
         let file1 = "/Users/alice/Library/Caches/com.example/undo-ok.bin"
