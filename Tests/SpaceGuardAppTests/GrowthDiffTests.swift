@@ -218,7 +218,9 @@ final class GrowthDiffTests: XCTestCase {
         let summary = try XCTUnwrap(controller.summary)
         XCTAssertEqual(summary.allocatedBytes, 8192)
         XCTAssertEqual(summary.capturedAt, current)
-        guard case let .measured(rows, 0, period) = summary.comparison else {
+        let period = try XCTUnwrap(summary.period)
+        XCTAssertEqual(period.rootDeltaBytes, 4096)
+        guard case let .measured(rows, 0) = summary.comparison else {
             return XCTFail("已保存快照应提供可比较排行")
         }
         XCTAssertEqual(period.baselineAt, current.addingTimeInterval(-7200))
@@ -232,6 +234,8 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertNil(controller.summary)
         await longer.value
         XCTAssertEqual(controller.summary?.comparison, .noBaseline)
+        XCTAssertNil(controller.summary?.period)
+        XCTAssertEqual(controller.summary?.rootChangeText(isEnglish: true), "Unknown")
         XCTAssertEqual(controller.summary?.allocatedBytes, 8192)
 
         let other = fixture.home.appendingPathComponent("other", isDirectory: true)
@@ -266,7 +270,8 @@ final class GrowthDiffTests: XCTestCase {
         controller.select(fixture.root)
         let read = try XCTUnwrap(controller.readSaved())
         await read.value
-        guard case let .measured(rows, 0, period) = controller.summary?.comparison else {
+        let period = try XCTUnwrap(controller.summary?.period)
+        guard case let .measured(rows, 0) = controller.summary?.comparison else {
             return XCTFail("应有可比较的精确窗口")
         }
         XCTAssertEqual(rows.map(\.deltaBytes), [100])
@@ -3633,19 +3638,20 @@ extension GrowthDiffTests {
 
     private func rankingBatch(
         _ rows: [RankingMeasurement], id: Int64 = 1, root: String = "/fixture",
-        threshold: Int64 = 10, volume: UUID? = nil, missingAccess: Int64 = 0
+        threshold: Int64 = 10, volume: UUID? = nil, missingAccess: Int64 = 0, rootBytes: Int64? = nil
     ) -> ScanSnapshotBatch {
         let date = Date(timeIntervalSince1970: 1_800_000_000 + Double(id) * 7200)
         let chosenVolume = volume ?? volumeA
         let rootIdentity = FileIdentity(volumeID: 42, fileID: 1)
-        let input = [RankingMeasurement(root, 1, 5_000 + id)] + rows
+        let amount = rootBytes ?? (5_000 + id)
+        let input = [RankingMeasurement(root, 1, amount >= threshold ? amount : nil)] + rows
         func identity(_ measurement: RankingMeasurement) -> FileIdentity {
             FileIdentity(volumeID: 42, fileID: measurement.identity)
         }
         return ScanSnapshotBatch(
             scan: Scan(id: id, rootPath: root, volumeUUID: chosenVolume, startedAt: date, finishedAt: date,
                        inaccessibleCount: missingAccess, status: .completed),
-            coverage: .init(volumeUUID: chosenVolume, rootIdentity: rootIdentity, rootAllocatedBytes: 5_000 + id,
+            coverage: .init(volumeUUID: chosenVolume, rootIdentity: rootIdentity, rootAllocatedBytes: amount,
                             minimumAllocatedBytes: threshold, directoryCount: input.count),
             directories: input.map { .init(path: $0.path, identity: identity($0)) },
             snapshots: input.compactMap { row in
@@ -3654,6 +3660,83 @@ extension GrowthDiffTests {
                 }
             }
         )
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewFilesOnlyReportsSignedChangesWithoutRanking() throws {
+        let baseline = rankingBatch([], rootBytes: 4096)
+        for delta in [Int64(4096), 0, -4096] {
+            let current = rankingBatch([], id: 2, rootBytes: 4096 + delta)
+            let summary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(
+                from: .comparison(current: current, baseline: baseline, actualSpan: 7200), window: .oneHour
+            ))
+            XCTAssertEqual(summary.comparison, .insufficient)
+            let period = try XCTUnwrap(summary.period)
+            XCTAssertEqual(period.rootDeltaBytes, delta)
+            XCTAssertEqual(period.baselineAt, baseline.scan.finishedAt)
+            XCTAssertEqual(period.actualSpan, 7200)
+            XCTAssertTrue(period.isOlderThanWindow)
+            for english in [true, false] {
+                let value = summary.rootChangeText(isEnglish: english)
+                if delta == 0 {
+                    XCTAssertEqual(value, english ? "Unchanged (0 B)" : "不变（0 B）")
+                } else {
+                    XCTAssertTrue(value.hasPrefix(delta > 0 ? "+" : "-"))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewUnavailableChildrenAndBelowThresholdRootsUseProvenAmounts() throws {
+        let baseline = rankingBatch([.init("/fixture/old", 2, nil)], rootBytes: 7)
+        let current = rankingBatch([.init("/fixture/new", 3, nil)], id: 2, rootBytes: 9)
+        let summary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(
+            from: .comparison(current: current, baseline: baseline, actualSpan: 7200), window: .oneHour
+        ))
+        XCTAssertEqual(summary.comparison, .insufficient)
+        XCTAssertEqual(summary.period?.rootDeltaBytes, 2)
+        XCTAssertEqual(summary.allocatedBytes, 9)
+        let child = RankingMeasurement("/fixture/stable", 4, 200)
+        let stable = try XCTUnwrap(SelectedDirectoryOverviewController.summary(
+            from: .comparison(current: rankingBatch([child], id: 2), baseline: rankingBatch([child]), actualSpan: 7200),
+            window: .oneHour
+        ))
+        XCTAssertEqual(stable.comparison, .measured(rows: [], unmeasured: 0))
+        XCTAssertEqual(stable.period?.rootDeltaBytes, 1)
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewRejectsMissingOrConflictingRootEvenWhenChildrenMatch() throws {
+        let current = rankingBatch([.init("/fixture/a", 2, 500)], id: 2)
+        let valid = rankingBatch([.init("/fixture/a", 2, 100)])
+        let missingRoot = ScanSnapshotBatch(scan: valid.scan, coverage: valid.coverage,
+            directories: Array(valid.directories.dropFirst()), snapshots: valid.snapshots)
+        let missingSize = ScanSnapshotBatch(scan: valid.scan, coverage: valid.coverage,
+            directories: valid.directories, snapshots: Array(valid.snapshots.dropFirst()))
+        let duplicate = ScanSnapshotBatch(scan: valid.scan, coverage: valid.coverage,
+            directories: valid.directories, snapshots: valid.snapshots + valid.snapshots)
+        let mismatch = ScanSnapshotBatch(scan: valid.scan, coverage: valid.coverage,
+            directories: valid.directories, snapshots: rankingBatch([], rootBytes: 1234).snapshots)
+        for baseline in [missingRoot, missingSize, duplicate, mismatch, rankingBatch([], volume: volumeB),
+                         rankingBatch([], root: "/elsewhere"), rankingBatch([], missingAccess: 1),
+                         rankingBatch([], threshold: 100)] {
+            let summary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(
+                from: .comparison(current: current, baseline: baseline, actualSpan: 7200), window: .oneHour
+            ))
+            XCTAssertEqual(summary.comparison, .insufficient)
+            XCTAssertNil(summary.period)
+            XCTAssertEqual(summary.rootChangeText(isEnglish: false), "未知")
+            XCTAssertEqual(summary.rootChangeText(isEnglish: true), "Unknown")
+        }
+        XCTAssertNil(SelectedDirectoryOverviewController.summary(
+            from: .comparison(current: missingSize, baseline: valid, actualSpan: 7200), window: .oneHour
+        ))
+        for span in [Double.nan, 3600, 7201] {
+            XCTAssertNil(SelectedDirectoryOverviewController.summary(
+                from: .comparison(current: current, baseline: valid, actualSpan: span), window: .oneHour
+            )?.period)
+        }
     }
 
     func testSelectedDirectoryRankingOrdersVerifiedGrowthAndDoesNotAddParentOrInventChanges() {
