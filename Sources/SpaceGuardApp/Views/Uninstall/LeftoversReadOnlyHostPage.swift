@@ -614,8 +614,14 @@ struct LeftoversReadOnlyRowPresentation: Identifiable, Equatable {
 /// 本页专用的双确认协调器。仅显示同名观察，不向分类快照写入。
 @MainActor @Observable
 final class LeftoversCachePreviewController {
+    struct Selection: Equatable {
+        let appGeneration: UUID
+        let directoryGeneration: UUID
+        let root: URL
+    }
+
     enum Phase {
-        case idle, awaiting(URL), observing, observed(SelectedCacheNameObservation.Outcome)
+        case idle, awaiting(Selection), observing(Selection), observed(SelectedCacheNameObservation.Outcome)
     }
 
     let app: SelectedLocalAppPreviewController
@@ -661,18 +667,19 @@ final class LeftoversCachePreviewController {
               case .idle = phase else { return }
         guard let root else { currentPhase = .observed(.cancelled); return }
         // 选择回调只记录 URL；实际限定根的核验与元数据读取仅在确认后的来源执行。
-        currentPhase = .awaiting(root)
+        currentPhase = .awaiting(.init(appGeneration: selectedAppGeneration, directoryGeneration: request, root: root))
     }
 
     @discardableResult
-    func confirm() -> Task<Void, Never>? {
-        guard case let .awaiting(root) = phase, let (appGeneration, bundleID) = confirmedApp else { return nil }
-        let captured = generation
-        currentPhase = .observing
+    func confirm(_ selection: Selection) -> Task<Void, Never>? {
+        guard case let .awaiting(displayed) = phase, displayed == selection,
+              let (appGeneration, bundleID) = confirmedApp, appGeneration == selection.appGeneration,
+              generation == selection.directoryGeneration else { return nil }
+        currentPhase = .observing(selection)
         let task = Task { [weak self, observe] in
             guard !Task.isCancelled else { return }
-            let result = await observe(bundleID, root)
-            guard !Task.isCancelled, let self, self.generation == captured,
+            let result = await observe(bundleID, selection.root)
+            guard !Task.isCancelled, let self, self.generation == selection.directoryGeneration,
                   self.confirmedApp?.0 == appGeneration else { return }
             self.worker = nil
             self.currentPhase = .observed(result)
@@ -681,7 +688,13 @@ final class LeftoversCachePreviewController {
         return task
     }
 
-    func cancel() {
+    func cancel(_ selection: Selection) {
+        switch phase {
+        case let .awaiting(current), let .observing(current):
+            guard current == selection else { return }
+        case .idle, .observed:
+            return
+        }
         clear()
         selectedAppGeneration = confirmedApp?.0
         currentPhase = .observed(.cancelled)
@@ -810,17 +823,17 @@ struct LeftoversReadOnlyHostPage: View {
                     .disabled(cachePanel != nil)
                 switch cachePreview.phase {
                 case .idle: EmptyView()
-                case let .awaiting(url):
-                    Text(verbatim: url.path).textSelection(.enabled)
+                case let .awaiting(selection):
+                    Text(verbatim: selection.root.path).textSelection(.enabled)
                     HStack {
                         Button(isEnglish ? "Confirm read-only name check" : "确认只读名称检查") {
-                            cachePreview.confirm()
+                            cachePreview.confirm(selection)
                         }
-                        Button(isEnglish ? "Cancel" : "取消") { cachePreview.cancel() }
+                        Button(isEnglish ? "Cancel" : "取消") { cachePreview.cancel(selection) }
                     }
-                case .observing:
+                case let .observing(selection):
                     ProgressView().controlSize(.small)
-                    Button(isEnglish ? "Cancel check" : "取消检查") { cachePreview.cancel() }
+                    Button(isEnglish ? "Cancel check" : "取消检查") { cachePreview.cancel(selection) }
                 case let .observed(outcome):
                     localCacheEvidence(outcome)
                     Button(isEnglish ? "Clear check result" : "清除检查结果") { cachePreview.clear() }
