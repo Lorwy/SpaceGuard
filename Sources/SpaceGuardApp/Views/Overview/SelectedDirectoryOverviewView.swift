@@ -18,8 +18,15 @@ final class SelectedDirectoryOverviewController {
         let baselineAt: Date
         let actualSpan: TimeInterval
         let isOlderThanWindow: Bool
+        var isRecent: Bool = false
 
         func durationText(isEnglish: Bool) -> String {
+            if isRecent {
+                let value = actualSpan.formatted(
+                    .number.precision(.fractionLength(0...3)).locale(Locale(identifier: isEnglish ? "en" : "zh_CN"))
+                )
+                return value + (isEnglish ? " s" : " 秒")
+            }
             let locale = Locale(identifier: isEnglish ? "en" : "zh-Hans")
             var calendar = Calendar(identifier: .gregorian)
             calendar.locale = locale
@@ -57,31 +64,49 @@ final class SelectedDirectoryOverviewController {
     var phase: GrowthHistoryController.Phase { history.phase }
     var canRead: Bool { history.canUseSelection }
     var window: GrowthTimeWindow { history.window }
+    var recent: Bool { history.recent }
+    var mode: GrowthHistoryMode { history.mode }
 
     var summary: Summary? {
         guard phase == .historyLoaded else { return nil }
-        return Self.summary(from: history.result, window: window)
+        return Self.summary(from: history.result, mode: mode)
     }
 
     /// 根与子目录排行共用一次历史读取。无可比较子目录并不意味着根的证据缺失。
     static func summary(from result: ScanSnapshotHistoryRead?, window: GrowthTimeWindow) -> Summary? {
+        summary(from: result, mode: .fixed(window))
+    }
+
+    /// 支持固定时间档与「最近可比较快照」（≥1 秒）；最近模式不触发超过窗口 1.5 倍提示。
+    static func summary(from result: ScanSnapshotHistoryRead?, mode: GrowthHistoryMode) -> Summary? {
         switch result {
         case let .comparison(batch, baseline, span):
             guard let currentAt = verifiedRootTime(batch) else { return nil }
             guard batch.hasSameComparisonScope(as: baseline),
                   let baselineAt = verifiedRootTime(baseline),
-                  span.isFinite, span >= window.timeInterval,
+                  span.isFinite, span >= mode.minimumSpan,
                   currentAt.timeIntervalSince(baselineAt) == span else {
                 return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
                                comparison: .insufficient, period: nil)
             }
+            let isOlderThanWindow: Bool
+            let isRecent: Bool
+            switch mode {
+            case let .fixed(window):
+                isOlderThanWindow = span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
+                isRecent = false
+            case .recent:
+                isOlderThanWindow = false
+                isRecent = true
+            }
             let period = ComparisonPeriod(
                 rootDeltaBytes: batch.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes,
                 baselineAt: baselineAt, actualSpan: span,
-                isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
+                isOlderThanWindow: isOlderThanWindow,
+                isRecent: isRecent
             )
             let comparison: Comparison
-            if case let .measured(rows, _, omitted) = SelectedDirectoryGrowthRanking.from(result, window: window) {
+            if case let .measured(rows, _, omitted) = SelectedDirectoryGrowthRanking.from(result, mode: mode) {
                 comparison = .measured(rows: Array(rows.prefix(5)), unmeasured: omitted)
             } else {
                 comparison = .insufficient
@@ -121,8 +146,21 @@ final class SelectedDirectoryOverviewController {
 
     @discardableResult
     func changeWindow(_ next: GrowthTimeWindow) -> Task<Void, Never>? {
-        guard phase == .historyLoaded, next != history.window else { return nil }
+        guard phase == .historyLoaded, !history.recent, next != history.window else { return nil }
         history.window = next
+        worker?.cancel()
+        let task = Task { [history] in
+            guard !Task.isCancelled else { return }
+            await history.refresh()
+        }
+        worker = task
+        return task
+    }
+
+    @discardableResult
+    func setRecent(_ enabled: Bool) -> Task<Void, Never>? {
+        guard phase == .historyLoaded, enabled != history.recent else { return nil }
+        history.recent = enabled
         worker?.cancel()
         let task = Task { [history] in
             guard !Task.isCancelled else { return }
@@ -166,8 +204,16 @@ final class SelectedDirectoryOverviewController {
 struct SelectedDirectoryOverviewView: View {
     let isEnglish: Bool
 
-    @State private var controller = SelectedDirectoryOverviewController()
+    @State private var controller: SelectedDirectoryOverviewController
     @State private var folderPanel: NSOpenPanel?
+
+    init(
+        isEnglish: Bool,
+        controller: SelectedDirectoryOverviewController = SelectedDirectoryOverviewController()
+    ) {
+        self.isEnglish = isEnglish
+        self._controller = State(initialValue: controller)
+    }
 
     var body: some View {
         ScrollView {
@@ -188,11 +234,24 @@ struct SelectedDirectoryOverviewView: View {
                     Text(path).font(.callout.monospaced()).textSelection(.enabled)
                 }
                 if controller.phase == .historyLoaded {
-                    Picker(word("比较窗口", "Comparison window"), selection: Binding(
-                        get: { controller.window }, set: { controller.changeWindow($0) }
-                    )) {
-                        ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
-                    }.pickerStyle(.segmented)
+                    VStack(alignment: .leading) {
+                        Toggle(
+                            word("最近可比较快照", "Most recent comparable snapshot"),
+                            isOn: Binding(get: { controller.recent }, set: { controller.setRecent($0) })
+                        )
+                        if controller.recent {
+                            Text(word(
+                                "两次观察至少相隔 1 秒，无法核实的快照可能被跳过。",
+                                "At least 1 second apart. Unverified snapshots may be skipped."
+                            )).foregroundStyle(.secondary)
+                        } else {
+                            Picker(word("比较窗口", "Comparison window"), selection: Binding(
+                                get: { controller.window }, set: { controller.changeWindow($0) }
+                            )) {
+                                ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
+                            }.pickerStyle(.segmented)
+                        }
+                    }
                 }
                 if let summary = controller.summary {
                     details(summary)
@@ -232,9 +291,17 @@ struct SelectedDirectoryOverviewView: View {
         }
     }
 
+    private func observationTime(_ date: Date, precise: Bool) -> Text {
+        if precise {
+            return Text(date, format: .dateTime.year().month().day().hour().minute().second())
+        }
+        return Text(date, format: .dateTime)
+    }
+
     private func details(_ summary: SelectedDirectoryOverviewController.Summary) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LabeledContent(word("快照观测时间", "Snapshot observed")) { Text(summary.capturedAt, format: .dateTime) }
+        let precise = controller.recent || summary.period?.isRecent == true
+        return VStack(alignment: .leading, spacing: 8) {
+            LabeledContent(word("快照观测时间", "Snapshot observed")) { observationTime(summary.capturedAt, precise: precise) }
             LabeledContent(word("目录已分配用量", "Folder allocated usage")) {
                 Text(GrowthDiffViewModel.formatBytes(summary.allocatedBytes))
             }
@@ -245,7 +312,7 @@ struct SelectedDirectoryOverviewView: View {
                            value: summary.rootChangeText(isEnglish: isEnglish))
             if let period = summary.period {
                 LabeledContent(word("基线观测时间", "Baseline observed")) {
-                    Text(period.baselineAt, format: .dateTime)
+                    observationTime(period.baselineAt, precise: precise)
                 }
                 LabeledContent(word("实际比较跨度", "Actual comparison span"), value: period.durationText(isEnglish: isEnglish))
                 if period.isOlderThanWindow {
@@ -259,7 +326,10 @@ struct SelectedDirectoryOverviewView: View {
             Text(word("可比较子目录增长前五", "Top five comparable subfolder increases")).font(.headline)
             switch summary.comparison {
             case .noBaseline:
-                Text(word("该比较窗口没有历史基线。", "No historical baseline for this window."))
+                Text(controller.recent
+                     ? word("尚无与当前快照至少相隔 1 秒的旧快照。",
+                            "No earlier snapshot is at least 1 second apart.")
+                     : word("该比较窗口没有历史基线。", "No historical baseline for this window."))
             case .insufficient:
                 if summary.period != nil {
                     Text(word("没有证据充分的可排行子目录。", "No subfolders have enough evidence for ranking."))
