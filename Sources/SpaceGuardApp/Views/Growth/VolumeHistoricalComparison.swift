@@ -1,0 +1,239 @@
+import Foundation
+import SpaceGuardCore
+import SpaceGuardScanner
+import SpaceGuardStorage
+import SwiftUI
+
+/// 比较范围以卷身份和原始路径为准；当前历史格式只计分配字节。
+struct VolumeHistoryScope: Hashable, Sendable {
+    let volume: UUID?
+    let root: FileIdentity
+    let path: Data
+    let depth: Int
+    let revision: Int
+
+    init(_ target: VolumeScanTarget, depth: Int, revision: Int = 1) {
+        volume = target.volumeUUID
+        root = target.rootIdentity
+        path = Data(target.rootPath.utf8)
+        self.depth = depth
+        self.revision = revision
+    }
+
+    struct Header: Sendable, Equatable, Identifiable {
+        let id: Int64
+        let scope: VolumeHistoryScope
+        let start: Date
+        let end: Date
+        let count: Int
+    }
+
+    enum Unavailable: Error { case invalidPair, expired, invalidScope }
+
+    /// 不为列表读取任何明细。历史头上没有连续性标记，不据此推断持续监控。
+    func headers(_ history: DiskDepthHistory) async throws -> [Header] {
+        guard let volume, VolumeScan.depths.contains(depth), revision > 0 else {
+            throw Unavailable.invalidScope
+        }
+        let records = try await history.records()
+        let now = Date()
+        return records.compactMap { record -> Header? in
+            guard record.volumeUUID == volume, record.rootIdentity == root,
+                  path.elementsEqual(record.rootPath.utf8), record.depth == depth,
+                  record.exclusionRevision == revision, record.startedAt.timeIntervalSince1970.isFinite,
+                  record.finishedAt.timeIntervalSince1970.isFinite,
+                  record.startedAt <= record.finishedAt, record.finishedAt <= now else { return nil }
+            return Header(id: record.id, scope: self, start: record.startedAt, end: record.finishedAt, count: record.rowCount)
+        }.sorted { $0.end == $1.end ? $0.id > $1.id : $0.end > $1.end }
+    }
+
+    static func valid(_ old: Header, _ new: Header) -> Bool {
+        old.scope == new.scope && old.id != new.id && old.end <= new.start && old.end < new.end
+    }
+
+    /// 两端必须仍然存在且与选择时完全一致，过期时不得借用其他批次。
+    func compare(_ history: DiskDepthHistory, from old: Header, to new: Header) async throws
+        -> DiskDepthSnapshot.Difference {
+        guard Self.valid(old, new) else { throw Unavailable.invalidPair }
+        let options = try await headers(history)
+        guard options.contains(old), options.contains(new) else { throw Unavailable.expired }
+        try Task.checkCancellation()
+        let result = try await history.difference(from: old.id, to: new.id)
+        try Task.checkCancellation()
+        // 异步读期间可能清除或轮转，展示前再核对所选批次，不为查询建立新连接。
+        let current = try await headers(history)
+        guard current.contains(old), current.contains(new) else { throw Unavailable.expired }
+        return result
+    }
+}
+
+/// 传入正式守护页持有的同一历史库，切卷、深度或库实例时重置全部选择。
+struct VolumeHistoricalComparison: View {
+    let history: DiskDepthHistory
+    let target: VolumeScanTarget
+    let depth: Int
+    let english: Bool
+    var exclusionRevision = 1
+
+    var body: some View {
+        let scope = VolumeHistoryScope(target, depth: depth, revision: exclusionRevision)
+        VolumeHistoryPicker(history: history, scope: scope, english: english)
+            .id(scope)
+            .id(ObjectIdentifier(history))
+    }
+}
+
+private struct VolumeHistoryPicker: View {
+    typealias Header = VolumeHistoryScope.Header
+    let history: DiskDepthHistory
+    let scope: VolumeHistoryScope
+    let english: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var options = [Header]()
+    @State private var oldID: Int64?
+    @State private var newID: Int64?
+    @State private var diff: DiskDepthSnapshot.Difference?
+    @State private var page = 0
+    @State private var failed = false
+    @State private var busy = true
+    @State private var refresh = UUID()
+
+    private struct Request: Equatable {
+        let old: Int64?
+        let new: Int64?
+        let refresh: UUID
+    }
+
+    private var request: Request { Request(old: oldID, new: newID, refresh: refresh) }
+    private var old: Header? { options.first { $0.id == oldID } }
+    private var new: Header? { options.first { $0.id == newID } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(english ? "Snapshot comparison" : "历史快照对比").font(.headline)
+                Spacer()
+                Button(english ? "Reload" : "重新读取") {
+                    options = []
+                    oldID = nil
+                    newID = nil
+                    refresh = UUID()
+                    invalidate()
+                }
+                Button(english ? "Close" : "关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text(verbatim: String(decoding: scope.path, as: UTF8.self)).lineLimit(1).truncationMode(.middle)
+            Text(english ? "Depth \(scope.depth) · allocated bytes · exclusion revision \(scope.revision)"
+                         : "深度 \(scope.depth) · 已分配空间 · 排除规则版本 \(scope.revision)")
+            Text(english ? "Only the two observations are compared. Gaps between them cannot be ruled out."
+                         : "只对比两个采集时点，期间可能断档，不能推断连续变化。")
+                .foregroundStyle(.secondary)
+            if options.count >= 2 {
+                picker(english ? "Earlier" : "较早快照", $oldID)
+                picker(english ? "Later" : "较晚快照", $newID)
+            }
+            if failed {
+                Text(english ? "History unavailable or expired. Reload to choose again." : "历史不可用或已过期，请重新读取后选择。")
+            } else if busy {
+                ProgressView()
+            } else if options.count < 2 {
+                Text(english ? "At least two matching snapshots are required." : "同一范围和口径的快照不足两次。")
+            } else if let old, let new, !VolumeHistoryScope.valid(old, new) {
+                Text(english ? "Choose distinct, non-overlapping snapshots in time order."
+                             : "请选择不重复、时间先后正确且采集区间不重叠的快照。")
+            } else if let diff {
+                results(diff)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding()
+        .frame(minWidth: 620, minHeight: 420)
+        .task(id: request) { await load(request) }
+    }
+
+    private func picker(_ title: String, _ selection: Binding<Int64?>) -> some View {
+        Picker(title, selection: Binding(get: { selection.wrappedValue }, set: { value in
+            guard value != selection.wrappedValue else { return }
+            selection.wrappedValue = value
+            invalidate()
+        })) {
+            Text(english ? "Select…" : "请选择…").tag(nil as Int64?)
+            ForEach(options) { item in
+                Text(verbatim: "#\(item.id)  \(time(item.start)) → \(time(item.end))").tag(Optional(item.id))
+            }
+        }
+    }
+
+    private func time(_ value: Date) -> String {
+        value.formatted(.dateTime.year().month().day().hour().minute().second().secondFraction(.fractional(3)))
+    }
+
+    private func invalidate() {
+        diff = nil
+        page = 0
+        busy = true
+        failed = false
+    }
+
+    private func load(_ id: Request) async {
+        defer { if id == request && !Task.isCancelled { busy = false } }
+        do {
+            if options.isEmpty {
+                let values = try await scope.headers(history)
+                guard request == id, !Task.isCancelled else { return }
+                options = values
+            }
+            guard let old, let new, VolumeHistoryScope.valid(old, new) else { return }
+            let result = try await scope.compare(history, from: old, to: new)
+            guard request == id, !Task.isCancelled else { return }
+            diff = result
+        } catch {
+            guard request == id, !Task.isCancelled else { return }
+            failed = true
+        }
+    }
+
+    /// 不在主线程构造全量行或按名称重新分组；沿用存储层逐字节排序，按页展示。
+    @ViewBuilder private func results(_ result: DiskDepthSnapshot.Difference) -> some View {
+        let start = page * 100
+        let end = min(start + 100, result.changes.count)
+        HStack {
+            Text(english ? "Root net change:" : "根目录净变化：")
+            Text(result.rootNetBytes.map(signed) ?? (english ? "Partial coverage" : "覆盖不完整，未知"))
+            Spacer()
+            if result.changes.count > 100 {
+                Button(english ? "Previous" : "上一页") { page -= 1 }.disabled(page == 0)
+                Text("\(start + 1)–\(end) / \(result.changes.count)")
+                Button(english ? "Next" : "下一页") { page += 1 }.disabled(end == result.changes.count)
+            }
+        }
+        if result.changes.isEmpty {
+            Text(english ? "No recorded changes" : "没有已记录的变化")
+        } else {
+            List(start..<end, id: \.self) { index in
+                let change = result.changes[index]
+                HStack {
+                    Image(systemName: change.entry.kind == .directory ? "folder" : "doc")
+                    Text(verbatim: change.entry.relativePath).lineLimit(1).truncationMode(.middle)
+                        .help(change.entry.relativePath)
+                    Spacer()
+                    Text(describe(change.evidence)).monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private func signed(_ bytes: Int64) -> String {
+        (bytes > 0 ? "+" : "") + bytes.formatted() + " B"
+    }
+
+    private func describe(_ evidence: DiskDepthSnapshot.Change.Evidence) -> String {
+        switch evidence {
+        case .net(let n): return signed(n)
+        case .appeared(let n): return (english ? "Later only: " : "仅后次可见：") + n.formatted() + " B"
+        case .disappeared(let n): return (english ? "Earlier only: " : "仅前次可见：") + n.formatted() + " B"
+        case .unknown: return english ? "Unknown" : "未知"
+        case .replaced: return english ? "Replaced" : "对象已替换"
+        }
+    }
+}
