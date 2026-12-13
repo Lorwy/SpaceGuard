@@ -245,6 +245,7 @@ final class SelectedLocalAppPreviewController {
 
     private(set) var phase: Phase = .idle
     private(set) var snapshot: Snapshot?
+    private(set) var compared: SelectedAppsUsageController.Selection?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private let read: @Sendable (URL) async throws -> (SelectedLocalAppInfo, AppInstallationKey?)
@@ -309,6 +310,23 @@ final class SelectedLocalAppPreviewController {
 
     @discardableResult
     func confirm(_ confirmation: Confirmation) -> Task<Void, Never>? {
+        confirm(confirmation, expected: nil)
+    }
+
+    /// 比较页的“核对并查看”只允许重新读取这个副本。进入详情后仍需两次独立的卸载操作。
+    func openComparisonDetail(
+        from comparison: SelectedAppsUsageController, path: String, generation: UUID
+    ) -> Task<Void, Never>? {
+        guard phase == .idle, let row = comparison.takeSelection(at: path, generation: generation) else { return nil }
+        let url = URL(fileURLWithPath: row.app.path, isDirectory: true)
+        choose(url)
+        guard let pendingConfirmation else { return nil }
+        return confirm(pendingConfirmation, expected: row)
+    }
+
+    private func confirm(
+        _ confirmation: Confirmation, expected: SelectedAppsUsageController.Selection?
+    ) -> Task<Void, Never>? {
         // UI 传入显示时的确认；即使重新选的是相同路径，旧代次也没有效力。
         guard pendingConfirmation == confirmation else { return nil }
         let url = confirmation.url
@@ -319,6 +337,18 @@ final class SelectedLocalAppPreviewController {
             do {
                 let (info, installation) = try await read(url)
                 guard let self, self.generation == captured, !Task.isCancelled else { return }
+                if let expected {
+                    let key = expected.app.installation
+                    guard let installation, key == installation,
+                          key.bundleID.utf8.elementsEqual(installation.bundleID.utf8),
+                          key.bundleID.utf8.elementsEqual(info.bundleID.utf8),
+                          expected.app.path.utf8.elementsEqual(confirmation.path.utf8) else {
+                        self.phase = .unavailable
+                        self.worker = nil
+                        return
+                    }
+                    self.compared = expected
+                }
                 self.snapshot = installation.map { Snapshot(generation: captured, path: confirmation.path, installation: $0) }
                 self.phase = .loaded(captured, info)
                 self.worker = nil
@@ -337,6 +367,7 @@ final class SelectedLocalAppPreviewController {
         worker?.cancel()
         worker = nil
         snapshot = nil
+        compared = nil
         phase = .idle
     }
 }
@@ -381,7 +412,15 @@ struct SelectedLocalAppPreviewPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !embedded, let comparison {
-                SelectedAppsUsageView(controller: comparison) { self.comparison = nil }
+                SelectedAppsUsageView(controller: comparison, close: {
+                    guard self.comparison === comparison else { return }
+                    self.comparison = nil
+                }, openDetails: { path, generation in
+                    guard self.comparison === comparison, !uninstall.isSubmitting,
+                          controller.openComparisonDetail(from: comparison, path: path, generation: generation) != nil
+                    else { return }
+                    self.comparison = nil
+                })
             } else {
                 singleAppPage
             }
@@ -479,6 +518,13 @@ struct SelectedLocalAppPreviewPage: View {
             Text(verbatim: report.signatureStatus)
                 .foregroundStyle(.secondary)
             if !embedded {
+                if let compared = controller.compared {
+                    Text(verbatim: compared.usage?.label(isEnglish: report.isEnglish)
+                         ?? word("系统上次记录打开 · 未知", "System last recorded open · Unknown"))
+                    Text(word("仅为比较时该位置的系统记录，可能来自较早的副本。",
+                              "This record was captured at comparison time and may refer to an earlier copy at this location."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
                 uninstallControls
             }
