@@ -38,6 +38,12 @@ final class VolumeGrowthSession {
     private var current: VolumeSamplingCadence.Ticket?
     private var cadence = VolumeSamplingCadence()
     private var signals: VolumeRootSignals?
+    /// 当前库仍由本会话持有；只读查看不得关闭或二次打开它。
+    var savedHistoryRequest: VolumeColdHistory.Request? {
+        guard !running, !busy, historyEntry == nil, let target = model.target else { return nil }
+        return VolumeColdHistory.Request(id: generation, target: target, existing: history)
+    }
+
     private var history: DiskDepthHistory?
     private var baseline: DiskDepthSnapshot?
     private var ticker: Task<Void, Never>?
@@ -60,6 +66,7 @@ final class VolumeGrowthSession {
         historyEntry = nil
         failure = nil
         interrupted = false
+        generation = UUID()
         model.choose(url)
     }
 
@@ -272,6 +279,7 @@ final class VolumeGrowthSession {
     func closeHistory() async throws {
         guard !running else { return }
         let store = history
+        generation = UUID()
         history = nil
         historyEntry = nil
         try await store?.close()
