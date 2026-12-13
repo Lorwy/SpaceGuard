@@ -19,7 +19,7 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
 
         let controller = InstalledAppsListController(
             catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
-            spotlightLookup: { url in
+            spotlightReader: SelectedAppSpotlightReader(lookup: { url in
                 if url == fixture.oldApp {
                     return .init(path: url.path, bundleID: "com.example.old", lastOpened: oldestDate)
                 }
@@ -30,7 +30,7 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                     return .init(path: url.path, bundleID: "com.example.running", lastOpened: oldestDate.addingTimeInterval(-86_400))
                 }
                 return nil
-            },
+            }),
             runningBundleIDsProvider: { ["com.example.running"] },
             currentBundleID: "com.lorwy.SpaceGuard",
             currentBundlePath: nil,
@@ -92,7 +92,7 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         for language in ["zh-Hans", "en"] {
             let controller = InstalledAppsListController(
                 catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
-                spotlightLookup: { _ in nil },
+                spotlightReader: SelectedAppSpotlightReader(lookup: { _ in nil }),
                 runningBundleIDsProvider: { ["com.example.running"] },
                 currentBundleID: "com.lorwy.SpaceGuard",
                 currentBundlePath: nil
@@ -132,6 +132,161 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                 XCTAssertTrue(recognized.contains("liveworker"), "OCR 未识别到运行中应用名: \(recognized)")
             }
         }
+    }
+
+    func testCatalogSelectionRejectsReplacedCopyAtSamePathAndBlocksUninstall() async throws {
+        let fixture = try makeSyntheticAppsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+        let controller = InstalledAppsListController(
+            catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot]),
+            spotlightReader: SelectedAppSpotlightReader(lookup: { _ in nil }),
+            runningBundleIDsProvider: { [] },
+            currentBundleID: "com.lorwy.SpaceGuard",
+            currentBundlePath: nil
+        )
+        await controller.loadIfNeeded()?.value
+        let originalItem = try XCTUnwrap(controller.items.first { $0.entry.path == fixture.oldApp.path })
+
+        // 将同路径替换为不同物理对象的新副本（分别验证同 Bundle ID 与不同 Bundle ID）
+        for replacementBundleID in ["com.example.old", "com.example.replaced"] {
+            let backup = fixture.base.appendingPathComponent("backup-\(UUID().uuidString).app", isDirectory: true)
+            try FileManager.default.moveItem(at: fixture.oldApp, to: backup)
+            _ = try makeApp(
+                in: fixture.systemRoot,
+                folder: fixture.oldApp.lastPathComponent,
+                name: "OldTool",
+                bundleID: replacementBundleID,
+                version: "1.0"
+            )
+
+            let detail = SelectedLocalAppPreviewController()
+            let task = try XCTUnwrap(detail.selectFromCatalog(originalItem.asLastUseInstallation) { url in
+                try SelectedAppAutomaticPreview.inspect(
+                    url,
+                    spotlight: SelectedAppSpotlightReader(lookup: { _ in nil }),
+                    probe: { _ in .missing }
+                )
+            })
+            await task.value
+
+            XCTAssertEqual(detail.phase, .unavailable)
+            XCTAssertNil(detail.snapshot)
+            XCTAssertNil(detail.confirmedLocation)
+            XCTAssertNil(detail.automatic)
+
+            let uninstall = SingleAppUninstallController(applications: fixture.systemRoot, support: fixture.base)
+            uninstall.request(detail)
+            XCTAssertNil(uninstall.prompt)
+            XCTAssertEqual(uninstall.outcome, .notExecuted)
+        }
+    }
+
+    func testListControllerDowngradesLastOpenedToUnknownWhenSpotlightIdentityMismatchesCatalog() async throws {
+        let fixture = try makeSyntheticAppsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+        let ancientDate = now.addingTimeInterval(-86_400 * 100)
+        let validOldDate = now.addingTimeInterval(-86_400 * 5)
+
+        final class CallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [String: Int] = [:]
+            func next(for path: String) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let value = (counts[path] ?? 0) + 1
+                counts[path] = value
+                return value
+            }
+        }
+        let counter = CallCounter()
+        let realObserve = SelectedAppSpotlightReader().observe
+
+        let reader = SelectedAppSpotlightReader(
+            observe: { url in
+                let real = try realObserve(url)
+                if url == fixture.oldApp {
+                    // 用例 A：Spotlight 查询前后两次 observe 返回不同 fileID
+                    let call = counter.next(for: url.path)
+                    let modifiedKey = AppInstallationKey(
+                        volumeID: real.installation.volumeID,
+                        fileID: real.installation.fileID &+ UInt64(call),
+                        bundleID: real.installation.bundleID
+                    )
+                    return (real.info, modifiedKey)
+                }
+                if url == fixture.recentApp {
+                    // 用例 B：Spotlight 双次 observe 自身一致，但与 catalog 扫描的 fileID 不一致
+                    let replacedKey = AppInstallationKey(
+                        volumeID: real.installation.volumeID,
+                        fileID: real.installation.fileID &+ 9999,
+                        bundleID: real.installation.bundleID
+                    )
+                    return (real.info, replacedKey)
+                }
+                return real
+            },
+            lookup: { url in
+                if url == fixture.oldApp {
+                    return .init(path: url.path, bundleID: "com.example.old", lastOpened: ancientDate)
+                }
+                if url == fixture.recentApp {
+                    return .init(path: url.path, bundleID: "com.example.Editor", lastOpened: ancientDate)
+                }
+                if url == fixture.caseCopyApp {
+                    return .init(path: url.path, bundleID: "com.example.editor", lastOpened: validOldDate)
+                }
+                return nil
+            }
+        )
+
+        let controller = InstalledAppsListController(
+            catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
+            spotlightReader: reader,
+            runningBundleIDsProvider: { [] },
+            currentBundleID: "com.lorwy.SpaceGuard",
+            currentBundlePath: nil,
+            referenceDate: { (now, Calendar(identifier: .gregorian)) }
+        )
+        await controller.loadIfNeeded()?.value
+        let byPath = Dictionary(uniqueKeysWithValues: controller.items.map { ($0.entry.path, $0) })
+        XCTAssertEqual(try XCTUnwrap(byPath[fixture.oldApp.path]).lastUseRow.state, .unknown(.noRecord))
+        XCTAssertEqual(try XCTUnwrap(byPath[fixture.recentApp.path]).lastUseRow.state, .unknown(.noRecord))
+        XCTAssertEqual(try XCTUnwrap(byPath[fixture.caseCopyApp.path]).lastUseRow.state, .recordedLastOpened(validOldDate))
+
+        controller.sortMode = .leastRecentlyOpened
+        XCTAssertEqual(controller.filteredItems.first?.entry.path, fixture.caseCopyApp.path)
+    }
+
+    func testManualComparisonEntryIsReachableWithoutBreakingAutoListDefault() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let manualHost = NSHostingView(rootView: SelectedLocalAppPreviewPage(initialComparison: SelectedAppsUsageController()))
+        window.contentView = manualHost
+        manualHost.layoutSubtreeIfNeeded()
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+
+        let autoController = InstalledAppsListController(
+            catalog: LocalInstalledAppCatalog(roots: []),
+            spotlightReader: SelectedAppSpotlightReader(lookup: { _ in nil }),
+            runningBundleIDsProvider: { [] }
+        )
+        let autoHost = NSHostingView(rootView: InstalledAppsUninstallPage(catalogController: autoController))
+        window.contentView = autoHost
+        await autoController.loadIfNeeded()?.value
+        autoHost.layoutSubtreeIfNeeded()
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        XCTAssertEqual(autoController.phase, .loaded)
     }
 
     private func pumpMainRunLoop(seconds: TimeInterval) {

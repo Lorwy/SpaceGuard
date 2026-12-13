@@ -24,6 +24,14 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
     var isUninstallEligible: Bool {
         !isSystemProtected && !isCurrentApp && !isRunning
     }
+
+    var asLastUseInstallation: AppLastUseInstallation {
+        AppLastUseInstallation(
+            installation: entry.installation,
+            displayName: entry.info.name,
+            path: entry.path
+        )
+    }
 }
 
 /// 自动读取本机 `/Applications` 与 `~/Applications` 的列表状态机。
@@ -69,7 +77,7 @@ final class InstalledAppsListController {
     @ObservationIgnored private var worker: Task<Void, Never>?
 
     private let catalog: LocalInstalledAppCatalog
-    private let spotlightLookup: @Sendable (URL) -> SelectedAppSpotlightReader.Record?
+    private let spotlightReader: SelectedAppSpotlightReader
     private let runningBundleIDsProvider: @Sendable () -> Set<String>
     private let currentBundleID: String?
     private let currentBundlePath: String?
@@ -77,14 +85,14 @@ final class InstalledAppsListController {
 
     init(
         catalog: LocalInstalledAppCatalog = LocalInstalledAppCatalog(),
-        spotlightLookup: @escaping @Sendable (URL) -> SelectedAppSpotlightReader.Record? = SelectedAppSpotlightReader().lookup,
+        spotlightReader: SelectedAppSpotlightReader = SelectedAppSpotlightReader(),
         runningBundleIDsProvider: @escaping @Sendable () -> Set<String> = InstalledAppsListController.defaultRunningBundleIDs,
         currentBundleID: String? = Bundle.main.bundleIdentifier,
         currentBundlePath: String? = Bundle.main.bundleURL.path,
         referenceDate: @escaping @Sendable () -> (Date, Calendar) = { (.now, .current) }
     ) {
         self.catalog = catalog
-        self.spotlightLookup = spotlightLookup
+        self.spotlightReader = spotlightReader
         self.runningBundleIDsProvider = runningBundleIDsProvider
         self.currentBundleID = currentBundleID
         self.currentBundlePath = currentBundlePath
@@ -111,7 +119,7 @@ final class InstalledAppsListController {
         phase = .loading
 
         let catalog = self.catalog
-        let spotlightLookup = self.spotlightLookup
+        let spotlightReader = self.spotlightReader
         let runningProvider = self.runningBundleIDsProvider
         let currentBundleID = self.currentBundleID
         let currentBundlePath = self.currentBundlePath
@@ -141,13 +149,17 @@ final class InstalledAppsListController {
                     )
                     if isRunning {
                         evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
-                    } else if let record = spotlightLookup(appURL),
-                              record.path.utf8.elementsEqual(entry.path.utf8),
-                              record.bundleID.utf8.elementsEqual(entry.info.bundleID.utf8) {
+                    } else if let result = spotlightReader.read(appURL),
+                              result.installation.installation == entry.installation,
+                              result.installation.installation.bundleID.utf8.elementsEqual(entry.installation.bundleID.utf8),
+                              result.installation.path.utf8.elementsEqual(entry.path.utf8),
+                              result.installation.displayName.utf8.elementsEqual(entry.info.name.utf8),
+                              result.version.map({ Data($0.utf8) }) == entry.info.version.map({ Data($0.utf8) }),
+                              let date = result.date {
                         evidences.append(
                             AppLastUseEvidence(
                                 installation: entry.installation,
-                                kind: .lastOpened(record.lastOpened)
+                                kind: .lastOpened(date)
                             )
                         )
                     } else {
@@ -385,7 +397,8 @@ struct InstalledAppsUninstallPage: View {
     @State private var catalogController: InstalledAppsListController
     @State private var detailController: SelectedLocalAppPreviewController
     @State private var uninstall: SingleAppUninstallController
-    @State private var selectedAppPath: String?
+    @State private var selectedCatalogItem: InstalledAppListItem?
+    @State private var showingManualComparison = false
     @State private var panel: NSOpenPanel?
 
     init(
@@ -402,29 +415,54 @@ struct InstalledAppsUninstallPage: View {
         locale.language.languageCode?.identifier == "en"
     }
 
-    private var selectedListItem: InstalledAppListItem? {
-        guard let selectedAppPath else { return nil }
-        return catalogController.items.first { $0.entry.path.utf8.elementsEqual(selectedAppPath.utf8) }
+    /// 仅当详情页已完成核验且安装键与原始路径字节均与点击时锁定的列表条目完全一致，才允许复用列表衍生提示。
+    private var verifiedSelectedCatalogItem: InstalledAppListItem? {
+        guard let item = selectedCatalogItem,
+              let snapshot = detailController.snapshot,
+              let confirmedPath = detailController.confirmedLocation,
+              snapshot.installation == item.entry.installation,
+              confirmedPath.utf8.elementsEqual(item.entry.path.utf8),
+              snapshot.installation.bundleID.utf8.elementsEqual(item.entry.installation.bundleID.utf8) else {
+            return nil
+        }
+        return item
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerBar
-            controlsBar
-            if hasDiscoveryNotice {
-                discoveryNoticeBanner
+        Group {
+            if showingManualComparison {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Button(word("返回应用列表", "Back to Installed Apps")) {
+                            showingManualComparison = false
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    SelectedLocalAppPreviewPage(initialComparison: SelectedAppsUsageController())
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    headerBar
+                    controlsBar
+                    if hasDiscoveryNotice {
+                        discoveryNoticeBanner
+                    }
+                    Divider()
+                    contentArea
+                }
+                .padding(16)
             }
-            Divider()
-            contentArea
         }
-        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
             await catalogController.loadIfNeeded()?.value
         }
         .onChange(of: uninstall.outcome) { _, outcome in
-            if outcome == .movedToSystemTrash, let path = selectedAppPath {
-                catalogController.removeItem(atPath: path)
+            if outcome == .movedToSystemTrash, let item = selectedCatalogItem {
+                catalogController.removeItem(atPath: item.entry.path)
+                selectedCatalogItem = nil
             }
         }
         .onDisappear {
@@ -464,6 +502,15 @@ struct InstalledAppsUninstallPage: View {
                 catalogController.reload()
             }
             .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
+
+            Button(word("手选比较", "Compare Manually")) {
+                guard !uninstall.isSubmitting, panel == nil else { return }
+                uninstall.invalidate()
+                detailController.cancel()
+                selectedCatalogItem = nil
+                showingManualComparison = true
+            }
+            .disabled(panel != nil || uninstall.isSubmitting)
 
             Button(word("选择其他位置…", "Choose Other Location…"), action: pickCustomApp)
                 .disabled(panel != nil || uninstall.isSubmitting)
@@ -600,7 +647,7 @@ struct InstalledAppsUninstallPage: View {
     }
 
     private func appRowButton(_ item: InstalledAppListItem) -> some View {
-        let isSelected = selectedAppPath?.utf8.elementsEqual(item.entry.path.utf8) == true
+        let isSelected = selectedCatalogItem?.entry.path.utf8.elementsEqual(item.entry.path.utf8) == true
         return Button {
             selectApp(item)
         } label: {
@@ -698,9 +745,12 @@ struct InstalledAppsUninstallPage: View {
                         }
                     }
                 } else if case .unavailable = detailController.phase {
-                    Text(word("无法核实该应用包的本地范围或读取必要信息。",
-                              "Could not verify the local bundle or read its required info."))
-                        .foregroundStyle(.secondary)
+                    Text(selectedCatalogItem != nil
+                         ? word("所选路径的应用副本已变化或无法核实，已禁用卸载。请点击「刷新列表」后重新选择。",
+                                "The app copy at this path has changed or could not be verified. Uninstall is disabled. Refresh the list and select it again.")
+                         : word("无法核实该应用包的本地范围或读取必要信息。",
+                                "Could not verify the local bundle or read its required info."))
+                        .foregroundStyle(selectedCatalogItem != nil ? .orange : .secondary)
                 } else if let info = detailController.appInfo {
                     detailContent(info)
                 } else if uninstall.outcome == .movedToSystemTrash {
@@ -743,7 +793,7 @@ struct InstalledAppsUninstallPage: View {
             }
             Text(verbatim: report.signatureStatus).foregroundStyle(.secondary)
 
-            if let item = selectedListItem, (item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID) {
+            if let item = verifiedSelectedCatalogItem, (item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID) {
                 HStack(spacing: 8) {
                     Text(item.hasExactDuplicateBundleID
                          ? word("检测到同 Bundle ID 的其他副本，共享数据归属未核实。",
@@ -801,15 +851,15 @@ struct InstalledAppsUninstallPage: View {
                     uninstall.confirm(prompt)
                 }
             }
-        } else if let item = selectedListItem, item.isCurrentApp {
+        } else if isConfirmedCurrentApp {
             Text(word("这是当前正在运行的 SpaceGuard 应用，受保护不可卸载。",
                       "This is the currently running SpaceGuard app and cannot be uninstalled here."))
                 .foregroundStyle(.secondary)
-        } else if let item = selectedListItem, item.isSystemProtected {
+        } else if isConfirmedSystemApp {
             Text(word("这是系统内置应用（com.apple.*），受保护不可卸载。",
                       "This is a system app (com.apple.*) and is protected from uninstall."))
                 .foregroundStyle(.secondary)
-        } else if let item = selectedListItem, item.isRunning {
+        } else if let item = verifiedSelectedCatalogItem, item.isRunning {
             HStack(spacing: 8) {
                 Text(word("该应用当前正在运行，请先退出后再点击“刷新列表”卸载。",
                           "This app is currently running. Quit it and refresh the list before uninstalling."))
@@ -823,11 +873,31 @@ struct InstalledAppsUninstallPage: View {
         }
     }
 
+    private var isConfirmedCurrentApp: Bool {
+        if let item = verifiedSelectedCatalogItem {
+            return item.isCurrentApp
+        }
+        guard let snapshot = detailController.snapshot else { return false }
+        let byID = Bundle.main.bundleIdentifier.map {
+            snapshot.installation.bundleID.utf8.elementsEqual($0.utf8)
+        } ?? false
+        let byPath = snapshot.path.utf8.elementsEqual(Bundle.main.bundleURL.path.utf8)
+        return byID || byPath
+    }
+
+    private var isConfirmedSystemApp: Bool {
+        if let item = verifiedSelectedCatalogItem {
+            return item.isSystemProtected
+        }
+        guard let snapshot = detailController.snapshot else { return false }
+        return snapshot.installation.bundleID.lowercased().hasPrefix("com.apple.")
+    }
+
     private func selectApp(_ item: InstalledAppListItem) {
         guard !uninstall.isSubmitting else { return }
         uninstall.invalidate()
-        selectedAppPath = item.entry.path
-        detailController.pickerCompleted(item.url, embedded: false)
+        selectedCatalogItem = item
+        detailController.selectFromCatalog(item.asLastUseInstallation)
     }
 
     private func pickCustomApp() {
@@ -846,7 +916,7 @@ struct InstalledAppsUninstallPage: View {
             guard panel === picker else { return }
             panel = nil
             guard response == .OK, let url = picker.url else { return }
-            selectedAppPath = url.path
+            selectedCatalogItem = nil
             detailController.pickerCompleted(url, embedded: false)
         }
     }

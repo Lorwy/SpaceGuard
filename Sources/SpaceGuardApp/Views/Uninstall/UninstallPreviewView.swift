@@ -327,6 +327,24 @@ final class SelectedLocalAppPreviewController {
         confirm(confirmation, expected: nil)
     }
 
+    /// 列表项点击进入详情：强制绑定列表观测时的原始安装键与原始路径字节，读取前后若身份/路径/Bundle ID 不一致则失败为 `.unavailable` 并清空快照。
+    @discardableResult
+    func selectFromCatalog(
+        _ installation: AppLastUseInstallation,
+        preview: @escaping SelectedAppAutomaticPreview.Reader = SelectedAppAutomaticPreview.read
+    ) -> Task<Void, Never>? {
+        guard installation.installation.isValid else {
+            cancel()
+            phase = .unavailable
+            return nil
+        }
+        let url = URL(fileURLWithPath: installation.path, isDirectory: true)
+        choose(url)
+        guard let confirmation = pendingConfirmation else { return nil }
+        let expected = SelectedAppsUsageController.Selection(app: installation, usage: nil)
+        return confirm(confirmation, expected: expected, preview: preview)
+    }
+
     /// 比较页的“核对并查看”只允许重新读取这个副本。进入详情后仍需两次独立的卸载操作。
     func openComparisonDetail(
         from comparison: SelectedAppsUsageController, path: String, generation: UUID
@@ -452,9 +470,11 @@ struct SelectedLocalAppPreviewPage: View {
     init(
         controller: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
         embedded: Bool = false,
+        initialComparison: SelectedAppsUsageController? = nil,
         appSelectionWillChange: @escaping () -> Void = {}
     ) {
         _controller = State(initialValue: controller)
+        _comparison = State(initialValue: initialComparison)
         self.embedded = embedded
         self.appSelectionWillChange = appSelectionWillChange
     }
