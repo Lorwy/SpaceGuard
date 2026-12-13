@@ -246,6 +246,8 @@ final class SelectedLocalAppPreviewController {
     private(set) var phase: Phase = .idle
     private(set) var snapshot: Snapshot?
     private(set) var automatic: SelectedAppAutomaticPreview?
+    private var returnDraft: SelectedAppsUsageController.ReturnDraft?
+    var returnToken: UUID? { returnDraft?.nonce }
     private(set) var compared: SelectedAppsUsageController.Selection?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -329,11 +331,32 @@ final class SelectedLocalAppPreviewController {
     func openComparisonDetail(
         from comparison: SelectedAppsUsageController, path: String, generation: UUID
     ) -> Task<Void, Never>? {
-        guard phase == .idle, let row = comparison.takeSelection(at: path, generation: generation) else { return nil }
+        guard phase == .idle, let (row, draft) = comparison.takeSelection(at: path, generation: generation) else {
+            return nil
+        }
         let url = URL(fileURLWithPath: row.app.path, isDirectory: true)
         choose(url)
         guard let pendingConfirmation else { return nil }
-        return confirm(pendingConfirmation, expected: row)
+        guard let operation = confirm(pendingConfirmation, expected: row) else { return nil }
+        returnDraft = draft
+        return operation
+    }
+
+    /// 只消费当前详情会话的路径。旧回调不能销毁新详情，也不能跨过仍在等待的卸载确认。
+    func returnToComparison(
+        token: UUID, uninstall: SingleAppUninstallController, reader: SelectedAppSpotlightReader = .init()
+    ) -> SelectedAppsUsageController? {
+        guard let draft = returnDraft, draft.nonce == token,
+              !uninstall.isSubmitting, uninstall.prompt == nil,
+              let pending = draft.restore(outcome: uninstall.outcome, verificationFailed: phase == .unavailable, reader: reader)
+        else { return nil }
+        uninstall.invalidate()
+        cancel()
+        return pending
+    }
+
+    func discardReturnDraft() {
+        returnDraft = nil
     }
 
     private func confirm(
@@ -392,6 +415,7 @@ final class SelectedLocalAppPreviewController {
         worker?.cancel()
         worker = nil
         snapshot = nil
+        discardReturnDraft()
         automatic = nil
         compared = nil
         phase = .idle
@@ -464,12 +488,23 @@ struct SelectedLocalAppPreviewPage: View {
                     Button(word("选择一个本机 App", "Choose one local app"), action: pickApp)
                         .disabled(panel != nil || uninstall.isSubmitting)
                     if !embedded {
-                        Button(word("比较所选 App", "Compare selected apps")) {
-                            uninstall.invalidate()
-                            controller.cancel()
-                            comparison = SelectedAppsUsageController()
+                        if let token = controller.returnToken, uninstall.outcome != .unknown {
+                            Button(word("返回比较清单", "Back to selected apps")) {
+                                guard comparison == nil, panel == nil,
+                                      let pending = controller.returnToComparison(token: token, uninstall: uninstall)
+                                else { return }
+                                comparison = pending
+                            }
+                            .disabled(panel != nil || uninstall.isSubmitting || uninstall.prompt != nil)
+                        } else {
+                            Button(word("比较所选 App", "Compare selected apps")) {
+                                guard !uninstall.isSubmitting, panel == nil, controller.returnToken == nil else { return }
+                                uninstall.invalidate()
+                                controller.cancel()
+                                comparison = SelectedAppsUsageController()
+                            }
+                            .disabled(panel != nil || uninstall.isSubmitting)
                         }
-                        .disabled(panel != nil || uninstall.isSubmitting)
                     }
                     if case .reading = controller.phase { ProgressView().controlSize(.small) }
                 }
@@ -514,6 +549,9 @@ struct SelectedLocalAppPreviewPage: View {
             if !embedded { Spacer(minLength: 0) }
         }
         .padding(.top, 16)
+        .onChange(of: uninstall.outcome) { _, result in
+            if result == .unknown, uninstall.outcome == .unknown { controller.discardReturnDraft() }
+        }
         .onDisappear {
             uninstall.invalidate()
             let active = panel
@@ -602,7 +640,7 @@ struct SelectedLocalAppPreviewPage: View {
     }
 
     private func pickApp() {
-        guard panel == nil else { return }
+        guard panel == nil, !uninstall.isSubmitting else { return }
         uninstall.invalidate()
         appSelectionWillChange()
         controller.cancel()
