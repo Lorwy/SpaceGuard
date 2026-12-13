@@ -1,0 +1,96 @@
+import Darwin
+import Foundation
+import SpaceGuardCore
+import SpaceGuardScanner
+
+/// 仅检查用户缓存根下一个精确名称的目录。结果是显示线索，不是归属、清理或遍历许可。
+package struct SelectedAppCacheCandidateProbe: Sendable {
+    package enum Outcome: Sendable, Equatable {
+        case unavailable, protected, missing
+        case unverified(path: String)
+    }
+
+    private let denylist: HardcodedDenylist
+
+    package init() { self.init(denylist: HardcodedDenylist()) }
+
+    init(denylist: HardcodedDenylist) { self.denylist = denylist }
+
+    package func observe(installation: AppInstallationKey) -> Outcome {
+        let name = installation.bundleID
+        guard !Task.isCancelled, installation.isValid, name.utf8.count <= 255,
+              name.contains("."), name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+                  !$0.isEmpty && $0.utf8.allSatisfy { byte in
+                      switch byte {
+                      case 45, 48...57, 65...90, 97...122: true
+                      default: false
+                      }
+                  }
+              }), let home = denylist.homeDirectory else { return .unavailable }
+        let parent = home + "/Library/Caches"
+        let path = parent + "/" + name
+        guard !denylist.isBlocked(path: parent), !denylist.isBlocked(path: path) else { return .protected }
+        let url = URL(fileURLWithPath: parent, isDirectory: true)
+        do {
+            return try DatalessPolicyGuard.withMaterializationDisabled {
+                let sampler = try SelectedDirectorySampler(selectedDirectoryURL: url)
+                guard let anchor = sampler.historyVolumeIdentity(), !Task.isCancelled else { return .unavailable }
+                // 不先 realpath：即使任一祖先在观测后被替换成链接，也不跟随。
+                let fd = Darwin.open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+                guard fd >= 0 else { return .unavailable }
+                defer { _ = Darwin.close(fd) }
+                guard identity(fd) == anchor.rootIdentity, exactPath(fd, parent) else { return .unavailable }
+                let result = check(name, path: path, parent: fd, root: anchor.rootIdentity)
+                // 持有的句柄不能证明名字仍指向同一对象；重新从根验证命名空间。
+                guard !Task.isCancelled,
+                      try SelectedDirectorySampler(selectedDirectoryURL: url).historyVolumeIdentity() == anchor,
+                      exactPath(fd, parent),
+                      !Task.isCancelled else { return .unavailable }
+                return result
+            }
+        } catch { return .unavailable }
+    }
+
+    private func check(_ name: String, path: String, parent: Int32, root: FileIdentity) -> Outcome {
+        var entry = stat()
+        guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
+            guard errno == ENOENT, !Task.isCancelled,
+                  fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT
+            else { return .unavailable }
+            return .missing
+        }
+        guard let expected = directory(entry), expected.volumeID == root.volumeID,
+              expected != root, !Task.isCancelled else { return .unavailable }
+        let child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard child >= 0 else { return .unavailable }
+        defer { _ = Darwin.close(child) }
+        var volume = statfs()
+        guard identity(child) == expected,
+              fstatfs(child, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+              exactPath(child, path),
+              fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, directory(entry) == expected,
+              !Task.isCancelled else { return .unavailable }
+        return .unverified(path: path)
+    }
+
+    private func exactPath(_ fd: Int32, _ path: String) -> Bool {
+        var bytes = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let status = bytes.withUnsafeMutableBytes { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return -1 }
+            return fcntl(fd, F_GETPATH, base)
+        }
+        guard status == 0, let end = bytes.firstIndex(of: 0) else { return false }
+        return bytes[..<end].elementsEqual(path.utf8)
+    }
+
+    private func identity(_ fd: Int32) -> FileIdentity? {
+        var info = stat()
+        return Darwin.fstat(fd, &info) == 0 ? directory(info) : nil
+    }
+
+    private func directory(_ info: stat) -> FileIdentity? {
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_flags & UInt32(SF_DATALESS) == 0,
+              info.st_dev != 0, info.st_ino != 0 else { return nil }
+        return FileIdentity(volumeID: UInt64(UInt32(bitPattern: info.st_dev)), fileID: UInt64(info.st_ino))
+    }
+}
