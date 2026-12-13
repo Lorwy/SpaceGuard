@@ -181,7 +181,7 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
             }
             for delta in [projects, downloads] {
                 let value = GrowthDiffViewModel.formatDeltaBytes(delta).lowercased().filter { !$0.isWhitespace }
-                XCTAssertEqual(text.components(separatedBy: value).count, 2, text)
+                XCTAssertEqual(localized.components(separatedBy: value).count, 2, localized)
             }
             XCTAssertFalse(text.contains("mixed"), text)
         }
