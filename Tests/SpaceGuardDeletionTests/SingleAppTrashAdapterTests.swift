@@ -45,6 +45,29 @@ final class SingleAppTrashAdapterTests: XCTestCase {
         }
     }
 
+    func testSystemDenialReportedOnlyAtActualMoveBoundary() throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let reported = expectation(description: "只报告一次系统拒绝")
+        reported.assertForOverFulfill = true
+        let adapter = try SingleAppTrashAdapter(
+            manifest: f.manifest, parent: f.parent, deadline: .now.advanced(by: .seconds(60)),
+            onFailure: { failure in
+                guard case .systemTrash(let error) = failure else { return XCTFail("不能归因为预检") }
+                XCTAssertEqual(error.code, NSFileWriteNoPermissionError)
+                XCTAssertTrue(error.userInfo.isEmpty)
+                reported.fulfill()
+            },
+            verifyBundle: {},
+            trash: { url in throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path]) }
+        )
+        XCTAssertThrowsError(try f.execute(adapter)) { error in
+            guard case .storageError = error as? SpaceGuardError else { return XCTFail("对账仍必须未知") }
+        }
+        wait(for: [reported], timeout: 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.source.path))
+    }
+
     func testSingleConfirmedAppHasToMatchBothEnds() throws {
         let f = try Fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

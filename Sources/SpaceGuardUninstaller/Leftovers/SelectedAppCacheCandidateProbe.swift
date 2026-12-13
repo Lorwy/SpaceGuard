@@ -6,7 +6,7 @@ import SpaceGuardScanner
 /// 仅检查用户缓存根下一个精确名称的目录。结果是显示线索，不是归属、清理或遍历许可。
 package struct SelectedAppCacheCandidateProbe: Sendable {
     package enum Outcome: Sendable, Equatable {
-        case unavailable, protected, missing
+        case unavailable, protected, missing, readDenied
         case unverified(path: String)
     }
 
@@ -37,7 +37,7 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
                 guard let anchor = sampler.historyVolumeIdentity(), !Task.isCancelled else { return .unavailable }
                 // 不先 realpath：即使任一祖先在观测后被替换成链接，也不跟随。
                 let fd = Darwin.open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
-                guard fd >= 0 else { return .unavailable }
+                guard fd >= 0 else { return readFailure(errno) }
                 defer { _ = Darwin.close(fd) }
                 guard identity(fd) == anchor.rootIdentity, exactPath(fd, parent) else { return .unavailable }
                 let result = check(name, path: path, parent: fd, root: anchor.rootIdentity)
@@ -48,13 +48,21 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
                       !Task.isCancelled else { return .unavailable }
                 return result
             }
+        } catch SpaceGuardError.permissionDenied(_, let code) {
+            return readFailure(code)
         } catch { return .unavailable }
+    }
+
+    private func readFailure(_ code: Int32) -> Outcome {
+        code == EACCES || code == EPERM ? .readDenied : .unavailable
     }
 
     private func check(_ name: String, path: String, parent: Int32, root: FileIdentity) -> Outcome {
         var entry = stat()
         guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
-            guard errno == ENOENT, !Task.isCancelled,
+            let code = errno
+            guard code == ENOENT else { return readFailure(code) }
+            guard !Task.isCancelled,
                   fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT
             else { return .unavailable }
             return .missing
@@ -62,7 +70,7 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
         guard let expected = directory(entry), expected.volumeID == root.volumeID,
               expected != root, !Task.isCancelled else { return .unavailable }
         let child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard child >= 0 else { return .unavailable }
+        guard child >= 0 else { return readFailure(errno) }
         defer { _ = Darwin.close(child) }
         var volume = statfs()
         guard identity(child) == expected,

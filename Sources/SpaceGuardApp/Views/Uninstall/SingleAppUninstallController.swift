@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import os
 import SpaceGuardCore
 import SpaceGuardDeletion
 import SpaceGuardUninstaller
@@ -14,6 +15,7 @@ final class SingleAppUninstallController {
     typealias Snapshot = SelectedLocalAppPreviewController.Snapshot
     private(set) var prompt: Intent.Confirmation?
     private(set) var outcome: Intent.Outcome?
+    private(set) var diagnosis: UninstallAccessDiagnosis?
     private(set) var isSubmitting = false
     @ObservationIgnored private var intent: Intent?
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -30,18 +32,51 @@ final class SingleAppUninstallController {
 
     func request(_ preview: SelectedLocalAppPreviewController) {
         guard !isSubmitting, outcome == nil, prompt == nil else { return }
-        guard let selected = preview.snapshot, preview.confirmedLocation == selected.path, let support,
-              let frozen = try? Self.capture(selected, applications: applications) else {
+        guard let selected = preview.snapshot, preview.confirmedLocation == selected.path, let support else {
+            diagnosis = .preflightUnverified
+            outcome = .notExecuted
+            return
+        }
+        let frozen: Intent.Input
+        do {
+            frozen = try Self.capture(selected, applications: applications)
+        } catch {
+            diagnosis = .preflightFailure(error)
             outcome = .notExecuted
             return
         }
         let limit = ContinuousClock.now.advanced(by: .seconds(60))
-        let intent = Intent(denylist: HardcodedDenylist(), observe: { [weak preview, applications] in
+        let intent = Intent(denylist: HardcodedDenylist(), observe: { [weak self, weak preview, applications] in
             guard let current = preview?.snapshot,
-                  preview?.confirmedLocation == current.path, current == selected else { return nil }
-            return try? Self.capture(current, applications: applications, frozen: frozen.manifest)
-        }, submitToSystemTrash: { [applications] input in
-            try await Self.submit(input, applications: applications, support: support, deadline: limit)
+                  preview?.confirmedLocation == current.path, current == selected else {
+                self?.diagnosis = .installationChanged
+                return nil
+            }
+            do {
+                let input = try Self.capture(current, applications: applications, frozen: frozen.manifest)
+                guard input == frozen else {
+                    self?.diagnosis = .installationChanged
+                    return nil
+                }
+                return input
+            } catch {
+                self?.diagnosis = .preflightFailure(error)
+                return nil
+            }
+        }, submitToSystemTrash: { [weak self, applications] input in
+            let failure = OSAllocatedUnfairLock<UninstallAccessDiagnosis?>(initialState: nil)
+            defer {
+                if self?.intent != nil { self?.diagnosis = failure.withLock { $0 } }
+            }
+            return try await Self.submit(input, applications: applications, support: support, deadline: limit) { event in
+                failure.withLock { diagnosis in
+                    switch event {
+                    case .installationChanged: diagnosis = .installationChanged
+                    case .parentAccess(let code): diagnosis = .parentAccessFailure(errnoCode: code)
+                    case .systemTrash(let error): diagnosis = .trashFailure(error)
+                    }
+                }
+            }
         })
         self.intent = intent
         prompt = intent.requestUninstall()
@@ -60,6 +95,7 @@ final class SingleAppUninstallController {
         intent?.invalidate()
         intent = nil
         prompt = nil
+        diagnosis = nil
         outcome = nil
     }
 
@@ -96,8 +132,10 @@ final class SingleAppUninstallController {
               !selected.path.unicodeScalars.contains(where: { $0.properties.isBidiControl || CharacterSet.controlCharacters.contains($0) }),
               NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { throw blocked }
         let current = try PosixScopedSignalRoot.observeSelectedLocalApp(at: url)
-        guard current.installation == selected.installation, current.info.bundleID.utf8.elementsEqual(id.utf8),
-              let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isApplicationKey]),
+        guard current.installation == selected.installation, current.info.bundleID.utf8.elementsEqual(id.utf8) else {
+            throw SpaceGuardError.toctouMismatch(path: selected.path, reason: "应用身份已变化")
+        }
+        guard let values = try? url.resourceValues(forKeys: [.isAliasFileKey, .isApplicationKey]),
               values.isAliasFile == false, values.isApplication == true else { throw blocked }
     }
 
@@ -112,7 +150,9 @@ final class SingleAppUninstallController {
             fileType: .directory, logicalBytes: facts.bytes, modifiedAt: facts.modifiedAt, riskLevel: .r3
         )
         let manifest = frozen ?? OperationManifest(operationType: .uninstall, items: [item])
-        guard manifest.items == [item] else { throw SpaceGuardError.cancelled }
+        guard manifest.items == [item] else {
+            throw SpaceGuardError.toctouMismatch(path: selected.path, reason: "应用清单与当前对象不符")
+        }
         let observation = Intent.Observation(
             installation: selected.installation, originalParent: facts.parent, leaf: url.lastPathComponent,
             target: .init(resolvedPath: selected.path, observedIdentity: facts.identity, observedFileType: .directory),
@@ -122,13 +162,14 @@ final class SingleAppUninstallController {
     }
 
     private nonisolated static func submit(
-        _ input: Intent.Input, applications: URL, support: URL, deadline: ContinuousClock.Instant
+        _ input: Intent.Input, applications: URL, support: URL, deadline: ContinuousClock.Instant,
+        onFailure: @escaping @Sendable (SingleAppTrashAdapter.Failure) -> Void
     ) async throws -> Intent.Outcome {
         let manifest = input.manifest
         guard let parent = input.observation?.originalParent, let item = manifest.items.first,
               !Task.isCancelled, ContinuousClock.now < deadline else { return .notExecuted }
         let authority = AuthorizationAuthority()
-        let adapter = try SingleAppTrashAdapter(manifest: manifest, parent: parent, deadline: deadline) {
+        let adapter = try SingleAppTrashAdapter(manifest: manifest, parent: parent, deadline: deadline, onFailure: onFailure) {
             try validate(input.selected, applications: applications)
         }
         let confirmation = RiskConfirmation(
