@@ -66,6 +66,7 @@ final class SelectedDirectoryOverviewController {
         let capturedAt: Date
         let comparison: Comparison
         let period: ComparisonPeriod?
+        var laterOnly: [SelectedDirectoryPresenceChanges.Row] = []
 
         func spaceMetrics(isEnglish: Bool) -> [SpaceMetric] {
             let unknownText = isEnglish ? "Unknown" : "未知"
@@ -190,8 +191,13 @@ final class SelectedDirectoryOverviewController {
             } else {
                 comparison = .insufficient
             }
-            return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
-                           comparison: comparison, period: period)
+            var summary = Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
+                                  comparison: comparison, period: period)
+            // 仅后一次观测到的目录没有可相减的前值，独立展示已核实的当次占用。
+            if case let .compared(changes) = SelectedDirectoryPresenceChanges.from(result, mode: mode) {
+                summary.laterOnly = Array(changes.appeared(in: .allocated).prefix { ($0.allocatedBytes ?? 0) > 0 }.prefix(5))
+            }
+            return summary
         case let .baselineUnavailable(batch, reason):
             guard let currentAt = verifiedRootTime(batch) else { return nil }
             return Summary(allocatedBytes: batch.coverage.rootAllocatedBytes, capturedAt: currentAt,
@@ -440,6 +446,23 @@ struct SelectedDirectoryOverviewView: View {
                         "\(unmeasured) folders were omitted because their evidence was incomplete."
                     )).foregroundStyle(.secondary)
                 }
+            }
+            if !summary.laterOnly.isEmpty {
+                Text(word("仅后一次观测到的目录（当次占用前五）",
+                          "Folders seen only in the later snapshot (top five by allocated size)")).font(.headline)
+                ForEach(summary.laterOnly) { row in
+                    if let bytes = row.allocatedBytes {
+                        LabeledContent {
+                            Text(verbatim: GrowthDiffViewModel.formatBytes(bytes))
+                        } label: {
+                            Text(verbatim: row.path).textSelection(.enabled)
+                        }
+                    }
+                }
+                Text(word(
+                    "仅列已核实的正占用，不代表新建、净增长或可回收空间。父子目录不相加。",
+                    "Only verified positive sizes are shown. These do not imply creation, net growth or reclaimable space. Parent and child folders are not summed."
+                )).foregroundStyle(.secondary)
             }
         }
     }

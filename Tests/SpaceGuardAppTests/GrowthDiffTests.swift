@@ -308,13 +308,13 @@ final class GrowthDiffTests: XCTestCase {
 
     private static func seedOverviewHistory(
         support: URL, root: SelectedDirectoryVolumeIdentity, children: [SelectedDirectoryVolumeIdentity],
-        capturedAt: Date, baselineSpan: TimeInterval = 7200
+        capturedAt: Date, baselineSpan: TimeInterval = 7200, emptyBaseline: Bool = false
     ) async throws {
         let store = try GrowthHistoryLocalStore.open(in: support)
-        let scopes = [root] + children
         for baseline in [true, false] {
+            let scopes = baseline && emptyBaseline ? [root] : [root] + children
             let time = baseline ? capturedAt.addingTimeInterval(-baselineSpan) : capturedAt
-            let amounts: [Int64] = baseline ? [4096] + Array(repeating: 0, count: children.count)
+            let amounts: [Int64] = baseline ? [4096] + Array(repeating: 0, count: scopes.count - 1)
                 : [8192] + children.indices.map { Int64($0 + 1) * 100 }
             _ = try await store.saveSelectedHistory(
                 rootPath: root.rootPath, startedAt: time, finishedAt: time,
@@ -3660,6 +3660,86 @@ extension GrowthDiffTests {
                 }
             }
         )
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewLaterOnlyUsesWholePresenceRankingAndRequiresScope() throws {
+        let big: Int64 = 8 * 1024 * 1024 * 1024
+        let rows: [RankingMeasurement] = (2...61).reversed().map {
+            .init("/fixture/d-\($0)", UInt64($0), 100)
+        }
+        let current = rankingBatch(rows + [.init("/fixture/z", 62, big)], id: 2, rootBytes: big + 6000)
+        let baseline = rankingBatch([], rootBytes: 6000)
+        let result = ScanSnapshotHistoryRead.comparison(current: current, baseline: baseline, actualSpan: 7200)
+        for mode in [GrowthHistoryMode.fixed(.oneHour), .recent] {
+            let summary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(from: result, mode: mode))
+            XCTAssertEqual(summary.period?.rootDeltaBytes, big)
+            XCTAssertEqual(summary.laterOnly.map(\.path), ["z", "d-10", "d-11", "d-12", "d-13"].map { "/fixture/" + $0 })
+            XCTAssertEqual(summary.laterOnly.map(\.allocatedBytes), [big, 100, 100, 100, 100])
+            if case .measured(let matched, _) = summary.comparison { XCTAssertTrue(matched.isEmpty) }
+        }
+        XCTAssertEqual(SelectedDirectoryOverviewController.summary(from: result, window: .sevenDays)?.laterOnly, [])
+        for invalid in [rankingBatch([], missingAccess: 1), rankingBatch([], root: "/different")] {
+            let source = ScanSnapshotHistoryRead.comparison(current: current, baseline: invalid, actualSpan: 7200)
+            XCTAssertEqual(SelectedDirectoryOverviewController.summary(from: source, window: .oneHour)?.laterOnly, [])
+        }
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewLaterOnlyExcludesRenamesReplacementsUnknownAndZero() throws {
+        let before = rankingBatch([
+            .init("/fixture/same", 2, 10), .init("/fixture/old", 3, 10), .init("/fixture/both", 4, 20)
+        ], threshold: 0)
+        let after = rankingBatch([
+            .init("/fixture/same", 5, 100), .init("/fixture/moved", 3, 100), .init("/fixture/both", 4, 120),
+            .init("/fixture/no-size", 6, nil), .init("/fixture/zero", 7, 0), .init("/fixture/new", 8, 50)
+        ], id: 2, threshold: 0)
+        let summary = try XCTUnwrap(SelectedDirectoryOverviewController.summary(
+            from: .comparison(current: after, baseline: before, actualSpan: 7200), window: .oneHour
+        ))
+        XCTAssertEqual(summary.laterOnly, [.init(path: "/fixture/new", allocatedBytes: 50)])
+        guard case .measured(let rows, _) = summary.comparison else { return XCTFail("已有目录仍应参与比较") }
+        XCTAssertEqual(rows.map(\.deltaBytes), [100])
+    }
+
+    @MainActor
+    func testSelectedDirectoryOverviewLaterOnlySharesOneReadAndClearsWithWindowAndScope() async throws {
+        let fixture = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let child = fixture.root.appendingPathComponent("later", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let root = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: fixture.root)).historyVolumeIdentity())
+        let item = try XCTUnwrap((try SelectedDirectorySampler(selectedDirectoryURL: child)).historyVolumeIdentity())
+        try await Self.seedOverviewHistory(support: fixture.support, root: root, children: [item],
+                                           capturedAt: Date(timeIntervalSince1970: 1_800_000_000), emptyBaseline: true)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let controller = SelectedDirectoryOverviewController { .init(
+            openStore: { throw GrowthHistoryLocalStore.ReadFailure.unavailable },
+            openReadOnlyStore: { try GrowthHistoryLocalStore.openReadOnly(in: fixture.support) },
+            prepareCapture: { _ in
+                XCTFail("出现目录榜不能触发新采集")
+                return .unavailable
+            },
+            readHistory: { store, path, seconds in
+                reads.withLock { $0 += 1 }
+                return try await store.snapshotHistory(rootPath: path, windowSeconds: seconds)
+            }
+        ) }
+        controller.select(fixture.root)
+        await controller.readSaved()?.value
+        XCTAssertEqual(controller.summary?.laterOnly, [.init(path: item.rootPath, allocatedBytes: 100)])
+        XCTAssertEqual(controller.summary?.laterOnly.first?.allocatedBytes, 100)
+        XCTAssertEqual(reads.withLock { $0 }, 1)
+        let changed = try XCTUnwrap(controller.changeWindow(.sevenDays))
+        XCTAssertNil(controller.summary)
+        await changed.value
+        XCTAssertEqual(controller.summary?.laterOnly, [])
+        let back = try XCTUnwrap(controller.changeWindow(.oneHour))
+        await back.value
+        XCTAssertEqual(controller.summary?.laterOnly.count, 1)
+        controller.select(child)
+        XCTAssertNil(controller.summary)
+        XCTAssertEqual(reads.withLock { $0 }, 3)
     }
 
     @MainActor
