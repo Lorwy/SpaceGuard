@@ -128,7 +128,7 @@ final class UninstallAccessRecoveryTests: XCTestCase {
         }
         XCTAssertTrue(opened.isEmpty)
         recovery.open(.trashAccessDenied)
-        XCTAssertEqual(opened.first?.query, "Privacy_AppBundles")
+        XCTAssertEqual(opened.first?.absoluteString, "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")
         XCTAssertTrue(recovery.failedToOpen)
         XCTAssertNil(recovery.recheck(catalog: .init(catalog: .init(roots: [])), preview: .init(), uninstall: .init()))
     }
