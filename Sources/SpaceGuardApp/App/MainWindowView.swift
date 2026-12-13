@@ -9,6 +9,17 @@ struct MainWindowView: View {
         shellState.localization
     }
 
+    var overviewPage: OverviewExamplePage {
+        OverviewExamplePage(
+            monitor: shellState.directoryMonitor,
+            fdaChecker: shellState.fdaChecker,
+            localization: localization,
+            onOpenUninstall: { shellState.navigate(to: .uninstall) }
+        ) { destination in
+            shellState.navigate(to: destination.appDestination)
+        }
+    }
+
     var body: some View {
         NavigationSplitView {
             SidebarView(shellState: shellState)
@@ -17,13 +28,7 @@ struct MainWindowView: View {
             Group {
                 switch shellState.selectedDestination {
                 case .overview:
-                    OverviewExamplePage(
-                        monitor: shellState.directoryMonitor,
-                        fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    ) { destination in
-                        shellState.navigate(to: destination.appDestination)
-                    }
+                    overviewPage
                 case .radar:
                     SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
@@ -55,12 +60,6 @@ struct MainWindowView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Text(localization.text("app.readonly.badge"))
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
-
                 Button {
                     shellState.isShowingSettings = true
                 } label: {

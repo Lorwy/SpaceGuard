@@ -66,15 +66,18 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             monitor: monitor,
             fdaChecker: checker,
             localization: localization,
+            onOpenUninstall: {},
             onGuideNavigate: onNavigate
         )
         return (page, localization, checker)
     }
 
-    private func renderNormalizedView<V: View>(_ view: V, english: Bool) throws -> String {
+    private func renderNormalizedView<V: View>(
+        _ view: V, english: Bool, size: NSSize = NSSize(width: 960, height: 680)
+    ) throws -> String {
         _ = NSApplication.shared
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -85,7 +88,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
                 .environment(\.colorScheme, .light)
                 .background(Color.white)
         )
-        host.frame = NSRect(x: 0, y: 0, width: 960, height: 680)
+        host.frame = NSRect(origin: .zero, size: size)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
@@ -122,6 +125,42 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         try renderNormalizedView(page, english: english)
     }
 
+    /// 真实主窗口最小尺寸，离屏检查首屏；无需全局辅助功能权限。
+    private func assertMainActions(_ window: MainWindowView, english: Bool) throws {
+        let text = try renderNormalizedView(window, english: english, size: NSSize(width: 840, height: 560))
+        XCTAssertTrue(text.contains(english ? "uninstallapp" : "卸载app"), text)
+        XCTAssertFalse(text.contains(english ? "read-onlyshell" : "只读洞察外壳"), text)
+        XCTAssertEqual(text.components(separatedBy: english ? "openspacemonitor" : "打开空间守护").count, 2, text)
+        XCTAssertTrue(text.contains(english ? "savedfoldersummary" : "已存目录摘要"), text)
+        XCTAssertTrue(text.contains(english ? "example" : "示例"), text)
+    }
+
+    func testMainWindowOffersBothActionsAndRoutesWithoutStartingAnything() throws {
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let monitor = SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate())
+            let probe = CountingProbe()
+            let (_, localization, checker) = makeContext(monitor: monitor, language: language, probe: probe)
+            let shell = AppShellState(directoryMonitor: monitor, localization: localization, fdaChecker: checker)
+            let window = MainWindowView(shellState: shell)
+            let beforeCalls = probe.callCount
+            try assertMainActions(window, english: language == .en)
+            XCTAssertEqual(probe.callCount, beforeCalls)
+            XCTAssertEqual(shell.selectedDestination, .overview)
+            XCTAssertEqual(monitor.phase, .idle)
+
+            // 使用生产 switch 的同一构造与回调，避免另造一套测试导航。
+            let open = try XCTUnwrap(window.overviewPage.onOpenUninstall)
+            open()
+            XCTAssertEqual(shell.selectedDestination, .uninstall)
+            shell.navigate(to: .overview)
+            let before = monitor.revealRequest
+            window.overviewPage.openSpaceMonitor()
+            XCTAssertEqual(shell.selectedDestination, .growth)
+            XCTAssertNotEqual(monitor.revealRequest, before)
+            XCTAssertEqual(monitor.phase, .idle)
+        }
+    }
+
     func testIdleMonitorHidesOverviewBannerWithoutProbingFDA() throws {
         let probe = CountingProbe()
         let monitor = SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate())
@@ -143,7 +182,8 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         defer { f.cleanup() }
         let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
         defer { monitor.stop() }
-        let (page, localization, _) = makeContext(monitor: monitor)
+        let (page, localization, checker) = makeContext(monitor: monitor)
+        let shell = AppShellState(directoryMonitor: monitor, localization: localization, fdaChecker: checker)
 
         await monitor.select(f.root)
         monitor.start()
@@ -161,6 +201,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             let english = language == .en
             localization.setPreference(language)
             let text = try renderNormalizedText(page, english: english)
+            try assertMainActions(MainWindowView(shellState: shell), english: english)
             XCTAssertTrue(text.contains(english ? "livespacemonitor" : "实时空间守护"), text)
             XCTAssertTrue(text.contains(english ? "watchedfoldernetchange" : "监控目录净变化"), text)
             XCTAssertTrue(text.contains(formatted), "缺少格式化净变化 \(formatted)：\(text)")
@@ -245,10 +286,15 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
 
             var navigated: [OverviewGuideDestination] = []
             let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
-            let (page, _, _) = makeContext(monitor: monitor, onNavigate: { navigated.append($0) })
+            let (page, localization, checker) = makeContext(monitor: monitor, onNavigate: { navigated.append($0) })
             await monitor.resumeIfRemembered()
             XCTAssertEqual(monitor.phase, .resumeUnavailable)
             XCTAssertNotNil(page.liveMonitorSummary)
+            let shell = AppShellState(directoryMonitor: monitor, localization: localization, fdaChecker: checker)
+            for language in [AppLanguagePreference.zhHans, .en] {
+                localization.setPreference(language)
+                try assertMainActions(MainWindowView(shellState: shell), english: language == .en)
+            }
 
             let beforeReveal = monitor.revealRequest
             page.openSpaceMonitor()
