@@ -462,11 +462,68 @@ final class SelectedDirectoryMonitorResumeTests: XCTestCase {
         guard case .loaded = SelectedDirectoryMonitorResumeStore.load(in: f.support) else {
             return XCTFail("撤销失败时旧续跑配置仍应保留在磁盘上")
         }
-        let reopened = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
-        defer { reopened.stop() }
+        // 通过界面提供的重试撤销入口成功后，应转为 .stopped 并彻底删除磁盘配置；重开保持空闲。
+        monitor.retryRevokeResumeConfig()
+        XCTAssertEqual(monitor.phase, .stopped)
+        XCTAssertFalse(monitor.resumeRevocationFailed)
+        XCTAssertFalse(monitor.rememberOnNextLaunch)
+        XCTAssertEqual(SelectedDirectoryMonitorResumeStore.load(in: f.support), .absent)
+
+        let counter = CounterBox()
+        let reopened = SelectedDirectoryMonitor(
+            support: f.support,
+            gate: GrowthHistoryCommitGate(),
+            prepare: { capture, scope in
+                counter.increment()
+                return await capture.prepare(expectedScope: scope)
+            }
+        )
         await reopened.resumeIfRemembered()
-        try await waitFor { reopened.phase == .watching }
-        XCTAssertNotNil(reopened.interruptionGap)
+        XCTAssertEqual(reopened.phase, .idle)
+        XCTAssertFalse(reopened.active)
+        XCTAssertEqual(counter.value, 0)
+    }
+
+    func testFailureThenReselectingDifferentFolderPreventsOldResumeFromReviving() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        // 1. 选择并记忆目录 A（f.dirA），完成基线落盘。
+        await monitor.select(f.dirA)
+        monitor.setRememberOnNextLaunch(true)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+        guard case .loaded = SelectedDirectoryMonitorResumeStore.load(in: f.support) else {
+            return XCTFail("前置条件失败：目录 A 应已保存续跑配置")
+        }
+
+        // 2. 触发超过重建上限导致会话失败进入 .unknown，旧配置不得静默残留。
+        monitor.receive(.historyLost(.nativeOverflow))
+        monitor.receive(.historyLost(.nativeOverflow))
+        monitor.receive(.historyLost(.nativeOverflow))
+        XCTAssertEqual(monitor.phase, .unknown)
+        XCTAssertEqual(SelectedDirectoryMonitorResumeStore.load(in: f.support), .absent)
+
+        // 3. 重选目录 B（f.dirB），默认不记忆并完成基线后退出。
+        await monitor.select(f.dirB)
+        XCTAssertFalse(monitor.rememberOnNextLaunch)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        // 4. 重开 App 时不得恢复旧目录 A，且零遍历。
+        let counter = CounterBox()
+        let reopened = SelectedDirectoryMonitor(
+            support: f.support,
+            gate: GrowthHistoryCommitGate(),
+            prepare: { capture, scope in
+                counter.increment()
+                return await capture.prepare(expectedScope: scope)
+            }
+        )
+        await reopened.resumeIfRemembered()
+        XCTAssertEqual(reopened.phase, .idle)
+        XCTAssertFalse(reopened.active)
+        XCTAssertEqual(counter.value, 0)
     }
 
     private struct SubprocessReport: Codable {

@@ -57,6 +57,7 @@ final class SelectedDirectoryMonitor {
     private var timer: Task<Void, Never>?
     private var eventLossRebuildCount = 0
     private var didAttemptResume = false
+    private var hasPendingSavedResume = false
     private(set) var resumeRevocationFailed = false
 
     init(
@@ -77,7 +78,7 @@ final class SelectedDirectoryMonitor {
     func select(_ url: URL) async {
         guard canSelect else { return }
         guard let support else { finish(.storageFailure); return }
-        if rememberOnNextLaunch {
+        if rememberOnNextLaunch || hasPendingSavedResume || resumeRevocationFailed {
             guard clearResumeConfig() else {
                 resumeRevocationFailed = true
                 finish(.storageFailure)
@@ -142,6 +143,20 @@ final class SelectedDirectoryMonitor {
         }
     }
 
+    /// 撤销此前未能成功删除的续跑配置；成功才清除失败提示并转入已停止状态。
+    func retryRevokeResumeConfig() {
+        guard clearResumeConfig() else {
+            resumeRevocationFailed = true
+            return
+        }
+        rememberOnNextLaunch = false
+        hasPendingSavedResume = false
+        resumeRevocationFailed = false
+        if phase == .storageFailure {
+            phase = .stopped
+        }
+    }
+
     /// App 启动时最多执行一次的单目录续跑复核；任一校验失败均零遍历并提示重新选择。
     func resumeIfRemembered() async {
         guard !didAttemptResume, phase == .idle, canSelect else { return }
@@ -157,6 +172,7 @@ final class SelectedDirectoryMonitor {
             finish(.resumeUnavailable)
             return
         case .loaded(let value):
+            hasPendingSavedResume = true
             record = value
         }
 
@@ -273,8 +289,18 @@ final class SelectedDirectoryMonitor {
             interruptionGap = nil
             eventLossOccurred = false
         }
-        if (terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure) && !resumeRevocationFailed {
-            rememberOnNextLaunch = false
+        if terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure {
+            if rememberOnNextLaunch || hasPendingSavedResume || resumeRevocationFailed {
+                let cleared = clearResumeConfig()
+                if cleared {
+                    rememberOnNextLaunch = false
+                    resumeRevocationFailed = false
+                } else {
+                    resumeRevocationFailed = true
+                }
+            } else {
+                rememberOnNextLaunch = false
+            }
         }
         phase = terminal
     }
@@ -284,6 +310,7 @@ final class SelectedDirectoryMonitor {
         guard let support else { return false }
         switch SelectedDirectoryMonitorResumeStore.clear(in: support) {
         case .cleared:
+            hasPendingSavedResume = false
             return true
         case .failed:
             return false
@@ -310,6 +337,7 @@ final class SelectedDirectoryMonitor {
         )
         do {
             try SelectedDirectoryMonitorResumeStore.save(record, in: support)
+            hasPendingSavedResume = true
             return true
         } catch {
             return false

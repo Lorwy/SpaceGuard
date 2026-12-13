@@ -67,10 +67,15 @@ struct SelectedDirectoryMonitorView: View {
                 if let path = monitor.path { Text(path).font(.callout.monospaced()).textSelection(.enabled) }
                 Text(monitor.status(english: english)).foregroundStyle(.secondary)
                 if monitor.resumeRevocationFailed {
-                    Text(word(
-                        "未能撤销已保存的续跑配置，旧记录仍可能保留在磁盘上；请检查历史库目录权限后重试停止。",
-                        "Could not revoke the saved resume configuration; the previous entry may still remain on disk. Check folder permissions and retry stopping."
-                    )).font(.callout).foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(word(
+                            "未能撤销已保存的续跑配置，旧记录仍可能保留在磁盘上；请检查历史库目录权限后重试撤销。",
+                            "Could not revoke the saved resume configuration; the previous entry may still remain on disk. Check folder permissions and retry revoking."
+                        )).font(.callout).foregroundStyle(.red)
+                        Button(word("重试撤销续跑", "Retry revoking resume")) {
+                            monitor.retryRevokeResumeConfig()
+                        }
+                    }
                 }
                 if monitor.eventLossOccurred {
                     Text(word(
