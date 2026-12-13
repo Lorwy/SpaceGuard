@@ -153,6 +153,7 @@ final class SelectedAppsUsageController {
     enum Phase: Equatable { case idle, invalid, pending(Batch), reading, loaded(Comparison) }
 
     private(set) var phase = Phase.idle
+    private(set) var additionRejected = false
     private(set) var focused: Comparison?
 
     func showCopies(at path: String, generation: UUID) {
@@ -180,16 +181,43 @@ final class SelectedAppsUsageController {
 
     func choose(_ urls: [URL]) {
         cancel()
+        guard let draft = Self.validated(urls, addingTo: []) else {
+            phase = .invalid
+            return
+        }
+        phase = .pending(Batch(urls: draft))
+    }
+
+    /// 取消追加不替换原清单；失效的面板回调不能修改后来重新选择的批次。
+    func appendSelection(_ urls: [URL]?, to batch: Batch) {
+        guard case .pending(let draft) = phase, draft.id == batch.id, let urls else { return }
+        guard let updated = Self.validated(urls, addingTo: draft.urls) else {
+            additionRejected = true
+            return
+        }
+        additionRejected = false
+        if updated.count != draft.urls.count { phase = .pending(Batch(urls: updated)) }
+    }
+
+    func remove(at index: Int, from batch: Batch) {
+        guard case .pending(let draft) = phase, draft.id == batch.id, draft.urls.indices.contains(index) else { return }
+        var remaining = draft.urls
+        remaining.remove(at: index)
+        additionRejected = false
+        phase = remaining.isEmpty ? .idle : .pending(Batch(urls: remaining))
+    }
+
+    private static func validated(_ urls: [URL], addingTo existing: [URL]) -> [URL]? {
         guard (1...10).contains(urls.count), urls.allSatisfy({ url in
             url.isFileURL && ["", "localhost"].contains(url.host?.lowercased() ?? "")
                 && url.pathExtension.lowercased() == "app" && url.path.hasPrefix("/")
                 && url.query == nil && url.fragment == nil && url.user == nil && url.port == nil
                 && url.path.rangeOfCharacter(from: .controlCharacters) == nil
-        }) else {
-            phase = .invalid
-            return
-        }
-        phase = .pending(Batch(urls: urls))
+        }) else { return nil }
+        // 不解析别名或查询磁盘；仅去除路径字节完全相同的选择。
+        var seen = Set<Data>()
+        let result = (existing + urls).filter { seen.insert(Data($0.path.utf8)).inserted }
+        return result.count <= 10 ? result : nil
     }
 
     @discardableResult
@@ -217,6 +245,7 @@ final class SelectedAppsUsageController {
     }
 
     func cancel() {
+        additionRejected = false
         focused = nil
         current = nil
         worker?.cancel()
@@ -234,7 +263,8 @@ struct SelectedAppsUsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button(word("选择 1–10 个本机 App", "Choose 1–10 local apps"), action: pick)
+                Button(controller.phase == .idle ? word("选择 1–10 个本机 App", "Choose 1–10 local apps")
+                       : word("重新选择", "Start over")) { pick() }
                     .disabled(panel != nil)
                 Button(word("返回单个 App", "Back to one app")) { reset(); close() }
             }
@@ -248,8 +278,8 @@ struct SelectedAppsUsageView: View {
                     case .invalid:
                         Text(word("请重新选择 1–10 个本机 App，本批没有读取。", "Select 1–10 local apps again. Nothing was read."))
                     case .pending(let batch):
-                        paths(batch.urls.map(\.path))
-                        Button(word("确认只读比较这些 App", "Confirm read-only comparison")) { controller.confirm(batch) }
+                        pendingList(batch)
+                            .disabled(panel != nil)
                     case .reading:
                         ProgressView(word("正在读取…", "Reading…"))
                     case .loaded(let original):
@@ -312,17 +342,36 @@ struct SelectedAppsUsageView: View {
         }
     }
 
-    private func paths(_ values: [String]) -> some View {
-        ForEach(values.indices, id: \.self) { index in path(values[index]) }
+    private func pendingList(_ batch: SelectedAppsUsageController.Batch) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(word("已选 \(batch.urls.count)/10 · 相同路径只列一次",
+                      "Selected \(batch.urls.count)/10 · Identical paths appear once"))
+            ForEach(batch.urls.indices, id: \.self) { index in
+                let location = batch.urls[index].path
+                HStack {
+                    path(location)
+                    let remove = word("移除", "Remove")
+                    Button(remove) { controller.remove(at: index, from: batch) }
+                        .accessibilityLabel(Text(verbatim: remove + " · " + location))
+                }
+            }
+            if controller.additionRejected {
+                Text(word("未追加：仅限本机 App，总数最多 10 个。原清单未变。",
+                          "Nothing added. Choose local apps only, up to 10 total. Your list is unchanged."))
+            }
+            Button(word("继续添加 App", "Add more apps")) { pick(addingTo: batch) }
+                .disabled(batch.urls.count >= 10)
+            Button(word("确认只读比较这些 App", "Confirm read-only comparison")) { controller.confirm(batch) }
+        }
     }
 
     private func path(_ value: String) -> some View {
         Text(verbatim: value).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
     }
 
-    private func pick() {
+    private func pick(addingTo draft: SelectedAppsUsageController.Batch? = nil) {
         guard panel == nil else { return }
-        controller.cancel()
+        if draft == nil { controller.cancel() }
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
         picker.canChooseFiles = true
@@ -334,7 +383,11 @@ struct SelectedAppsUsageView: View {
         picker.begin { response in
             guard picker === panel else { return }
             panel = nil
-            if response == .OK { controller.choose(picker.urls) }
+            if let draft {
+                controller.appendSelection(response == .OK ? picker.urls : nil, to: draft)
+            } else if response == .OK {
+                controller.choose(picker.urls)
+            }
         }
     }
 
