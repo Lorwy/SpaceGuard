@@ -1,0 +1,136 @@
+import Darwin
+import Foundation
+@testable import SpaceGuardApp
+import SpaceGuardCore
+@testable import SpaceGuardScanner
+@testable import SpaceGuardStorage
+import Testing
+
+struct VolumeHistoricalComparisonTests {
+    private func temporary() throws -> URL {
+        let dir = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    @Test func rejectInvalidAndOverlappingSelections() {
+        let target = VolumeScanTarget(rootPath: "/Volumes/A", rootIdentity: .init(volumeID: 5, fileID: 2),
+                                      volumeUUID: UUID())
+        let scope = VolumeHistoryScope(target, depth: 5)
+        func item(_ id: Int64, _ start: Double, _ end: Double, depth: Int = 5) -> VolumeHistoryScope.Header {
+            .init(id: id, scope: VolumeHistoryScope(target, depth: depth),
+                  start: Date(timeIntervalSince1970: start), end: Date(timeIntervalSince1970: end), count: 1)
+        }
+        let a = item(1, 1, 3), b = item(2, 3, 4)
+        #expect(VolumeHistoryScope.valid(a, b))
+        #expect(!VolumeHistoryScope.valid(a, a))
+        #expect(!VolumeHistoryScope.valid(b, a))
+        #expect(!VolumeHistoryScope.valid(a, item(3, 2, 5)))
+        #expect(!VolumeHistoryScope.valid(a, item(4, 4, 5, depth: 6)))
+        #expect(scope != VolumeHistoryScope(target, depth: 5, revision: 2))
+    }
+
+    @Test func exactScopeAndOldDepthRemainIsolated() async throws {
+        let support = try temporary()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let uuid = UUID()
+        let root = FileIdentity(volumeID: 7, fileID: 1)
+        let path = "/Volumes/\u{e9}"
+        let target = VolumeScanTarget(rootPath: path, rootIdentity: root, volumeUUID: uuid)
+        let scope = VolumeHistoryScope(target, depth: 5)
+        for i in 0..<7 {
+            let now = Date(timeIntervalSince1970: Double(100 + i * 11))
+            let history = try DiskDepthHistory(applicationSupport: support, clock: { now })
+            let identity = i == 5 ? FileIdentity(volumeID: 7, fileID: 2) : root
+            let batch = try DiskDepthSnapshot(
+                volumeUUID: i == 1 ? UUID() : uuid, rootIdentity: identity,
+                rootPath: i == 2 ? "/Volumes/e\u{301}" : path, depth: i == 3 ? 6 : 5,
+                exclusionRevision: i == 4 ? 2 : 1, startedAt: now, finishedAt: now,
+                rows: [.init(relativePath: "", identity: identity, kind: .directory, allocatedBytes: nil)]
+            )
+            _ = try await history.append(batch)
+            try await history.close()
+        }
+        let reader = try DiskDepthHistory(applicationSupport: support)
+        let headers = try await scope.headers(reader)
+        #expect(headers.map(\.id) == [7, 1])
+        let other = VolumeHistoryScope(target, depth: 6)
+        let otherHeaders = try await other.headers(reader)
+        #expect(otherHeaders.map(\.id) == [4])
+        let first = try #require(headers.last), last = try #require(headers.first)
+        let partial = try await scope.compare(reader, from: first, to: last)
+        #expect(partial.rootNetBytes == nil)
+        await #expect(throws: VolumeHistoryScope.Unavailable.self) {
+            try await other.compare(reader, from: first, to: last)
+        }
+        #expect(try await reader.records().count == 7)
+        try await reader.close()
+    }
+
+    /// 提供本次随机挂载的专用卷时直接走正式卷入口；普通运行仅扫描本测试新建的空目录。
+    @Test func threeActualCapturesAndExpiredSelection() async throws {
+        let support = try temporary()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let root: URL
+        let target: VolumeScanTarget
+        let volume = ProcessInfo.processInfo.environment["SG_HISTORY_VOLUME_451"]
+        if let volume {
+            let token = try #require(UUID(uuidString: volume))
+            try #require(token.uuidString == volume)
+            root = URL(fileURLWithPath: "/Volumes/SGHistory-" + token.uuidString)
+            target = try VolumeScanTarget.select(root)
+        } else {
+            root = support.appendingPathComponent("tree")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            target = try VolumeScanTarget.withRoot(root.path, requireMount: false) { _, value in value }
+        }
+        let dir = root.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let uuid = try #require(target.volumeUUID)
+        let history = try DiskDepthHistory(applicationSupport: support)
+        let scope = VolumeHistoryScope(target, depth: 5)
+        var totals = [Int64]()
+        var dates = [Date]()
+        for i in 1...3 {
+            if i > 1 { try await Task.sleep(for: .milliseconds(10_100)) }
+            let file = dir.appendingPathComponent("sample-\(i)")
+            try Data(repeating: 42, count: 37_003 * i).write(to: file, options: .withoutOverwriting)
+            var info = stat()
+            try #require(lstat(file.path, &info) == 0)
+            totals.append((totals.last ?? 0) + Int64(info.st_blocks) * 512)
+            let report = try volume == nil ? VolumeScan.measure(target, depth: 5, requireMount: false) :
+                VolumeScan.capture(target, depth: 5)
+            dates.append(report.finishedAt)
+            let batch = try DiskDepthSnapshot(
+                volumeUUID: uuid, rootIdentity: report.rootIdentity, rootPath: report.rootPath, depth: report.depth,
+                exclusionRevision: report.exclusionRevision, startedAt: report.startedAt, finishedAt: report.finishedAt,
+                rows: report.rows.map {
+                    .init(relativePath: $0.relativePath, identity: $0.identity,
+                          kind: $0.kind == .directory ? .directory : .file, allocatedBytes: $0.allocatedBytes)
+                }
+            )
+            _ = try await history.append(batch)
+        }
+        let values = try await scope.headers(history)
+        try #require(values.count == 3)
+        for (index, item) in values.reversed().enumerated() {
+            #expect(abs(item.end.timeIntervalSince(dates[index])) < 0.000_001)
+        }
+        for earlier in [0, 1] {
+            let old = values[2 - earlier], last = values[0]
+            let diff = try await scope.compare(history, from: old, to: last)
+            let changed = try #require(diff.changes.first { $0.entry.relativePath == dir.lastPathComponent })
+            let expected = totals[2] - totals[earlier]
+            #expect(changed.evidence == .net(expected))
+            if volume != nil { print("APFS history #\(old.id)→#\(last.id) bytes=\(expected)") }
+        }
+        try await history.clear()
+        await #expect(throws: VolumeHistoryScope.Unavailable.self) {
+            try await scope.compare(history, from: values[2], to: values[0])
+        }
+        #expect(try await scope.headers(history).isEmpty)
+        try await history.close()
+    }
+}
