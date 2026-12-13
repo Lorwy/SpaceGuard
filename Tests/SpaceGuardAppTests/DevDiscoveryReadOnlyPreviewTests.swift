@@ -139,4 +139,161 @@ final class DevDiscoveryReadOnlyPreviewTests: XCTestCase {
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
         }
     }
+
+    @MainActor
+    func testFilterOptionsSeparateKeepAndProtectedAndDiscloseSkippedEntries() {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let vm = DevDiscoveryReadOnlyPreviewViewModel()
+        let report = DevDiscoveryReport(
+            projects: [],
+            candidates: [
+                DevCandidate(
+                    kind: .rustFingerprint,
+                    projectPath: "/Synthetic/rust-review",
+                    path: "/Synthetic/rust-review/target/debug/.fingerprint/a",
+                    disposition: .reviewOnly,
+                    risk: .r2,
+                    reasons: [],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 4096, blockSharing: .unknown)
+                ),
+                DevCandidate(
+                    kind: .rustFingerprint,
+                    projectPath: "/Synthetic/rust-keep",
+                    path: "/Synthetic/rust-keep/target/debug/.fingerprint/b",
+                    disposition: .keep,
+                    risk: .r2,
+                    reasons: [.activeBuild],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 4096, blockSharing: .unknown)
+                ),
+                DevCandidate(
+                    kind: .gitWorktree,
+                    projectPath: "/Synthetic/wt-protected",
+                    path: "/Synthetic/wt-protected",
+                    disposition: .protected,
+                    risk: .r4,
+                    reasons: [.protectedPath],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 4096, blockSharing: .unknown)
+                ),
+                DevCandidate(
+                    kind: .gitWorktree,
+                    projectPath: "/Synthetic/wt-unknown",
+                    path: "/Synthetic/wt-unknown",
+                    disposition: .needsEvidence,
+                    risk: .r3,
+                    reasons: [.worktreeStateUnknown],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 4096, blockSharing: .unknown)
+                )
+            ],
+            skippedEntries: 3
+        )
+        vm.loadInjectedReport(report)
+        let zeroSkippedReport = DevDiscoveryReport(projects: [], candidates: report.candidates, skippedEntries: 0)
+
+        for (pref, english) in [(AppLanguagePreference.zhHans, false), (.en, true)] {
+            localization.setPreference(pref)
+            let view = DevDiscoveryReadOnlyPreviewView(localization: localization, viewModel: vm)
+            XCTAssertEqual(
+                view.filterOptions.map(\.disposition),
+                [nil, .reviewOnly, .keep, .protected, .needsEvidence]
+            )
+            XCTAssertEqual(
+                view.filterOptions.map(\.title),
+                english
+                    ? ["All (4)", "Review Only (1)", "Keep (1)", "Protected (1)", "Needs Evidence (1)"]
+                    : ["全部 (4)", "仅预览 (1)", "保留 (1)", "强制保护 (1)", "缺证据 (1)"]
+            )
+            XCTAssertEqual(
+                view.skippedEntriesNotice(for: report),
+                english
+                    ? "Skipped 3 unverified or incomplete entries."
+                    : "已跳过 3 条未核验或不完整条目。"
+            )
+            XCTAssertNil(view.skippedEntriesNotice(for: zeroSkippedReport))
+            XCTAssertEqual(
+                view.emptyFilterNotice,
+                english ? "No candidates match the selected filter." : "当前筛选条件下无匹配候选项。"
+            )
+        }
+
+        vm.dispositionFilter = .keep
+        XCTAssertEqual(vm.filteredCandidates.map(\.disposition), [.keep])
+        vm.dispositionFilter = .protected
+        XCTAssertEqual(vm.filteredCandidates.map(\.disposition), [.protected])
+
+        // 默认离线样例无 .protected / .needsEvidence 候选，切换后应为空结果并保持 0 项。
+        vm.loadSamplePreview()
+        for emptyDisposition in [DevCandidateDisposition.protected, .needsEvidence] {
+            vm.dispositionFilter = emptyDisposition
+            XCTAssertTrue(vm.filteredCandidates.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testInjectedProtectedAndSkippedReportMountsOffscreenInBothLanguages() {
+        _ = NSApplication.shared
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let vm = DevDiscoveryReadOnlyPreviewViewModel()
+        let report = DevDiscoveryReport(
+            projects: [],
+            candidates: [
+                DevCandidate(
+                    kind: .gitWorktree,
+                    projectPath: "/Synthetic/wt-protected",
+                    path: "/Synthetic/wt-protected",
+                    disposition: .protected,
+                    risk: .r4,
+                    reasons: [.protectedPath],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 0, blockSharing: .unknown)
+                ),
+                DevCandidate(
+                    kind: .rustFingerprint,
+                    projectPath: "/Synthetic/rust-keep",
+                    path: "/Synthetic/rust-keep/target/debug/.fingerprint/c",
+                    disposition: .keep,
+                    risk: .r2,
+                    reasons: [.activeBuild],
+                    fingerprintLastUseHint: nil,
+                    size: DevObservedSize(entryAllocatedBytes: 4096, blockSharing: .unknown)
+                )
+            ],
+            skippedEntries: 2
+        )
+        vm.loadInjectedReport(report)
+        XCTAssertTrue(vm.allReclaimableUnknown)
+        XCTAssertTrue(report.candidates.allSatisfy { !$0.defaultSelected })
+
+        for pref in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(pref)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+
+            let view = DevDiscoveryReadOnlyPreviewView(localization: localization, viewModel: vm)
+            let host = NSHostingView(rootView: view.environment(\.locale, localization.locale))
+            window.contentView = host
+
+            for filter in [DevCandidateDisposition.protected, .keep, .needsEvidence, nil] {
+                vm.dispositionFilter = filter
+                host.layoutSubtreeIfNeeded()
+                XCTAssertTrue(host.window === window)
+                XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            }
+        }
+    }
 }
