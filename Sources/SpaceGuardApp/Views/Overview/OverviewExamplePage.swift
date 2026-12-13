@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// 主窗口总览页只读示例容器（保留本机权限与覆盖范围被动说明，不提供 FDA 操作入口，并与确定性内存合成快照严格区隔）。
+/// 主窗口总览：真实功能入口与守护状态在前，下方的示例与已存摘要独立切换。
 struct OverviewExamplePage: View {
     let monitor: SelectedDirectoryMonitor
     let fdaChecker: FDAChecker
     let localization: LocalizationController
+    let onOpenUninstall: (() -> Void)?
     let onGuideNavigate: (OverviewGuideDestination) -> Void
 
     @State private var showingSavedDirectory = false
@@ -15,11 +16,13 @@ struct OverviewExamplePage: View {
         monitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         fdaChecker: FDAChecker,
         localization: LocalizationController,
+        onOpenUninstall: (() -> Void)? = nil,
         onGuideNavigate: @escaping (OverviewGuideDestination) -> Void
     ) {
         self.monitor = monitor
         self.fdaChecker = fdaChecker
         self.localization = localization
+        self.onOpenUninstall = onOpenUninstall
         self.onGuideNavigate = onGuideNavigate
         let initial = InsightExampleDataset.payload(for: .standard)
         _viewModel = State(
@@ -89,7 +92,17 @@ struct OverviewExamplePage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let summary = liveMonitorSummary {
+            let summary = liveMonitorSummary
+            if summary == nil, onOpenUninstall != nil {
+                HStack(spacing: 12) {
+                    uninstallButton
+                    monitorButton
+                }
+                .controlSize(.large)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+            }
+            if let summary {
                 liveMonitorBanner(summary)
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
@@ -111,6 +124,19 @@ struct OverviewExamplePage: View {
         }
     }
 
+    @ViewBuilder
+    private var uninstallButton: some View {
+        if let onOpenUninstall {
+            Button(isEnglish ? "Uninstall App" : "卸载 App", action: onOpenUninstall)
+                .accessibilityIdentifier("overview.uninstall")
+        }
+    }
+
+    private var monitorButton: some View {
+        Button(isEnglish ? "Open Space Monitor" : "打开空间守护", action: openSpaceMonitor)
+            .accessibilityIdentifier("overview.monitor")
+    }
+
     func liveMonitorBanner(_ summary: LiveMonitorSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -119,10 +145,8 @@ struct OverviewExamplePage: View {
                      : "实时空间守护（本机实测，非示例数据）")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button(isEnglish ? "Open Space Monitor" : "打开空间守护") {
-                    openSpaceMonitor()
-                }
-                .controlSize(.small)
+                uninstallButton.controlSize(.small)
+                monitorButton.controlSize(.small)
             }
             if let path = summary.monitoredPath {
                 Text(path)
