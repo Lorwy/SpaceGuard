@@ -27,6 +27,7 @@ struct MainWindowView: View {
                     SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
                     GrowthExamplePage(
+                        monitor: shellState.directoryMonitor,
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     )

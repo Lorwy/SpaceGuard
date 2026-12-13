@@ -1202,6 +1202,9 @@ final class GrowthDiffTests: XCTestCase {
 
             deniedState.navigate(to: .growth)
             pumpWindow(deniedWindow, hostingView: deniedHosting)
+            XCTAssertEqual(selectedSegmentIndex(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+            XCTAssertTrue(selectSegment(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
+            pumpWindow(deniedWindow, hostingView: deniedHosting)
             texts = collectAXTexts(in: deniedAX)
             segments = collectSegmentedControls(in: deniedHosting)
             XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.headerTitle))
@@ -1281,6 +1284,9 @@ final class GrowthDiffTests: XCTestCase {
             XCTAssertFalse(texts.contains(settingsTitle))
 
             grantedState.navigate(to: .growth)
+            pumpWindow(grantedWindow, hostingView: grantedHosting)
+            XCTAssertEqual(selectedSegmentIndex(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+            XCTAssertTrue(selectSegment(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
             pumpWindow(grantedWindow, hostingView: grantedHosting)
             texts = collectAXTexts(in: grantedAX)
             let segments = collectSegmentedControls(in: grantedHosting)
@@ -1519,6 +1525,9 @@ final class GrowthDiffTests: XCTestCase {
         // 3. 通过真实 AXButton 点击「查看完整增长追踪」跳转到增长页
         XCTAssertTrue(pressAXButton(in: axWindow, matching: OverviewGuideDestination.growth.actionTitle))
         pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
+        pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(shellState.selectedDestination, .growth)
         texts = collectAXTexts(in: axWindow)
         XCTAssertTrue(texts.contains("未知/不可比"))
@@ -1574,6 +1583,9 @@ final class GrowthDiffTests: XCTestCase {
 
         window.setContentSize(NSSize(width: 840, height: 560))
         shellState.navigate(to: .growth)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
@@ -1640,6 +1652,10 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertFalse(try renderedContains("DerivedData"), "原生场景控件须实际更新页面，而不是只更改控件索引")
 
         state.navigate(to: .growth)
+        let modes = ["Monitor", "Local snapshots", "Example"]
+        await wait { selected(modes) == 0 }
+        XCTAssertEqual(selected(modes), 0)
+        await act(modes, "Example", index: 2)
         await wait { selected(tabs) == 0 }
         XCTAssertEqual(selected(tabs), 0)
         await act(scenarios, "未知覆盖", index: 1)
@@ -1657,6 +1673,9 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertFalse(radarText.contains(Self.renderedRouteToken("Demo Disk")))
 
         state.navigate(to: .growth)
+        await wait { selected(modes) == 0 }
+        XCTAssertEqual(selected(modes), 0)
+        await act(modes, "Example", index: 2)
         await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == 0 }
         XCTAssertEqual(selected(scenarios), 0)
         XCTAssertEqual(selected(windows), 1)

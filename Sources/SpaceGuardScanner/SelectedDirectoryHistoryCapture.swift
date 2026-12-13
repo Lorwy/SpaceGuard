@@ -30,12 +30,13 @@ package actor SelectedDirectoryHistoryCapture {
         sampler = try SelectedDirectorySampler(selectedDirectoryURL: selectedDirectoryURL, maximumEntries: 8_191)
     }
 
-    package func prepare() async -> Preparation {
+    package func prepare(expectedScope: SelectedDirectoryVolumeIdentity? = nil) async -> Preparation {
         guard !consumed else { return .unavailable }
         consumed = true
         guard !Task.isCancelled else { return .cancelled }
         guard let scope = sampler.historyVolumeIdentity() else { return Task.isCancelled ? .cancelled : .unavailable }
 
+        if let expectedScope, scope != expectedScope { return .unavailable }
         let startedAt = Date()
         do {
             let result = try await ScannerActor(sampler: sampler).scan(

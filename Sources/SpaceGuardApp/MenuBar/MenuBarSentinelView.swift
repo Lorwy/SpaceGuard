@@ -33,7 +33,21 @@ struct MenuBarSentinelView: View {
             Divider()
             burstDirectoriesSection
             Divider()
-            radarSection
+            let monitor = shellState.directoryMonitor
+            let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+            Text(monitor.status(english: english)).font(.callout)
+            HStack {
+                Button(english ? "View growth" : "查看增长") {
+                    monitor.reveal()
+                    shellState.navigate(to: .growth)
+                    openWindow(id: SpaceGuardApp.mainWindowID)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                if monitor.active {
+                    Button(english ? "Stop monitoring" : "停止监控") { monitor.stop() }
+                }
+            }
+            if !monitor.active { radarSection }
             Divider()
             footerActions
         }
