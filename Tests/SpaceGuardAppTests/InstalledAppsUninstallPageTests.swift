@@ -1,6 +1,8 @@
 import AppKit
 import Darwin
 import Foundation
+import SpaceGuardCore
+import SpaceGuardDeletion
 @testable import SpaceGuardApp
 @testable import SpaceGuardUninstaller
 import SwiftUI
@@ -126,10 +128,14 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                 XCTAssertTrue(recognized.contains("已安装应用"), "OCR 未识别到中文标题: \(recognized)")
                 XCTAssertTrue(recognized.contains("editorlower"), "OCR 未识别到自动加载的应用名: \(recognized)")
                 XCTAssertTrue(recognized.contains("liveworker"), "OCR 未识别到运行中应用名: \(recognized)")
+                XCTAssertFalse(recognized.contains("手选比较"), "卸载主流程不应包含手选比较入口: \(recognized)")
+                XCTAssertFalse(recognized.contains("返回应用列表"), "卸载主流程不应包含返回应用列表入口: \(recognized)")
             } else {
                 XCTAssertTrue(recognized.contains("installedapps"), "OCR 未识别到英文标题: \(recognized)")
                 XCTAssertTrue(recognized.contains("editorlower"), "OCR 未识别到自动加载的应用名: \(recognized)")
                 XCTAssertTrue(recognized.contains("liveworker"), "OCR 未识别到运行中应用名: \(recognized)")
+                XCTAssertFalse(recognized.contains("comparemanually"), "卸载主流程不应包含 Compare Manually 入口: \(recognized)")
+                XCTAssertFalse(recognized.contains("backtoinstalledapps"), "卸载主流程不应包含 Back to Installed Apps 入口: \(recognized)")
             }
         }
     }
@@ -301,10 +307,29 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         XCTAssertEqual(controller.filteredItems.first?.entry.path, fixture.caseCopyApp.path)
     }
 
-    func testManualComparisonEntryIsReachableWithoutBreakingAutoListDefault() async throws {
+    func testUninstallPageOmitsManualComparisonAndSupportsSelectCancelAndConfirmFlow() async throws {
         _ = NSApplication.shared
+        let fixture = try makeSyntheticAppsFixture()
+        let support = fixture.base.appendingPathComponent("Support", isDirectory: true)
+        let cacheDir = fixture.base.appendingPathComponent("Caches/com.example.old", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cacheMarker = cacheDir.appendingPathComponent("keep-me.dat")
+        try Data("cache".utf8).write(to: cacheMarker)
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+        let catalogController = InstalledAppsListController(
+            catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
+            spotlightReader: SelectedAppSpotlightReader(lookup: { _ in nil }),
+            runningBundleIDsProvider: { ["com.example.running"] },
+            currentBundleID: "com.lorwy.SpaceGuard",
+            currentBundlePath: nil
+        )
+        let detailController = SelectedLocalAppPreviewController()
+        let uninstallController = SingleAppUninstallController(applications: fixture.systemRoot, support: support)
+
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -312,22 +337,117 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
 
-        let manualHost = NSHostingView(rootView: SelectedLocalAppPreviewPage(initialComparison: SelectedAppsUsageController()))
-        window.contentView = manualHost
-        manualHost.layoutSubtreeIfNeeded()
+        let host = NSHostingView(
+            rootView: InstalledAppsUninstallPage(
+                catalogController: catalogController,
+                detailController: detailController,
+                uninstall: uninstallController
+            )
+            .environment(\.locale, Locale(identifier: "zh-Hans"))
+            .environment(\.colorScheme, .light)
+            .background(Color.white)
+        )
+        window.contentView = host
+        await catalogController.loadIfNeeded()?.value
+        XCTAssertEqual(catalogController.phase, .loaded)
         XCTAssertFalse(window.isVisible || window.isKeyWindow)
 
-        let autoController = InstalledAppsListController(
-            catalog: LocalInstalledAppCatalog(roots: []),
-            spotlightReader: SelectedAppSpotlightReader(lookup: { _ in nil }),
-            runningBundleIDsProvider: { [] }
+        let oldItem = try XCTUnwrap(catalogController.items.first { $0.entry.path == fixture.oldApp.path })
+        let otherItem = try XCTUnwrap(catalogController.items.first { $0.entry.path == fixture.caseCopyApp.path })
+
+        // 1. 选中合成测试 App，自动读取详情与缓存线索
+        let previewReader: SelectedAppAutomaticPreview.Reader = { url in
+            let observed = try PosixScopedSignalRoot.observeSelectedLocalApp(at: url)
+            return SelectedAppAutomaticPreview(
+                info: observed.info,
+                usage: AppLastUseRow(
+                    installation: observed.installation,
+                    displayName: observed.info.name,
+                    path: url.path,
+                    state: .unknown(.noRecord),
+                    elapsedDays: nil,
+                    formattedDate: nil
+                ),
+                cache: .unverified(path: cacheDir.path)
+            )
+        }
+        await detailController.selectFromCatalog(oldItem.asLastUseInstallation, preview: previewReader)?.value
+        XCTAssertEqual(detailController.confirmedLocation, fixture.oldApp.path)
+        XCTAssertEqual(detailController.snapshot?.installation, oldItem.entry.installation)
+
+        // 2. 发起两步卸载请求进入确认态，随后取消回到详情态
+        uninstallController.request(detailController)
+        let firstPrompt = try XCTUnwrap(uninstallController.prompt)
+        XCTAssertEqual(firstPrompt.path, fixture.oldApp.path)
+        uninstallController.cancel(firstPrompt)
+        XCTAssertNil(uninstallController.prompt)
+        XCTAssertNil(uninstallController.outcome)
+        XCTAssertEqual(detailController.confirmedLocation, fixture.oldApp.path)
+
+        // 3. 再次进入确认态后切选另一应用，旧确认态必须被清理
+        uninstallController.request(detailController)
+        XCTAssertNotNil(uninstallController.prompt)
+        uninstallController.invalidate()
+        await detailController.selectFromCatalog(otherItem.asLastUseInstallation, preview: previewReader)?.value
+        XCTAssertNil(uninstallController.prompt)
+        XCTAssertEqual(detailController.confirmedLocation, fixture.caseCopyApp.path)
+
+        // 4. 隔离模拟执行确认：只调用一次废纸篓动作，缓存目录保留且列表移除精确副本
+        await detailController.selectFromCatalog(oldItem.asLastUseInstallation, preview: previewReader)?.value
+        let snapshot = try XCTUnwrap(detailController.snapshot)
+        let facts = try SingleAppTrashAdapter.inspect(fixture.oldApp)
+        let manifest = OperationManifest(
+            operationType: .uninstall,
+            items: [
+                OperationManifestItem(
+                    identity: facts.identity,
+                    canonicalPath: snapshot.path,
+                    fileType: .directory,
+                    logicalBytes: facts.bytes,
+                    modifiedAt: facts.modifiedAt,
+                    riskLevel: .r3
+                )
+            ]
         )
-        let autoHost = NSHostingView(rootView: InstalledAppsUninstallPage(catalogController: autoController))
-        window.contentView = autoHost
-        await autoController.loadIfNeeded()?.value
-        autoHost.layoutSubtreeIfNeeded()
+        let observation = SingleAppUninstallIntent.Observation(
+            installation: snapshot.installation,
+            originalParent: facts.parent,
+            leaf: fixture.oldApp.lastPathComponent,
+            target: .init(resolvedPath: snapshot.path, observedIdentity: facts.identity, observedFileType: .directory),
+            eligibility: .eligible
+        )
+        let input = SingleAppUninstallIntent.Input(selected: snapshot, observation: observation, manifest: manifest)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let submitCalls = Counter()
+        let intent = SingleAppUninstallIntent(
+            denylist: HardcodedDenylist(),
+            observe: { input },
+            submitToSystemTrash: { _ in
+                submitCalls.increment()
+                return .movedToSystemTrash
+            }
+        )
+        let confirmation = try XCTUnwrap(intent.requestUninstall())
+        await intent.confirmMoveToSystemTrash(confirmation)
+        await intent.confirmMoveToSystemTrash(confirmation)
+        XCTAssertEqual(submitCalls.count, 1)
+        XCTAssertEqual(intent.phase, .finished(.movedToSystemTrash))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheMarker.path))
+
+        catalogController.removeItem(atPath: oldItem.entry.path)
+        XCTAssertFalse(catalogController.items.contains { $0.entry.path == oldItem.entry.path })
+        XCTAssertEqual(catalogController.items.count, 4)
+
+        // 5. 确保残留页嵌入式能力（embedded: true）构造签名未受影响
+        let embeddedHost = NSHostingView(rootView: SelectedLocalAppPreviewPage(embedded: true))
+        window.contentView = embeddedHost
+        embeddedHost.layoutSubtreeIfNeeded()
         XCTAssertFalse(window.isVisible || window.isKeyWindow)
-        XCTAssertEqual(autoController.phase, .loaded)
     }
 
     private func pumpMainRunLoop(seconds: TimeInterval) {

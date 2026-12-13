@@ -398,7 +398,6 @@ struct InstalledAppsUninstallPage: View {
     @State private var detailController: SelectedLocalAppPreviewController
     @State private var uninstall: SingleAppUninstallController
     @State private var selectedCatalogItem: InstalledAppListItem?
-    @State private var showingManualComparison = false
     @State private var panel: NSOpenPanel?
 
     init(
@@ -429,32 +428,16 @@ struct InstalledAppsUninstallPage: View {
     }
 
     var body: some View {
-        Group {
-            if showingManualComparison {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Button(word("返回应用列表", "Back to Installed Apps")) {
-                            showingManualComparison = false
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    SelectedLocalAppPreviewPage(initialComparison: SelectedAppsUsageController())
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 12) {
-                    headerBar
-                    controlsBar
-                    if hasDiscoveryNotice {
-                        discoveryNoticeBanner
-                    }
-                    Divider()
-                    contentArea
-                }
-                .padding(16)
+        VStack(alignment: .leading, spacing: 12) {
+            headerBar
+            controlsBar
+            if hasDiscoveryNotice {
+                discoveryNoticeBanner
             }
+            Divider()
+            contentArea
         }
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
             await catalogController.loadIfNeeded()?.value
@@ -502,15 +485,6 @@ struct InstalledAppsUninstallPage: View {
                 catalogController.reload()
             }
             .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
-
-            Button(word("手选比较", "Compare Manually")) {
-                guard !uninstall.isSubmitting, panel == nil else { return }
-                uninstall.invalidate()
-                detailController.cancel()
-                selectedCatalogItem = nil
-                showingManualComparison = true
-            }
-            .disabled(panel != nil || uninstall.isSubmitting)
 
             Button(word("选择其他位置…", "Choose Other Location…"), action: pickCustomApp)
                 .disabled(panel != nil || uninstall.isSubmitting)

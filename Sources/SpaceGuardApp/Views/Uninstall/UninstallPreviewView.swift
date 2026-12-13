@@ -474,11 +474,9 @@ struct SelectedLocalAppPreviewPage: View {
     init(
         controller: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
         embedded: Bool = false,
-        initialComparison: SelectedAppsUsageController? = nil,
         appSelectionWillChange: @escaping () -> Void = {}
     ) {
         _controller = State(initialValue: controller)
-        _comparison = State(initialValue: initialComparison)
         self.embedded = embedded
         self.appSelectionWillChange = appSelectionWillChange
     }
