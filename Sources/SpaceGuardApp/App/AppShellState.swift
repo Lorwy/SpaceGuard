@@ -138,6 +138,7 @@ final class AppShellState {
     var sentinelState: MenuBarSentinelState
     let localization: LocalizationController
     let fdaChecker: FDAChecker
+    private var didTriggerLaunchResume = false
 
     init(
         directoryMonitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
@@ -153,6 +154,13 @@ final class AppShellState {
         self.sentinelState = sentinelState
         self.localization = localization
         self.fdaChecker = fdaChecker
+    }
+
+    /// App 启动时最多执行一次单目录续跑复核；未勾选记忆时保持空闲且零遍历。
+    func performLaunchResumeIfNeeded() async {
+        guard !didTriggerLaunchResume else { return }
+        didTriggerLaunchResume = true
+        await directoryMonitor.resumeIfRemembered()
     }
 
     /// 切换当前主窗口导航视图。
