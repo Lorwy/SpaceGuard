@@ -141,7 +141,8 @@ struct MenuBarSentinelView: View {
             return path
         }()
         let currentRootDeltaBytes: Int64? = {
-            guard case let .comparison(current, baseline, _) = monitor.comparison else { return nil }
+            guard monitor.active || monitor.phase == .stopped,
+                  case let .comparison(current, baseline, _) = monitor.comparison else { return nil }
             return current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes
         }()
         let topGrowingRows: [MonitorGrowthRow] = {
@@ -235,21 +236,25 @@ struct MenuBarSentinelView: View {
                 }
             }
 
+            if let totalDelta = summary.currentRootDeltaBytes {
+                HStack {
+                    Text(english ? "Watched folder net change" : "监控目录净变化")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(GrowthDiffViewModel.formatDeltaBytes(totalDelta))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+            }
+
             if !summary.topGrowingRows.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(english
-                             ? "Top 3 growing this session (verified)"
-                             : "本次守护增长前三（已核实快照）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if let totalDelta = summary.currentRootDeltaBytes {
-                            Text(GrowthDiffViewModel.formatDeltaBytes(totalDelta))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.primary)
-                        }
-                    }
+                    Text(english
+                         ? "Top 3 growing subfolders (verified)"
+                         : "增长最多的子目录前三（已核实快照）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     ForEach(summary.topGrowingRows) { row in
                         HStack {
                             Text(row.displayName)

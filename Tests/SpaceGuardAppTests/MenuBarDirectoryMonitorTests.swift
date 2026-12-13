@@ -118,6 +118,36 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
         XCTAssertEqual(summary.topGrowingRows.map(\.deltaBytes), [a, b, c])
     }
 
+    func testRootLevelWriteWithoutSubfolderGrowthStillShowsNetChange() async throws {
+        _ = NSApplication.shared
+        let f = try Fixture(folderNames: [])
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { monitor.stop() }
+        let shell = makeShell(monitor: monitor, language: .zhHans)
+        let menu = MenuBarSentinelView(shellState: shell)
+
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        let rootFileBytes = try f.write("root-only-file", mib: 4)
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == rootFileBytes }
+
+        let summary = menu.monitorSummary
+        XCTAssertTrue(summary.topGrowingRows.isEmpty, "仅根目录写入不应出现虚构的子目录排行")
+        XCTAssertEqual(summary.currentRootDeltaBytes, rootFileBytes)
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            shell.localization.setPreference(language)
+            let host = NSHostingView(rootView: MenuBarSentinelView(shellState: shell))
+            host.frame = NSRect(x: 0, y: 0, width: 320, height: 480)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.bounds.width, 0)
+            XCTAssertGreaterThan(host.bounds.height, 0)
+        }
+    }
+
     func testResumedSessionKeepsGapDeltaSeparateFromCurrentTopThree() async throws {
         let f = try Fixture(folderNames: ["A", "B"])
         defer { f.cleanup() }
