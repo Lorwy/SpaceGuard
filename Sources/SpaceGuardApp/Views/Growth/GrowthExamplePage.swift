@@ -7,21 +7,25 @@ import SpaceGuardScanner
 import SpaceGuardStorage
 import SwiftUI
 
-/// 主窗口增长与近期新增页只读示例容器（在存在权限/覆盖缺口时保留本机权限与覆盖范围被动说明，不提供 FDA 操作入口，并与合成快照区隔）。
+/// 正式入口默认展示目录守护，手动快照与示例显式分开。
 struct GrowthExamplePage: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
 
     @State private var scenario: InsightExampleScenario = .standard
     @State private var viewModel: GrowthDiffViewModel
-    @State private var showingHistory = false
+    let monitor: SelectedDirectoryMonitor
+    private enum Tab { case monitor, manual, example }
+    @State private var tab = Tab.monitor
     @State private var history = GrowthHistoryController(commitGate: .pageWrites)
     @State private var folderPanel: NSOpenPanel?
 
     init(
+        monitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         fdaChecker: FDAChecker,
         localization: LocalizationController
     ) {
+        self.monitor = monitor
         self.fdaChecker = fdaChecker
         self.localization = localization
         let initial = InsightExampleDataset.payload(for: .standard)
@@ -38,22 +42,22 @@ struct GrowthExamplePage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Button(text("example")) {
-                    dismissSelection()
-                    showingHistory = false
-                }
-                .disabled(!showingHistory)
-                Button(text("title")) { showingHistory = true }
-                    .disabled(showingHistory)
-            }
-            .padding(12)
-            if showingHistory {
-                liveHistory
-            } else {
-                exampleContent
+            let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+            Picker("", selection: $tab) {
+                Text(english ? "Monitor" : "空间守护").tag(Tab.monitor)
+                Text(text("title")).tag(Tab.manual)
+                Text(text("example")).tag(Tab.example)
+            }.pickerStyle(.segmented).labelsHidden().padding(12)
+            switch tab {
+            case .monitor:
+                SelectedDirectoryMonitorView(monitor: monitor, english: english)
+                if let fdaNoticeSection { fdaNoticeSection.padding(.horizontal, 20) }
+            case .manual: liveHistory
+            case .example: exampleContent
             }
         }
+        .onChange(of: monitor.revealRequest) { _, _ in tab = .monitor }
+        .onChange(of: tab) { _, next in if next != .manual { dismissSelection() } }
         .onDisappear { dismissSelection() }
     }
 
@@ -112,7 +116,7 @@ struct GrowthExamplePage: View {
                         .disabled(!history.canUseSelection)
                     Button(text("save")) { Task { await history.captureAndSave() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!history.canUseSelection)
+                        .disabled(!history.canUseSelection || monitor.active)
                     if history.canCancel {
                         Button(text("cancel")) { history.cancel() }
                     }
@@ -828,6 +832,10 @@ enum GrowthHistoryLocalStore {
     private static let databaseName = "directory-history.sqlite3"
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     private static let accessGate = HistoryDatabaseAccessGate()
+
+    static func databaseURL(in support: URL) -> URL {
+        support.appendingPathComponent(directoryName, isDirectory: true).appendingPathComponent(databaseName)
+    }
 
     static func open() throws -> StorageActor {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {

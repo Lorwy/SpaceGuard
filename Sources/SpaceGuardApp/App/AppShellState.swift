@@ -132,6 +132,7 @@ struct MenuBarSentinelState: Sendable, Hashable {
 @MainActor
 @Observable
 final class AppShellState {
+    let directoryMonitor: SelectedDirectoryMonitor
     var selectedDestination: AppDestination
     var isShowingSettings: Bool
     var sentinelState: MenuBarSentinelState
@@ -139,12 +140,14 @@ final class AppShellState {
     let fdaChecker: FDAChecker
 
     init(
+        directoryMonitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         selectedDestination: AppDestination = .overview,
         isShowingSettings: Bool = false,
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
         localization: LocalizationController = LocalizationController(),
         fdaChecker: FDAChecker = FDAChecker()
     ) {
+        self.directoryMonitor = directoryMonitor
         self.selectedDestination = selectedDestination
         self.isShowingSettings = isShowingSettings
         self.sentinelState = sentinelState

@@ -1202,6 +1202,9 @@ final class GrowthDiffTests: XCTestCase {
 
             deniedState.navigate(to: .growth)
             pumpWindow(deniedWindow, hostingView: deniedHosting)
+            XCTAssertEqual(selectedSegmentIndex(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+            XCTAssertTrue(selectSegment(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
+            pumpWindow(deniedWindow, hostingView: deniedHosting)
             texts = collectAXTexts(in: deniedAX)
             segments = collectSegmentedControls(in: deniedHosting)
             XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.headerTitle))
@@ -1281,6 +1284,9 @@ final class GrowthDiffTests: XCTestCase {
             XCTAssertFalse(texts.contains(settingsTitle))
 
             grantedState.navigate(to: .growth)
+            pumpWindow(grantedWindow, hostingView: grantedHosting)
+            XCTAssertEqual(selectedSegmentIndex(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+            XCTAssertTrue(selectSegment(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
             pumpWindow(grantedWindow, hostingView: grantedHosting)
             texts = collectAXTexts(in: grantedAX)
             let segments = collectSegmentedControls(in: grantedHosting)
@@ -1519,6 +1525,9 @@ final class GrowthDiffTests: XCTestCase {
         // 3. 通过真实 AXButton 点击「查看完整增长追踪」跳转到增长页
         XCTAssertTrue(pressAXButton(in: axWindow, matching: OverviewGuideDestination.growth.actionTitle))
         pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
+        pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(shellState.selectedDestination, .growth)
         texts = collectAXTexts(in: axWindow)
         XCTAssertTrue(texts.contains("未知/不可比"))
@@ -1574,6 +1583,9 @@ final class GrowthDiffTests: XCTestCase {
 
         window.setContentSize(NSSize(width: 840, height: 560))
         shellState.navigate(to: .growth)
+        pumpWindow(window, hostingView: hostingView)
+        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
+        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
         pumpWindow(window, hostingView: hostingView)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
         XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
@@ -1637,9 +1649,24 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertTrue(try renderedContains("DerivedData"), "总览默认确实显示标准样例")
         await act(windows, "30d", index: 3)
         await act(scenarios, "空数据", index: 2)
-        XCTAssertFalse(try renderedContains("DerivedData"), "原生场景控件须实际更新页面，而不是只更改控件索引")
+        // 分段控件先切换索引，随后 onChange 更新总览。等同一帧出现空态正文且旧排行消失。
+        let emptyMarker = Self.renderedRouteToken("空数据场景")
+        let previousMarker = Self.renderedRouteToken("DerivedData")
+        let deadline = ContinuousClock.now + .seconds(4)
+        var overviewText: String
+        repeat {
+            await Task.yield()
+            overviewText = try renderedOffscreenRouteText(host)
+            if overviewText.contains(emptyMarker), !overviewText.contains(previousMarker) { break }
+        } while ContinuousClock.now < deadline
+        XCTAssertTrue(overviewText.contains(emptyMarker), "必须实际显示空数据场景正文")
+        XCTAssertFalse(overviewText.contains(previousMarker), "原生场景控件须实际更新页面，而不是只更改控件索引")
 
         state.navigate(to: .growth)
+        let modes = ["Monitor", "Local snapshots", "Example"]
+        await wait { selected(modes) == 0 }
+        XCTAssertEqual(selected(modes), 0)
+        await act(modes, "Example", index: 2)
         await wait { selected(tabs) == 0 }
         XCTAssertEqual(selected(tabs), 0)
         await act(scenarios, "未知覆盖", index: 1)
@@ -1650,13 +1677,16 @@ final class GrowthDiffTests: XCTestCase {
 
         state.navigate(to: .radar)
         await wait { selected(scenarios) == nil && selected(tabs) == nil }
-        let radarText = try renderedOffscreenRouteText(host)
+        let radarText = try renderedOffscreenRouteText(host, englishFirst: true)
         XCTAssertEqual(state.selectedDestination, .radar)
         XCTAssertTrue(radarText.contains(Self.renderedRouteToken("No Scan Loaded")), "真实雷达应在等待目录，而非显示旧示例")
         XCTAssertTrue(radarText.contains(Self.renderedRouteToken("Choose a local directory")))
         XCTAssertFalse(radarText.contains(Self.renderedRouteToken("Demo Disk")))
 
         state.navigate(to: .growth)
+        await wait { selected(modes) == 0 }
+        XCTAssertEqual(selected(modes), 0)
+        await act(modes, "Example", index: 2)
         await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == 0 }
         XCTAssertEqual(selected(scenarios), 0)
         XCTAssertEqual(selected(windows), 1)
@@ -1676,7 +1706,7 @@ final class GrowthDiffTests: XCTestCase {
 
     /// 仅识别测试自建隐藏视图的本进程位图，不使用系统 AX 或桌面截屏。
     @MainActor
-    private func renderedOffscreenRouteText(_ host: NSView) throws -> String {
+    private func renderedOffscreenRouteText(_ host: NSView, englishFirst: Bool = false) throws -> String {
         let size = host.bounds.size
         let image = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
@@ -1687,7 +1717,8 @@ final class GrowthDiffTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         host.cacheDisplay(in: host.bounds, to: image)
         let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["en-US", "zh-Hans"]
+        // 总览的空态正文是中文，雷达提示是英文；保持总览前后各帧的识别口径一致。
+        request.recognitionLanguages = englishFirst ? ["en-US", "zh-Hans"] : ["zh-Hans", "en-US"]
         try VNImageRequestHandler(cgImage: try XCTUnwrap(image.cgImage)).perform([request])
         return Self.renderedRouteToken((request.results ?? []).compactMap {
             $0.topCandidates(1).first?.string
