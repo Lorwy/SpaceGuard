@@ -222,10 +222,10 @@ enum SelectedDirectoryMonitorResumeStore {
         return errno == ENOENT ? .cleared : .failed
     }
 
-    /// 创建最小书签，不附带隐式安全作用域权限。
+    /// 创建最小书签，显式禁用隐式安全作用域权限。
     static func createMinimalBookmark(for url: URL) throws -> Data {
         let data = try url.bookmarkData(
-            options: [.minimalBookmark],
+            options: [.minimalBookmark, .withoutImplicitSecurityScope],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
