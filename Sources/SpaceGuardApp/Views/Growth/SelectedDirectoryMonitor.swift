@@ -668,3 +668,129 @@ private struct MonitorSelection: Sendable {
             && SelectedDirectoryGrowthRanking.verifiedRoot(batch)
     }
 }
+
+/// 页面独占一次查询，不持有采集或提交能力；主窗口关闭后不影响菜单中的守护。
+@MainActor @Observable
+final class MonitorHistory {
+    struct Anchor: Equatable {
+        let generation: UUID
+        let subscription: UUID
+        let scope: SelectedDirectoryVolumeIdentity
+        let id: Int64
+        let end: Date
+        let bytes: Int64
+        let minimum: Int64
+    }
+
+    struct Report {
+        let period: SelectedDirectoryOverviewController.ComparisonPeriod
+        let end: Date
+        let branches: MonitorGrowthBranches?
+    }
+
+    enum State {
+        case closed, loading, unavailable, stale, ready(Report)
+    }
+
+    typealias Reader = @Sendable (StorageActor, String, TimeInterval) async throws -> ScanSnapshotHistoryRead
+    private let reader: Reader
+    private var anchor: Anchor?
+    private var answer: State = .closed
+    private(set) var window = GrowthTimeWindow.oneHour
+    @ObservationIgnored private var token = UUID()
+    @ObservationIgnored private var pending: Task<Void, Never>?
+
+    init(reader: @escaping Reader = MonitorHistory.read) { self.reader = reader }
+
+    private nonisolated static func read(
+        _ storage: StorageActor, _ root: String, _ seconds: TimeInterval
+    ) async throws -> ScanSnapshotHistoryRead {
+        try await storage.snapshotHistory(rootPath: root, windowSeconds: seconds)
+    }
+
+    var expanded: Bool { anchor != nil }
+
+    func state(on monitor: SelectedDirectoryMonitor) -> State {
+        guard let anchor else { return .closed }
+        guard monitor.historyAnchor == anchor else { return .stale }
+        return answer
+    }
+
+    @discardableResult
+    func request(_ choice: GrowthTimeWindow, on monitor: SelectedDirectoryMonitor) -> Task<Void, Never>? {
+        close()
+        guard monitor.canReadHistory, let start = monitor.historyAnchor else { return nil }
+        window = choice
+        anchor = start
+        answer = .loading
+        let requestID = token
+        let operation = Task { [weak self, reader] in
+            let report = await monitor.historyReport(for: start, window: choice, reader: reader)
+            guard let self, token == requestID else { return }
+            pending = nil
+            guard !Task.isCancelled, monitor.historyAnchor == start, monitor.canReadHistory else {
+                answer = .stale
+                return
+            }
+            answer = report.map(State.ready) ?? .unavailable
+        }
+        pending = operation
+        return operation
+    }
+
+    func close() {
+        pending?.cancel()
+        pending = nil
+        token = UUID()
+        anchor = nil
+        answer = .closed
+    }
+}
+
+extension SelectedDirectoryMonitor {
+    var historyAnchor: MonitorHistory.Anchor? {
+        guard active, let selection, let latest, let end = latest.scan.finishedAt else { return nil }
+        return .init(generation: generation, subscription: subscriptionID, scope: selection.scope,
+                     id: latest.scan.id, end: end, bytes: latest.coverage.rootAllocatedBytes,
+                     minimum: latest.coverage.minimumAllocatedBytes)
+    }
+
+    var canReadHistory: Bool { phase == .watching && historyAnchor != nil && !gate.isInFlight }
+
+    fileprivate func historyReport(
+        for anchor: MonitorHistory.Anchor, window: GrowthTimeWindow, reader: MonitorHistory.Reader
+    ) async -> MonitorHistory.Report? {
+        guard !Task.isCancelled, canReadHistory, anchor == historyAnchor, let selection else { return nil }
+        return try? await selection.history(anchor: anchor, window: window, reader: reader)
+    }
+}
+
+private extension MonitorSelection {
+    /// 在界面线程外核验当前选根、只读账本及两端度量，不重选目录或准备采集。
+    func history(
+        anchor: MonitorHistory.Anchor, window: GrowthTimeWindow, reader: MonitorHistory.Reader
+    ) async throws -> MonitorHistory.Report? {
+        guard !Task.isCancelled, matches(), let store = try GrowthHistoryLocalStore.openReadOnly(in: support)
+        else { return nil }
+        try Task.checkCancellation()
+        let result = try await reader(store, scope.rootPath, window.timeInterval)
+        guard !Task.isCancelled, case let .comparison(current, baseline, span) = result,
+              verified(current), verified(baseline),
+              current.scan.id == anchor.id, current.scan.finishedAt == anchor.end,
+              current.coverage.rootAllocatedBytes == anchor.bytes,
+              current.coverage.minimumAllocatedBytes == anchor.minimum,
+              current.hasSameComparisonScope(as: baseline),
+              let time = baseline.scan.finishedAt,
+              span.isFinite, span >= window.timeInterval, anchor.end.timeIntervalSince(time) == span
+        else { return nil }
+
+        let period = SelectedDirectoryOverviewController.ComparisonPeriod(
+            rootDeltaBytes: anchor.bytes - baseline.coverage.rootAllocatedBytes,
+            baselineAt: time, actualSpan: span,
+            isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
+        )
+        let branches = MonitorGrowthBranches(result)
+        guard !Task.isCancelled, matches() else { return nil }
+        return .init(period: period, end: anchor.end, branches: branches)
+    }
+}

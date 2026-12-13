@@ -4761,3 +4761,208 @@ extension GrowthDiffTests {
         XCTAssertFalse(SelectedDirectoryGrowthRanking.verifiedRoot(rankingBatch([], missingAccess: 1)))
     }
 }
+
+extension GrowthDiffTests {
+    @MainActor
+    private func waitForMonitorHistory(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(40)) }
+        guard predicate() else { throw CocoaError(.fileReadUnknown) }
+    }
+
+    /// 夹具写两次历史，当前基线由正式采集器读取。持有返回值不会保留写连接。
+    @MainActor
+    private func startHistoricalMonitor(
+        root: URL, support: URL, gate: GrowthHistoryCommitGate, samples: OSAllocatedUnfairLock<Int>
+    ) async throws -> (SelectedDirectoryMonitor, Date) {
+        let path = root.appendingPathComponent("Projects")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        let then = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
+        try await Self.seedOverviewHistory(
+            support: support, root: XCTUnwrap(try SelectedDirectorySampler(selectedDirectoryURL: root).historyVolumeIdentity()),
+            children: [XCTUnwrap(try SelectedDirectorySampler(selectedDirectoryURL: path).historyVolumeIdentity())],
+            capturedAt: then, baselineSpan: 86_400
+        )
+        try Data(repeating: 0x62, count: 2 << 20).write(to: path.appendingPathComponent("content"))
+        let monitor = SelectedDirectoryMonitor(support: support, gate: gate) { capture, scope in
+            samples.withLock { $0 += 1 }
+            return await capture.prepare(expectedScope: scope)
+        }
+        await monitor.select(root)
+        XCTAssertFalse(monitor.canReadHistory)
+        monitor.start()
+        try await waitForMonitorHistory { monitor.canReadHistory }
+        return (monitor, then)
+    }
+
+    @MainActor
+    func testMonitorSavedIntervalsThroughOffscreenControlsAndLiveUpdate() async throws {
+        _ = NSApplication.shared
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let gate = GrowthHistoryCommitGate()
+        let samples = OSAllocatedUnfairLock(initialState: 0)
+        let (monitor, then) = try await startHistoricalMonitor(
+            root: f.root, support: f.support, gate: gate, samples: samples
+        )
+        defer { monitor.stop() }
+        let original = try XCTUnwrap(monitor.latest)
+        let end = try XCTUnwrap(original.scan.finishedAt)
+        let database = GrowthHistoryLocalStore.databaseURL(in: f.support)
+        let originalFiles = try FileManager.default.contentsOfDirectory(atPath: database.deletingLastPathComponent().path)
+        let bytes = try Data(contentsOf: database)
+        let stamp = try database.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let history = MonitorHistory()
+        let token = try XCTUnwrap(gate.acquire())
+        XCTAssertNil(history.request(.oneHour, on: monitor))
+        XCTAssertTrue(gate.isInFlight)
+        gate.release(token)
+
+        for english in [false, true] {
+            let host = NSHostingView(rootView: SelectedDirectoryMonitorView(monitor: monitor, english: english, history: history)
+                .environment(\.colorScheme, .light).background(Color.white))
+            let frame = NSRect(x: 0, y: 0, width: 970, height: 1200)
+            let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.contentView = nil; window.close() }
+            window.contentView = host
+            host.frame = frame
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(history.expanded)
+            let opened = try XCTUnwrap(history.request(.oneHour, on: monitor))
+            await opened.value
+            guard case let .ready(first) = history.state(on: monitor) else { return XCTFail("缺少一小时对比") }
+            XCTAssertEqual(first.period.baselineAt, then)
+            XCTAssertEqual(first.end, end)
+            XCTAssertEqual(first.period.actualSpan, end.timeIntervalSince(then))
+            XCTAssertTrue(first.period.isOlderThanWindow)
+            XCTAssertEqual(first.period.rootDeltaBytes, original.coverage.rootAllocatedBytes - 8192)
+            XCTAssertEqual(first.branches?.growing.first?.name, "Projects")
+            XCTAssertEqual(first.branches?.growing.first?.net, original.coverage.rootAllocatedBytes - 100)
+
+            let options = ["1h", "24h", "7d", "30d"]
+            try await waitForMonitorHistory {
+                host.layoutSubtreeIfNeeded()
+                return selectedSegmentIndex(in: host, groupLabels: options) == 0
+            }
+            let text = try renderedOffscreenRouteText(host, englishFirst: english)
+            XCTAssertTrue(text.contains(english ? "historicalnetchange" : "历史净变化"), text)
+            XCTAssertTrue(text.contains("projects"), text)
+            XCTAssertTrue(selectSegment(in: host, groupLabels: options, targetLabel: "24h", requireAction: true))
+            try await waitForMonitorHistory {
+                if case .ready = history.state(on: monitor) { return history.window == .twentyFourHours }
+                return false
+            }
+            guard case let .ready(second) = history.state(on: monitor) else { return XCTFail("缺少一天对比") }
+            XCTAssertEqual(second.period.baselineAt, then.addingTimeInterval(-86_400))
+            XCTAssertEqual(second.period.rootDeltaBytes, original.coverage.rootAllocatedBytes - 4096)
+            XCTAssertFalse(second.period.isOlderThanWindow)
+            for choice in [GrowthTimeWindow.sevenDays, .thirtyDays] {
+                host.layoutSubtreeIfNeeded()
+                XCTAssertTrue(selectSegment(in: host, groupLabels: options, targetLabel: choice.shortLabel, requireAction: true))
+                try await waitForMonitorHistory {
+                    if case .unavailable = history.state(on: monitor) { return history.window == choice }
+                    return false
+                }
+            }
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            history.close()
+        }
+        XCTAssertEqual(samples.withLock { $0 }, 1)
+        XCTAssertEqual(try Data(contentsOf: database), bytes)
+        XCTAssertEqual(try database.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, stamp)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: database.deletingLastPathComponent().path).sorted(),
+                       originalFiles.sorted())
+        XCTAssertNil(monitor.comparison)
+        XCTAssertNil(monitor.interruptionGap)
+        let active = MonitorHistory()
+        await active.request(.oneHour, on: monitor)?.value
+        guard case .ready = active.state(on: monitor) else { return XCTFail("未显示历史") }
+        try Data(repeating: 0x53, count: 4 << 20).write(to: f.root.appendingPathComponent("Projects/live"))
+        try await waitForMonitorHistory { monitor.latest?.scan.id != original.scan.id && monitor.canReadHistory }
+        guard case .stale = active.state(on: monitor) else { return XCTFail("新快照应清空旧结果") }
+        let live = try XCTUnwrap(monitor.latest)
+        XCTAssertGreaterThan(live.coverage.rootAllocatedBytes, original.coverage.rootAllocatedBytes)
+        XCTAssertNotNil(monitor.comparison)
+        await active.request(.oneHour, on: monitor)?.value
+        guard case let .ready(updated) = active.state(on: monitor) else { return XCTFail("手动刷新无结果") }
+        XCTAssertEqual(updated.end, live.scan.finishedAt)
+        print("monitor-history: first=\(end.timeIntervalSince(then)), day=\(end.timeIntervalSince(then) + 86400), live=\(live.coverage.rootAllocatedBytes)")
+    }
+
+    @MainActor
+    func testMonitorSavedRejectsLateWindowLeaveSubscriptionStopAndReplacedRoot() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let (monitor, _) = try await startHistoricalMonitor(
+            root: f.root, support: f.support, gate: GrowthHistoryCommitGate(), samples: .init(initialState: 0)
+        )
+        defer { monitor.stop() }
+        enum Action: CaseIterable { case window, leave, loss, stop, replace }
+        for action in Action.allCases {
+            let hold = HistoryTestHold(String(describing: action))
+            let history = MonitorHistory { store, root, seconds in
+                let read = try await store.snapshotHistory(rootPath: root, windowSeconds: seconds)
+                if seconds == 3600 { try await Task.detached { try hold.hold() }.value }
+                return read
+            }
+            let late = try XCTUnwrap(history.request(.oneHour, on: monitor))
+            defer { hold.release() }
+            let result = await XCTWaiter.fulfillment(of: [hold.reached], timeout: 3)
+            guard result == .completed else { return XCTFail("待测查询未读取快照") }
+            switch action {
+            case .window: await history.request(.twentyFourHours, on: monitor)?.value
+            case .leave: history.close()
+            case .loss: monitor.receive(.historyLost(.nativeOverflow))
+            case .replace:
+                let kept = f.home.appendingPathComponent("old")
+                try FileManager.default.moveItem(at: f.root, to: kept)
+                try FileManager.default.createDirectory(at: f.root, withIntermediateDirectories: false)
+                hold.release()
+                await late.value
+                if case .ready = history.state(on: monitor) { XCTFail("同路径替换后仍然回填") }
+                return
+            case .stop:
+                monitor.stop()
+                await monitor.select(f.root)
+                monitor.start()
+                try await waitForMonitorHistory { monitor.canReadHistory }
+            }
+            hold.release()
+            await late.value
+            switch (action, history.state(on: monitor)) {
+            case (.window, .ready(let report)): XCTAssertFalse(report.period.isOlderThanWindow)
+            case (.leave, .closed), (.loss, .stale), (.stop, .stale): break
+            default: XCTFail("晚到结果污染了界面：\(action)")
+            }
+        }
+    }
+}
+
+extension GrowthDiffTests {
+    @MainActor
+    func testMonitorSavedDoesNotUseADifferentLatestRecordOrShorterWindow() async throws {
+        let f = try makeGrowthHistoryFixture()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        let (monitor, _) = try await startHistoricalMonitor(
+            root: f.root, support: f.support, gate: GrowthHistoryCommitGate(), samples: .init(initialState: 0)
+        )
+        defer { monitor.stop() }
+        // 即使底层返回真实可比的两小时结果，也不能冒充七天。
+        let tooShort = MonitorHistory { store, path, _ in
+            try await store.snapshotHistory(rootPath: path, windowSeconds: 3600)
+        }
+        await tooShort.request(.sevenDays, on: monitor)?.value
+        guard case .unavailable = tooShort.state(on: monitor) else { return XCTFail("短窗口不应替代七天") }
+        let current = try XCTUnwrap(monitor.latest)
+        let end = try XCTUnwrap(current.scan.finishedAt)
+        let root = try XCTUnwrap(try SelectedDirectorySampler(selectedDirectoryURL: f.root).historyVolumeIdentity())
+        try await Self.seedOverviewHistory(support: f.support, root: root, children: [],
+                                           capturedAt: end.addingTimeInterval(8000))
+        let history = MonitorHistory()
+        await history.request(.oneHour, on: monitor)?.value
+        guard case .unavailable = history.state(on: monitor) else { return XCTFail("外部写入不能覆盖守护终点") }
+        XCTAssertEqual(monitor.latest?.scan.id, current.scan.id)
+        XCTAssertNil(monitor.comparison)
+    }
+}
