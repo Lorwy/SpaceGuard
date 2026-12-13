@@ -4183,6 +4183,56 @@ extension GrowthDiffTests {
 }
 
 extension GrowthDiffTests {
+    func testCreationTodayUsesLocalMidnightEvenOnShortAndLongDays() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        // 春季跳过一小时，秋季重复一小时；两天的 23:30 都不同于滚动 24 小时。
+        for (month, day, elapsedHours) in [(3, 10, 22.5), (11, 3, 24.5)] {
+            let anchor = try XCTUnwrap(calendar.date(from: .init(
+                year: 2024, month: month, day: day, hour: 23, minute: 30
+            )))
+            let midnight = -elapsedHours * 3_600
+            let result = try XCTUnwrap(creationFilterObservation(
+                completedAt: anchor, offsets: [midnight - 1, midnight, 0, nil, 1], calendar: calendar
+            ))
+            XCTAssertEqual(result.matchingCount(.today), 2)
+            XCTAssertEqual(result.displayedRows(.today).map(\.relativePath), ["file-2", "file-1"])
+            XCTAssertEqual(result.matchingCount(.last24Hours), month == 3 ? 3 : 1)
+            XCTAssertEqual(result.unknownCreationCount, 2)
+            XCTAssertTrue(result.hasCoverageGap)
+        }
+    }
+
+    func testCreationThirtyRollingDaysAndTodayRankBeforeClipping() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: .init(year: 2025, month: 1, day: 5, hour: 1)))
+        let cutoff: TimeInterval = -30 * 86_400
+        let offsets: [TimeInterval?] = Array(repeating: cutoff - 1, count: 101)
+            + Array(repeating: -1, count: 101) + [-3_600, -3_601, cutoff, nil, 1]
+        var sizes = Dictionary(uniqueKeysWithValues: (0...100).map {
+            ($0, SizeMetrics(logicalBytes: 100, allocatedBytes: 100))
+        })
+        sizes[202] = .init(logicalBytes: 20, allocatedBytes: 20)
+        sizes[203] = .init(logicalBytes: 30, allocatedBytes: 30)
+        sizes[204] = .init(logicalBytes: 40, allocatedBytes: 40)
+        let result = try XCTUnwrap(creationFilterObservation(
+            completedAt: anchor, offsets: offsets, sizes: sizes, calendar: calendar
+        ))
+        XCTAssertEqual(result.observedPathCount, 207)
+        XCTAssertEqual(result.unknownCreationCount, 2)
+        XCTAssertEqual(result.matchingCount(.today), 102)
+        XCTAssertEqual(result.matchingCount(.last30Days), 104)
+        XCTAssertEqual(result.displayedRows(.all, order: .allocated).last?.allocatedBytes, 100)
+        XCTAssertEqual(result.displayedRows(.last30Days, order: .allocated).first?.relativePath, "file-204")
+        XCTAssertEqual(result.displayedRows(.today, order: .allocated).first?.relativePath, "file-202")
+        for window in [SelectedDirectoryFileObservation.CreationWindow.today, .last30Days] {
+            XCTAssertEqual(result.displayedRows(window).count, 100)
+            XCTAssertEqual(result.displayedRows(window, order: .allocated).count, 100)
+            XCTAssertTrue(result.displayedRows(window).allSatisfy { $0.createdAt == anchor.addingTimeInterval(-1) })
+        }
+    }
+
     func testCreationFilterUsesScanCompletionInclusiveBoundsAndCountsBeforeTruncation() throws {
         let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
         let offsets: [TimeInterval?] = Array(repeating: -60, count: 101) + [
@@ -4216,6 +4266,7 @@ extension GrowthDiffTests {
         let anchor = Date(timeIntervalSince1970: 1_700_000_000)
         let offsets: [TimeInterval?] = Array(repeating: -1, count: 100) + [-86_400, -604_800, -604_801]
         let result = try XCTUnwrap(creationFilterObservation(completedAt: anchor, offsets: offsets, sizes: [
+            99: .init(logicalBytes: 7_000_000_000, allocatedBytes: 7_000_000_000),
             100: .init(logicalBytes: 8_000_000_000, allocatedBytes: 8_000_000_000),
             101: .init(logicalBytes: 9_000_000_000, allocatedBytes: 9_000_000_000),
             102: .init(logicalBytes: 10_000_000_000, allocatedBytes: 10_000_000_000)
@@ -4261,7 +4312,7 @@ extension GrowthDiffTests {
     @MainActor
     func testCreationWindowSwitchDoesNotReloadAndChangingFolderResetsState() async throws {
         let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
-        let first = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [-10]))
+        let first = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [0]))
         let second = try XCTUnwrap(creationFilterObservation(completedAt: completedAt, offsets: [nil]))
         let source = URL(fileURLWithPath: "/synthetic-growth-first")
         let destination = URL(fileURLWithPath: "/synthetic-growth-second")
@@ -4309,9 +4360,12 @@ extension GrowthDiffTests {
             let view = SelectedDirectoryFileObservationView(isEnglish: english, controller: controller)
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(x: 0, y: 0, width: 540, height: 600)
-            host.layoutSubtreeIfNeeded()
-            XCTAssertNil(host.window)
-            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            for window in [SelectedDirectoryFileObservation.CreationWindow.last7Days, .today, .last30Days] {
+                controller.creationWindow = window
+                host.layoutSubtreeIfNeeded()
+                XCTAssertNil(host.window)
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+            }
             XCTAssertEqual(view.sizeLabel(nil), english ? "Unknown" : "未知")
             XCTAssertEqual(view.sizeLabel(0), 0.formatted(.number) + (english ? " B" : " 字节"))
             let pending = try XCTUnwrap(controller.observe())
@@ -4327,7 +4381,8 @@ extension GrowthDiffTests {
     }
 
     private func creationFilterObservation(
-        completedAt: Date, offsets: [TimeInterval?], sizes: [Int: SizeMetrics] = [:], names: [Int: String] = [:]
+        completedAt: Date, offsets: [TimeInterval?], sizes: [Int: SizeMetrics] = [:], names: [Int: String] = [:],
+        calendar: Calendar = .current
     ) -> SelectedDirectoryFileObservation? {
         let root = "/synthetic-growth"
         let entries = offsets.enumerated().map { index, offset in
@@ -4351,7 +4406,7 @@ extension GrowthDiffTests {
             datalessFileCount: 0, datalessSkippedCount: 0, datalessUnknownCount: 0,
             volumeBoundaryCount: 0, symlinkSkippedCount: 0, zeroByteFileCount: 0, hardLinkDuplicateCount: 0
         )
-        return SelectedDirectoryFileObservation(scan: scan)
+        return SelectedDirectoryFileObservation(scan: scan, calendar: calendar)
     }
 }
 

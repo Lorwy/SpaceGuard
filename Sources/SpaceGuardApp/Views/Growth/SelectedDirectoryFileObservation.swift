@@ -16,7 +16,7 @@ struct SelectedDirectoryFileObservation: Sendable {
     }
 
     enum CreationWindow: CaseIterable, Hashable {
-        case all, last24Hours, last7Days
+        case all, today, last24Hours, last7Days, last30Days
     }
 
     enum SortOrder: Hashable { case newest, allocated }
@@ -28,15 +28,10 @@ struct SelectedDirectoryFileObservation: Sendable {
     let hasCoverageGap: Bool
     let finishedAt: Date
     let unknownCreationCount: Int
-    private let last24HoursCount: Int
-    private let last7DaysCount: Int
+    private let counts: [CreationWindow: Int]
 
     func matchingCount(_ window: CreationWindow) -> Int {
-        switch window {
-        case .all: observedPathCount
-        case .last24Hours: last24HoursCount
-        case .last7Days: last7DaysCount
-        }
+        window == .all ? observedPathCount : counts[window, default: 0]
     }
 
     func displayedRows(_ window: CreationWindow, order: SortOrder = .newest) -> ArraySlice<Row> {
@@ -45,7 +40,7 @@ struct SelectedDirectoryFileObservation: Sendable {
         return rows.prefix(matchingCount(window))
     }
 
-    /// 单次遍历只保留四个有界榜单，不在结果中保存全量路径。
+    /// 单次遍历只保留一个时间榜和每个窗口的有界大小榜，不在结果中保存全量路径。
     private static func retain(_ row: Row, in ranked: inout [Row], order: SortOrder) {
         func precedes(_ other: Row) -> Bool {
             if order == .allocated, row.allocatedBytes != other.allocatedBytes {
@@ -67,15 +62,19 @@ struct SelectedDirectoryFileObservation: Sendable {
         ranked.insert(row, at: lower)
     }
 
-    init?(scan: ScanResult) {
+    init?(scan: ScanResult, calendar: Calendar = .current) {
         guard scan.status == .completed, let rootVolumeID = scan.rootVolumeID else { return nil }
         let anchor = scan.finishedAt
         guard anchor.timeIntervalSinceReferenceDate.isFinite else { return nil }
-        let cutoff24Hours = anchor.addingTimeInterval(-86_400)
-        let cutoff7Days = anchor.addingTimeInterval(-604_800)
+        // 固化观察完成时的本地日界，不能用滚动 24 小时替代夏令时切换日。
+        let cutoffs: [(CreationWindow, Date)] = [
+            (.today, calendar.startOfDay(for: anchor)),
+            (.last24Hours, anchor.addingTimeInterval(-86_400)),
+            (.last7Days, anchor.addingTimeInterval(-7 * 86_400)),
+            (.last30Days, anchor.addingTimeInterval(-30 * 86_400))
+        ]
         var unknownCount = 0
-        var count24h = 0
-        var count7d = 0
+        var matches: [CreationWindow: Int] = [:]
         let rootPrefix = Array((scan.rootPath + "/").utf8)
         var observedCount = 0
         var newest: [Row] = []
@@ -105,13 +104,9 @@ struct SelectedDirectoryFileObservation: Sendable {
                 unknownCount += 1
                 continue
             }
-            if createdAt >= cutoff7Days {
-                count7d += 1
-                Self.retain(row, in: &bySize[.last7Days, default: []], order: .allocated)
-            }
-            if createdAt >= cutoff24Hours {
-                count24h += 1
-                Self.retain(row, in: &bySize[.last24Hours, default: []], order: .allocated)
+            for (window, start) in cutoffs where createdAt >= start {
+                matches[window, default: 0] += 1
+                Self.retain(row, in: &bySize[window, default: []], order: .allocated)
             }
         }
         rows = newest
@@ -119,8 +114,7 @@ struct SelectedDirectoryFileObservation: Sendable {
         observedPathCount = observedCount
         finishedAt = anchor
         unknownCreationCount = unknownCount
-        last24HoursCount = count24h
-        last7DaysCount = count7d
+        counts = matches
         hasCoverageGap = !scan.coverageScope.isComplete || !scan.coverageReasons.isEmpty
     }
 }
@@ -248,8 +242,12 @@ struct SelectedDirectoryFileObservationView: View {
                     set: { controller.creationWindow = $0 }
                 )) {
                     Text(label("全部", "All")).tag(SelectedDirectoryFileObservation.CreationWindow.all)
+                    Text(label("今天（观察当日）", "Today (local scan date)"))
+                        .tag(SelectedDirectoryFileObservation.CreationWindow.today)
                     Text(label("近 24 小时", "Last 24 hours")).tag(SelectedDirectoryFileObservation.CreationWindow.last24Hours)
                     Text(label("近 7 天", "Last 7 days")).tag(SelectedDirectoryFileObservation.CreationWindow.last7Days)
+                    Text(label("近 30 天（30 × 24 小时）", "Last 30 days (30 × 24 hours)"))
+                        .tag(SelectedDirectoryFileObservation.CreationWindow.last30Days)
                 }
                 Picker(label("排序", "Sort by"), selection: Binding(
                     get: { controller.sortOrder },
