@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import os
 @testable import SpaceGuardApp
@@ -222,6 +223,66 @@ final class SelectedAppsUsageTests: XCTestCase {
         let counter = OSAllocatedUnfairLock(initialState: UInt64(0))
         reader.observe = { _ in Self.sample(counter.withLock { $0 += 1; return $0 }) }
         XCTAssertNil(reader.read(app))
+    }
+
+    func testPhysicalSpotlightPathRequiresTheSelectedObjectAndBothExactNames() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("SG-path-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let chosen = root.appendingPathComponent("Editor.app", isDirectory: true)
+        let other = root.appendingPathComponent("Other.app", isDirectory: true)
+        for url in [chosen, other] {
+            let contents = url.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist = try PropertyListSerialization.data(fromPropertyList: [
+                "CFBundleIdentifier": "example.editor", "CFBundleName": "Editor"
+            ], format: .binary, options: 0)
+            try plist.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+        let fd = Darwin.open(chosen.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw TestError.unexpectedPhase }
+        defer { _ = Darwin.close(fd) }
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let status = bytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return -1 }
+            return fcntl(fd, F_GETPATH_NOFIRMLINK, base)
+        }
+        guard status == 0 else { throw TestError.unexpectedPhase }
+        let physical = try XCTUnwrap(bytes.withUnsafeBufferPointer { $0.baseAddress.flatMap { String(validatingCString: $0) } })
+        guard !physical.utf8.elementsEqual(chosen.path.utf8) else {
+            throw XCTSkip("该临时卷上的逻辑路径与物理路径相同，不适用双路径测试")
+        }
+        let record = Reader.Record(path: physical, bundleID: "example.editor", lastOpened: date, logicalPath: chosen.path)
+        var reader = Reader(lookup: { _ in record })
+        XCTAssertEqual(reader.read(chosen)?.date, date)
+        XCTAssertNil(reader.read(other)?.date)
+        for (indexed, logical, bundle) in [
+            (physical + "x", chosen.path, "example.editor"),
+            (physical, nil, "example.editor"),
+            (physical, other.path, "example.editor"),
+            (physical, chosen.path, "example.Editor"),
+            (physical.lowercased(), chosen.path, "example.editor")
+        ] {
+            reader.lookup = { [date] _ in .init(path: indexed, bundleID: bundle, lastOpened: date, logicalPath: logical) }
+            XCTAssertNil(reader.read(chosen)?.date)
+        }
+        let wrongCopy = try PosixScopedSignalRoot.observeSelectedLocalApp(at: other)
+        let wrongIdentity = Reader(observe: { _ in wrongCopy }, lookup: { _ in record })
+        XCTAssertNil(wrongIdentity.read(chosen)?.date)
+
+        let link = root.appendingPathComponent("Alias.app", isDirectory: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: chosen)
+        XCTAssertNil(Reader(lookup: { _ in record }).read(link))
+        let replaced = Reader(lookup: { _ in
+            do {
+                try FileManager.default.moveItem(at: chosen, to: root.appendingPathComponent("Old.app"))
+                try FileManager.default.moveItem(at: other, to: chosen)
+            } catch { XCTFail("替换合成应用失败：\(error)") }
+            return record
+        })
+        XCTAssertNil(replaced.read(chosen))
     }
 
     func testSelfCreatedCopiesSortOldestFirstAndKeepMissingFutureAndBadPackages() async throws {
