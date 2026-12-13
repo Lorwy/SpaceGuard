@@ -1,0 +1,253 @@
+import AppKit
+import Darwin
+import os
+import SpaceGuardCore
+import SpaceGuardRadar
+import SpaceGuardStorage
+import SwiftUI
+import XCTest
+@testable import SpaceGuardApp
+
+@MainActor
+final class MenuBarDirectoryMonitorTests: XCTestCase {
+    private struct Fixture {
+        let home: URL
+        let root: URL
+        let support: URL
+
+        init(folderNames: [String] = ["A", "B", "C", "D"]) throws {
+            let temp = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+            defer { free(temp) }
+            home = URL(fileURLWithPath: String(cString: temp)).appendingPathComponent("menubar-monitor-\(UUID())")
+            root = home.appendingPathComponent("watch")
+            support = home.appendingPathComponent("support")
+            for url in [home, root, support] + folderNames.map({ root.appendingPathComponent($0) }) {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            }
+        }
+
+        func write(_ relativePath: String, mib: Int) throws -> Int64 {
+            let target = root.appendingPathComponent(relativePath)
+            try Data(repeating: 0x39, count: mib * 1_048_576).write(to: target)
+            var info = stat()
+            XCTAssertEqual(lstat(target.path, &info), 0)
+            XCTAssertGreaterThan(info.st_blocks, 0)
+            return Int64(info.st_blocks) * 512
+        }
+
+        func cleanup() {
+            let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: support).deletingLastPathComponent()
+            _ = chmod(storeDir.path, 0o700)
+            try? FileManager.default.removeItem(at: home)
+        }
+    }
+
+    private enum Timeout: Error { case expired }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard condition() else { throw Timeout.expired }
+    }
+
+    private func makeShell(
+        monitor: SelectedDirectoryMonitor,
+        language: AppLanguagePreference = .zhHans,
+        probe: FDAProbe = StaticProbe(outcome: .unknown)
+    ) -> AppShellState {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: language),
+            catalog: LocalizedCatalog.load()
+        )
+        return AppShellState(
+            directoryMonitor: monitor,
+            localization: localization,
+            fdaChecker: FDAChecker(probe: probe, observableScope: .unverified)
+        )
+    }
+
+    func testIdleSummaryIsEmptyAndReadOnly() {
+        let monitor = SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate())
+        let shell = makeShell(monitor: monitor, language: .zhHans)
+        let menu = MenuBarSentinelView(shellState: shell)
+        let zh = menu.monitorSummary
+
+        XCTAssertNil(zh.monitoredPath)
+        XCTAssertEqual(zh.statusText, "尚未监控目录")
+        XCTAssertNil(zh.currentRootDeltaBytes)
+        XCTAssertTrue(zh.topGrowingRows.isEmpty)
+        XCTAssertFalse(zh.hasInterruptionGap)
+        XCTAssertNil(zh.gapRootDeltaBytes)
+        XCTAssertFalse(zh.showsEventLossNotice)
+        XCTAssertFalse(zh.showsRevocationFailure)
+        XCTAssertFalse(zh.canStop)
+        XCTAssertFalse(menu.radarControls.canPause)
+
+        shell.localization.setPreference(.en)
+        let en = menu.monitorSummary
+        XCTAssertEqual(en.statusText, "No folder monitored")
+        XCTAssertFalse(menu.radarControls.canPause)
+    }
+
+    func testActiveMonitorProjectsTopThreeGrowingFoldersInDescendingOrder() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { monitor.stop() }
+        let shell = makeShell(monitor: monitor)
+        let menu = MenuBarSentinelView(shellState: shell)
+
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        let a = try f.write("A/file", mib: 8)
+        let b = try f.write("B/file", mib: 4)
+        let c = try f.write("C/file", mib: 2)
+        let d = try f.write("D/file", mib: 1)
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == a + b + c + d }
+
+        let summary = menu.monitorSummary
+        XCTAssertEqual(summary.monitoredPath, f.root.path)
+        XCTAssertTrue(summary.canStop)
+        XCTAssertFalse(summary.hasInterruptionGap)
+        XCTAssertEqual(summary.currentRootDeltaBytes, a + b + c + d)
+        XCTAssertEqual(summary.topGrowingRows.map(\.displayName), ["A", "B", "C"])
+        XCTAssertEqual(summary.topGrowingRows.map(\.deltaBytes), [a, b, c])
+    }
+
+    func testResumedSessionKeepsGapDeltaSeparateFromCurrentTopThree() async throws {
+        let f = try Fixture(folderNames: ["A", "B"])
+        defer { f.cleanup() }
+
+        do {
+            let process1 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            await process1.select(f.root)
+            process1.setRememberOnNextLaunch(true)
+            process1.start()
+            try await waitFor { process1.phase == .watching }
+        }
+
+        let offlineA = try f.write("A/offline", mib: 8)
+
+        let process2 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { process2.stop() }
+        let shell2 = makeShell(monitor: process2)
+        let menu2 = MenuBarSentinelView(shellState: shell2)
+        await process2.resumeIfRemembered()
+        try await waitFor { process2.phase == .watching }
+
+        let afterResume = menu2.monitorSummary
+        XCTAssertTrue(afterResume.hasInterruptionGap)
+        XCTAssertEqual(afterResume.gapRootDeltaBytes, offlineA)
+        XCTAssertTrue(afterResume.topGrowingRows.isEmpty, "重启断档净差不得混入当期前三排行")
+        XCTAssertNil(afterResume.currentRootDeltaBytes)
+
+        let liveB = try f.write("B/live", mib: 4)
+        try await waitFor { process2.latest?.coverage.rootAllocatedBytes == offlineA + liveB }
+
+        let afterLive = menu2.monitorSummary
+        XCTAssertTrue(afterLive.hasInterruptionGap)
+        XCTAssertEqual(afterLive.gapRootDeltaBytes, offlineA)
+        XCTAssertEqual(afterLive.currentRootDeltaBytes, liveB)
+        XCTAssertEqual(afterLive.topGrowingRows.map(\.displayName), ["B"])
+        XCTAssertEqual(afterLive.topGrowingRows.map(\.deltaBytes), [liveB])
+    }
+
+    func testEventLossAndRevocationFailureRetryProjections() async throws {
+        let f = try Fixture(folderNames: ["A"])
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        let shell = makeShell(monitor: monitor)
+        let menu = MenuBarSentinelView(shellState: shell)
+
+        await monitor.select(f.root)
+        monitor.setRememberOnNextLaunch(true)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        monitor.receive(.historyLost(.nativeOverflow))
+        XCTAssertTrue(menu.monitorSummary.showsEventLossNotice)
+        XCTAssertTrue(menu.monitorSummary.canStop)
+
+        let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support).deletingLastPathComponent()
+        XCTAssertEqual(chmod(storeDir.path, 0o500), 0)
+        defer { _ = chmod(storeDir.path, 0o700) }
+
+        monitor.stop()
+        XCTAssertTrue(menu.monitorSummary.showsRevocationFailure)
+        XCTAssertFalse(menu.monitorSummary.canStop)
+
+        XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
+        monitor.retryRevokeResumeConfig()
+        XCTAssertFalse(menu.monitorSummary.showsRevocationFailure)
+        XCTAssertEqual(monitor.phase, .stopped)
+    }
+
+    func testMenuBarViewMountsOffscreenInBothLanguagesAcrossStates() async throws {
+        _ = NSApplication.shared
+        let probe = CountingProbe()
+
+        func assertMount(_ shell: AppShellState) {
+            let beforeCalls = probe.callCount
+            for language in [AppLanguagePreference.zhHans, .en] {
+                shell.localization.setPreference(language)
+                let host = NSHostingView(rootView: MenuBarSentinelView(shellState: shell))
+                host.frame = NSRect(x: 0, y: 0, width: 320, height: 480)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.bounds.width, 0)
+                XCTAssertGreaterThan(host.bounds.height, 0)
+            }
+            XCTAssertEqual(probe.callCount, beforeCalls)
+        }
+
+        // 1. 空闲态
+        let idleShell = makeShell(
+            monitor: SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate()),
+            probe: probe
+        )
+        assertMount(idleShell)
+
+        // 2. 活跃且包含前三排行态 + 丢事件告警
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let activeMonitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { activeMonitor.stop() }
+        let activeShell = makeShell(monitor: activeMonitor, probe: probe)
+        await activeMonitor.select(f.root)
+        activeMonitor.setRememberOnNextLaunch(true)
+        activeMonitor.start()
+        try await waitFor { activeMonitor.phase == .watching }
+        let a = try f.write("A/file", mib: 4)
+        let b = try f.write("B/file", mib: 2)
+        let c = try f.write("C/file", mib: 1)
+        try await waitFor { activeMonitor.latest?.coverage.rootAllocatedBytes == a + b + c }
+        activeMonitor.receive(.historyLost(.nativeOverflow))
+        assertMount(activeShell)
+
+        // 3. 撤销失败态
+        let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support).deletingLastPathComponent()
+        XCTAssertEqual(chmod(storeDir.path, 0o500), 0)
+        defer { _ = chmod(storeDir.path, 0o700) }
+        activeMonitor.stop()
+        assertMount(activeShell)
+        XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
+        activeMonitor.retryRevokeResumeConfig()
+    }
+
+    private struct StaticProbe: FDAProbe {
+        let outcome: FDAProbeOutcome
+        func probeOutcome() -> FDAProbeOutcome { outcome }
+    }
+
+    private final class CountingProbe: FDAProbe {
+        private let counter = OSAllocatedUnfairLock(initialState: 0)
+        var callCount: Int { counter.withLock { $0 } }
+        func probeOutcome() -> FDAProbeOutcome {
+            counter.withLock { $0 += 1 }
+            return .unknown
+        }
+    }
+}
