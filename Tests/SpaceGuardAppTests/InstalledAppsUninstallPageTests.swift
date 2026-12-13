@@ -148,6 +148,14 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         await controller.loadIfNeeded()?.value
         let originalItem = try XCTUnwrap(controller.items.first { $0.entry.path == fixture.oldApp.path })
 
+        final class ProbeCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var lookupCalls = 0
+            private(set) var probeCalls = 0
+            func recordLookup() { lock.lock(); lookupCalls += 1; lock.unlock() }
+            func recordProbe() { lock.lock(); probeCalls += 1; lock.unlock() }
+        }
+
         // 将同路径替换为不同物理对象的新副本（分别验证同 Bundle ID 与不同 Bundle ID）
         for replacementBundleID in ["com.example.old", "com.example.replaced"] {
             let backup = fixture.base.appendingPathComponent("backup-\(UUID().uuidString).app", isDirectory: true)
@@ -160,16 +168,26 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                 version: "1.0"
             )
 
+            let counter = ProbeCounter()
             let detail = SelectedLocalAppPreviewController()
             let task = try XCTUnwrap(detail.selectFromCatalog(originalItem.asLastUseInstallation) { url in
                 try SelectedAppAutomaticPreview.inspect(
                     url,
-                    spotlight: SelectedAppSpotlightReader(lookup: { _ in nil }),
-                    probe: { _ in .missing }
+                    spotlight: SelectedAppSpotlightReader(lookup: { _ in
+                        counter.recordLookup()
+                        return nil
+                    }),
+                    expected: originalItem.entry.installation,
+                    probe: { _ in
+                        counter.recordProbe()
+                        return .missing
+                    }
                 )
             })
             await task.value
 
+            XCTAssertEqual(counter.lookupCalls, 0, "身份错配时不应调用 Spotlight lookup")
+            XCTAssertEqual(counter.probeCalls, 0, "身份错配时不应调用缓存目录探测器")
             XCTAssertEqual(detail.phase, .unavailable)
             XCTAssertNil(detail.snapshot)
             XCTAssertNil(detail.confirmedLocation)
@@ -180,6 +198,29 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
             XCTAssertNil(uninstall.prompt)
             XCTAssertEqual(uninstall.outcome, .notExecuted)
         }
+
+        // 对照验证：未替换的匹配副本仍可正常完成探测与加载
+        let matchingItem = try XCTUnwrap(controller.items.first { $0.entry.path == fixture.recentApp.path })
+        let matchCounter = ProbeCounter()
+        let matchDetail = SelectedLocalAppPreviewController()
+        let matchTask = try XCTUnwrap(matchDetail.selectFromCatalog(matchingItem.asLastUseInstallation) { url in
+            try SelectedAppAutomaticPreview.inspect(
+                url,
+                spotlight: SelectedAppSpotlightReader(lookup: { _ in
+                    matchCounter.recordLookup()
+                    return nil
+                }),
+                expected: matchingItem.entry.installation,
+                probe: { _ in
+                    matchCounter.recordProbe()
+                    return .missing
+                }
+            )
+        })
+        await matchTask.value
+        XCTAssertEqual(matchCounter.lookupCalls, 1)
+        XCTAssertEqual(matchCounter.probeCalls, 1)
+        XCTAssertEqual(matchDetail.confirmedLocation, matchingItem.entry.path)
     }
 
     func testListControllerDowngradesLastOpenedToUnknownWhenSpotlightIdentityMismatchesCatalog() async throws {
