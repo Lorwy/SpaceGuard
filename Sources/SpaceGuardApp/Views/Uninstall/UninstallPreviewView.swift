@@ -363,6 +363,7 @@ struct SelectedLocalAppPreviewPage: View {
     @State private var controller: SelectedLocalAppPreviewController
     @State private var panel: NSOpenPanel?
 
+    @State private var uninstall = SingleAppUninstallController()
     @State private var comparison: SelectedAppsUsageController?
     private let embedded: Bool
     private let appSelectionWillChange: () -> Void
@@ -396,19 +397,26 @@ struct SelectedLocalAppPreviewPage: View {
             Group {
                 HStack {
                     Button(word("选择一个本机 App", "Choose one local app"), action: pickApp)
-                        .disabled(panel != nil)
+                        .disabled(panel != nil || uninstall.isSubmitting)
                     if !embedded {
                         Button(word("比较所选 App", "Compare selected apps")) {
+                            uninstall.invalidate()
                             controller.cancel()
                             comparison = SelectedAppsUsageController()
                         }
-                        .disabled(panel != nil)
+                        .disabled(panel != nil || uninstall.isSubmitting)
                     }
                     if case .reading = controller.phase { ProgressView().controlSize(.small) }
                 }
-                Text(word("仅在再次确认后读取这个包的应用名称、Bundle ID 和版本。不会核验签名、归属或执行卸载。",
+                if embedded {
+                    Text(word("仅在再次确认后读取这个包的应用名称、Bundle ID 和版本。不会核验签名、归属或执行卸载。",
                           "After confirmation, read only this bundle’s name, Bundle ID and version. No signature or ownership verification and no uninstall."))
-                    .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(word("先读取所选应用的信息，再决定是否卸载。仅卸载应用本体，保留所有关联数据。",
+                              "Read app details first, then decide whether to uninstall. All related data is kept."))
+                        .foregroundStyle(.secondary)
+                }
                 if let confirmation = controller.pendingConfirmation {
                     Text(word("所选 App 位置", "Selected app location")).font(.caption.bold())
                     Text(verbatim: confirmation.path)
@@ -442,6 +450,7 @@ struct SelectedLocalAppPreviewPage: View {
         }
         .padding(.top, 16)
         .onDisappear {
+            uninstall.invalidate()
             let active = panel
             panel = nil
             active?.cancel(nil)
@@ -471,13 +480,54 @@ struct SelectedLocalAppPreviewPage: View {
                 .foregroundStyle(.secondary)
             if !embedded {
                 Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
+                uninstallControls
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder
+    private var uninstallControls: some View {
+        Divider()
+        if uninstall.isSubmitting {
+            ProgressView(word("正在卸载…", "Uninstalling…"))
+        } else if let result = uninstall.outcome {
+            switch result {
+            case .movedToSystemTrash:
+                Text(word("应用已移入系统废纸篓，缓存、设置和用户数据均保留。",
+                          "App moved to Trash. Caches, preferences and user data were kept."))
+            case .notExecuted:
+                Text(word("未卸载。请退出应用，确认它是“应用程序”目录下你有权限移除的非系统应用，再重新选择。",
+                          "Not uninstalled. Quit the app and reselect a removable, non-system app in Applications."))
+            case .unknown:
+                Text(word("无法确认卸载结果，已停止。请核实原位置和系统废纸篓，不要重复执行。",
+                          "Uninstall result unknown. Check the original location and Trash. Do not retry."))
+                    .foregroundStyle(.orange)
+            }
+        } else if let prompt = uninstall.prompt {
+            Text(word("确认卸载这 1 个应用？", "Uninstall this one app?")).font(.headline)
+            Text(verbatim: prompt.path).font(.body.monospaced()).textSelection(.enabled)
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: prompt.bundleID).textSelection(.enabled)
+            Text(verbatim: prompt.warning(isEnglish: locale.language.languageCode?.identifier == "en"))
+            Text(word("保留缓存、设置和用户数据。确认在 60 秒内有效。",
+                      "Caches, preferences and user data are kept. Confirm within 60 seconds."))
+            HStack {
+                Button(word("取消", "Cancel")) { uninstall.cancel(prompt) }.keyboardShortcut(.cancelAction)
+                Button(word("确认移入废纸篓", "Confirm Move to Trash"), role: .destructive) {
+                    uninstall.confirm(prompt)
+                }
+            }
+        } else {
+            Button(word("卸载这个应用…", "Uninstall This App…"), role: .destructive) {
+                uninstall.request(controller)
+            }.disabled(controller.confirmedLocation == nil)
+        }
+    }
+
     private func pickApp() {
         guard panel == nil else { return }
+        uninstall.invalidate()
         appSelectionWillChange()
         controller.cancel()
         let picker = NSOpenPanel()

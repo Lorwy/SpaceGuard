@@ -342,6 +342,49 @@ final class UninstallUITests: XCTestCase {
         XCTAssertNotEqual(sample(), sample(changed: 26))
     }
 
+    @MainActor
+    func testUninstallRequiresInstallationDirectoryAndExcludesSystemBundles() async throws {
+        let fixture = try makeSelectedAppFixture(bundleID: "com.apple.synthetic")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let preview = SelectedLocalAppPreviewController()
+        preview.choose(fixture.app)
+        await preview.confirm()?.value
+        let session = SingleAppUninstallController(applications: fixture.root, support: fixture.root)
+        session.request(preview)
+        XCTAssertNil(session.prompt)
+        XCTAssertEqual(session.outcome, .notExecuted)
+        let ordinary = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: ordinary.root) }
+        preview.choose(ordinary.app)
+        await preview.confirm()?.value
+        session.invalidate()
+        session.request(preview)
+        XCTAssertNil(session.prompt)
+        XCTAssertEqual(session.outcome, .notExecuted)
+    }
+
+    @MainActor
+    func testSingleAppCancellationNeverCreatesLedgerOrConsumesAnotherPrompt() async throws {
+        let fixture = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let preview = SelectedLocalAppPreviewController()
+        preview.choose(fixture.app)
+        await preview.confirm()?.value
+        let session = SingleAppUninstallController(applications: fixture.root, support: fixture.root)
+        session.request(preview)
+        let prompt = try XCTUnwrap(session.prompt)
+        XCTAssertEqual(prompt.path, fixture.app.path)
+        session.cancel(prompt)
+        session.request(preview)
+        let next = try XCTUnwrap(session.prompt)
+        XCTAssertNotEqual(prompt, next)
+        session.cancel(prompt)
+        XCTAssertEqual(next, session.prompt)
+        session.invalidate()
+        XCTAssertNil(session.prompt)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path), ["Synthetic.app"])
+    }
+
     private func makeSelectedAppFixture(
         bundleID: String? = "example.selected", displayPadding: String = ""
     ) throws -> (root: URL, app: URL) {
