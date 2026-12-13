@@ -132,6 +132,7 @@ struct MenuBarSentinelState: Sendable, Hashable {
 @MainActor
 @Observable
 final class AppShellState {
+    let volumeGrowth: VolumeGrowthSession
     let directoryMonitor: SelectedDirectoryMonitor
     var selectedDestination: AppDestination
     var isShowingSettings: Bool
@@ -142,6 +143,7 @@ final class AppShellState {
 
     init(
         directoryMonitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
+        volumeGrowth: VolumeGrowthSession = VolumeGrowthSession(),
         selectedDestination: AppDestination = .overview,
         isShowingSettings: Bool = false,
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
@@ -149,6 +151,7 @@ final class AppShellState {
         fdaChecker: FDAChecker = FDAChecker()
     ) {
         self.directoryMonitor = directoryMonitor
+        self.volumeGrowth = volumeGrowth
         self.selectedDestination = selectedDestination
         self.isShowingSettings = isShowingSettings
         self.sentinelState = sentinelState

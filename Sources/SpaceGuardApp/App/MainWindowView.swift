@@ -36,7 +36,7 @@ struct MainWindowView: View {
                         monitor: shellState.directoryMonitor,
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
-                    )
+                    ).environment(shellState.volumeGrowth)
                 case .clean:
                     CleanReadOnlyHostPage(
                         fdaChecker: shellState.fdaChecker,

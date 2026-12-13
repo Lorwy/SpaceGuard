@@ -78,6 +78,8 @@ final class VolumeScanModel {
         catch { record(error) }
     }
 
+    func clearOutput() { output = nil; failure = nil }
+
     func cancel() {
         generation = UUID()
         task?.cancel()
@@ -96,7 +98,7 @@ final class VolumeScanModel {
         }
     }
 
-    func start(depth: Int) {
+    func start(depth: Int, completion: (@MainActor (Output?) -> Void)? = nil) {
         guard !busy, let target else { return }
         let token = UUID()
         generation = token
@@ -122,6 +124,7 @@ final class VolumeScanModel {
                 self.visited = value.report.visited
             case .failure(let error): self.record(error)
             }
+            completion?(self.output)
         }
     }
 }
@@ -129,8 +132,24 @@ final class VolumeScanModel {
 struct VolumeScanView: View {
     let checker: FDAChecker
     let english: Bool
+    @Environment(VolumeGrowthSession.self) private var session: VolumeGrowthSession?
     @State var model = VolumeScanModel()
     @State private var depth = 5
+    @State private var changes = true
+    @State private var drill: Drill?
+
+    private struct Drill: Identifiable {
+        let id = UUID()
+        let target: VolumeScanTarget
+        let row: VolumeScanRow
+        let rows: [VolumeScanRow]
+    }
+
+    private var active: VolumeScanModel { session?.model ?? model }
+
+    private func choose(_ url: URL) {
+        if let session { session.choose(url) } else { model.choose(url) }
+    }
     @State private var level = 1
     @State private var panel: NSOpenPanel?
 
@@ -144,27 +163,43 @@ struct VolumeScanView: View {
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button(label("启动盘 · 数据卷", "Startup · Data")) {
-                    model.choose(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+                    choose(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
                 }
                 Button(label("选择其他卷根…", "Choose volume root…")) { selectVolume() }
                 Spacer()
                 Stepper(label("统计到第 \(depth) 层", "Detail depth: \(depth)"), value: $depth, in: VolumeScan.depths)
                     .fixedSize()
-            }.disabled(model.busy || panel != nil)
-            if let target = model.target {
+            }.disabled(active.busy || panel != nil || session?.running == true)
+            if let target = active.target {
                 Text(target.rootPath).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
             }
             HStack {
-                if model.busy {
+                if active.busy {
                     ProgressView().controlSize(.small)
-                    Text(label("已检查 \(model.visited) 项", "\(model.visited) entries checked"))
-                    Button(label("取消", "Cancel")) { model.cancel() }
+                    Text(label("已检查 \(active.visited) 项", "\(active.visited) entries checked"))
+                    Button(label("取消", "Cancel")) {
+                        if let session, session.running { session.stop() } else { active.cancel() }
+                    }
                 } else {
-                    Button(model.output == nil ? label("开始扫描", "Scan disk") : label("重新扫描并检查权限", "Rescan and check access")) {
-                        checker.refresh()
-                        level = 1
-                        model.start(depth: depth)
-                    }.buttonStyle(.borderedProminent).disabled(model.target == nil || panel != nil)
+                    if let session {
+                        Button(session.running ? label("立即复扫", "Rescan") : label("开始守护", "Start monitoring")) {
+                            checker.refresh()
+                            level = 1
+                            changes = true
+                            if session.running { session.manual() } else {
+                                session.depth = depth
+                                session.start()
+                            }
+                        }.buttonStyle(.borderedProminent)
+                            .disabled(active.target == nil || panel != nil || session.paused || session.writing)
+                    }
+                    if session?.running != true {
+                        Button(label("单次扫描", "Scan once")) {
+                            checker.refresh()
+                            level = 1
+                            if let session { session.scanOnce(depth: depth) } else { active.start(depth: depth) }
+                        }.disabled(active.target == nil || panel != nil)
+                    }
                 }
                 Spacer()
                 Button(label("完全磁盘访问权限设置…", "Full Disk Access settings…")) {
@@ -174,16 +209,31 @@ struct VolumeScanView: View {
             Text(label("可先扫描能访问的范围。需要更多覆盖时，在系统设置中允许 SpaceGuard，按系统提示重开后重新扫描。授权不等于所有目录都能读取。",
                        "Scan accessible locations now. For more coverage, allow SpaceGuard in Settings, reopen if prompted, then rescan. Some locations may still be unavailable."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let failure = model.failure { Text(message(failure)).foregroundStyle(.orange) }
-            if let output = model.output { results(output) }
+            if let failure = active.failure { Text(message(failure)).foregroundStyle(.orange) }
+            if let session { VolumeGrowthView(session: session, english: english, changes: $changes) }
+            if changes, let summary = session?.summary, summary.compared {
+                VolumeChangeList(summary: summary, english: english, output: active.output) { row, report in
+                    open(row, report)
+                }
+            } else if let output = active.output { results(output) }
             else { Spacer(minLength: 0) }
         }
         .padding(18)
+        .onAppear { if let session { depth = session.depth } }
+        .sheet(item: $drill) { item in
+            VolumeDrillView(target: item.target, row: item.row, rows: item.rows, english: english)
+        }
         .onDisappear {
             panel?.cancel(nil)
             panel = nil
-            model.cancel()
+            if session?.running != true { active.cancel() }
         }
+    }
+
+    private func open(_ row: VolumeScanRow, _ report: VolumeScanReport) {
+        guard let target = active.target, row.kind == .directory, target.rootIdentity == report.rootIdentity,
+              target.volumeUUID == report.volumeUUID, target.rootPath.utf8.elementsEqual(report.rootPath.utf8) else { return }
+        drill = Drill(target: target, row: row, rows: report.rows)
     }
 
     private func results(_ output: VolumeScanModel.Output) -> some View {
@@ -217,6 +267,9 @@ struct VolumeScanView: View {
                         Image(systemName: row.kind == .directory ? "folder" : "doc")
                         Text(verbatim: row.relativePath).lineLimit(1).truncationMode(.middle).help(row.relativePath)
                         Spacer()
+                        if row.kind == .directory {
+                            Button(label("下钻", "Explore")) { open(row, report) }.buttonStyle(.borderless)
+                        }
                         if row.allocatedBytes == nil { Text(label("部分", "Partial")).foregroundStyle(.orange) }
                         Text(row.allocatedBytes == nil && row.observedBytes == 0
                              ? label("未知", "Unknown") : size(row.observedBytes)).monospacedDigit()
@@ -265,7 +318,7 @@ struct VolumeScanView: View {
         chooser.begin { response in
             guard panel === chooser else { return }
             panel = nil
-            if response == .OK, let url = chooser.url { model.choose(url) }
+            if response == .OK, let url = chooser.url { choose(url) }
         }
     }
 }
