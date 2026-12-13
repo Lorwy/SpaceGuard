@@ -74,6 +74,8 @@ private struct DedupePreferenceIndex {
             }
     }
 
+    func hasVerifiedPaths(_ groupID: UUID) -> Bool { groups[groupID] != nil }
+
     func recommendation(groupID: UUID, directory: Data) -> DedupeRecommendation? {
         guard let copies = groups[groupID] else { return nil }
         // 硬链接在物理副本内做任一匹配，不把多个别名计成平局。
@@ -161,7 +163,7 @@ final class SelectedDirectoryDedupeController {
     var retentionSummary: RetentionSummary? {
         guard retentionRevision != nil, case let .completeWithPhysicalCopies(groups) = result,
               !groups.isEmpty else { return nil }
-        let editableGroups = groups.filter { $0.copies.count >= 2 }
+        let editableGroups = groups.filter { preferenceIndex.hasVerifiedPaths($0.id) }
         var physicalCopyCount = 0
         var uncheckedCopyCount = 0
         for group in editableGroups {
@@ -177,6 +179,40 @@ final class SelectedDirectoryDedupeController {
             physicalCopyCount: physicalCopyCount,
             uncheckedCopyCount: uncheckedCopyCount
         )
+    }
+
+    struct DraftGroup: Identifiable {
+        struct Copy: Identifiable {
+            let number: Int
+            let source: SelectedDedupePhysicalCopy
+            let conflictsWithPreference: Bool
+            var id: UUID { source.id }
+        }
+
+        let id: UUID
+        let index: Int
+        let excluded: [Copy]
+        let retained: [Copy]
+    }
+
+    /// 只从当前完整预览生成复核分组；保留原组序与副本编号，不按路径重复计数。
+    var draftGroups: [DraftGroup] {
+        guard retentionRevision != nil, case let .completeWithPhysicalCopies(groups) = result else { return [] }
+        return groups.enumerated().compactMap { index, group in
+            guard preferenceIndex.hasVerifiedPaths(group.id),
+                  let omitted = excludedCopyIDs[group.id], !omitted.isEmpty else { return nil }
+            let suggestion = recommendation(in: group.id)
+            var excluded: [DraftGroup.Copy] = []
+            var retained: [DraftGroup.Copy] = []
+            for (offset, copy) in group.copies.enumerated() {
+                let unchecked = omitted.contains(copy.id)
+                let row = DraftGroup.Copy(number: offset + 1, source: copy,
+                                          conflictsWithPreference: unchecked && suggestion == .keep(copy.id))
+                if unchecked { excluded.append(row) } else { retained.append(row) }
+            }
+            guard !retained.isEmpty, !excluded.isEmpty else { return nil }
+            return DraftGroup(id: group.id, index: index, excluded: excluded, retained: retained)
+        }
     }
 
     var retentionRevision: UUID? {
@@ -205,7 +241,7 @@ final class SelectedDirectoryDedupeController {
     }
 
     func canChangeRetention(_ copyID: UUID, in group: SelectedDedupeDisplayGroup) -> Bool {
-        guard retentionRevision != nil else { return false }
+        guard retentionRevision != nil, preferenceIndex.hasVerifiedPaths(group.id) else { return false }
         return !isRetained(copyID, in: group.id) || retainedCount(in: group) > 1
     }
 
@@ -217,7 +253,7 @@ final class SelectedDirectoryDedupeController {
     func setRetained(_ retained: Bool, copyID: UUID, groupID: UUID, revision: UUID) {
         guard retentionRevision == revision, case let .completeWithPhysicalCopies(groups) = result,
               let group = groups.first(where: { $0.id == groupID }),
-              group.copies.count >= 2, group.copies.contains(where: { $0.id == copyID }),
+              preferenceIndex.hasVerifiedPaths(groupID), group.copies.contains(where: { $0.id == copyID }),
               retained != isRetained(copyID, in: groupID) else { return }
         if retained {
             excludedCopyIDs[groupID]?.remove(copyID)
@@ -446,6 +482,21 @@ struct SelectedDirectoryDedupeView: View {
                                   "Includes subfolders. Suggestions do not change your selections."))
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    if let revision = controller.retentionRevision {
+                        let drafts = controller.draftGroups
+                        if !drafts.isEmpty {
+                            DisclosureGroup(draftTitle(drafts.count)) {
+                                LazyVStack(alignment: .leading, spacing: 8) {
+                                    ForEach(drafts) { draft in
+                                        groupHeading(draft.index)
+                                        draftCopies(draft.excluded, in: draft.id, revision: revision, excluded: true)
+                                        draftCopies(draft.retained, in: draft.id, revision: revision, excluded: false)
+                                        Divider()
+                                    }
+                                }
+                            }.id(revision)
+                        }
+                    }
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                             if group.copies.isEmpty {
@@ -491,6 +542,40 @@ struct SelectedDirectoryDedupeView: View {
     private func displayPaths(_ paths: [String]) -> some View {
         ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
             Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
+        }
+    }
+
+    func draftTitle(_ count: Int) -> String {
+        word("复核保留草稿 · 已改 \(count) 组（不删除文件）",
+             "Review retention draft · Changed groups: \(count) (no deletion)")
+    }
+
+    func draftConflictNotice() -> String {
+        word("你取消保留了优先目录中唯一命中的副本。", "You unchecked the only matching copy in your preferred folder.")
+    }
+
+    private func draftCopies(_ rows: [SelectedDirectoryDedupeController.DraftGroup.Copy],
+                             in groupID: UUID, revision: UUID, excluded: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(excluded ? word("暂拟不保留 \(rows.count) 份", "Unchecked: \(rows.count)")
+                          : word("保留 \(rows.count) 份", "Keeping: \(rows.count)")).font(.caption.bold())
+            ForEach(rows) { row in
+                HStack {
+                    Text(word("独立副本 \(row.number) · \(row.source.aliases.count) 条路径",
+                              "Physical copy \(row.number) · Paths: \(row.source.aliases.count)"))
+                    if excluded {
+                        Button(word("改为保留", "Keep this copy")) {
+                            controller.setRetained(true, copyID: row.id, groupID: groupID, revision: revision)
+                        }
+                        .accessibilityLabel(Text(verbatim: word("改为保留", "Keep this copy") + " · " +
+                            row.source.aliases.joined(separator: " · ")))
+                    }
+                }.font(.caption)
+                if row.conflictsWithPreference {
+                    Text(verbatim: draftConflictNotice()).font(.caption.bold())
+                }
+                displayPaths(row.source.aliases)
+            }
         }
     }
 
