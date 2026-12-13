@@ -71,7 +71,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         return (page, localization, checker)
     }
 
-    private func renderNormalizedText(_ page: OverviewExamplePage, english: Bool) throws -> String {
+    private func renderNormalizedView<V: View>(_ view: V, english: Bool) throws -> String {
         _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
@@ -81,7 +81,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         )
         window.isReleasedWhenClosed = false
         let host = NSHostingView(
-            rootView: page
+            rootView: view
                 .environment(\.colorScheme, .light)
                 .background(Color.white)
         )
@@ -116,6 +116,10 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             .joined(separator: "\n")
             .filter { !$0.isWhitespace }
             .lowercased()
+    }
+
+    private func renderNormalizedText(_ page: OverviewExamplePage, english: Bool) throws -> String {
+        try renderNormalizedView(page, english: english)
     }
 
     func testIdleMonitorHidesOverviewBannerWithoutProbingFDA() throws {
@@ -193,8 +197,27 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             let english = language == .en
             localization.setPreference(language)
             let text = try renderNormalizedText(page, english: english)
-            XCTAssertTrue(text.contains(english ? "restartgapdeltarecorded" : "含重启断档净差"), text)
+            XCTAssertTrue(text.contains(english ? "restartgapnetdelta" : "含重启断档净差"), text)
             XCTAssertTrue(text.contains(formattedGap), "缺少断档净差 \(formattedGap)：\(text)")
+        }
+
+        // 无可比端点（gapRootDeltaBytes == nil）时，必须提示断档净变化未知，绝不误称已记录净差。
+        let unknownGapSummary = OverviewExamplePage.LiveMonitorSummary(
+            monitoredPath: f.root.path,
+            statusText: process2.status(english: false),
+            currentRootDeltaBytes: nil,
+            hasInterruptionGap: true,
+            gapRootDeltaBytes: nil,
+            showsEventLossNotice: false,
+            showsRevocationFailure: false
+        )
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let english = language == .en
+            localization.setPreference(language)
+            let text = try renderNormalizedView(page.liveMonitorBanner(unknownGapSummary), english: english)
+            XCTAssertTrue(text.contains(english ? "gapdeltaunknown" : "断档净变化未知"), text)
+            XCTAssertTrue(text.contains(english ? "notcontinuous" : "退出期间未连续监控"), text)
+            XCTAssertFalse(text.contains(english ? "restartgapnetdelta" : "含重启断档净差"), text)
         }
 
         let liveB = try f.write("B/live", mib: 4)

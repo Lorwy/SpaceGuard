@@ -43,6 +43,18 @@ struct OverviewExamplePage: View {
         let gapRootDeltaBytes: Int64?
         let showsEventLossNotice: Bool
         let showsRevocationFailure: Bool
+
+        /// 根据断档净差是否可计算返回准确文案，避免在无比较端点时误称已记录净差。
+        func gapDescription(isEnglish: Bool) -> String {
+            if gapRootDeltaBytes != nil {
+                return isEnglish
+                    ? "Restart gap net delta (not continuous)"
+                    : "含重启断档净差（退出期间非连续监控）"
+            }
+            return isEnglish
+                ? "Restart interrupted (not continuous) · gap delta unknown"
+                : "退出期间未连续监控 · 断档净变化未知"
+        }
     }
 
     /// 监控空闲且无待重试撤销时返回 `nil`，完全保留原总览页交互。
@@ -99,7 +111,7 @@ struct OverviewExamplePage: View {
         }
     }
 
-    private func liveMonitorBanner(_ summary: LiveMonitorSummary) -> some View {
+    func liveMonitorBanner(_ summary: LiveMonitorSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(isEnglish
@@ -136,9 +148,7 @@ struct OverviewExamplePage: View {
             }
             if summary.hasInterruptionGap {
                 HStack {
-                    Text(isEnglish
-                         ? "Restart gap delta recorded (not continuous)"
-                         : "含重启断档净差（退出期间非连续监控）")
+                    Text(summary.gapDescription(isEnglish: isEnglish))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
