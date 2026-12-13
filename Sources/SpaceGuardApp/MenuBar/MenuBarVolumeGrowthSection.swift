@@ -152,15 +152,19 @@ struct MenuBarVolumeGrowthSectionView: View {
     let onPause: () -> Void
     let onResume: () -> Void
     let onStop: () -> Void
+    /// 总览页横幅外层已提供更完整标题时可隐藏内部区块标题，菜单栏默认保留。
+    var showHeader: Bool = true
 
     private func text(_ zh: String, _ en: String) -> String { english ? en : zh }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(text("磁盘卷守护（本机实测）", "Disk volume monitor (live)"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                if showHeader {
+                    Text(text("磁盘卷守护（本机实测）", "Disk volume monitor (live)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Text(summary.statusText)
                     .font(.callout)
             }
