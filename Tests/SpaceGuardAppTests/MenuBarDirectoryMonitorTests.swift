@@ -124,6 +124,77 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
         XCTAssertEqual(summary.topGrowingRows.map(\.deltaBytes), [a, b, c])
     }
 
+    func testClosedWindowMenuReportsDeepGrowthOncePerTopLevelFolder() async throws {
+        _ = NSApplication.shared
+        let f = try Fixture(folderNames: ["Downloads", "Mixed", "Mixed/grow"])
+        defer { f.cleanup() }
+        let deep = "Projects/a/build/debug/cache"
+        try FileManager.default.createDirectory(at: f.root.appendingPathComponent(deep), withIntermediateDirectories: true)
+        let old = try f.write("Mixed/old", mib: 8)
+        let samples = OSAllocatedUnfairLock(initialState: 0)
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate()) { capture, scope in
+            samples.withLock { $0 += 1 }
+            return await capture.prepare(expectedScope: scope)
+        }
+        defer { monitor.stop() }
+        let probe = CountingProbe()
+        let shell = makeShell(monitor: monitor, probe: probe)
+        shell.navigate(to: .growth)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: MainWindowView(shellState: shell))
+        window.contentView?.layoutSubtreeIfNeeded()
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        window.contentView = nil
+        window.close()
+
+        let projects = try f.write(deep + "/payload", mib: 16)
+        let downloads = try f.write("Downloads/other", mib: 4)
+        let child = try f.write("Mixed/grow/file", mib: 2)
+        try FileManager.default.moveItem(at: f.root.appendingPathComponent("Mixed/old"),
+                                         to: f.home.appendingPathComponent("kept"))
+        let expected = projects + downloads + child
+        try await waitFor { monitor.phase == .watching && monitor.latest?.coverage.rootAllocatedBytes == expected }
+        let count = samples.withLock { $0 }
+        let probes = probe.callCount
+        let menu = MenuBarSentinelView(shellState: shell)
+        let summary = menu.monitorSummary
+        XCTAssertEqual(summary.currentRootDeltaBytes, expected - old)
+        XCTAssertEqual(summary.topGrowingRows.map(\.displayName), ["Projects", "Downloads"])
+        XCTAssertEqual(summary.topGrowingRows.map(\.deltaBytes), [projects, downloads])
+        XCTAssertEqual(summary.topGrowingRows.map(\.id), ["Projects", "Downloads"].map {
+            Data(f.root.appendingPathComponent($0).path.utf8)
+        })
+        XCTAssertTrue(summary.laterOnly.isEmpty)
+        for language in [AppLanguagePreference.zhHans, .en] {
+            shell.localization.setPreference(language)
+            let localized = try menuText(shell, english: language == .en).lowercased().filter { !$0.isWhitespace }
+            XCTAssertTrue(localized.contains(language == .en ? "top3bynetgrowth" : "一级目录净增长"), localized)
+            // 菜单语言不变；拉丁文件名用英文识别，避免中文 OCR 把 Downloads 误判成 Downioads。
+            let text = language == .en ? localized : try menuText(shell, english: true).lowercased().filter { !$0.isWhitespace }
+            for name in ["projects", "downloads"] {
+                XCTAssertEqual(text.components(separatedBy: name).count, 2, text)
+            }
+            for delta in [projects, downloads] {
+                let value = GrowthDiffViewModel.formatDeltaBytes(delta).lowercased().filter { !$0.isWhitespace }
+                XCTAssertEqual(localized.components(separatedBy: value).count, 2, localized)
+            }
+            XCTAssertFalse(text.contains("mixed"), text)
+        }
+        XCTAssertEqual(samples.withLock { $0 }, count)
+        XCTAssertEqual(probe.callCount, probes)
+        print("menu-branches: Projects=\(projects), Downloads=\(downloads), root=\(expected - old), samples=\(count)")
+        monitor.stop()
+        XCTAssertEqual(menu.monitorSummary.topGrowingRows, summary.topGrowingRows)
+        await monitor.select(f.root)
+        XCTAssertNotNil(monitor.comparison)
+        XCTAssertTrue(menu.monitorSummary.topGrowingRows.isEmpty)
+    }
+
     func testRootLevelWriteWithoutSubfolderGrowthStillShowsNetChange() async throws {
         _ = NSApplication.shared
         let f = try Fixture(folderNames: [])
@@ -151,10 +222,10 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
             let text = try menuText(shell, english: english)
             if english {
                 XCTAssertTrue(text.contains("Watched folder net change"), "英文离屏文本缺少净变化标签：\(text)")
-                XCTAssertFalse(text.contains("Top 3 growing subfolders"), "无子目录增长时不应显示排行标题：\(text)")
+                XCTAssertFalse(text.contains("Top 3 by net growth"), "无子目录增长时不应显示排行标题：\(text)")
             } else {
                 XCTAssertTrue(text.contains("监控目录净变化"), "中文离屏文本缺少净变化标签：\(text)")
-                XCTAssertFalse(text.contains("增长最多的子目录前三"), "无子目录增长时不应显示排行标题：\(text)")
+                XCTAssertFalse(text.contains("一级目录净增长前三"), "无子目录增长时不应显示排行标题：\(text)")
             }
             let normalizedText = text.filter { !$0.isWhitespace }.lowercased()
             let normalizedDelta = formattedDelta.filter { !$0.isWhitespace }.lowercased()
