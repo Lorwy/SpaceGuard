@@ -36,6 +36,10 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
             return Int64(info.st_blocks) * 512
         }
 
+        func createFolder(_ name: String) throws {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
+        }
+
         func cleanup() {
             let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: support).deletingLastPathComponent()
             _ = chmod(storeDir.path, 0o700)
@@ -79,6 +83,7 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
         XCTAssertEqual(zh.statusText, "尚未监控目录")
         XCTAssertNil(zh.currentRootDeltaBytes)
         XCTAssertTrue(zh.topGrowingRows.isEmpty)
+        XCTAssertTrue(zh.laterOnly.isEmpty)
         XCTAssertFalse(zh.hasInterruptionGap)
         XCTAssertNil(zh.gapRootDeltaBytes)
         XCTAssertFalse(zh.showsEventLossNotice)
@@ -143,30 +148,7 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
         for language in [AppLanguagePreference.zhHans, .en] {
             let english = language == .en
             shell.localization.setPreference(language)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 320, height: 520),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            window.isReleasedWhenClosed = false
-            let host = NSHostingView(
-                rootView: MenuBarSentinelView(shellState: shell)
-                    .environment(\.colorScheme, .light)
-                    .background(Color.white)
-            )
-            host.frame = NSRect(x: 0, y: 0, width: 320, height: 520)
-            window.contentView = host
-            host.layoutSubtreeIfNeeded()
-            window.displayIfNeeded()
-            XCTAssertFalse(window.isVisible || window.isKeyWindow)
-            defer {
-                window.orderOut(nil)
-                window.contentView = nil
-                window.close()
-            }
-
-            let text = try renderedText(in: host, english: english)
+            let text = try menuText(shell, english: english)
             if english {
                 XCTAssertTrue(text.contains("Watched folder net change"), "英文离屏文本缺少净变化标签：\(text)")
                 XCTAssertFalse(text.contains("Top 3 growing subfolders"), "无子目录增长时不应显示排行标题：\(text)")
@@ -178,6 +160,101 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
             let normalizedDelta = formattedDelta.filter { !$0.isWhitespace }.lowercased()
             XCTAssertTrue(normalizedText.contains(normalizedDelta), "离屏文本缺少净变化数值 \(formattedDelta)：\(text)")
         }
+    }
+
+    private func menuText(_ shell: AppShellState, english: Bool) throws -> String {
+        let host = NSHostingView(rootView: MenuBarSentinelView(shellState: shell)
+            .environment(\.colorScheme, .light).background(Color.white))
+        let frame = NSRect(x: 0, y: 0, width: 320, height: max(520, ceil(host.fittingSize.height)))
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        host.frame = frame
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        return try renderedText(in: host, english: english)
+    }
+
+    func testMenuSeparatesLaterOccupancyFromGrowthInBothLanguages() async throws {
+        _ = NSApplication.shared
+        let f = try Fixture(folderNames: ["Alpha", "Replaced"])
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { monitor.stop() }
+        let probe = CountingProbe()
+        let shell = makeShell(monitor: monitor, probe: probe)
+        let menu = MenuBarSentinelView(shellState: shell)
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        // 旧对象保留在夹具内但移出观察范围，避免文件系统复用同一 inode。
+        try FileManager.default.moveItem(at: f.root.appendingPathComponent("Replaced"),
+                                         to: f.home.appendingPathComponent("old"))
+        try f.createFolder("Replaced")
+        try f.createFolder("Bravo")
+        let replaced = try f.write("Replaced/file", mib: 16)
+        let growth = try f.write("Alpha/file", mib: 4)
+        let later = try f.write("Bravo/file", mib: 8)
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == replaced + growth + later }
+        let before = probe.callCount
+        let summary = menu.monitorSummary
+        XCTAssertEqual(summary.topGrowingRows.map(\.displayName), ["Alpha"])
+        XCTAssertEqual(summary.topGrowingRows.map(\.deltaBytes), [growth])
+        XCTAssertEqual(summary.laterOnly.map(\.path), [f.root.appendingPathComponent("Bravo").path])
+        XCTAssertEqual(summary.laterOnly.map(\.allocatedBytes), [later])
+        for language in [AppLanguagePreference.zhHans, .en] {
+            shell.localization.setPreference(language)
+            let english = language == .en
+            let text = try menuText(shell, english: english)
+            let normalized = text.filter { !$0.isWhitespace }.lowercased()
+            let value = GrowthDiffViewModel.formatBytes(later).filter { !$0.isWhitespace }.lowercased()
+            XCTAssertTrue(normalized.contains(english ? "latersnapshotonly" : "仅在后一次出现"), text)
+            XCTAssertTrue(normalized.contains(english ? "allocatedsize" : "已分配空间"), text)
+            XCTAssertTrue(normalized.contains("bravo"), text)
+            XCTAssertTrue(normalized.contains(value), text)
+            XCTAssertFalse(normalized.contains("+" + value), text)
+            XCTAssertTrue(normalized.contains("alpha"), text)
+            XCTAssertFalse(normalized.contains("replaced"), text)
+        }
+        XCTAssertEqual(probe.callCount, before)
+        monitor.stop()
+        XCTAssertEqual(menu.monitorSummary.laterOnly, summary.laterOnly)
+        await monitor.select(f.root)
+        XCTAssertEqual(monitor.phase, .selected)
+        XCTAssertNotNil(monitor.comparison)
+        XCTAssertTrue(menu.monitorSummary.laterOnly.isEmpty)
+    }
+
+    func testLaterOnlyUsesDistinctPathsAndStopsOnIncompleteCoverage() async throws {
+        let f = try Fixture(folderNames: ["Left", "Right"])
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { monitor.stop() }
+        let menu = MenuBarSentinelView(shellState: makeShell(monitor: monitor))
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+        var total: Int64 = 0
+        for (name, size) in [("Right/Shared", 2), ("Left/Shared", 2), ("Small", 1), ("Larger", 3)] {
+            try f.createFolder(name)
+            total += try f.write(name + "/file", mib: size)
+        }
+        try f.createFolder("Empty")
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == total }
+        let paths = ["Larger", "Left/Shared", "Right/Shared"].map { f.root.appendingPathComponent($0).path }
+        XCTAssertEqual(menu.monitorSummary.laterOnly.map(\.id), paths.map { Data($0.utf8) })
+        let blocked = f.root.appendingPathComponent("Larger").path
+        XCTAssertEqual(chmod(blocked, 0), 0)
+        defer { _ = chmod(blocked, 0o700) }
+        _ = try f.write("trigger", mib: 1)
+        try await waitFor { monitor.phase == .unknown }
+        XCTAssertTrue(menu.monitorSummary.laterOnly.isEmpty)
     }
 
     /// 仅识别离屏合成窗口位图中的文字，不请求无障碍或截屏权限，也不写入磁盘图片。
@@ -216,6 +293,8 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
             try await waitFor { process1.phase == .watching }
         }
 
+        try f.createFolder("OfflineBig")
+        let offlineBig = try f.write("OfflineBig/offline", mib: 12)
         let offlineA = try f.write("A/offline", mib: 8)
 
         let process2 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
@@ -227,17 +306,22 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
 
         let afterResume = menu2.monitorSummary
         XCTAssertTrue(afterResume.hasInterruptionGap)
-        XCTAssertEqual(afterResume.gapRootDeltaBytes, offlineA)
+        XCTAssertEqual(afterResume.gapRootDeltaBytes, offlineA + offlineBig)
         XCTAssertTrue(afterResume.topGrowingRows.isEmpty, "重启断档净差不得混入当期前三排行")
         XCTAssertNil(afterResume.currentRootDeltaBytes)
 
+        XCTAssertTrue(afterResume.laterOnly.isEmpty)
+        try f.createFolder("LiveOnly")
+        let liveOnly = try f.write("LiveOnly/file", mib: 2)
         let liveB = try f.write("B/live", mib: 4)
-        try await waitFor { process2.latest?.coverage.rootAllocatedBytes == offlineA + liveB }
+        try await waitFor { process2.latest?.coverage.rootAllocatedBytes == offlineA + offlineBig + liveB + liveOnly }
 
         let afterLive = menu2.monitorSummary
         XCTAssertTrue(afterLive.hasInterruptionGap)
-        XCTAssertEqual(afterLive.gapRootDeltaBytes, offlineA)
-        XCTAssertEqual(afterLive.currentRootDeltaBytes, liveB)
+        XCTAssertEqual(afterLive.gapRootDeltaBytes, offlineA + offlineBig)
+        XCTAssertEqual(afterLive.currentRootDeltaBytes, liveB + liveOnly)
+        XCTAssertEqual(afterLive.laterOnly.map(\.path), [f.root.appendingPathComponent("LiveOnly").path])
+        XCTAssertEqual(afterLive.laterOnly.map(\.allocatedBytes), [liveOnly])
         XCTAssertEqual(afterLive.topGrowingRows.map(\.displayName), ["B"])
         XCTAssertEqual(afterLive.topGrowingRows.map(\.deltaBytes), [liveB])
     }

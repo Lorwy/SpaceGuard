@@ -125,6 +125,7 @@ struct MenuBarSentinelView: View {
         let statusText: String
         let currentRootDeltaBytes: Int64?
         let topGrowingRows: [MonitorGrowthRow]
+        let laterOnly: [SelectedDirectoryPresenceChanges.Row]
         let hasInterruptionGap: Bool
         let gapRootDeltaBytes: Int64?
         let showsEventLossNotice: Bool
@@ -157,6 +158,13 @@ struct MenuBarSentinelView: View {
                 )
             }
         }()
+        // 只取本轮可比快照；续跑断档、重选时回看的历史都不是本轮变化。
+        let laterOnly: [SelectedDirectoryPresenceChanges.Row] = {
+            guard monitor.active || monitor.phase == .stopped,
+                  case let .compared(changes) = SelectedDirectoryPresenceChanges.from(monitor.comparison, mode: .recent)
+            else { return [] }
+            return Array(changes.appeared(in: .allocated).prefix(3).filter { ($0.allocatedBytes ?? 0) > 0 })
+        }()
         let gapRootDeltaBytes: Int64? = {
             guard case let .comparison(current, prior, _) = monitor.interruptionGap?.comparison else { return nil }
             return current.coverage.rootAllocatedBytes - prior.coverage.rootAllocatedBytes
@@ -166,6 +174,7 @@ struct MenuBarSentinelView: View {
             statusText: monitor.status(english: english),
             currentRootDeltaBytes: currentRootDeltaBytes,
             topGrowingRows: topGrowingRows,
+            laterOnly: laterOnly,
             hasInterruptionGap: monitor.interruptionGap != nil,
             gapRootDeltaBytes: gapRootDeltaBytes,
             showsEventLossNotice: monitor.eventLossOccurred,
@@ -268,6 +277,32 @@ struct MenuBarSentinelView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                }
+            }
+
+            if !summary.laterOnly.isEmpty, let root = summary.monitoredPath {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(english ? "Later snapshot only · allocated size" : "仅在后一次出现的目录 · 已分配空间")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(summary.laterOnly) { row in
+                        if let bytes = row.allocatedBytes {
+                            let prefix = (root + "/").utf8
+                            let relative = row.path.utf8.starts(with: prefix)
+                                ? String(decoding: row.path.utf8.dropFirst(prefix.count), as: UTF8.self) : row.path
+                            HStack {
+                                Text(verbatim: relative)
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .help(Text(verbatim: row.path))
+                                Spacer()
+                                Text(verbatim: GrowthDiffViewModel.formatBytes(bytes))
+                                    .monospacedDigit().fixedSize()
+                            }.font(.caption)
+                        }
+                    }
+                    Text(english ? "Not growth or reclaimable space. Do not add nested sizes."
+                                 : "不代表净增或可释放空间，父子目录不相加。")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
             }
 
