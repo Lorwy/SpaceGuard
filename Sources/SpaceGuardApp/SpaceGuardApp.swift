@@ -18,7 +18,8 @@ struct SpaceGuardApp: App {
     /// 主窗口 Scene 标识符。
     static let mainWindowID = "spaceguard-main-window"
 
-    @State private var shellState = AppShellState()
+    @NSApplicationDelegateAdaptor(VolumeTerminationDelegate.self) private var appDelegate
+    private var shellState: AppShellState { appDelegate.shellState }
 
     var body: some Scene {
         WindowGroup(shellState.localization.text("app.name"), id: Self.mainWindowID) {
