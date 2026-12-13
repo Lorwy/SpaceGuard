@@ -1,0 +1,280 @@
+import AppKit
+import Darwin
+import os
+import SpaceGuardCore
+import SwiftUI
+import Vision
+import XCTest
+@testable import SpaceGuardApp
+
+@MainActor
+final class OverviewLiveMonitorBannerTests: XCTestCase {
+    private struct Fixture {
+        let home: URL
+        let root: URL
+        let support: URL
+
+        init(folderNames: [String] = []) throws {
+            let temp = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+            defer { free(temp) }
+            home = URL(fileURLWithPath: String(cString: temp)).appendingPathComponent("overview-banner-\(UUID())")
+            root = home.appendingPathComponent("watch")
+            support = home.appendingPathComponent("support")
+            for url in [home, root, support] + folderNames.map({ root.appendingPathComponent($0) }) {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            }
+        }
+
+        func write(_ relativePath: String, mib: Int) throws -> Int64 {
+            let target = root.appendingPathComponent(relativePath)
+            try Data(repeating: 0x2A, count: mib * 1_048_576).write(to: target)
+            var info = stat()
+            XCTAssertEqual(lstat(target.path, &info), 0)
+            XCTAssertGreaterThan(info.st_blocks, 0)
+            return Int64(info.st_blocks) * 512
+        }
+
+        func cleanup() {
+            let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: support).deletingLastPathComponent()
+            _ = chmod(storeDir.path, 0o700)
+            try? FileManager.default.removeItem(at: home)
+        }
+    }
+
+    private enum Timeout: Error { case expired }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard condition() else { throw Timeout.expired }
+    }
+
+    private func makeContext(
+        monitor: SelectedDirectoryMonitor,
+        language: AppLanguagePreference = .zhHans,
+        probe: FDAProbe = StaticProbe(outcome: .unknown),
+        onNavigate: @escaping (OverviewGuideDestination) -> Void = { _ in }
+    ) -> (OverviewExamplePage, LocalizationController, FDAChecker) {
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: language),
+            catalog: LocalizedCatalog.load()
+        )
+        let checker = FDAChecker(probe: probe, observableScope: .unverified)
+        let page = OverviewExamplePage(
+            monitor: monitor,
+            fdaChecker: checker,
+            localization: localization,
+            onGuideNavigate: onNavigate
+        )
+        return (page, localization, checker)
+    }
+
+    private func renderNormalizedText(_ page: OverviewExamplePage, english: Bool) throws -> String {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(
+            rootView: page
+                .environment(\.colorScheme, .light)
+                .background(Color.white)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 960, height: 680)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
+        let size = host.bounds.size
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(ceil(size.width * 2)),
+            pixelsHigh: Int(ceil(size.height * 2)),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else {
+            return ""
+        }
+        bitmap.size = size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let image = bitmap.cgImage else { return "" }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? [])
+            .compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: "\n")
+            .filter { !$0.isWhitespace }
+            .lowercased()
+    }
+
+    func testIdleMonitorHidesOverviewBannerWithoutProbingFDA() throws {
+        let probe = CountingProbe()
+        let monitor = SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate())
+        let (page, localization, _) = makeContext(monitor: monitor, language: .zhHans, probe: probe)
+        XCTAssertNil(page.liveMonitorSummary)
+
+        let beforeCalls = probe.callCount
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let english = language == .en
+            localization.setPreference(language)
+            let text = try renderNormalizedText(page, english: english)
+            XCTAssertFalse(text.contains(english ? "livespacemonitor" : "实时空间守护"), text)
+        }
+        XCTAssertEqual(probe.callCount, beforeCalls)
+    }
+
+    func testActiveRootWriteShowsLiveMonitorBannerAndNetChangeInBothLanguages() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { monitor.stop() }
+        let (page, localization, _) = makeContext(monitor: monitor)
+
+        await monitor.select(f.root)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        let written = try f.write("root-only", mib: 4)
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == written }
+
+        let summary = try XCTUnwrap(page.liveMonitorSummary)
+        XCTAssertEqual(summary.currentRootDeltaBytes, written)
+        XCTAssertFalse(summary.hasInterruptionGap)
+        let formatted = GrowthDiffViewModel.formatDeltaBytes(written).filter { !$0.isWhitespace }.lowercased()
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let english = language == .en
+            localization.setPreference(language)
+            let text = try renderNormalizedText(page, english: english)
+            XCTAssertTrue(text.contains(english ? "livespacemonitor" : "实时空间守护"), text)
+            XCTAssertTrue(text.contains(english ? "watchedfoldernetchange" : "监控目录净变化"), text)
+            XCTAssertTrue(text.contains(formatted), "缺少格式化净变化 \(formatted)：\(text)")
+        }
+    }
+
+    func testResumedGapStaysSeparateFromCurrentNetChangeInOverviewBanner() async throws {
+        let f = try Fixture(folderNames: ["A", "B"])
+        defer { f.cleanup() }
+
+        do {
+            let process1 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            await process1.select(f.root)
+            process1.setRememberOnNextLaunch(true)
+            process1.start()
+            try await waitFor { process1.phase == .watching }
+        }
+
+        let offlineA = try f.write("A/offline", mib: 8)
+
+        let process2 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { process2.stop() }
+        let (page, localization, _) = makeContext(monitor: process2)
+        await process2.resumeIfRemembered()
+        try await waitFor { process2.phase == .watching }
+
+        let afterResume = try XCTUnwrap(page.liveMonitorSummary)
+        XCTAssertTrue(afterResume.hasInterruptionGap)
+        XCTAssertEqual(afterResume.gapRootDeltaBytes, offlineA)
+        XCTAssertNil(afterResume.currentRootDeltaBytes)
+        let formattedGap = GrowthDiffViewModel.formatDeltaBytes(offlineA).filter { !$0.isWhitespace }.lowercased()
+
+        for language in [AppLanguagePreference.zhHans, .en] {
+            let english = language == .en
+            localization.setPreference(language)
+            let text = try renderNormalizedText(page, english: english)
+            XCTAssertTrue(text.contains(english ? "restartgapdeltarecorded" : "含重启断档净差"), text)
+            XCTAssertTrue(text.contains(formattedGap), "缺少断档净差 \(formattedGap)：\(text)")
+        }
+
+        let liveB = try f.write("B/live", mib: 4)
+        try await waitFor { process2.latest?.coverage.rootAllocatedBytes == offlineA + liveB }
+
+        let afterLive = try XCTUnwrap(page.liveMonitorSummary)
+        XCTAssertEqual(afterLive.gapRootDeltaBytes, offlineA)
+        XCTAssertEqual(afterLive.currentRootDeltaBytes, liveB)
+    }
+
+    func testResumeUnavailableAndRevocationFailureRetryFromOverviewBanner() async throws {
+        // 1. 冷启动配置损坏 → .resumeUnavailable 可见，且按钮可推进 reveal 并跳转 .growth
+        do {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let configURL = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support)
+            let dir = configURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try Data("{broken".utf8).write(to: configURL)
+            XCTAssertEqual(chmod(configURL.path, 0o600), 0)
+
+            var navigated: [OverviewGuideDestination] = []
+            let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            let (page, _, _) = makeContext(monitor: monitor, onNavigate: { navigated.append($0) })
+            await monitor.resumeIfRemembered()
+            XCTAssertEqual(monitor.phase, .resumeUnavailable)
+            XCTAssertNotNil(page.liveMonitorSummary)
+
+            let beforeReveal = monitor.revealRequest
+            page.openSpaceMonitor()
+            XCTAssertNotEqual(monitor.revealRequest, beforeReveal)
+            XCTAssertEqual(navigated, [.growth])
+        }
+
+        // 2. 撤销失败 → 双语离屏 OCR 显示「重试撤销续跑」，恢复权限后可成功撤销
+        do {
+            let f = try Fixture(folderNames: ["A"])
+            defer { f.cleanup() }
+            let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            let (page, localization, _) = makeContext(monitor: monitor)
+            await monitor.select(f.root)
+            monitor.setRememberOnNextLaunch(true)
+            monitor.start()
+            try await waitFor { monitor.phase == .watching }
+
+            let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support).deletingLastPathComponent()
+            XCTAssertEqual(chmod(storeDir.path, 0o500), 0)
+            defer { _ = chmod(storeDir.path, 0o700) }
+            monitor.stop()
+
+            XCTAssertEqual(page.liveMonitorSummary?.showsRevocationFailure, true)
+            for language in [AppLanguagePreference.zhHans, .en] {
+                let english = language == .en
+                localization.setPreference(language)
+                let text = try renderNormalizedText(page, english: english)
+                XCTAssertTrue(text.contains(english ? "retryrevokingresume" : "重试撤销续跑"), text)
+            }
+
+            XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
+            monitor.retryRevokeResumeConfig()
+            XCTAssertEqual(page.liveMonitorSummary?.showsRevocationFailure, false)
+            XCTAssertEqual(monitor.phase, .stopped)
+        }
+    }
+
+    private struct StaticProbe: FDAProbe {
+        let outcome: FDAProbeOutcome
+        func probeOutcome() -> FDAProbeOutcome { outcome }
+    }
+
+    private final class CountingProbe: FDAProbe {
+        private let counter = OSAllocatedUnfairLock(initialState: 0)
+        var callCount: Int { counter.withLock { $0 } }
+        func probeOutcome() -> FDAProbeOutcome {
+            counter.withLock { $0 += 1 }
+            return .unknown
+        }
+    }
+}
