@@ -229,7 +229,7 @@ struct MenuBarVolumeGrowthSectionView: View {
                 rowsBlock(
                     title: text("净增长前三（同身份）", "Top 3 net growth (same identity)"),
                     rows: summary.topGrowingRows,
-                    note: nil
+                    note: text("父子目录不相加。", "Do not add nested sizes.")
                 )
             }
 
@@ -248,7 +248,7 @@ struct MenuBarVolumeGrowthSectionView: View {
             }
 
             HStack {
-                Button(text("打开磁盘守护", "Open disk monitor"), action: onOpenMonitor)
+                Button(text("打开空间守护", "Open space monitor"), action: onOpenMonitor)
                     .controlSize(.small)
                 if summary.canResume {
                     Button(text("继续守护", "Resume"), action: onResume)

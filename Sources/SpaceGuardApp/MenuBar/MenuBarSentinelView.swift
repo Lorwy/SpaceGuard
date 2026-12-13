@@ -38,7 +38,7 @@ struct MenuBarSentinelView: View {
                 MenuBarVolumeGrowthSectionView(
                     summary: volumeSummary,
                     english: english,
-                    onOpenMonitor: openDiskMonitor,
+                    onOpenMonitor: openSpaceMonitor,
                     onPause: { shellState.volumeGrowth.pause() },
                     onResume: { shellState.volumeGrowth.resume() },
                     onStop: { shellState.volumeGrowth.stop() }
@@ -151,8 +151,8 @@ struct MenuBarSentinelView: View {
         return MenuBarVolumeGrowthSummary.from(shellState.volumeGrowth, english: english)
     }
 
-    /// 切换至磁盘守护页并激活主窗口（不改变指定目录守护的聚焦状态）。
-    func openDiskMonitor() {
+    /// 切换至空间守护页并激活主窗口（不改变指定目录守护的内层聚焦状态）。
+    func openSpaceMonitor() {
         shellState.navigate(to: .growth)
         openWindow(id: SpaceGuardApp.mainWindowID)
         NSApplication.shared.activate(ignoringOtherApps: true)

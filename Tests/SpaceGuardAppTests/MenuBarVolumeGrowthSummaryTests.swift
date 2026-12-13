@@ -195,7 +195,7 @@ final class MenuBarVolumeGrowthSummaryTests: XCTestCase {
         XCTAssertEqual(failed.failureMessage, MenuBarVolumeGrowthSummary.message(for: .identity, english: false))
     }
 
-    func testOffscreenBilingualSectionRendersExpectedTextViaVisionOCR() throws {
+    func testOffscreenBilingualSectionRendersExactLabelsAndTitles() throws {
         _ = NSApplication.shared
         let prior = try makeSnapshot(
             at: 1_765_000_000,
@@ -213,7 +213,7 @@ final class MenuBarVolumeGrowthSummaryTests: XCTestCase {
                 makeRow("gap", 2, nil, directory: true),
                 makeRow("ok", 3, 3_146_752, directory: true),
                 makeRow("ok/alpha", 11, 2_098_176),
-                makeRow("ok/freshdir", 21, 1_048_576)
+                makeRow("ok/bravo", 21, 1_048_576)
             ]
         )
         let bridge = try VolumeSnapshotBridge.Summary(latest, prior: prior)
@@ -241,12 +241,12 @@ final class MenuBarVolumeGrowthSummaryTests: XCTestCase {
                 onStop: {}
             )
             .padding(14)
-            .frame(width: 340, alignment: .leading)
+            .frame(width: 360, alignment: .leading)
             .environment(\.colorScheme, .light)
             .background(Color.white)
 
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 360, height: 500),
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: 540),
                 styleMask: [.titled],
                 backing: .buffered,
                 defer: false
@@ -259,21 +259,50 @@ final class MenuBarVolumeGrowthSummaryTests: XCTestCase {
             window.displayIfNeeded()
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
 
-            let recognized = try recognizeNormalizedText(in: host)
+            // 使用 3x ImageRenderer 高清渲染校验全部文本/两榜单标题/不相加提示/精确路径名，
+            // 并结合离屏 NSHostingView 截图校验 AppKit Button 标题（ImageRenderer 不绘制原生 NSButton）。
+            let renderedText = try recognizeNormalizedText(rendering: view)
+            let hostText = try recognizeNormalizedText(in: host)
+            let recognized = renderedText + " " + hostText
             if english {
-                XCTAssertTrue(recognized.contains("diskvolumemonitor"), "英文标题未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("volumenetchange"), "英文净变化未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("unknown"), "英文未知状态未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("alpha"), "英文增长项未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("freshdir"), "英文新增项未识别: \(recognized)")
+                for expected in [
+                    "diskvolumemonitor",
+                    "volumenetchange",
+                    "unknown",
+                    "top3netgrowth",
+                    "latersnapshotonly",
+                    "donotaddnestedsizes",
+                    "ok/alpha",
+                    "ok/bravo"
+                ] {
+                    XCTAssertTrue(renderedText.contains(expected), "英文高清 OCR 缺少 `\(expected)`: \(renderedText)")
+                }
+                XCTAssertTrue(hostText.contains("openspacemonitor"), "英文按钮文案未绘制: \(hostText)")
+                XCTAssertFalse(recognized.contains("opendiskmonitor"), "不应残留旧按钮文案: \(recognized)")
             } else {
-                XCTAssertTrue(recognized.contains("磁盘卷守护"), "中文标题未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("卷根净变化"), "中文净变化未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("未知"), "中文未知状态未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("alpha"), "中文增长项未识别: \(recognized)")
-                XCTAssertTrue(recognized.contains("freshdir"), "中文新增项未识别: \(recognized)")
+                for expected in [
+                    "磁盘卷守护",
+                    "卷根净变化",
+                    "未知",
+                    "净增长前三",
+                    "仅后次可见",
+                    "父子目录不相加",
+                    "ok/alpha",
+                    "ok/bravo"
+                ] {
+                    XCTAssertTrue(renderedText.contains(expected), "中文高清 OCR 缺少 `\(expected)`: \(renderedText)")
+                }
+                XCTAssertTrue(hostText.contains("打开空间守护"), "中文按钮文案未绘制: \(hostText)")
+                XCTAssertFalse(recognized.contains("打开磁盘守护"), "不应残留旧按钮文案: \(recognized)")
             }
         }
+    }
+
+    private func recognizeNormalizedText<V: View>(rendering view: V) throws -> String {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 3.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        return try recognizeNormalizedText(cgImage: cgImage)
     }
 
     private func recognizeNormalizedText(in view: NSView) throws -> String {
@@ -281,7 +310,10 @@ final class MenuBarVolumeGrowthSummaryTests: XCTestCase {
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: bounds))
         view.cacheDisplay(in: bounds, to: bitmap)
         let cgImage = try XCTUnwrap(bitmap.cgImage)
+        return try recognizeNormalizedText(cgImage: cgImage)
+    }
 
+    private func recognizeNormalizedText(cgImage: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
