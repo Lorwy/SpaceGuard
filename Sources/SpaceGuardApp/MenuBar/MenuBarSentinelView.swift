@@ -33,6 +33,18 @@ struct MenuBarSentinelView: View {
             Divider()
             burstDirectoriesSection
             Divider()
+            if let volumeSummary = volumeGrowthSummary {
+                let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+                MenuBarVolumeGrowthSectionView(
+                    summary: volumeSummary,
+                    english: english,
+                    onOpenMonitor: openSpaceMonitor,
+                    onPause: { shellState.volumeGrowth.pause() },
+                    onResume: { shellState.volumeGrowth.resume() },
+                    onStop: { shellState.volumeGrowth.stop() }
+                )
+                Divider()
+            }
             directoryMonitorSection
             if !shellState.directoryMonitor.active { radarSection }
             Divider()
@@ -131,6 +143,19 @@ struct MenuBarSentinelView: View {
         let showsEventLossNotice: Bool
         let showsRevocationFailure: Bool
         let canStop: Bool
+    }
+
+    /// 基于当前语言与 `VolumeGrowthSession` 计算菜单栏真实卷守护只读投影。
+    var volumeGrowthSummary: MenuBarVolumeGrowthSummary? {
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        return MenuBarVolumeGrowthSummary.from(shellState.volumeGrowth, english: english)
+    }
+
+    /// 切换至空间守护页并激活主窗口（不改变指定目录守护的内层聚焦状态）。
+    func openSpaceMonitor() {
+        shellState.navigate(to: .growth)
+        openWindow(id: SpaceGuardApp.mainWindowID)
+        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     /// 基于当前语言与 `SelectedDirectoryMonitor` 状态计算菜单栏只读摘要，严禁混入重启断档净差。
