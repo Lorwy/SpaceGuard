@@ -148,14 +148,12 @@ struct MenuBarSentinelView: View {
         }()
         let topGrowingRows: [MonitorGrowthRow] = {
             guard monitor.active || monitor.phase == .stopped,
-                  case let .measured(rows, _, _) = monitor.changes?.growth else { return [] }
-            return rows.prefix(3).map { row in
-                let lastComponent = URL(fileURLWithPath: row.path).lastPathComponent
-                return MonitorGrowthRow(
-                    path: row.path,
-                    displayName: lastComponent.isEmpty ? row.path : lastComponent,
-                    deltaBytes: row.deltaBytes
-                )
+                  let branches = MonitorGrowthBranches(monitor.comparison) else { return [] }
+            // 与主窗口共用一级净增长口径，不让同一分支的多级子路径重复占位。
+            return branches.growing.prefix(3).compactMap { branch in
+                guard let net = branch.net, net > 0 else { return nil }
+                return MonitorGrowthRow(path: String(decoding: branch.id, as: UTF8.self),
+                                        displayName: branch.name, deltaBytes: net)
             }
         }()
         // 只取本轮可比快照；续跑断档、重选时回看的历史都不是本轮变化。
@@ -260,8 +258,8 @@ struct MenuBarSentinelView: View {
             if !summary.topGrowingRows.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(english
-                         ? "Top 3 growing subfolders (verified)"
-                         : "增长最多的子目录前三（已核实快照）")
+                         ? "Top 3 by net growth · top-level folders"
+                         : "一级目录净增长前三（已核实快照）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ForEach(summary.topGrowingRows) { row in
