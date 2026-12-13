@@ -1435,7 +1435,7 @@ final class GrowthDiffTests: XCTestCase {
                         fdaChecker: checker
                     )
                     let title = "SpaceGuard-FDA-Matrix-\(locale.rawValue)-\(state.name)-\(destination.rawValue)-\(UUID().uuidString)"
-                    let (window, _) = mountMainWindow(
+                    let (window, hosting) = mountMainWindow(
                         shellState: shellState,
                         title: title,
                         size: NSSize(width: 1100, height: 760)
@@ -1448,10 +1448,24 @@ final class GrowthDiffTests: XCTestCase {
                     XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
 
                     if let axWindow = findAXWindow(title: title) {
-                        let texts = collectAXTexts(in: axWindow)
+                        var texts = collectAXTexts(in: axWindow)
                         let shouldShowNotice = destination == .overview || checker.hasCoverageGap
                         XCTAssertFalse(texts.contains(settingsTitle))
                         XCTAssertFalse(texts.contains(recheckTitle))
+                        if destination == .growth {
+                            // 默认页必须展示真实磁盘入口，不能用示例说明冒充实际覆盖。
+                            let english = locale == .en
+                            let modes = english ? ["Disk usage", "Folder monitor"] : ["磁盘占用", "指定目录守护"]
+                            XCTAssertEqual(selectedSegmentIndex(in: hosting, groupLabels: modes), 0)
+                            XCTAssertFalse(texts.contains(overviewPage.fdaNoticeSection.presentation.passiveScopeDisclosure))
+                            let sample = localization.text("growth.history.example")
+                            let tabs = [english ? "Monitor" : "空间守护", localization.text("growth.history.title"), sample]
+                            XCTAssertTrue(selectSegment(in: hosting, groupLabels: tabs, targetLabel: sample))
+                            pumpWindow(window, hostingView: hosting)
+                            texts = collectAXTexts(in: axWindow)
+                            XCTAssertFalse(texts.contains(settingsTitle))
+                            XCTAssertFalse(texts.contains(recheckTitle))
+                        }
                         XCTAssertEqual(
                             texts.contains(overviewPage.fdaNoticeSection.presentation.passiveScopeDisclosure),
                             shouldShowNotice

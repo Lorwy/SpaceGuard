@@ -50,8 +50,7 @@ struct GrowthExamplePage: View {
             }.pickerStyle(.segmented).labelsHidden().padding(12)
             switch tab {
             case .monitor:
-                SelectedDirectoryMonitorView(monitor: monitor, english: english)
-                if let fdaNoticeSection { fdaNoticeSection.padding(.horizontal, 20) }
+                VolumeScanHost(monitor: monitor, checker: fdaChecker, english: english)
             case .manual: liveHistory
             case .example: exampleContent
             }
