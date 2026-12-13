@@ -27,6 +27,7 @@ extension SelectedDirectoryMonitor {
 struct SelectedDirectoryMonitorView: View {
     let monitor: SelectedDirectoryMonitor
     let english: Bool
+    @State var expandedBranches: Set<Data> = []
     @State private var panel: NSOpenPanel?
 
     var body: some View {
@@ -104,9 +105,10 @@ struct SelectedDirectoryMonitorView: View {
                                 current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes
                             )).font(.headline)
                         }
-                        if let changes = monitor.changes {
-                            Text(word("增长最多的目录 · 前五", "Top 5 growing folders")).font(.headline)
-                            SelectedDirectoryGrowthRankingView(changes: topFive(changes), isEnglish: english)
+                        if let projection = MonitorGrowthBranches(monitor.comparison) {
+                            growthBranches(projection)
+                        } else {
+                            Text(word("没有足够的可比较目录度量。", "Not enough comparable directory measurements."))
                         }
                         if let presence = SelectedDirectoryPresenceChanges.from(monitor.comparison, mode: .recent) {
                             SelectedDirectoryPresenceChangesView(changes: presence, isEnglish: english)
@@ -121,10 +123,77 @@ struct SelectedDirectoryMonitorView: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
         }
+        .onChange(of: monitor.path) { expandedBranches.removeAll() }
         .onDisappear {
             let current = panel
             panel = nil
             current?.cancel(nil)
+        }
+    }
+
+    @ViewBuilder
+    private func growthBranches(_ result: MonitorGrowthBranches) -> some View {
+        Text(word("一级目录净增长 · 前五", "Top 5 by net growth · top-level folders")).font(.headline)
+        Text(word(
+            "按已分配字节比较。展开查看增长的子路径（最多十条），父子占用不相加。",
+            "Compared by allocated bytes. Expand to see up to 10 growing paths. Do not add parent and child values."
+        )).font(.callout).foregroundStyle(.secondary)
+        if result.growing.isEmpty {
+            Text(word("可比较范围内，没有净增长的一级目录。", "No top-level net growth within comparable measurements."))
+        }
+        branchRows(result.growing)
+        if !result.other.isEmpty {
+            Text(word("内部有增长，一级净变化为零、负数或未知", "Growth inside folders with flat, negative or unknown net change"))
+                .font(.headline)
+            Text(word(
+                "按增长最多的子路径排序，显示 \(result.other.count) / \(result.otherCount) 个分支。",
+                "By largest child increase · showing \(result.other.count) of \(result.otherCount) branches."
+            )).font(.caption).foregroundStyle(.secondary)
+            branchRows(result.other)
+        }
+        if result.excluded > 0 {
+            Text(word(
+                "\(result.excluded) 个目录因证据不足或度量不可比而未参与排行。",
+                "\(result.excluded) directories excluded due to insufficient or unmatched measurements."
+            )).foregroundStyle(.secondary)
+        }
+    }
+
+    private func branchRows(_ rows: [MonitorGrowthBranches.Branch]) -> some View {
+        ForEach(rows) { row in
+            if row.descendants.isEmpty {
+                branchLabel(row)
+            } else {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { expandedBranches.contains(row.id) },
+                    set: { open in
+                        if open { expandedBranches.insert(row.id) } else { expandedBranches.remove(row.id) }
+                    }
+                )) {
+                    ForEach(row.descendants) { item in
+                        LabeledContent {
+                            Text(GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes)).monospacedDigit()
+                        } label: {
+                            Text(verbatim: item.path).lineLimit(1).truncationMode(.middle)
+                                .help(item.path).textSelection(.enabled)
+                        }.font(.callout)
+                    }
+                    if row.descendantCount > row.descendants.count {
+                        Text(word("仅展示增长最多的十条，共 \(row.descendantCount) 条。",
+                                  "Showing the top 10 of \(row.descendantCount) growing paths.")).font(.caption)
+                    }
+                } label: {
+                    branchLabel(row)
+                }
+            }
+        }
+    }
+
+    private func branchLabel(_ row: MonitorGrowthBranches.Branch) -> some View {
+        LabeledContent {
+            Text(row.net.map { GrowthDiffViewModel.formatDeltaBytes($0) } ?? word("未知", "Unknown")).monospacedDigit()
+        } label: {
+            Text(verbatim: row.name).lineLimit(1).truncationMode(.middle).help(row.name).textSelection(.enabled)
         }
     }
 
