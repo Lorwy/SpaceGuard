@@ -1649,7 +1649,18 @@ final class GrowthDiffTests: XCTestCase {
         XCTAssertTrue(try renderedContains("DerivedData"), "总览默认确实显示标准样例")
         await act(windows, "30d", index: 3)
         await act(scenarios, "空数据", index: 2)
-        XCTAssertFalse(try renderedContains("DerivedData"), "原生场景控件须实际更新页面，而不是只更改控件索引")
+        // 分段控件先切换索引，随后 onChange 更新总览。等同一帧出现空态正文且旧排行消失。
+        let emptyMarker = Self.renderedRouteToken("空数据场景")
+        let previousMarker = Self.renderedRouteToken("DerivedData")
+        let deadline = ContinuousClock.now + .seconds(4)
+        var overviewText: String
+        repeat {
+            await Task.yield()
+            overviewText = try renderedOffscreenRouteText(host)
+            if overviewText.contains(emptyMarker), !overviewText.contains(previousMarker) { break }
+        } while ContinuousClock.now < deadline
+        XCTAssertTrue(overviewText.contains(emptyMarker), "必须实际显示空数据场景正文")
+        XCTAssertFalse(overviewText.contains(previousMarker), "原生场景控件须实际更新页面，而不是只更改控件索引")
 
         state.navigate(to: .growth)
         let modes = ["Monitor", "Local snapshots", "Example"]
@@ -1666,7 +1677,7 @@ final class GrowthDiffTests: XCTestCase {
 
         state.navigate(to: .radar)
         await wait { selected(scenarios) == nil && selected(tabs) == nil }
-        let radarText = try renderedOffscreenRouteText(host)
+        let radarText = try renderedOffscreenRouteText(host, englishFirst: true)
         XCTAssertEqual(state.selectedDestination, .radar)
         XCTAssertTrue(radarText.contains(Self.renderedRouteToken("No Scan Loaded")), "真实雷达应在等待目录，而非显示旧示例")
         XCTAssertTrue(radarText.contains(Self.renderedRouteToken("Choose a local directory")))
@@ -1695,7 +1706,7 @@ final class GrowthDiffTests: XCTestCase {
 
     /// 仅识别测试自建隐藏视图的本进程位图，不使用系统 AX 或桌面截屏。
     @MainActor
-    private func renderedOffscreenRouteText(_ host: NSView) throws -> String {
+    private func renderedOffscreenRouteText(_ host: NSView, englishFirst: Bool = false) throws -> String {
         let size = host.bounds.size
         let image = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
@@ -1706,7 +1717,8 @@ final class GrowthDiffTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         host.cacheDisplay(in: host.bounds, to: image)
         let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["en-US", "zh-Hans"]
+        // 总览的空态正文是中文，雷达提示是英文；保持总览前后各帧的识别口径一致。
+        request.recognitionLanguages = englishFirst ? ["en-US", "zh-Hans"] : ["zh-Hans", "en-US"]
         try VNImageRequestHandler(cgImage: try XCTUnwrap(image.cgImage)).perform([request])
         return Self.renderedRouteToken((request.results ?? []).compactMap {
             $0.topCandidates(1).first?.string
