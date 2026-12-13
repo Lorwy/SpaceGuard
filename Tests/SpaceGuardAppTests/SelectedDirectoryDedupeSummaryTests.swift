@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import os
 @testable import SpaceGuardApp
 import SpaceGuardCore
 import SpaceGuardDedupe
@@ -229,6 +230,78 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
     }
 
     @MainActor
+    func testDraftGroupsKeepOriginalOrderAliasesAndLatestRevision() async throws {
+        func group(_ paths: [[String]]) -> SelectedDedupeDisplayGroup {
+            .init(paths: paths.flatMap { $0 }, copies: paths.map { .init(aliases: $0) })
+        }
+        let first = group([["A/linked", "A/second-name"], ["B/other"]])
+        let untouched = group([["B/middle"], ["C/middle"]])
+        let third = group([["A/one"], ["A/two"], ["B/last"]])
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let controller = SelectedDirectoryDedupeController { _ in
+            reads.withLock { $0 += 1 }
+            return .completeWithPhysicalCopies([first, untouched, third])
+        }
+        controller.select(URL(fileURLWithPath: "/Synthetic/Start", isDirectory: true))
+        controller.requestConfirmation()
+        await controller.confirm(try XCTUnwrap(controller.confirmation))?.value
+        let revision = try XCTUnwrap(controller.retentionRevision)
+        XCTAssertTrue(controller.draftGroups.isEmpty)
+        controller.setRetained(false, copyID: third.copies[1].id, groupID: third.id, revision: revision)
+        controller.setRetained(false, copyID: first.copies[0].id, groupID: first.id, revision: revision)
+        controller.setRetained(false, copyID: first.copies[1].id, groupID: first.id, revision: revision)
+        controller.prefer(Data("A/".utf8), revision: revision)
+        let groups = controller.draftGroups
+        XCTAssertEqual(groups.map(\.index), [0, 2])
+        XCTAssertEqual(groups.map(\.id), [first.id, third.id])
+        let initial = try XCTUnwrap(groups.first)
+        XCTAssertEqual(initial.excluded.map(\.source), [first.copies[0]])
+        XCTAssertEqual(initial.retained.map(\.source), [first.copies[1]])
+        XCTAssertEqual(initial.excluded.first?.source.aliases, ["A/linked", "A/second-name"])
+        XCTAssertEqual(initial.excluded.first?.conflictsWithPreference, true)
+        XCTAssertEqual(groups.last?.excluded.first?.conflictsWithPreference, false)
+        XCTAssertEqual(groups.last?.retained.map(\.number), [1, 3])
+        XCTAssertEqual(controller.retentionSummary?.uncheckedCopyCount, 2)
+        controller.prefer(nil, revision: revision)
+        XCTAssertEqual(controller.draftGroups.first?.excluded.first?.conflictsWithPreference, false)
+        controller.setRetained(true, copyID: first.copies[0].id, groupID: first.id, revision: revision)
+        XCTAssertEqual(controller.draftGroups.map(\.index), [2])
+        XCTAssertEqual(reads.withLock { $0 }, 1)
+
+        controller.requestConfirmation()
+        XCTAssertTrue(controller.draftGroups.isEmpty)
+        await controller.confirm(try XCTUnwrap(controller.confirmation))?.value
+        XCTAssertTrue(controller.draftGroups.isEmpty)
+        let next = try XCTUnwrap(controller.retentionRevision)
+        controller.setRetained(false, copyID: third.copies[1].id, groupID: third.id, revision: next)
+        controller.setRetained(true, copyID: third.copies[1].id, groupID: third.id, revision: revision)
+        XCTAssertEqual(controller.draftGroups.map(\.index), [2])
+        controller.select(URL(fileURLWithPath: "/Synthetic/Other", isDirectory: true))
+        XCTAssertTrue(controller.draftGroups.isEmpty)
+        XCTAssertEqual(reads.withLock { $0 }, 2)
+    }
+
+    @MainActor
+    func testDraftNeverOffersUnverifiedPathsOrPartialCopies() async throws {
+        let invalid = SelectedDedupeDisplayGroup(paths: ["../outside", "safe"],
+            copies: [.init(aliases: ["../outside"]), .init(aliases: ["safe"])])
+        for result in [SelectedDirectoryDedupeResult.completeWithPhysicalCopies([invalid]),
+                       .partial([["a", "b"]]), .complete([["a", "b"]])] {
+            let controller = SelectedDirectoryDedupeController { _ in result }
+            controller.select(URL(fileURLWithPath: "/Synthetic/Review", isDirectory: true))
+            controller.requestConfirmation()
+            await controller.confirm(try XCTUnwrap(controller.confirmation))?.value
+            let id = invalid.copies[0].id
+            XCTAssertFalse(controller.canChangeRetention(id, in: invalid))
+            if let revision = controller.retentionRevision {
+                controller.setRetained(false, copyID: id, groupID: invalid.id, revision: revision)
+            }
+            XCTAssertTrue(controller.isRetained(id, in: invalid.id))
+            XCTAssertTrue(controller.draftGroups.isEmpty)
+        }
+    }
+
+    @MainActor
     func testBilingualOffscreenHostRendersSizeAndSummaryAndClearsOnDisappear() async throws {
         _ = NSApplication.shared
         let window = NSWindow(
@@ -269,6 +342,10 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
             XCTAssertEqual(controller.retentionSummary, summary)
 
             let view = SelectedDirectoryDedupeView(isEnglish: english, controller: controller)
+            controller.prefer(Data("A/".utf8), revision: revision)
+            XCTAssertEqual(controller.draftGroups.first?.excluded.first?.conflictsWithPreference, true)
+            XCTAssertTrue(view.draftTitle(1).contains(english ? "no deletion" : "不删除文件"))
+            XCTAssertTrue(view.draftConflictNotice().contains(english ? "only matching copy" : "唯一命中"))
             let summaryLine = view.retentionSummaryText(summary)
             let boundaryLine = view.logicalSizeBoundaryNotice()
             let unknownLine = view.singleCopyLogicalSizeText(unverified.logicalBytes)
@@ -296,6 +373,7 @@ final class SelectedDirectoryDedupeSummaryTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(80))
             XCTAssertNil(controller.retentionSummary)
+            XCTAssertTrue(controller.draftGroups.isEmpty)
             XCTAssertNil(controller.result)
         }
     }
