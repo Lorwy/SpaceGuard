@@ -57,6 +57,86 @@ final class SelectedAppsUsageTests: XCTestCase {
         XCTAssertTrue(comparison.known.isEmpty)
     }
 
+    func testAddAcrossFoldersThenRemoveReadsOnlyFinalConfirmedCopies() async throws {
+        let other = URL(fileURLWithPath: "/Synthetic/Backup/First.app", isDirectory: true)
+        let removed = URL(fileURLWithPath: "/Synthetic/Removed.app", isDirectory: true)
+        let calls = OSAllocatedUnfairLock(initialState: [URL]())
+        let controller = Controller(reader: Reader(observe: { url in
+            calls.withLock { $0.append(url) }
+            return Self.sample(url == other ? 2 : 1)
+        }, lookup: { url in
+            calls.withLock { $0.append(url) }
+            return nil
+        }))
+        controller.choose([app, removed, app])
+        let start = try batch(controller)
+        XCTAssertEqual(start.urls, [app, removed])
+        controller.appendSelection(nil, to: start)
+        XCTAssertEqual(try batch(controller), start)
+        controller.appendSelection([app, other, other], to: start)
+        let added = try batch(controller)
+        XCTAssertEqual(added.urls, [app, removed, other])
+        controller.remove(at: 1, from: added)
+        let final = try batch(controller)
+        XCTAssertEqual(final.urls, [app, other])
+        controller.remove(at: 0, from: start)
+        controller.appendSelection([removed], to: added)
+        XCTAssertEqual(try batch(controller), final)
+        XCTAssertNil(controller.confirm(start))
+        XCTAssertNil(controller.confirm(added))
+        XCTAssertTrue(calls.withLock { $0.isEmpty })
+        await controller.confirm(final)?.value
+        XCTAssertEqual(calls.withLock { $0 }, [app, app, app, other, other, other])
+        guard case .loaded(let comparison) = controller.phase else { return XCTFail("未加载") }
+        XCTAssertEqual(comparison.copies(at: app.path)?.unknownPaths, [app.path, other.path])
+    }
+
+    func testRejectEntireAdditionAtLimitAndInvalidateEvenRestoredList() throws {
+        let controller = Controller(reader: Reader(observe: { _ in
+            XCTFail("未确认不能读取")
+            return Self.sample()
+        }, lookup: { _ in nil }))
+        let urls = (0...10).map { URL(fileURLWithPath: "/Synthetic/\($0).app", isDirectory: true) }
+        controller.choose(Array(urls.prefix(9)))
+        let nine = try batch(controller)
+        for invalid in [[urls[9], urls[10]], [urls[9], URL(fileURLWithPath: "/Synthetic/b.txt", isDirectory: false)]] {
+            controller.appendSelection(invalid, to: nine)
+            XCTAssertTrue(controller.additionRejected)
+            XCTAssertEqual(try batch(controller), nine)
+        }
+        controller.appendSelection([urls[0], urls[9]], to: nine)
+        XCTAssertFalse(controller.additionRejected)
+        let ten = try batch(controller)
+        XCTAssertEqual(ten.urls, Array(urls.prefix(10)))
+        controller.remove(at: 9, from: ten)
+        XCTAssertEqual(try batch(controller).urls, nine.urls)
+        XCTAssertNil(controller.confirm(nine))
+        controller.choose([app])
+        let only = try batch(controller)
+        controller.remove(at: 0, from: only)
+        XCTAssertEqual(controller.phase, .idle)
+        controller.appendSelection([urls[0]], to: only)
+        XCTAssertNil(controller.confirm(only))
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testDraftPreservesByteDistinctPathsAndDiscardsStalePanelOnClear() throws {
+        let controller = Controller()
+        let paths = ["/Synthetic/\u{e9}.app", "/Synthetic/e\u{301}.app"]
+        // fileURLWithPath 可能在构造前分解字符；用原始转义串保留两种不同的路径字节。
+        let urls = try ["file:///Synthetic/%C3%A9.app", "file:///Synthetic/e%CC%81.app"].map {
+            try XCTUnwrap(URL(string: $0))
+        }
+        XCTAssertFalse(urls[0].path.utf8.elementsEqual(urls[1].path.utf8))
+        controller.choose([urls[0]])
+        controller.appendSelection([urls[1]], to: try batch(controller))
+        let draft = try batch(controller)
+        XCTAssertEqual(draft.urls.map { Data($0.path.utf8) }, paths.map { Data($0.utf8) })
+        controller.cancel()
+        controller.appendSelection([app], to: draft)
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
     func testReferenceSampledOnceAfterFinalObservationAcrossMidnight() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
@@ -418,7 +498,10 @@ final class SelectedAppsUsageTests: XCTestCase {
                 .environment(\.locale, Locale(identifier: language))
             let host = NSHostingView(rootView: AnyView(view))
             window.contentView = host
-            controller.choose(urls)
+            controller.choose([urls[0]])
+            window.layoutIfNeeded()
+            controller.appendSelection(Array(urls.dropFirst()), to: try batch(controller))
+            window.layoutIfNeeded()
             await controller.confirm(try batch(controller))?.value
             window.layoutIfNeeded()
             guard case .loaded(let original) = controller.phase else { return XCTFail("未加载") }
