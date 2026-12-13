@@ -183,27 +183,43 @@ enum SelectedDirectoryMonitorResumeStore {
         tempCommitted = true
     }
 
-    /// 撤销并删除续跑配置；不存在时直接返回，绝不创建目录。
-    static func clear(in support: URL) {
-        guard support.isFileURL, !support.path.utf8.contains(0) else { return }
+    enum ClearResult: Equatable, Sendable {
+        case cleared
+        case failed
+    }
+
+    /// 撤销并删除续跑配置；将“文件已不存在”与“撤销失败”严格区分，绝不静默丢弃 unlink 失败。
+    static func clear(in support: URL) -> ClearResult {
+        guard support.isFileURL, !support.path.utf8.contains(0) else { return .failed }
         let parent = Darwin.open(support.path, directoryFlags)
-        guard parent >= 0 else { return }
+        if parent < 0 {
+            return errno == ENOENT ? .cleared : .failed
+        }
         defer { Darwin.close(parent) }
-        guard let parentInfo = validateParentDirectory(parent) else { return }
+        guard let parentInfo = validateParentDirectory(parent) else { return .failed }
 
         let directory = openat(parent, directoryName, directoryFlags)
-        guard directory >= 0 else { return }
+        if directory < 0 {
+            return errno == ENOENT ? .cleared : .failed
+        }
         defer { Darwin.close(directory) }
-        guard let dirInfo = validatePrivateDirectory(directory, parentDevice: parentInfo.st_dev) else { return }
+        guard let dirInfo = validatePrivateDirectory(directory, parentDevice: parentInfo.st_dev) else {
+            return .failed
+        }
 
         var existing = stat()
-        guard fstatat(directory, fileName, &existing, AT_SYMLINK_NOFOLLOW) == 0,
-              existing.st_mode & S_IFMT == S_IFREG,
+        if fstatat(directory, fileName, &existing, AT_SYMLINK_NOFOLLOW) != 0 {
+            return errno == ENOENT ? .cleared : .failed
+        }
+        guard existing.st_mode & S_IFMT == S_IFREG,
               existing.st_uid == geteuid(),
               existing.st_dev == dirInfo.st_dev else {
-            return
+            return .failed
         }
-        _ = unlinkat(directory, fileName, 0)
+        if unlinkat(directory, fileName, 0) == 0 {
+            return .cleared
+        }
+        return errno == ENOENT ? .cleared : .failed
     }
 
     /// 创建最小书签，不附带隐式安全作用域权限。

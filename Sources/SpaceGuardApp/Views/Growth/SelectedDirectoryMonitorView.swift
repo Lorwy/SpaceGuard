@@ -66,6 +66,12 @@ struct SelectedDirectoryMonitorView: View {
                 }
                 if let path = monitor.path { Text(path).font(.callout.monospaced()).textSelection(.enabled) }
                 Text(monitor.status(english: english)).foregroundStyle(.secondary)
+                if monitor.resumeRevocationFailed {
+                    Text(word(
+                        "未能撤销已保存的续跑配置，旧记录仍可能保留在磁盘上；请检查历史库目录权限后重试停止。",
+                        "Could not revoke the saved resume configuration; the previous entry may still remain on disk. Check folder permissions and retry stopping."
+                    )).font(.callout).foregroundStyle(.red)
+                }
                 if monitor.eventLossOccurred {
                     Text(word(
                         "监控期间曾丢失文件系统事件，中间过程未知；已按有限次数重新订阅并重测当前占用。",

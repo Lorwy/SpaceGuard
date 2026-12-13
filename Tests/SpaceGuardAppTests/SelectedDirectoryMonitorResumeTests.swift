@@ -405,18 +405,285 @@ final class SelectedDirectoryMonitorResumeTests: XCTestCase {
         try await waitFor { monitor.phase == .watching }
         XCTAssertFalse(monitor.eventLossOccurred)
 
-        // 有限次重建（第 1、2 次）
+        // 有限次重建（第 1 次）：等待旧监听任务实际退出后，新订阅仍保持活跃并可接收真实写入。
         monitor.receive(.historyLost(.nativeOverflow))
         XCTAssertTrue(monitor.eventLossOccurred)
         XCTAssertTrue(monitor.active)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(monitor.active, "旧 FSEvents 订阅结束回调不得误停已安装的新订阅")
 
+        let written = try f.write("A/after-rebuild", mib: 4)
+        try await waitFor { monitor.latest?.coverage.rootAllocatedBytes == written }
+        XCTAssertTrue(monitor.active)
+        guard case let .measured(rows, _, _) = monitor.changes?.growth else {
+            return XCTFail("新订阅重建后未产生可核实的增长排行")
+        }
+        XCTAssertEqual(rows.map { URL(fileURLWithPath: $0.path).lastPathComponent }, ["A"])
+        XCTAssertEqual(rows.map(\.deltaBytes), [written])
+
+        // 第 2 次重建仍允许，超出上限（第 3 次）必须停止并标未知。
         monitor.receive(.historyLost(.nativeOverflow))
         XCTAssertTrue(monitor.eventLossOccurred)
         XCTAssertTrue(monitor.active)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(monitor.active)
 
-        // 超出上限（第 3 次）必须停止并标未知
         monitor.receive(.historyLost(.nativeOverflow))
         XCTAssertEqual(monitor.phase, .unknown)
         XCTAssertFalse(monitor.active)
+    }
+
+    func testRevocationFailureIsReportedAndDoesNotClaimCleared() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let monitor = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        await monitor.select(f.root)
+        monitor.setRememberOnNextLaunch(true)
+        monitor.start()
+        try await waitFor { monitor.phase == .watching }
+
+        let storeDir = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support).deletingLastPathComponent()
+        XCTAssertEqual(chmod(storeDir.path, 0o500), 0)
+        defer { _ = chmod(storeDir.path, 0o700) }
+
+        // 取消记忆失败：必须报告失败且保持 rememberOnNextLaunch 为 true。
+        monitor.setRememberOnNextLaunch(false)
+        XCTAssertTrue(monitor.resumeRevocationFailed)
+        XCTAssertTrue(monitor.rememberOnNextLaunch)
+
+        // 停止失败：必须转入 .storageFailure，不得显示 .stopped 或已撤销。
+        monitor.stop()
+        XCTAssertEqual(monitor.phase, .storageFailure)
+        XCTAssertTrue(monitor.resumeRevocationFailed)
+        XCTAssertTrue(monitor.rememberOnNextLaunch)
+
+        // 恢复权限后，磁盘旧配置仍完整存在；重开仍会按旧意图恢复。
+        XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
+        guard case .loaded = SelectedDirectoryMonitorResumeStore.load(in: f.support) else {
+            return XCTFail("撤销失败时旧续跑配置仍应保留在磁盘上")
+        }
+        let reopened = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+        defer { reopened.stop() }
+        await reopened.resumeIfRemembered()
+        try await waitFor { reopened.phase == .watching }
+        XCTAssertNotNil(reopened.interruptionGap)
+    }
+
+    private struct SubprocessReport: Codable {
+        let pid: Int32
+        let phase: String
+        let baselineScanID: Int64?
+        let resumedBaselineScanID: Int64?
+        let gapDeltaBytes: Int64?
+        let liveDeltaBytes: Int64?
+        let disappearedNames: [String]?
+        let prepareCount: Int?
+    }
+
+    private func pumpMainRunLoop(_ seconds: TimeInterval = 0.05) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    private func mountLaunchScene(_ shell: AppShellState) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: .init(x: -4000, y: -4000, width: 1080, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SpaceGuardLaunchSceneView(shellState: shell))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.orderBack(nil)
+        pumpMainRunLoop(0.05)
+        return window
+    }
+
+    private func waitForWithRunLoop(_ condition: () -> Bool) async throws {
+        let timeout = ContinuousClock.now + .seconds(15)
+        while !condition(), ContinuousClock.now < timeout {
+            pumpMainRunLoop(0.05)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard condition() else { throw ResumeTestTimeout.expired }
+    }
+
+    private func runSubprocessStage(
+        phase: String,
+        support: URL,
+        root: URL,
+        reportURL: URL
+    ) throws -> SubprocessReport {
+        let bundlePath = Bundle(for: Self.self).bundlePath
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = [
+            "xctest",
+            "-XCTest",
+            "SpaceGuardAppTests.SelectedDirectoryMonitorResumeTests/testSubprocessResumeStageDriver",
+            bundlePath
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["SPACEGUARD_RESUME_SUBPROCESS_PHASE"] = phase
+        env["SPACEGUARD_RESUME_SUBPROCESS_SUPPORT"] = support.path
+        env["SPACEGUARD_RESUME_SUBPROCESS_ROOT"] = root.path
+        env["SPACEGUARD_RESUME_SUBPROCESS_REPORT"] = reportURL.path
+        process.environment = env
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard process.terminationStatus == 0 else {
+            throw NSError(
+                domain: "SelectedDirectoryMonitorResumeTests",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Subprocess \(phase) failed (\(process.terminationStatus)): \(output)"]
+            )
+        }
+        let data = try Data(contentsOf: reportURL)
+        return try JSONDecoder().decode(SubprocessReport.self, from: data)
+    }
+
+    /// 供真实三进程测试通过 `xcrun xctest -XCTest` 独立调用；直接单测运行时自动跳过。
+    func testSubprocessResumeStageDriver() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let stage = env["SPACEGUARD_RESUME_SUBPROCESS_PHASE"],
+              let supportPath = env["SPACEGUARD_RESUME_SUBPROCESS_SUPPORT"],
+              let rootPath = env["SPACEGUARD_RESUME_SUBPROCESS_ROOT"],
+              let reportPath = env["SPACEGUARD_RESUME_SUBPROCESS_REPORT"] else {
+            return
+        }
+        let support = URL(fileURLWithPath: supportPath)
+        let root = URL(fileURLWithPath: rootPath)
+        let reportURL = URL(fileURLWithPath: reportPath)
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        switch stage {
+        case "process1":
+            let monitor = SelectedDirectoryMonitor(support: support, gate: GrowthHistoryCommitGate())
+            let shell = AppShellState(directoryMonitor: monitor, selectedDestination: .growth)
+            let window = mountLaunchScene(shell)
+            defer { window.close(); window.contentView = nil }
+            await monitor.select(root)
+            monitor.setRememberOnNextLaunch(true)
+            monitor.start()
+            try await waitForWithRunLoop { monitor.phase == .watching }
+            let scanID = try XCTUnwrap(monitor.latest?.scan.id)
+            let report = SubprocessReport(
+                pid: pid, phase: stage, baselineScanID: scanID,
+                resumedBaselineScanID: nil, gapDeltaBytes: nil, liveDeltaBytes: nil,
+                disappearedNames: nil, prepareCount: nil
+            )
+            try JSONEncoder().encode(report).write(to: reportURL, options: [.atomic])
+
+        case "process2":
+            let monitor = SelectedDirectoryMonitor(support: support, gate: GrowthHistoryCommitGate())
+            let shell = AppShellState(directoryMonitor: monitor, selectedDestination: .growth)
+            // 通过真实 App 启动视图 `.task` 接线自动触发恢复，不手工调用 performLaunchResumeIfNeeded。
+            let window = mountLaunchScene(shell)
+            defer { window.close(); window.contentView = nil }
+            try await waitForWithRunLoop { monitor.phase == .watching }
+            let gap = try XCTUnwrap(monitor.interruptionGap)
+            guard case let .measured(gapRows, _, _) = monitor.gapChanges?.growth,
+                  let offlineDelta = gapRows.first?.deltaBytes else {
+                return XCTFail("进程 2 断档净差缺失")
+            }
+            guard case let .compared(presence) = monitor.gapPresence else {
+                return XCTFail("进程 2 缺少断档存在性对比")
+            }
+            let disappearedNames = presence.disappeared(in: .path).map { URL(fileURLWithPath: $0.path).lastPathComponent }
+            XCTAssertNil(monitor.comparison)
+            let liveTarget = root.appendingPathComponent("A/live-subprocess")
+            try Data(repeating: 0x55, count: 4 * 1_048_576).write(to: liveTarget)
+            var liveInfo = stat()
+            XCTAssertEqual(lstat(liveTarget.path, &liveInfo), 0)
+            let liveBytes = Int64(liveInfo.st_blocks) * 512
+            try await waitForWithRunLoop {
+                guard case let .measured(rows, _, _) = monitor.changes?.growth else { return false }
+                return rows.first?.deltaBytes == liveBytes
+            }
+            if case let .measured(unchangedGapRows, _, _) = monitor.gapChanges?.growth {
+                XCTAssertEqual(unchangedGapRows.first?.deltaBytes, offlineDelta)
+            } else {
+                XCTFail("运行期写入不应覆盖断档净差")
+            }
+            monitor.stop()
+            XCTAssertEqual(monitor.phase, .stopped)
+            let report = SubprocessReport(
+                pid: pid, phase: stage, baselineScanID: gap.prior.scan.id,
+                resumedBaselineScanID: gap.resumedBaseline.scan.id,
+                gapDeltaBytes: offlineDelta, liveDeltaBytes: liveBytes,
+                disappearedNames: disappearedNames, prepareCount: nil
+            )
+            try JSONEncoder().encode(report).write(to: reportURL, options: [.atomic])
+
+        case "process3":
+            let counter = CounterBox()
+            let monitor = SelectedDirectoryMonitor(
+                support: support,
+                gate: GrowthHistoryCommitGate(),
+                prepare: { capture, scope in
+                    counter.increment()
+                    return await capture.prepare(expectedScope: scope)
+                }
+            )
+            let shell = AppShellState(directoryMonitor: monitor, selectedDestination: .growth)
+            let window = mountLaunchScene(shell)
+            defer { window.close(); window.contentView = nil }
+            let deadline = Date().addingTimeInterval(0.35)
+            while Date() < deadline {
+                pumpMainRunLoop(0.05)
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(monitor.phase, .idle)
+            XCTAssertFalse(monitor.active)
+            let report = SubprocessReport(
+                pid: pid, phase: stage, baselineScanID: nil,
+                resumedBaselineScanID: nil, gapDeltaBytes: nil, liveDeltaBytes: nil,
+                disappearedNames: nil, prepareCount: counter.value
+            )
+            try JSONEncoder().encode(report).write(to: reportURL, options: [.atomic])
+
+        default:
+            XCTFail("未知子进程阶段: \(stage)")
+        }
+    }
+
+    func testThreeRealOSProcessesResumeLifecycle() async throws {
+        let f = try Fixture()
+        defer { f.cleanup() }
+        let report1URL = f.home.appendingPathComponent("report-1.json")
+        let report2URL = f.home.appendingPathComponent("report-2.json")
+        let report3URL = f.home.appendingPathComponent("report-3.json")
+
+        let r1 = try runSubprocessStage(phase: "process1", support: f.support, root: f.root, reportURL: report1URL)
+        let firstID = try XCTUnwrap(r1.baselineScanID)
+        guard case .loaded = SelectedDirectoryMonitorResumeStore.load(in: f.support) else {
+            return XCTFail("进程 1 正常退出后磁盘上应保留续跑配置")
+        }
+
+        // 退出期间离线变更：A 写入 16 MiB，B 移出测试树。
+        let offlineA = try f.write("A/offline-subprocess", mib: 16)
+        try FileManager.default.moveItem(at: f.dirB, to: f.home.appendingPathComponent("moved-B-subprocess"))
+
+        let r2 = try runSubprocessStage(phase: "process2", support: f.support, root: f.root, reportURL: report2URL)
+        XCTAssertEqual(r2.baselineScanID, firstID)
+        XCTAssertGreaterThan(try XCTUnwrap(r2.resumedBaselineScanID), firstID)
+        XCTAssertEqual(r2.gapDeltaBytes, offlineA)
+        XCTAssertEqual(r2.disappearedNames, ["B"])
+        XCTAssertGreaterThan(try XCTUnwrap(r2.liveDeltaBytes), 0)
+        XCTAssertEqual(SelectedDirectoryMonitorResumeStore.load(in: f.support), .absent)
+
+        let r3 = try runSubprocessStage(phase: "process3", support: f.support, root: f.root, reportURL: report3URL)
+        XCTAssertEqual(r3.prepareCount, 0)
+
+        let parentPID = ProcessInfo.processInfo.processIdentifier
+        let pids = Set([r1.pid, r2.pid, r3.pid])
+        XCTAssertEqual(pids.count, 3, "必须由三个独立操作系统进程完成验证")
+        XCTAssertFalse(pids.contains(parentPID), "子进程 PID 必须不同于父测试进程 PID")
+        print("monitor-resume-3proc: parent=\(parentPID) pids=\(r1.pid),\(r2.pid),\(r3.pid) first=\(firstID) gap=\(offlineA) live=\(r2.liveDeltaBytes ?? -1) disappeared=\(r2.disappearedNames ?? [])")
     }
 }

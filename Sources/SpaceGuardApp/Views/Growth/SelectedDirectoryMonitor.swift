@@ -50,12 +50,14 @@ final class SelectedDirectoryMonitor {
     private var pendingResumePrior: ScanSnapshotBatch?
     private var events: RadarFSEventSubscription?
     private var listener: Task<Void, Never>?
+    private var subscriptionID = UUID()
     private var worker: Task<Void, Never>?
     private var generation = UUID()
     private var schedule = MonitorSchedule()
     private var timer: Task<Void, Never>?
     private var eventLossRebuildCount = 0
     private var didAttemptResume = false
+    private(set) var resumeRevocationFailed = false
 
     init(
         support: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -75,8 +77,15 @@ final class SelectedDirectoryMonitor {
     func select(_ url: URL) async {
         guard canSelect else { return }
         guard let support else { finish(.storageFailure); return }
-        rememberOnNextLaunch = false
-        clearResumeConfig()
+        if rememberOnNextLaunch {
+            guard clearResumeConfig() else {
+                resumeRevocationFailed = true
+                finish(.storageFailure)
+                return
+            }
+            rememberOnNextLaunch = false
+        }
+        resumeRevocationFailed = false
         finish(.reading)
         path = url.path
         let session = generation
@@ -99,23 +108,35 @@ final class SelectedDirectoryMonitor {
     }
 
     /// 显式勾选或取消「下次打开继续」。
-    /// 取消会立即撤销磁盘配置；勾选仅在首次完整基线落盘成功后才原子写盘。
+    /// 取消会立即撤销磁盘配置；若撤销失败则如实报告失败，绝不显示为已撤销。
     func setRememberOnNextLaunch(_ enabled: Bool) {
         if !enabled {
-            rememberOnNextLaunch = false
-            clearResumeConfig()
+            let cleared = clearResumeConfig()
+            if cleared {
+                rememberOnNextLaunch = false
+                resumeRevocationFailed = false
+            } else {
+                resumeRevocationFailed = true
+            }
             return
         }
         guard canToggleRemember else { return }
         rememberOnNextLaunch = true
+        resumeRevocationFailed = false
         guard active, baseline != nil, let selection, let latest else { return }
         guard selection.matches() else {
-            clearResumeConfig()
-            finish(.unknown)
+            let cleared = clearResumeConfig()
+            if cleared {
+                finish(.unknown)
+            } else {
+                resumeRevocationFailed = true
+                finish(.storageFailure)
+            }
             return
         }
         guard persistResumeConfig(selection: selection, batch: latest) else {
-            clearResumeConfig()
+            let cleared = clearResumeConfig()
+            resumeRevocationFailed = !cleared
             finish(.storageFailure)
             return
         }
@@ -204,24 +225,36 @@ final class SelectedDirectoryMonitor {
     }
 
     func stop() {
-        rememberOnNextLaunch = false
-        clearResumeConfig()
-        finish(.stopped)
+        let cleared = clearResumeConfig()
+        if cleared {
+            rememberOnNextLaunch = false
+            resumeRevocationFailed = false
+            finish(.stopped)
+        } else {
+            // 撤销未落盘时不得显示已安全撤销，转入存储失败状态并保留真实记忆标志。
+            resumeRevocationFailed = true
+            finish(.storageFailure)
+        }
     }
 
     private func attach(_ source: RadarFSEventSubscription, session: UUID) {
+        let token = UUID()
+        subscriptionID = token
         events = source
         listener = Task { [weak self] in
             for await signal in source.signals {
-                guard let self, self.generation == session else { return }
+                guard let self, self.generation == session, self.subscriptionID == token else { return }
                 self.receive(signal)
             }
-            if let self, self.generation == session { self.finish(.unknown) }
+            if let self, self.generation == session, self.subscriptionID == token {
+                self.finish(.unknown)
+            }
         }
     }
 
     private func finish(_ terminal: Phase) {
         generation = UUID()
+        subscriptionID = UUID()
         listener?.cancel()
         listener = nil
         events?.cancel()
@@ -240,15 +273,21 @@ final class SelectedDirectoryMonitor {
             interruptionGap = nil
             eventLossOccurred = false
         }
-        if terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure {
+        if (terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure) && !resumeRevocationFailed {
             rememberOnNextLaunch = false
         }
         phase = terminal
     }
 
-    private func clearResumeConfig() {
-        guard let support else { return }
-        SelectedDirectoryMonitorResumeStore.clear(in: support)
+    @discardableResult
+    private func clearResumeConfig() -> Bool {
+        guard let support else { return false }
+        switch SelectedDirectoryMonitorResumeStore.clear(in: support) {
+        case .cleared:
+            return true
+        case .failed:
+            return false
+        }
     }
 
     private func persistResumeConfig(selection: MonitorSelection, batch: ScanSnapshotBatch) -> Bool {
@@ -306,6 +345,8 @@ final class SelectedDirectoryMonitor {
         let oldEvents = events
         listener = nil
         events = nil
+        // 先轮换订阅身份，确保旧流结束回调绝不会误停即将安装的新订阅。
+        subscriptionID = UUID()
         oldListener?.cancel()
         oldEvents?.cancel()
         do {
@@ -396,7 +437,8 @@ final class SelectedDirectoryMonitor {
                 latest = current
                 if rememberOnNextLaunch && generation == session && !Task.isCancelled {
                     guard persistResumeConfig(selection: selection, batch: current) else {
-                        clearResumeConfig()
+                        let cleared = clearResumeConfig()
+                        resumeRevocationFailed = !cleared
                         finish(.storageFailure)
                         return
                     }
