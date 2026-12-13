@@ -28,6 +28,8 @@ struct SelectedDirectoryMonitorView: View {
     let monitor: SelectedDirectoryMonitor
     let english: Bool
     @State var expandedBranches: Set<Data> = []
+    @State var history = MonitorHistory()
+    @State private var expandedHistoryBranches: Set<Data> = []
     @State private var panel: NSOpenPanel?
 
     var body: some View {
@@ -84,6 +86,7 @@ struct SelectedDirectoryMonitorView: View {
                         "Some filesystem events were lost during monitoring; intermediate changes are unknown. Monitoring resubscribed within the retry limit and re-measured current usage."
                     )).font(.callout).foregroundStyle(.orange)
                 }
+                if monitor.active, monitor.latest != nil { savedHistory }
                 if let gap = monitor.interruptionGap {
                     Divider()
                     interruptionGapSection(gap)
@@ -106,7 +109,7 @@ struct SelectedDirectoryMonitorView: View {
                             )).font(.headline)
                         }
                         if let projection = MonitorGrowthBranches(monitor.comparison) {
-                            growthBranches(projection)
+                            growthBranches(projection, expansion: $expandedBranches)
                         } else {
                             Text(word("没有足够的可比较目录度量。", "Not enough comparable directory measurements."))
                         }
@@ -124,7 +127,11 @@ struct SelectedDirectoryMonitorView: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(20)
         }
         .onChange(of: monitor.path) { expandedBranches.removeAll() }
+        .onChange(of: monitor.active) { _, active in
+            if !active { history.close() }
+        }
         .onDisappear {
+            history.close()
             let current = panel
             panel = nil
             current?.cancel(nil)
@@ -132,7 +139,71 @@ struct SelectedDirectoryMonitorView: View {
     }
 
     @ViewBuilder
-    private func growthBranches(_ result: MonitorGrowthBranches) -> some View {
+    private var savedHistory: some View {
+        DisclosureGroup(isExpanded: Binding(
+            get: { history.expanded },
+            set: { open in
+                if open { loadHistory(history.window) } else { history.close() }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Picker(word("对比窗口", "Time window"), selection: Binding(
+                        get: { history.window }, set: { loadHistory($0) }
+                    )) {
+                        ForEach(GrowthTimeWindow.allCases) { window in
+                            Text(window.shortLabel).tag(window)
+                        }
+                    }.pickerStyle(.segmented)
+                    Button(word("刷新", "Refresh")) { loadHistory(history.window) }
+                }.disabled(!monitor.canReadHistory)
+                Text(word(
+                    "从最近保存时刻回看。只比较两端快照，不代表连续监控，期间变化时间未知。",
+                    "Measured back from the latest saved snapshot. Only endpoint changes are known, not when they occurred."
+                )).font(.callout).foregroundStyle(.secondary)
+                if monitor.eventLossOccurred || monitor.interruptionGap != nil {
+                    Text(word("本次守护存在断档或事件丢失，历史比较可能跨越缺口。",
+                              "This session has a gap or lost events. History may span a gap."))
+                        .foregroundStyle(.orange)
+                }
+                switch history.state(on: monitor) {
+                case .closed: EmptyView()
+                case .loading: Text(word("正在读取历史…", "Reading history…"))
+                case .stale: Text(word("监控状态已变化，请刷新对比。", "Monitoring changed. Refresh the comparison."))
+                case .unavailable:
+                    Text(word("历史变化未知。可比较的快照不足或暂时无法核实，请稍后刷新。",
+                              "Unknown change. Comparable snapshots are missing or unavailable. Try refreshing later."))
+                case let .ready(report):
+                    LabeledContent(word("历史起点", "History start")) { time(report.period.baselineAt) }
+                    LabeledContent(word("历史终点", "History end")) { time(report.end) }
+                    LabeledContent(word("实际间隔", "Actual interval"), value: report.period.durationText(isEnglish: english))
+                    if report.period.isOlderThanWindow {
+                        Text(word("起点早于所选窗口的 1.5 倍，请以实际间隔为准。",
+                                  "Baseline exceeds 1.5 times the selected window. Use the actual interval."))
+                            .foregroundStyle(.orange)
+                    }
+                    LabeledContent(word("历史净变化", "Historical net change"),
+                                   value: GrowthDiffViewModel.formatDeltaBytes(report.period.rootDeltaBytes))
+                    if let projection = report.branches {
+                        growthBranches(projection, expansion: $expandedHistoryBranches)
+                    } else {
+                        Text(word("没有足够的可比较目录度量。", "Not enough comparable directory measurements."))
+                    }
+                }
+            }.padding(.vertical, 8)
+        } label: {
+            Text(word("历史对比", "Compare saved history")).font(.headline)
+        }
+        .disabled(!history.expanded && !monitor.canReadHistory)
+    }
+
+    private func loadHistory(_ window: GrowthTimeWindow) {
+        expandedHistoryBranches.removeAll()
+        history.request(window, on: monitor)
+    }
+
+    @ViewBuilder
+    private func growthBranches(_ result: MonitorGrowthBranches, expansion: Binding<Set<Data>>) -> some View {
         Text(word("一级目录净增长 · 前五", "Top 5 by net growth · top-level folders")).font(.headline)
         Text(word(
             "按已分配字节比较。展开查看增长的子路径（最多十条），父子占用不相加。",
@@ -141,7 +212,7 @@ struct SelectedDirectoryMonitorView: View {
         if result.growing.isEmpty {
             Text(word("可比较范围内，没有净增长的一级目录。", "No top-level net growth within comparable measurements."))
         }
-        branchRows(result.growing)
+        branchRows(result.growing, expansion: expansion)
         if !result.other.isEmpty {
             Text(word("内部有增长，一级净变化为零、负数或未知", "Growth inside folders with flat, negative or unknown net change"))
                 .font(.headline)
@@ -149,7 +220,7 @@ struct SelectedDirectoryMonitorView: View {
                 "按增长最多的子路径排序，显示 \(result.other.count) / \(result.otherCount) 个分支。",
                 "By largest child increase · showing \(result.other.count) of \(result.otherCount) branches."
             )).font(.caption).foregroundStyle(.secondary)
-            branchRows(result.other)
+            branchRows(result.other, expansion: expansion)
         }
         if result.excluded > 0 {
             Text(word(
@@ -159,15 +230,15 @@ struct SelectedDirectoryMonitorView: View {
         }
     }
 
-    private func branchRows(_ rows: [MonitorGrowthBranches.Branch]) -> some View {
+    private func branchRows(_ rows: [MonitorGrowthBranches.Branch], expansion: Binding<Set<Data>>) -> some View {
         ForEach(rows) { row in
             if row.descendants.isEmpty {
                 branchLabel(row)
             } else {
                 DisclosureGroup(isExpanded: Binding(
-                    get: { expandedBranches.contains(row.id) },
+                    get: { expansion.wrappedValue.contains(row.id) },
                     set: { open in
-                        if open { expandedBranches.insert(row.id) } else { expandedBranches.remove(row.id) }
+                        if open { expansion.wrappedValue.insert(row.id) } else { expansion.wrappedValue.remove(row.id) }
                     }
                 )) {
                     ForEach(row.descendants) { item in
