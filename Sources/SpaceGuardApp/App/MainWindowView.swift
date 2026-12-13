@@ -18,6 +18,7 @@ struct MainWindowView: View {
                 switch shellState.selectedDestination {
                 case .overview:
                     OverviewExamplePage(
+                        monitor: shellState.directoryMonitor,
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     ) { destination in
