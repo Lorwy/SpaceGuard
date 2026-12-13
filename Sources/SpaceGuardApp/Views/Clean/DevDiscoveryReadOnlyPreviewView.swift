@@ -311,28 +311,78 @@ struct DevDiscoveryReadOnlyPreviewView: View {
                 }
 
                 HStack(spacing: 8) {
-                    filterButton(disposition: nil, title: isEnglish ? "All" : "全部")
-                    filterButton(
-                        disposition: .reviewOnly,
-                        title: (isEnglish ? "Review Only" : "仅预览") + " (\(viewModel.count(for: .reviewOnly)))"
-                    )
-                    filterButton(
-                        disposition: .keep,
-                        title: (isEnglish ? "Keep / Protected" : "保留保护") + " (\(viewModel.count(for: .keep)))"
-                    )
-                    filterButton(
-                        disposition: .needsEvidence,
-                        title: (isEnglish ? "Needs Evidence" : "缺证据") + " (\(viewModel.count(for: .needsEvidence)))"
-                    )
+                    ForEach(filterOptions) { option in
+                        filterButton(disposition: option.disposition, title: option.title)
+                    }
+                }
+
+                if let skippedNotice = skippedEntriesNotice(for: report) {
+                    Text(verbatim: skippedNotice)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
             .padding(12)
             .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
 
-            ForEach(Array(viewModel.filteredCandidates.enumerated()), id: \.offset) { _, candidate in
-                candidateCard(candidate)
+            if viewModel.filteredCandidates.isEmpty {
+                Text(verbatim: emptyFilterNotice)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                ForEach(Array(viewModel.filteredCandidates.enumerated()), id: \.offset) { _, candidate in
+                    candidateCard(candidate)
+                }
             }
         }
+    }
+
+    /// 候选处置筛选按钮项（内部可测投影，与界面渲染单一来源）。
+    struct FilterOption: Identifiable, Equatable {
+        let disposition: DevCandidateDisposition?
+        let title: String
+
+        var id: String { disposition?.rawValue ?? "all" }
+    }
+
+    /// 按固定顺序输出全部五项筛选按钮与精确计数，明确区分 `.keep` 与 `.protected`。
+    var filterOptions: [FilterOption] {
+        let total = viewModel.currentReport?.candidates.count ?? 0
+        return [
+            FilterOption(disposition: nil, title: isEnglish ? "All (\(total))" : "全部 (\(total))"),
+            FilterOption(
+                disposition: .reviewOnly,
+                title: (isEnglish ? "Review Only" : "仅预览") + " (\(viewModel.count(for: .reviewOnly)))"
+            ),
+            FilterOption(
+                disposition: .keep,
+                title: (isEnglish ? "Keep" : "保留") + " (\(viewModel.count(for: .keep)))"
+            ),
+            FilterOption(
+                disposition: .protected,
+                title: (isEnglish ? "Protected" : "强制保护") + " (\(viewModel.count(for: .protected)))"
+            ),
+            FilterOption(
+                disposition: .needsEvidence,
+                title: (isEnglish ? "Needs Evidence" : "缺证据") + " (\(viewModel.count(for: .needsEvidence)))"
+            )
+        ]
+    }
+
+    /// 仅当报告存在跳过条目（`> 0`）时输出披露提示。
+    func skippedEntriesNotice(for report: DevDiscoveryReport) -> String? {
+        guard report.skippedEntries > 0 else { return nil }
+        return isEnglish
+            ? "Skipped \(report.skippedEntries) unverified or incomplete entries."
+            : "已跳过 \(report.skippedEntries) 条未核验或不完整条目。"
+    }
+
+    /// 当前筛选无匹配项时的空态提示。
+    var emptyFilterNotice: String {
+        isEnglish ? "No candidates match the selected filter." : "当前筛选条件下无匹配候选项。"
     }
 
     private func filterButton(disposition: DevCandidateDisposition?, title: String) -> some View {
@@ -401,7 +451,7 @@ struct DevDiscoveryReadOnlyPreviewView: View {
     private func localizedDisposition(_ disposition: DevCandidateDisposition) -> String {
         switch disposition {
         case .reviewOnly: return isEnglish ? "Review Only" : "仅预览"
-        case .keep: return isEnglish ? "Keep (Protected)" : "保留（保护）"
+        case .keep: return isEnglish ? "Keep" : "保留"
         case .needsEvidence: return isEnglish ? "Needs Evidence" : "需补充证据"
         case .protected: return isEnglish ? "Protected" : "强制保护"
         }
