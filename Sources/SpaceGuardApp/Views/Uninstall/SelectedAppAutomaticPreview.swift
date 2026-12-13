@@ -1,0 +1,78 @@
+import Foundation
+import SpaceGuardUninstaller
+import SwiftUI
+
+/// 正式单选入口独享。打开页面不做 I/O，只有选择器完成后才请求这一个安装副本。
+struct SelectedAppAutomaticPreview: Sendable {
+    typealias Reader = @Sendable (URL) async throws -> SelectedAppAutomaticPreview
+
+    let info: SelectedLocalAppInfo
+    let usage: AppLastUseRow
+    let cache: SelectedAppCacheCandidateProbe.Outcome
+
+    static func read(_ url: URL) async throws -> Self {
+        let task = Task.detached(priority: .userInitiated) { try inspect(url) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
+    }
+
+    static func inspect(
+        _ url: URL, spotlight: SelectedAppSpotlightReader = .init(),
+        probe: (AppInstallationKey) -> SelectedAppCacheCandidateProbe.Outcome = {
+            SelectedAppCacheCandidateProbe().observe(installation: $0)
+        }
+    ) throws -> Self {
+        guard let record = spotlight.read(url), record.installation.path.utf8.elementsEqual(url.path.utf8)
+        else { throw CocoaError(.fileReadUnknown) }
+        let app = record.installation
+        let key = app.installation
+        try Task.checkCancellation()
+        let cache = probe(key)
+        try Task.checkCancellation()
+        // 即使缓存检查无结果，也不能把先前的观测交给后来同名、同标识的副本。
+        let final = try spotlight.observe(url)
+        guard final.installation == key,
+              final.installation.bundleID.utf8.elementsEqual(key.bundleID.utf8),
+              final.info.bundleID.utf8.elementsEqual(key.bundleID.utf8),
+              final.info.name.utf8.elementsEqual(app.displayName.utf8),
+              final.info.version.map({ Data($0.utf8) }) == record.version.map({ Data($0.utf8) })
+        else { throw CocoaError(.fileReadUnknown) }
+        let directory = AppLastUsePresenter.build(
+            installations: [app],
+            evidences: [.init(installation: key, kind: record.date.map(AppLastUseEvidence.Kind.lastOpened) ?? .unavailable)],
+            now: Date(), calendar: .current
+        )
+        guard let row = directory.recordedOldestFirst.first ?? directory.unknown.first
+        else { throw CocoaError(.fileReadUnknown) }
+        return Self(info: final.info, usage: row, cache: cache)
+    }
+}
+
+struct SelectedAppAutomaticDetails: View {
+    let preview: SelectedAppAutomaticPreview
+    let isEnglish: Bool
+
+    var body: some View {
+        Text(verbatim: preview.usage.label(isEnglish: isEnglish))
+        Text(isEnglish ? "This location’s record may refer to an earlier copy."
+             : "此位置的系统记录可能来自较早的副本。").font(.caption).foregroundStyle(.secondary)
+        switch preview.cache {
+        case .unverified(let path):
+            Text(isEnglish ? "Possible cache · exact Bundle ID name" : "可能关联的缓存 · 目录名与 Bundle ID 完全一致")
+                .font(.headline)
+            Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(isEnglish ? "Ownership unverified. Contents not read. This folder will be kept."
+                 : "归属未核实，未读目录内容。卸载时会保留此目录。").foregroundStyle(.secondary)
+        case .missing:
+            Text(isEnglish ? "No exact Bundle ID folder in ~/Library/Caches. Other data may exist."
+                 : "在 ~/Library/Caches 下未发现与 Bundle ID 同名的目录，仍可能存在其他数据。")
+        case .protected:
+            Text(isEnglish ? "Protected cache location. Not checked." : "缓存位置受保护，未检查。")
+        case .unavailable:
+            Text(isEnglish ? "Could not verify the cache folder. Its presence is unknown."
+                 : "无法读取或核实缓存目录，是否存在未知。")
+        }
+    }
+}

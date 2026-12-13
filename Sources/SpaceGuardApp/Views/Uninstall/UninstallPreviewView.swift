@@ -245,6 +245,7 @@ final class SelectedLocalAppPreviewController {
 
     private(set) var phase: Phase = .idle
     private(set) var snapshot: Snapshot?
+    private(set) var automatic: SelectedAppAutomaticPreview?
     private(set) var compared: SelectedAppsUsageController.Selection?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -292,6 +293,17 @@ final class SelectedLocalAppPreviewController {
         return Confirmation(url: url, generation: generation)
     }
 
+    /// 正式选择器的“选择”即允许预览；残留页仍只暂存选择，等待单独确认。
+    @discardableResult
+    func pickerCompleted(
+        _ url: URL?, embedded: Bool,
+        preview: @escaping SelectedAppAutomaticPreview.Reader = SelectedAppAutomaticPreview.read
+    ) -> Task<Void, Never>? {
+        choose(url)
+        guard !embedded, let confirmation = pendingConfirmation else { return nil }
+        return confirm(confirmation, expected: nil, preview: preview)
+    }
+
     func choose(_ url: URL?) {
         cancel()
         guard let url else { return }
@@ -325,7 +337,8 @@ final class SelectedLocalAppPreviewController {
     }
 
     private func confirm(
-        _ confirmation: Confirmation, expected: SelectedAppsUsageController.Selection?
+        _ confirmation: Confirmation, expected: SelectedAppsUsageController.Selection?,
+        preview: SelectedAppAutomaticPreview.Reader? = nil
     ) -> Task<Void, Never>? {
         // UI 传入显示时的确认；即使重新选的是相同路径，旧代次也没有效力。
         guard pendingConfirmation == confirmation else { return nil }
@@ -335,7 +348,18 @@ final class SelectedLocalAppPreviewController {
         let operation = Task { [weak self, read] in
             guard !Task.isCancelled else { return }
             do {
-                let (info, installation) = try await read(url)
+                let details = try await preview?(url)
+                let info: SelectedLocalAppInfo
+                let installation: AppInstallationKey?
+                if let details {
+                    guard details.usage.path.utf8.elementsEqual(confirmation.path.utf8),
+                          details.usage.installation.isValid,
+                          details.usage.installation.bundleID.utf8.elementsEqual(details.info.bundleID.utf8)
+                    else { throw CocoaError(.fileReadUnknown) }
+                    (info, installation) = (details.info, details.usage.installation)
+                } else {
+                    (info, installation) = try await read(url)
+                }
                 guard let self, self.generation == captured, !Task.isCancelled else { return }
                 if let expected {
                     let key = expected.app.installation
@@ -349,6 +373,7 @@ final class SelectedLocalAppPreviewController {
                     }
                     self.compared = expected
                 }
+                self.automatic = details
                 self.snapshot = installation.map { Snapshot(generation: captured, path: confirmation.path, installation: $0) }
                 self.phase = .loaded(captured, info)
                 self.worker = nil
@@ -367,6 +392,7 @@ final class SelectedLocalAppPreviewController {
         worker?.cancel()
         worker = nil
         snapshot = nil
+        automatic = nil
         compared = nil
         phase = .idle
     }
@@ -452,11 +478,11 @@ struct SelectedLocalAppPreviewPage: View {
                           "After confirmation, read only this bundle’s name, Bundle ID and version. No signature or ownership verification and no uninstall."))
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(word("先读取所选应用的信息，再决定是否卸载。仅卸载应用本体，保留所有关联数据。",
-                              "Read app details first, then decide whether to uninstall. All related data is kept."))
+                    Text(word("选择后自动读取应用信息、系统打开记录，检查用户缓存中与 Bundle ID 同名的目录。卸载仅移除应用本体。",
+                              "Selecting an app checks its details, last recorded open and matching user cache folder. Uninstall removes only the app."))
                         .foregroundStyle(.secondary)
                 }
-                if let confirmation = controller.pendingConfirmation {
+                if embedded, let confirmation = controller.pendingConfirmation {
                     Text(word("所选 App 位置", "Selected app location")).font(.caption.bold())
                     Text(verbatim: confirmation.path)
                         .font(.callout.monospaced())
@@ -525,7 +551,11 @@ struct SelectedLocalAppPreviewPage: View {
                               "This record was captured at comparison time and may refer to an earlier copy at this location."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
+                if let automatic = controller.automatic {
+                    SelectedAppAutomaticDetails(preview: automatic, isEnglish: report.isEnglish)
+                } else {
+                    Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
+                }
                 uninstallControls
             }
         }
@@ -588,7 +618,7 @@ struct SelectedLocalAppPreviewPage: View {
         picker.begin { response in
             guard panel === picker else { return }
             panel = nil
-            controller.choose(response == .OK ? picker.url : nil)
+            controller.pickerCompleted(response == .OK ? picker.url : nil, embedded: embedded)
         }
     }
 

@@ -466,6 +466,138 @@ final class UninstallUITests: XCTestCase {
         XCTAssertNil(preview.compared)
     }
 
+    @MainActor
+    func testPickerImmediatelyShowsRealBundleAndOneUnverifiedCacheButNeverUninstalls() async throws {
+        let fixture = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let candidate = fixture.root.appendingPathComponent("Library/Caches/example.selected", isDirectory: true)
+        try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        let probe = SelectedAppCacheCandidateProbe(denylist: HardcodedDenylist(homeDirectory: fixture.root.path))
+        let app = SelectedLocalAppPreviewController()
+        let session = SingleAppUninstallController(applications: fixture.root, support: fixture.root)
+        let task = try XCTUnwrap(app.pickerCompleted(fixture.app, embedded: false) { url in
+            try SelectedAppAutomaticPreview.inspect(url, probe: probe.observe)
+        })
+        XCTAssertNil(app.pendingConfirmation)
+        XCTAssertEqual(app.phase, .reading)
+        await task.value
+        XCTAssertEqual(app.confirmedLocation, fixture.app.path)
+        XCTAssertEqual(app.appInfo, .init(name: "Synthetic Editor", bundleID: "example.selected", version: "2.4"))
+        XCTAssertEqual(app.automatic?.cache, .unverified(path: candidate.path))
+        XCTAssertEqual(app.automatic?.usage.installation, app.snapshot?.installation)
+        XCTAssertNil(session.prompt)
+        session.request(app)
+        session.cancel(try XCTUnwrap(session.prompt))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.app.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: candidate.path))
+        XCTAssertNil(app.pickerCompleted(fixture.app, embedded: true))
+        XCTAssertNotNil(app.pendingConfirmation)
+        XCTAssertNil(app.automatic)
+    }
+
+    @MainActor
+    func testDefaultAutomaticReaderSkipsProtectedCacheWithoutLosingApp() async throws {
+        let fixture = try makeSelectedAppFixture(bundleID: "com.tencent.xinWeChat")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let app = SelectedLocalAppPreviewController()
+        await app.pickerCompleted(fixture.app, embedded: false)?.value
+        XCTAssertEqual(app.automatic?.cache, .protected)
+        XCTAssertEqual(app.confirmedLocation, fixture.app.path)
+        XCTAssertNil(app.pendingConfirmation)
+    }
+
+    func testAutomaticReadingKeepsInformationWhenDateOrCacheUnavailable() throws {
+        let fixture = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for date: Date? in [nil, Date().addingTimeInterval(86_400), Date().addingTimeInterval(-172_800)] {
+            let reader = SelectedAppSpotlightReader(lookup: { url in
+                date.map { .init(path: url.path, bundleID: "example.selected", lastOpened: $0) }
+            })
+            let result = try SelectedAppAutomaticPreview.inspect(fixture.app, spotlight: reader, probe: { _ in .unavailable })
+            XCTAssertEqual(result.info.name, "Synthetic Editor")
+            XCTAssertEqual(result.cache, .unavailable)
+            if let date, date < Date() {
+                XCTAssertEqual(result.usage.state, .recordedLastOpened(date))
+            } else {
+                XCTAssertTrue(result.usage.label(isEnglish: false).contains("未知"))
+            }
+        }
+    }
+
+    func testReplacementDuringCacheProbeDiscardsTheWholeResult() throws {
+        let fixture = try makeSelectedAppFixture()
+        let replacement = try makeSelectedAppFixture()
+        defer {
+            try? FileManager.default.removeItem(at: fixture.root)
+            try? FileManager.default.removeItem(at: replacement.root)
+        }
+        XCTAssertThrowsError(try SelectedAppAutomaticPreview.inspect(
+            fixture.app, spotlight: .init(lookup: { _ in nil }), probe: { _ in
+                do {
+                    try FileManager.default.moveItem(at: fixture.app, to: fixture.root.appendingPathComponent("Old.app"))
+                    try FileManager.default.moveItem(at: replacement.app, to: fixture.app)
+                } catch { XCTFail("无法准备同名替换夹具：\(error)") }
+                return .missing
+            }
+        ))
+    }
+
+    @MainActor
+    func testLateAutomaticResultsCannotSurviveCancelSameNameReselectionOrExit() async throws {
+        let a = try makeSelectedAppFixture()
+        let b = try makeSelectedAppFixture()
+        defer {
+            try? FileManager.default.removeItem(at: a.root)
+            try? FileManager.default.removeItem(at: b.root)
+        }
+        let app = SelectedLocalAppPreviewController()
+        let host = NSHostingView(rootView: AnyView(SelectedLocalAppPreviewPage(controller: app)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 560),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let initial = try SelectedAppAutomaticPreview.inspect(a.app, spotlight: .init(lookup: { _ in nil }),
+                                                               probe: { _ in .unavailable })
+        for url in [b.app, a.app, nil] as [URL?] {
+            let gate = SelectedAppProbe()
+            let late = try XCTUnwrap(app.pickerCompleted(a.app, embedded: false) { url in
+                _ = await gate.read(url)
+                return initial
+            })
+            try await gate.waitForRequests(1)
+            if let url {
+                await app.pickerCompleted(url, embedded: false) { selected in
+                    try SelectedAppAutomaticPreview.inspect(selected, spotlight: .init(lookup: { _ in nil }),
+                                                            probe: { _ in .missing })
+                }?.value
+            } else {
+                app.pickerCompleted(nil, embedded: false)
+            }
+            await gate.completeFirst(with: initial.info)
+            await late.value
+            XCTAssertEqual(app.confirmedLocation, url?.path)
+            XCTAssertEqual(app.automatic?.cache, url == nil ? nil : .missing)
+        }
+        await app.pickerCompleted(a.app, embedded: false) { _ in initial }?.value
+        XCTAssertNotNil(app.automatic)
+        let exitGate = SelectedAppProbe()
+        let exiting = try XCTUnwrap(app.pickerCompleted(a.app, embedded: false) { url in
+            _ = await exitGate.read(url)
+            return initial
+        })
+        try await exitGate.waitForRequests(1)
+        host.rootView = AnyView(EmptyView())
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        await exitGate.completeFirst(with: initial.info)
+        await exiting.value
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        XCTAssertNil(app.automatic)
+        XCTAssertNil(app.snapshot)
+    }
+
     private func makeSelectedAppFixture(
         bundleID: String? = "example.selected", displayPadding: String = ""
     ) throws -> (root: URL, app: URL) {
