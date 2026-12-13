@@ -12,6 +12,7 @@ struct MainWindowView: View {
     var overviewPage: OverviewExamplePage {
         OverviewExamplePage(
             monitor: shellState.directoryMonitor,
+            volumeGrowth: shellState.volumeGrowth,
             fdaChecker: shellState.fdaChecker,
             localization: localization,
             onOpenUninstall: { shellState.navigate(to: .uninstall) }

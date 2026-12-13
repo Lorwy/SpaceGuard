@@ -3,6 +3,7 @@ import SwiftUI
 /// 主窗口总览：真实功能入口与守护状态在前，下方的示例与已存摘要独立切换。
 struct OverviewExamplePage: View {
     let monitor: SelectedDirectoryMonitor
+    let volumeGrowth: VolumeGrowthSession?
     let fdaChecker: FDAChecker
     let localization: LocalizationController
     let onOpenUninstall: (() -> Void)?
@@ -14,12 +15,14 @@ struct OverviewExamplePage: View {
 
     init(
         monitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
+        volumeGrowth: VolumeGrowthSession? = nil,
         fdaChecker: FDAChecker,
         localization: LocalizationController,
         onOpenUninstall: (() -> Void)? = nil,
         onGuideNavigate: @escaping (OverviewGuideDestination) -> Void
     ) {
         self.monitor = monitor
+        self.volumeGrowth = volumeGrowth
         self.fdaChecker = fdaChecker
         self.localization = localization
         self.onOpenUninstall = onOpenUninstall
@@ -84,16 +87,44 @@ struct OverviewExamplePage: View {
         )
     }
 
+    /// 真实卷守护处于空闲态时返回 `nil`，确保默认总览页布局零变化。
+    var liveVolumeGrowthSummary: MenuBarVolumeGrowthSummary? {
+        guard let volumeGrowth else { return nil }
+        return MenuBarVolumeGrowthSummary.from(volumeGrowth, english: isEnglish)
+    }
+
     /// 切回空间守护页并选中正式监控选项卡。
     func openSpaceMonitor() {
         monitor.reveal()
         onGuideNavigate(.growth)
     }
 
+    /// 切回空间守护页查看真实卷守护，不强制切到旧单目录选项卡。
+    func openVolumeMonitor() {
+        onGuideNavigate(.growth)
+    }
+
+    /// 渲染真实卷守护顶部只读横幅（支持测试直接注入合成摘要）。
+    func liveVolumeGrowthBanner(
+        _ summary: MenuBarVolumeGrowthSummary,
+        showsUninstallButton: Bool = true
+    ) -> some View {
+        OverviewVolumeGrowthBannerView(
+            summary: summary,
+            english: isEnglish,
+            onOpenUninstall: showsUninstallButton ? onOpenUninstall : nil,
+            onOpenMonitor: openVolumeMonitor,
+            onPause: { volumeGrowth?.pause() },
+            onResume: { volumeGrowth?.resume() },
+            onStop: { volumeGrowth?.stop() }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             let summary = liveMonitorSummary
-            if summary == nil, onOpenUninstall != nil {
+            let volumeSummary = liveVolumeGrowthSummary
+            if summary == nil, volumeSummary == nil, onOpenUninstall != nil {
                 HStack(spacing: 12) {
                     uninstallButton
                     monitorButton
@@ -104,6 +135,13 @@ struct OverviewExamplePage: View {
             }
             if let summary {
                 liveMonitorBanner(summary)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                Divider()
+                    .padding(.top, 10)
+            }
+            if let volumeSummary {
+                liveVolumeGrowthBanner(volumeSummary, showsUninstallButton: summary == nil)
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
                 Divider()
