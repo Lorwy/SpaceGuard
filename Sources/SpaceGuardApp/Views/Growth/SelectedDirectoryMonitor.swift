@@ -78,20 +78,19 @@ final class SelectedDirectoryMonitor {
     func select(_ url: URL) async {
         guard canSelect else { return }
         guard let support else { finish(.storageFailure); return }
-        if rememberOnNextLaunch || hasPendingSavedResume || resumeRevocationFailed {
+        finish(.reading)
+        path = url.path
+        let session = generation
+        do {
+            let selected = try MonitorSelection(url: url, support: support)
+            // 替换已选目录前以磁盘确认不存在或成功撤销为准，不依赖内存标志。
             guard clearResumeConfig() else {
                 resumeRevocationFailed = true
                 finish(.storageFailure)
                 return
             }
             rememberOnNextLaunch = false
-        }
-        resumeRevocationFailed = false
-        finish(.reading)
-        path = url.path
-        let session = generation
-        do {
-            let selected = try MonitorSelection(url: url, support: support)
+            resumeRevocationFailed = false
             let saved = try await selected.read()
             guard generation == session else { return }
             selection = selected
@@ -289,7 +288,7 @@ final class SelectedDirectoryMonitor {
             interruptionGap = nil
             eventLossOccurred = false
         }
-        if terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure {
+        if terminal == .unknown || terminal == .storageFailure {
             if rememberOnNextLaunch || hasPendingSavedResume || resumeRevocationFailed {
                 let cleared = clearResumeConfig()
                 if cleared {
@@ -301,6 +300,8 @@ final class SelectedDirectoryMonitor {
             } else {
                 rememberOnNextLaunch = false
             }
+        } else if terminal == .resumeUnavailable {
+            rememberOnNextLaunch = false
         }
         phase = terminal
     }

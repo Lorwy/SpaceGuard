@@ -526,6 +526,121 @@ final class SelectedDirectoryMonitorResumeTests: XCTestCase {
         XCTAssertEqual(counter.value, 0)
     }
 
+    func testColdStartUnreadableConfigRevokedWhenSelectingAnotherFolder() async throws {
+        // 子场景 A：A 的续跑文件 chmod 0o000 暂不可读（目录仍 0o700）→ 冷启动进 .resumeUnavailable →
+        // 选 B 成功并彻底撤销磁盘配置 → 重开不复活 A。
+        do {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let monitor1 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            await monitor1.select(f.dirA)
+            monitor1.setRememberOnNextLaunch(true)
+            monitor1.start()
+            try await waitFor { monitor1.phase == .watching }
+
+            let configURL = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support)
+            XCTAssertEqual(chmod(configURL.path, 0), 0)
+            defer { _ = chmod(configURL.path, 0o600) }
+
+            let counter = CounterBox()
+            let monitor2 = SelectedDirectoryMonitor(
+                support: f.support,
+                gate: GrowthHistoryCommitGate(),
+                prepare: { capture, scope in
+                    counter.increment()
+                    return await capture.prepare(expectedScope: scope)
+                }
+            )
+            await monitor2.resumeIfRemembered()
+            XCTAssertEqual(monitor2.phase, .resumeUnavailable)
+            XCTAssertFalse(monitor2.rememberOnNextLaunch)
+            XCTAssertEqual(counter.value, 0)
+
+            await monitor2.select(f.dirB)
+            XCTAssertEqual(monitor2.phase, .selected)
+            XCTAssertFalse(monitor2.resumeRevocationFailed)
+            XCTAssertEqual(SelectedDirectoryMonitorResumeStore.load(in: f.support), .absent)
+            monitor2.start()
+            try await waitFor { monitor2.phase == .watching }
+
+            let reopenCounter = CounterBox()
+            let monitor3 = SelectedDirectoryMonitor(
+                support: f.support,
+                gate: GrowthHistoryCommitGate(),
+                prepare: { capture, scope in
+                    reopenCounter.increment()
+                    return await capture.prepare(expectedScope: scope)
+                }
+            )
+            await monitor3.resumeIfRemembered()
+            XCTAssertEqual(monitor3.phase, .idle)
+            XCTAssertFalse(monitor3.active)
+            XCTAssertEqual(reopenCounter.value, 0)
+        }
+
+        // 子场景 B：A 的续跑文件 chmod 0o000 且私有目录 chmod 0o500 暂不可撤销 →
+        // 选 B 转 .storageFailure 并置 resumeRevocationFailed → 恢复权限后重试撤销成功 → 重开保持空闲。
+        do {
+            let f = try Fixture()
+            defer { f.cleanup() }
+            let monitor1 = SelectedDirectoryMonitor(support: f.support, gate: GrowthHistoryCommitGate())
+            await monitor1.select(f.dirA)
+            monitor1.setRememberOnNextLaunch(true)
+            monitor1.start()
+            try await waitFor { monitor1.phase == .watching }
+
+            let configURL = SelectedDirectoryMonitorResumeStore.fileURL(in: f.support)
+            let storeDir = configURL.deletingLastPathComponent()
+            XCTAssertEqual(chmod(configURL.path, 0), 0)
+            XCTAssertEqual(chmod(storeDir.path, 0o500), 0)
+            defer {
+                _ = chmod(storeDir.path, 0o700)
+                _ = chmod(configURL.path, 0o600)
+            }
+
+            let counter = CounterBox()
+            let monitor2 = SelectedDirectoryMonitor(
+                support: f.support,
+                gate: GrowthHistoryCommitGate(),
+                prepare: { capture, scope in
+                    counter.increment()
+                    return await capture.prepare(expectedScope: scope)
+                }
+            )
+            await monitor2.resumeIfRemembered()
+            XCTAssertEqual(monitor2.phase, .resumeUnavailable)
+            XCTAssertEqual(counter.value, 0)
+
+            await monitor2.select(f.dirB)
+            XCTAssertEqual(monitor2.phase, .storageFailure)
+            XCTAssertTrue(monitor2.resumeRevocationFailed)
+
+            XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
+            XCTAssertEqual(chmod(configURL.path, 0o600), 0)
+            monitor2.retryRevokeResumeConfig()
+            XCTAssertEqual(monitor2.phase, .stopped)
+            XCTAssertFalse(monitor2.resumeRevocationFailed)
+            XCTAssertEqual(SelectedDirectoryMonitorResumeStore.load(in: f.support), .absent)
+
+            await monitor2.select(f.dirB)
+            XCTAssertEqual(monitor2.phase, .selected)
+
+            let reopenCounter = CounterBox()
+            let monitor3 = SelectedDirectoryMonitor(
+                support: f.support,
+                gate: GrowthHistoryCommitGate(),
+                prepare: { capture, scope in
+                    reopenCounter.increment()
+                    return await capture.prepare(expectedScope: scope)
+                }
+            )
+            await monitor3.resumeIfRemembered()
+            XCTAssertEqual(monitor3.phase, .idle)
+            XCTAssertFalse(monitor3.active)
+            XCTAssertEqual(reopenCounter.value, 0)
+        }
+    }
+
     private struct SubprocessReport: Codable {
         let pid: Int32
         let phase: String
