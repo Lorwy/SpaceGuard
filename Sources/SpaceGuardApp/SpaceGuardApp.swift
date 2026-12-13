@@ -11,10 +11,16 @@ struct SpaceGuardApp: App {
     var body: some Scene {
         WindowGroup(shellState.localization.text("app.name"), id: Self.mainWindowID) {
             MainWindowView(shellState: shellState)
+                .task {
+                    await shellState.performLaunchResumeIfNeeded()
+                }
         }
 
         MenuBarExtra {
             MenuBarSentinelView(shellState: shellState)
+                .task {
+                    await shellState.performLaunchResumeIfNeeded()
+                }
         } label: {
             MenuBarLabelView(shellState: shellState)
         }

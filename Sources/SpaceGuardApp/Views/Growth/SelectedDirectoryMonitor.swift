@@ -9,17 +9,37 @@ import SpaceGuardStorage
 /// 菜单栏和所有窗口共享一次明确开启的会话。事件只提示重新采样，绝不据此计算字节。
 @MainActor @Observable
 final class SelectedDirectoryMonitor {
-    enum Phase { case idle, reading, selected, sampling, watching, stopped, unknown, storageFailure }
+    enum Phase { case idle, reading, selected, sampling, watching, stopped, unknown, storageFailure, resumeUnavailable }
+
+    /// 退出期间的中断断档对比：仅包含上次退出前已核验快照与本次重开新基线之间的两端净差。
+    struct InterruptionGap {
+        let prior: ScanSnapshotBatch
+        let resumedBaseline: ScanSnapshotBatch
+        let comparison: ScanSnapshotHistoryRead?
+    }
+
+    static let maximumEventLossRebuilds = 2
+
     private(set) var phase: Phase = .idle
     private(set) var path: String?
     private(set) var latest: ScanSnapshotBatch?
     private(set) var comparison: ScanSnapshotHistoryRead?
+    private(set) var interruptionGap: InterruptionGap?
+    private(set) var rememberOnNextLaunch = false
+    private(set) var eventLossOccurred = false
     private(set) var revealRequest = UUID()
     var active: Bool { phase == .sampling || phase == .watching }
     var canSelect: Bool { !active && phase != .reading && worker == nil }
     var canStart: Bool { phase == .selected && !gate.isInFlight }
+    var canToggleRemember: Bool { phase == .selected || active }
     var changes: SelectedDirectoryGrowthRanking.Changes? {
         SelectedDirectoryGrowthRanking.changes(comparison, mode: .recent)
+    }
+    var gapChanges: SelectedDirectoryGrowthRanking.Changes? {
+        SelectedDirectoryGrowthRanking.changes(interruptionGap?.comparison, mode: .recent)
+    }
+    var gapPresence: SelectedDirectoryPresenceChanges? {
+        SelectedDirectoryPresenceChanges.from(interruptionGap?.comparison, mode: .recent)
     }
 
     private let gate: GrowthHistoryCommitGate
@@ -27,12 +47,15 @@ final class SelectedDirectoryMonitor {
     private let prepare: @Sendable (SelectedDirectoryHistoryCapture, SelectedDirectoryVolumeIdentity) async -> SelectedDirectoryHistoryCapture.Preparation
     private var selection: MonitorSelection?
     private var baseline: ScanSnapshotBatch?
+    private var pendingResumePrior: ScanSnapshotBatch?
     private var events: RadarFSEventSubscription?
     private var listener: Task<Void, Never>?
     private var worker: Task<Void, Never>?
     private var generation = UUID()
     private var schedule = MonitorSchedule()
     private var timer: Task<Void, Never>?
+    private var eventLossRebuildCount = 0
+    private var didAttemptResume = false
 
     init(
         support: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -52,6 +75,8 @@ final class SelectedDirectoryMonitor {
     func select(_ url: URL) async {
         guard canSelect else { return }
         guard let support else { finish(.storageFailure); return }
+        rememberOnNextLaunch = false
+        clearResumeConfig()
         finish(.reading)
         path = url.path
         let session = generation
@@ -73,26 +98,127 @@ final class SelectedDirectoryMonitor {
         }
     }
 
+    /// 显式勾选或取消「下次打开继续」。
+    /// 取消会立即撤销磁盘配置；勾选仅在首次完整基线落盘成功后才原子写盘。
+    func setRememberOnNextLaunch(_ enabled: Bool) {
+        if !enabled {
+            rememberOnNextLaunch = false
+            clearResumeConfig()
+            return
+        }
+        guard canToggleRemember else { return }
+        rememberOnNextLaunch = true
+        guard active, baseline != nil, let selection, let latest else { return }
+        guard selection.matches() else {
+            clearResumeConfig()
+            finish(.unknown)
+            return
+        }
+        guard persistResumeConfig(selection: selection, batch: latest) else {
+            clearResumeConfig()
+            finish(.storageFailure)
+            return
+        }
+    }
+
+    /// App 启动时最多执行一次的单目录续跑复核；任一校验失败均零遍历并提示重新选择。
+    func resumeIfRemembered() async {
+        guard !didAttemptResume, phase == .idle, canSelect else { return }
+        didAttemptResume = true
+        guard let support else { return }
+
+        let loaded = SelectedDirectoryMonitorResumeStore.load(in: support)
+        let record: SelectedDirectoryMonitorResumeRecord
+        switch loaded {
+        case .absent:
+            return
+        case .invalid:
+            finish(.resumeUnavailable)
+            return
+        case .loaded(let value):
+            record = value
+        }
+
+        finish(.reading)
+        let session = generation
+        do {
+            guard let resolvedURL = SelectedDirectoryMonitorResumeStore.resolveBookmark(record.bookmarkData),
+                  Data(resolvedURL.path.utf8) == record.rootPathUTF8 else {
+                finish(.resumeUnavailable)
+                return
+            }
+            let selected = try MonitorSelection(url: resolvedURL, support: support)
+            guard selected.scope.volumeUUID == record.volumeUUID,
+                  selected.scope.rootIdentity.volumeID == record.deviceID,
+                  selected.scope.rootIdentity.fileID == record.rootFileID,
+                  selected.birthTime == record.rootBirthTime,
+                  Data(selected.scope.rootPath.utf8) == record.rootPathUTF8 else {
+                finish(.resumeUnavailable)
+                return
+            }
+            guard let prior = try await selected.readVerifiedSnapshot(
+                scanID: record.baselineScanID,
+                expectedFinishedAt: record.baselineFinishedAt
+            ) else {
+                if generation == session { finish(.resumeUnavailable) }
+                return
+            }
+            guard generation == session else { return }
+            guard selected.matches(), !gate.isInFlight else {
+                finish(.resumeUnavailable)
+                return
+            }
+            let source = try selected.subscribe()
+            selection = selected
+            path = selected.scope.rootPath
+            rememberOnNextLaunch = true
+            pendingResumePrior = prior
+            interruptionGap = nil
+            eventLossOccurred = false
+            eventLossRebuildCount = 0
+            latest = nil
+            comparison = nil
+            baseline = nil
+            attach(source, session: session)
+            sample()
+        } catch {
+            if generation == session { finish(.resumeUnavailable) }
+        }
+    }
+
     func start() {
         guard canStart, let selection else { return }
         do {
             let source = try selection.subscribe()
             let session = generation
-            events = source
-            listener = Task { [weak self] in
-                for await signal in source.signals {
-                    guard let self, self.generation == session else { return }
-                    self.receive(signal)
-                }
-                if let self, self.generation == session { self.finish(.unknown) }
-            }
+            interruptionGap = nil
+            pendingResumePrior = nil
+            eventLossOccurred = false
+            eventLossRebuildCount = 0
+            attach(source, session: session)
             latest = nil
             comparison = nil
+            baseline = nil
             sample()
         } catch { finish(.unknown) }
     }
 
-    func stop() { finish(.stopped) }
+    func stop() {
+        rememberOnNextLaunch = false
+        clearResumeConfig()
+        finish(.stopped)
+    }
+
+    private func attach(_ source: RadarFSEventSubscription, session: UUID) {
+        events = source
+        listener = Task { [weak self] in
+            for await signal in source.signals {
+                guard let self, self.generation == session else { return }
+                self.receive(signal)
+            }
+            if let self, self.generation == session { self.finish(.unknown) }
+        }
+    }
 
     private func finish(_ terminal: Phase) {
         generation = UUID()
@@ -106,20 +232,90 @@ final class SelectedDirectoryMonitor {
         schedule = MonitorSchedule()
         selection = nil
         baseline = nil
+        pendingResumePrior = nil
+        eventLossRebuildCount = 0
         if terminal != .stopped {
             latest = nil
             comparison = nil
+            interruptionGap = nil
+            eventLossOccurred = false
+        }
+        if terminal == .resumeUnavailable || terminal == .unknown || terminal == .storageFailure {
+            rememberOnNextLaunch = false
         }
         phase = terminal
     }
 
+    private func clearResumeConfig() {
+        guard let support else { return }
+        SelectedDirectoryMonitorResumeStore.clear(in: support)
+    }
+
+    private func persistResumeConfig(selection: MonitorSelection, batch: ScanSnapshotBatch) -> Bool {
+        guard let support,
+              let finishedAt = batch.scan.finishedAt,
+              finishedAt.timeIntervalSince1970.isFinite,
+              let bookmarkData = try? SelectedDirectoryMonitorResumeStore.createMinimalBookmark(for: selection.url) else {
+            return false
+        }
+        let record = SelectedDirectoryMonitorResumeRecord(
+            version: SelectedDirectoryMonitorResumeRecord.currentVersion,
+            bookmarkData: bookmarkData,
+            rootPathUTF8: Data(selection.scope.rootPath.utf8),
+            volumeUUID: selection.scope.volumeUUID,
+            deviceID: selection.scope.rootIdentity.volumeID,
+            rootFileID: selection.scope.rootIdentity.fileID,
+            rootBirthTime: selection.birthTime,
+            baselineScanID: batch.scan.id,
+            baselineFinishedAtSince1970: finishedAt.timeIntervalSince1970
+        )
+        do {
+            try SelectedDirectoryMonitorResumeStore.save(record, in: support)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func receive(_ signal: RadarSignal) {
         guard active, let path else { return }
-        guard case let .changes(batch) = signal, !batch.isEmpty,
-              batch.allSatisfy({ $0.path.utf8.elementsEqual(path.utf8) || $0.path.utf8.starts(with: (path + "/").utf8) })
-        else { finish(.unknown); return }
-        schedule.note(at: .now)
-        armTimer()
+        switch signal {
+        case .historyLost:
+            handleEventLoss()
+        case let .changes(batch):
+            guard !batch.isEmpty,
+                  batch.allSatisfy({ $0.path.utf8.elementsEqual(path.utf8) || $0.path.utf8.starts(with: (path + "/").utf8) })
+            else { finish(.unknown); return }
+            schedule.note(at: .now)
+            armTimer()
+        }
+    }
+
+    /// 已有完整基线且未超出重建上限时，明确标记事件丢失并有限次重新订阅重测；否则停止并标为未知。
+    private func handleEventLoss() {
+        guard baseline != nil,
+              let selection,
+              eventLossRebuildCount < Self.maximumEventLossRebuilds,
+              selection.matches() else {
+            finish(.unknown)
+            return
+        }
+        eventLossOccurred = true
+        eventLossRebuildCount += 1
+        let oldListener = listener
+        let oldEvents = events
+        listener = nil
+        events = nil
+        oldListener?.cancel()
+        oldEvents?.cancel()
+        do {
+            let source = try selection.subscribe()
+            attach(source, session: generation)
+            schedule.note(at: .now)
+            armTimer()
+        } catch {
+            finish(.unknown)
+        }
     }
 
     private func armTimer() {
@@ -146,6 +342,15 @@ final class SelectedDirectoryMonitor {
                 }
             }
             do {
+                if let prior = pendingResumePrior, let priorEnd = prior.scan.finishedAt {
+                    let elapsed = Date().timeIntervalSince(priorEnd)
+                    if elapsed >= 0 && elapsed < 1.05 {
+                        let remainingMilliseconds = Int(((1.05 - elapsed) * 1_000).rounded(.up))
+                        try await Task.sleep(for: .milliseconds(max(1, remainingMilliseconds)))
+                    }
+                    guard generation == session, !Task.isCancelled else { return }
+                    guard selection.matches() else { finish(.unknown); return }
+                }
                 let capture = try SelectedDirectoryHistoryCapture(selectedDirectoryURL: selection.url)
                 let result = await prepare(capture, selection.scope)
                 guard generation == session, !Task.isCancelled else { return }
@@ -163,7 +368,25 @@ final class SelectedDirectoryMonitor {
                 defer { gate.release(token) }
                 let current = try await selection.write(observation)
                 guard generation == session, !Task.isCancelled else { return }
-                if let baseline, let start = baseline.scan.finishedAt, let end = current.scan.finishedAt {
+                if let prior = pendingResumePrior {
+                    pendingResumePrior = nil
+                    let gapComparison: ScanSnapshotHistoryRead?
+                    if let start = prior.scan.finishedAt,
+                       let end = current.scan.finishedAt,
+                       current.hasSameComparisonScope(as: prior),
+                       end.timeIntervalSince(start) >= 1 {
+                        gapComparison = .comparison(current: current, baseline: prior, actualSpan: end.timeIntervalSince(start))
+                    } else {
+                        gapComparison = nil
+                    }
+                    interruptionGap = InterruptionGap(
+                        prior: prior,
+                        resumedBaseline: current,
+                        comparison: gapComparison
+                    )
+                    baseline = current
+                    comparison = nil
+                } else if let baseline, let start = baseline.scan.finishedAt, let end = current.scan.finishedAt {
                     guard end.timeIntervalSince(start) >= 1, current.hasSameComparisonScope(as: baseline)
                     else { finish(.unknown); return }
                     comparison = .comparison(current: current, baseline: baseline, actualSpan: end.timeIntervalSince(start))
@@ -171,8 +394,16 @@ final class SelectedDirectoryMonitor {
                     baseline = current
                 }
                 latest = current
+                if rememberOnNextLaunch && generation == session && !Task.isCancelled {
+                    guard persistResumeConfig(selection: selection, batch: current) else {
+                        clearResumeConfig()
+                        finish(.storageFailure)
+                        return
+                    }
+                }
                 phase = .watching
             } catch {
+                if error is CancellationError { return }
                 if generation == session { finish(error is MonitorStorageFailure ? .storageFailure : .unknown) }
             }
         }
@@ -222,6 +453,7 @@ private struct MonitorSelection: Sendable {
     let url: URL
     let support: URL
     let scope: SelectedDirectoryVolumeIdentity
+    let birthTime: MonitorRootBirthTime
     private let sampler: SelectedDirectorySampler
     private var unavailable: SpaceGuardError { .storageError(reason: "monitor scope unavailable") }
 
@@ -229,17 +461,20 @@ private struct MonitorSelection: Sendable {
         self.url = url
         self.support = support
         sampler = try SelectedDirectorySampler(selectedDirectoryURL: url)
-        guard let identity = sampler.historyVolumeIdentity() else {
+        guard let identity = sampler.historyVolumeIdentity(),
+              let birth = Self.readRootBirthTime(at: identity.rootPath, expected: identity.rootIdentity) else {
             throw SpaceGuardError.storageError(reason: "monitor identity unavailable")
         }
         scope = identity
+        birthTime = birth
         guard matches() else { throw unavailable }
     }
 
     func matches() -> Bool {
         guard sampler.historyVolumeIdentity() == scope,
               let current = try? SelectedDirectorySampler(selectedDirectoryURL: url),
-              current.historyVolumeIdentity() == scope else { return false }
+              current.historyVolumeIdentity() == scope,
+              Self.readRootBirthTime(at: scope.rootPath, expected: scope.rootIdentity) == birthTime else { return false }
         // 用设备和 inode 排除历史库及其祖先，覆盖大小写别名和 Data 卷映射。
         var ancestor = GrowthHistoryLocalStore.databaseURL(in: support).deletingLastPathComponent()
         while ancestor.path != "/" {
@@ -250,6 +485,24 @@ private struct MonitorSelection: Sendable {
             ancestor.deleteLastPathComponent()
         }
         return true
+    }
+
+    private static func readRootBirthTime(at path: String, expected: FileIdentity) -> MonitorRootBirthTime? {
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFDIR,
+              UInt64(UInt32(bitPattern: info.st_dev)) == expected.volumeID,
+              UInt64(info.st_ino) == expected.fileID else {
+            return nil
+        }
+        let birth = MonitorRootBirthTime(
+            seconds: Int64(info.st_birthtimespec.tv_sec),
+            nanoseconds: Int64(info.st_birthtimespec.tv_nsec)
+        )
+        return birth.isValid ? birth : nil
     }
 
     private func sameRoot(_ info: stat) -> Bool {
@@ -290,6 +543,21 @@ private struct MonitorSelection: Sendable {
             return result
         case .currentUnavailable: return nil
         }
+    }
+
+    /// 续跑前只读核验上次保存的基线快照 ID、完成时间、根身份与最新批次一致性。
+    func readVerifiedSnapshot(scanID: Int64, expectedFinishedAt: Date) async throws -> ScanSnapshotBatch? {
+        guard let storage = try GrowthHistoryLocalStore.openReadOnly(in: support) else { return nil }
+        guard case let .complete(batch) = try await storage.snapshotBatch(scanID: scanID),
+              verified(batch),
+              batch.scan.id == scanID,
+              batch.scan.finishedAt?.timeIntervalSince1970 == expectedFinishedAt.timeIntervalSince1970,
+              case let .complete(latest) = try await storage.latestSnapshotBatch(rootPath: scope.rootPath),
+              latest.scan.id == scanID,
+              matches() else {
+            return nil
+        }
+        return batch
     }
 
     func write(_ observation: SelectedDirectoryHistoryCapture.Observation) async throws -> ScanSnapshotBatch {

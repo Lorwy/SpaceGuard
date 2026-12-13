@@ -17,6 +17,9 @@ extension SelectedDirectoryMonitor {
         case .storageFailure: english
             ? "Monitoring stopped · snapshot unavailable. Check storage capacity and access."
             : "监控已停止，最新变化未知。请检查历史库容量或写入权限。"
+        case .resumeUnavailable: english
+            ? "Could not resume remembered folder (bookmark invalid, location or volume changed, permission denied, or baseline mismatch). Paused with no scan. Please choose the folder again."
+            : "未能恢复上次记住的目录（书签失效、位置或卷变化、权限不足或基线不匹配）。已暂停且未扫描，请重新选择目录。"
         }
     }
 }
@@ -31,8 +34,8 @@ struct SelectedDirectoryMonitorView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(word("哪些目录最近占用变多了？", "Which folders grew?")).font(.title2.bold())
                 Text(word(
-                    "选择一个本机目录查看历史。开始监控后自动记录基线，目录变化时更新。只统计元数据，不读取文件内容。关窗后菜单栏继续监控，退出即停止，重启不会自动开启。",
-                    "Choose a local folder to view history. Start to save a baseline and measure changes using metadata only. Monitoring continues in the menu bar after closing the window, stops on quit and never restarts automatically."
+                    "选择一个本机目录查看历史。开始监控后自动记录基线，目录变化时更新。只统计元数据，不读取文件内容。关窗后菜单栏继续监控，默认退出即停止；仅在明确勾选「下次打开继续」且完成基线后，重开才会复核并恢复同一目录。",
+                    "Choose a local folder to view history. Start to save a baseline and measure changes using metadata only. Monitoring continues in the menu bar after closing the window and stops on quit by default. Only when \"Resume on next launch\" is explicitly checked and the first baseline succeeds will reopening verify and resume the same folder."
                 )).foregroundStyle(.secondary)
                 HStack {
                     Button(word("选择目录", "Choose folder")) { choose() }
@@ -47,10 +50,37 @@ struct SelectedDirectoryMonitorView: View {
                         ProgressView().controlSize(.small)
                     }
                 }
+                Toggle(
+                    word("下次打开继续", "Resume on next launch"),
+                    isOn: Binding(
+                        get: { monitor.rememberOnNextLaunch },
+                        set: { monitor.setRememberOnNextLaunch($0) }
+                    )
+                )
+                .disabled(!monitor.canToggleRemember || panel != nil)
+                if monitor.rememberOnNextLaunch {
+                    Text(word(
+                        "首次完整基线落盘后才记住此目录；停止监控或取消勾选会立即撤销。",
+                        "This folder is remembered only after the first complete baseline is saved. Stopping or unchecking revokes it immediately."
+                    )).font(.caption).foregroundStyle(.secondary)
+                }
                 if let path = monitor.path { Text(path).font(.callout.monospaced()).textSelection(.enabled) }
                 Text(monitor.status(english: english)).foregroundStyle(.secondary)
+                if monitor.eventLossOccurred {
+                    Text(word(
+                        "监控期间曾丢失文件系统事件，中间过程未知；已按有限次数重新订阅并重测当前占用。",
+                        "Some filesystem events were lost during monitoring; intermediate changes are unknown. Monitoring resubscribed within the retry limit and re-measured current usage."
+                    )).font(.callout).foregroundStyle(.orange)
+                }
+                if let gap = monitor.interruptionGap {
+                    Divider()
+                    interruptionGapSection(gap)
+                }
                 if let latest = monitor.latest, let end = latest.scan.finishedAt {
                     Divider()
+                    if monitor.active || monitor.interruptionGap != nil {
+                        Text(word("本次守护（新基线至今）", "Current session (new baseline to now)")).font(.headline)
+                    }
                     LabeledContent(word("最近保存", "Last saved")) { time(end) }
                     LabeledContent(word("目录占用", "Allocated")) {
                         Text(GrowthDiffViewModel.formatBytes(latest.coverage.rootAllocatedBytes))
@@ -70,6 +100,8 @@ struct SelectedDirectoryMonitorView: View {
                         if let presence = SelectedDirectoryPresenceChanges.from(monitor.comparison, mode: .recent) {
                             SelectedDirectoryPresenceChangesView(changes: presence, isEnglish: english)
                         }
+                    } else if monitor.interruptionGap != nil {
+                        Text(word("本次守护从新基线至今尚无新的已保存变化。", "No new saved changes in the current session since the new baseline yet."))
                     } else {
                         Text(word("尚无第二个可比较的快照。", "No second comparable snapshot yet."))
                     }
@@ -82,6 +114,40 @@ struct SelectedDirectoryMonitorView: View {
             let current = panel
             panel = nil
             current?.cancel(nil)
+        }
+    }
+
+    @ViewBuilder
+    private func interruptionGapSection(_ gap: SelectedDirectoryMonitor.InterruptionGap) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(word("中断期间净差（上次记录到本次恢复）", "Gap net delta (last saved to resume)")).font(.headline)
+            Text(word(
+                "上次记录到这次恢复之间中断，仅有两端净差；不代表退出期间被连续监控。",
+                "Monitoring was interrupted between the last saved snapshot and this resume. Only two-endpoint net differences are shown; the closed period was not continuously monitored."
+            )).font(.callout).foregroundStyle(.secondary)
+            if let priorEnd = gap.prior.scan.finishedAt {
+                LabeledContent(word("上次记录", "Last recorded")) { time(priorEnd) }
+            }
+            if let resumedEnd = gap.resumedBaseline.scan.finishedAt {
+                LabeledContent(word("本次恢复基线", "Resumed baseline")) { time(resumedEnd) }
+            }
+            if case let .comparison(current, prior, _) = gap.comparison {
+                LabeledContent(word("中断期间目录净差", "Gap net change")) {
+                    Text(GrowthDiffViewModel.formatDeltaBytes(
+                        current.coverage.rootAllocatedBytes - prior.coverage.rootAllocatedBytes
+                    )).font(.headline)
+                }
+                if let changes = monitor.gapChanges {
+                    Text(word("中断期间增长最多的目录 · 前五", "Top 5 growing folders during gap")).font(.subheadline.bold())
+                    SelectedDirectoryGrowthRankingView(changes: topFive(changes), isEnglish: english)
+                }
+                if let presence = monitor.gapPresence {
+                    SelectedDirectoryPresenceChangesView(changes: presence, isEnglish: english)
+                }
+            } else {
+                Text(word("中断期间的两端快照时间或范围不足以生成净差。", "Snapshot timing or scope is insufficient to compute a gap net delta."))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
