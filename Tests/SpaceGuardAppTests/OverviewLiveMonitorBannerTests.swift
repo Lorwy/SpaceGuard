@@ -72,9 +72,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         return (page, localization, checker)
     }
 
-    private func renderNormalizedView<V: View>(
-        _ view: V, english: Bool, size: NSSize = NSSize(width: 960, height: 680)
-    ) throws -> String {
+    private func renderImage<V: View>(_ view: V, size: NSSize, scale: CGFloat) throws -> CGImage {
         _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -99,18 +97,22 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             window.close()
         }
         let size = host.bounds.size
-        guard let bitmap = NSBitmapImageRep(
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil,
-            pixelsWide: Int(ceil(size.width * 2)),
-            pixelsHigh: Int(ceil(size.height * 2)),
+            pixelsWide: Int(ceil(size.width * scale)),
+            pixelsHigh: Int(ceil(size.height * scale)),
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else {
-            return ""
-        }
+        ))
         bitmap.size = size
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        guard let image = bitmap.cgImage else { return "" }
+        return try XCTUnwrap(bitmap.cgImage)
+    }
+
+    private func renderNormalizedView<V: View>(
+        _ view: V, english: Bool, size: NSSize = NSSize(width: 960, height: 680)
+    ) throws -> String {
+        let image = try renderImage(view, size: size, scale: 2)
         let request = VNRecognizeTextRequest()
         request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
         try VNImageRequestHandler(cgImage: image).perform([request])
@@ -119,6 +121,22 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             .joined(separator: "\n")
             .filter { !$0.isWhitespace }
             .lowercased()
+    }
+
+    /// 离屏宿主不暴露按钮子节点。只识别右上方失败提示行的按钮，避免整页缩放误识小号中文。
+    private func assertRetryButton(_ page: OverviewExamplePage, english: Bool) throws {
+        let size = NSSize(width: 960, height: 680)
+        let scale: CGFloat = 4
+        let image = try renderImage(page, size: size, scale: scale)
+        // 图像坐标从左上角起算；不包含上方的导航按钮或左侧的错误说明。
+        let region = CGRect(x: size.width - 200, y: 78, width: 200, height: 54)
+        let crop = try XCTUnwrap(image.cropping(to: region.applying(.init(scaleX: scale, y: scale))))
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: crop).perform([request])
+        let titles = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        XCTAssertEqual(titles, [english ? "Retry revoking resume" : "重试撤销续跑"])
     }
 
     private func renderNormalizedText(_ page: OverviewExamplePage, english: Bool) throws -> String {
@@ -322,8 +340,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             for language in [AppLanguagePreference.zhHans, .en] {
                 let english = language == .en
                 localization.setPreference(language)
-                let text = try renderNormalizedText(page, english: english)
-                XCTAssertTrue(text.contains(english ? "retryrevokingresume" : "重试撤销续跑"), text)
+                try assertRetryButton(page, english: english)
             }
 
             XCTAssertEqual(chmod(storeDir.path, 0o700), 0)
