@@ -6,6 +6,7 @@ struct VolumeGrowthView: View {
     let session: VolumeGrowthSession
     let english: Bool
     @Binding var changes: Bool
+    @State private var comparison: VolumeGrowthSession.HistoryEntry?
 
     private func text(_ zh: String, _ en: String) -> String { english ? en : zh }
 
@@ -33,6 +34,11 @@ struct VolumeGrowthView: View {
                     Button(text("停止守护", "Stop monitoring")) { session.stop() }
                 }.disabled(session.writing)
             }
+            if let entry = session.historyEntry {
+                Button(text("对比守护历史（第 \(entry.depth) 层）…", "Compare history (depth \(entry.depth))…")) {
+                    comparison = entry
+                }
+            }
             if let summary = session.summary {
                 HStack {
                     Text(summary.baseline.formatted(date: .abbreviated, time: .standard))
@@ -55,6 +61,11 @@ struct VolumeGrowthView: View {
                     text("。跨会话需重新建立基线。", ". A new session starts a fresh baseline."))
             }
         }.font(.callout)
+        .onChange(of: session.historyEntry?.id) { _, _ in comparison = nil }
+        .sheet(item: $comparison) { entry in
+            VolumeHistoricalComparison(history: entry.history, target: entry.target,
+                                       depth: entry.depth, english: english)
+        }
     }
 
     private var state: String {

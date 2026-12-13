@@ -8,6 +8,15 @@ import SpaceGuardStorage
 @MainActor @Observable
 final class VolumeGrowthSession {
     enum Failure { case listener, history, scan, incomplete, identity }
+    /// 只在守护已打开历史库后保留实际采样口径。停止后可查原范围，不跟随下次扫描的预选深度。
+    struct HistoryEntry: Identifiable {
+        let id = UUID()
+        let history: DiskDepthHistory
+        let target: VolumeScanTarget
+        let depth: Int
+    }
+
+    private(set) var historyEntry: HistoryEntry?
     let model = VolumeScanModel()
     var depth = 5
     private(set) var running = false
@@ -15,7 +24,11 @@ final class VolumeGrowthSession {
     private(set) var interrupted = false
     private(set) var writing = false
     private(set) var queued = false
-    private(set) var failure: Failure?
+    private(set) var failure: Failure? {
+        didSet {
+            if failure == .identity || failure == .listener { historyEntry = nil }
+        }
+    }
     private(set) var summary: VolumeSnapshotBridge.Summary?
     private(set) var previous: Date?
     var busy: Bool { model.busy || writing }
@@ -44,6 +57,7 @@ final class VolumeGrowthSession {
         guard !running, !writing else { return }
         summary = nil
         previous = nil
+        historyEntry = nil
         failure = nil
         interrupted = false
         model.choose(url)
@@ -53,6 +67,7 @@ final class VolumeGrowthSession {
         guard !running, !busy else { return }
         summary = nil
         previous = nil
+        historyEntry = nil
         failure = nil
         interrupted = false
         self.depth = depth
@@ -68,6 +83,7 @@ final class VolumeGrowthSession {
         cadence = VolumeSamplingCadence()
         interrupted = false
         previous = nil
+        historyEntry = nil
         summary = nil
         failure = nil
         running = true
@@ -95,6 +111,9 @@ final class VolumeGrowthSession {
                 self.worker = nil
                 self.observeSleep()
                 self.listen()
+                if self.running, target.volumeUUID != nil {
+                    self.historyEntry = HistoryEntry(history: store, target: target, depth: self.depth)
+                }
             } catch {
                 if let self, self.generation == token { self.stop(); self.failure = .history }
             }
@@ -254,6 +273,7 @@ final class VolumeGrowthSession {
         guard !running else { return }
         let store = history
         history = nil
+        historyEntry = nil
         try await store?.close()
     }
 
