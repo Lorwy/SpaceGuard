@@ -5,6 +5,7 @@ import SpaceGuardCore
 import SpaceGuardRadar
 import SpaceGuardStorage
 import SwiftUI
+import Vision
 import XCTest
 @testable import SpaceGuardApp
 
@@ -138,14 +139,69 @@ final class MenuBarDirectoryMonitorTests: XCTestCase {
         XCTAssertTrue(summary.topGrowingRows.isEmpty, "仅根目录写入不应出现虚构的子目录排行")
         XCTAssertEqual(summary.currentRootDeltaBytes, rootFileBytes)
 
+        let formattedDelta = GrowthDiffViewModel.formatDeltaBytes(rootFileBytes)
         for language in [AppLanguagePreference.zhHans, .en] {
+            let english = language == .en
             shell.localization.setPreference(language)
-            let host = NSHostingView(rootView: MenuBarSentinelView(shellState: shell))
-            host.frame = NSRect(x: 0, y: 0, width: 320, height: 480)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 520),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(
+                rootView: MenuBarSentinelView(shellState: shell)
+                    .environment(\.colorScheme, .light)
+                    .background(Color.white)
+            )
+            host.frame = NSRect(x: 0, y: 0, width: 320, height: 520)
+            window.contentView = host
             host.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(host.bounds.width, 0)
-            XCTAssertGreaterThan(host.bounds.height, 0)
+            window.displayIfNeeded()
+            XCTAssertFalse(window.isVisible || window.isKeyWindow)
+            defer {
+                window.orderOut(nil)
+                window.contentView = nil
+                window.close()
+            }
+
+            let text = try renderedText(in: host, english: english)
+            if english {
+                XCTAssertTrue(text.contains("Watched folder net change"), "英文离屏文本缺少净变化标签：\(text)")
+                XCTAssertFalse(text.contains("Top 3 growing subfolders"), "无子目录增长时不应显示排行标题：\(text)")
+            } else {
+                XCTAssertTrue(text.contains("监控目录净变化"), "中文离屏文本缺少净变化标签：\(text)")
+                XCTAssertFalse(text.contains("增长最多的子目录前三"), "无子目录增长时不应显示排行标题：\(text)")
+            }
+            let normalizedText = text.filter { !$0.isWhitespace }.lowercased()
+            let normalizedDelta = formattedDelta.filter { !$0.isWhitespace }.lowercased()
+            XCTAssertTrue(normalizedText.contains(normalizedDelta), "离屏文本缺少净变化数值 \(formattedDelta)：\(text)")
         }
+    }
+
+    /// 仅识别离屏合成窗口位图中的文字，不请求无障碍或截屏权限，也不写入磁盘图片。
+    private func renderedText(in host: NSView, english: Bool) throws -> String {
+        let size = host.bounds.size
+        guard size.width > 0, size.height > 0,
+              let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(ceil(size.width * 3)),
+                pixelsHigh: Int(ceil(size.height * 3)),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+              ) else {
+            return ""
+        }
+        bitmap.size = size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let image = bitmap.cgImage else { return "" }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? [])
+            .compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: "\n")
     }
 
     func testResumedSessionKeepsGapDeltaSeparateFromCurrentTopThree() async throws {
