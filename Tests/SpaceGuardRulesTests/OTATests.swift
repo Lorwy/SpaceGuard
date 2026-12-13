@@ -3975,7 +3975,9 @@ struct OTARecoveryAndSyncCoordinatorTests {
         }
     }
 
-    private func makeRollbackFixture(versions: [String]) async throws -> RollbackFixture {
+    private func makeRollbackFixture(
+        versions: [String], clock: MutableClock? = nil, shortLived: String? = nil
+    ) async throws -> RollbackFixture {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SpaceGuardOTARollbackCancel-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -3999,7 +4001,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
                     )
                 ],
                 publishedAt: baseDate.addingTimeInterval(Double(index) * 60),
-                expiresAt: baseDate.addingTimeInterval(86_400)
+                expiresAt: baseDate.addingTimeInterval(version == shortLived ? 301 : 86_400)
             )
         }
         guard let firstPayload = payloads.first else {
@@ -4018,7 +4020,7 @@ struct OTARecoveryAndSyncCoordinatorTests {
             publicKey: keyPair.publicKey,
             builtinPack: builtinPack,
             fetcher: fetcher,
-            clock: { baseDate.addingTimeInterval(300) }
+            clock: { clock?.now() ?? baseDate.addingTimeInterval(300) }
         )
         for payload in payloads {
             await fetcher.setPayload(payload)
@@ -4055,6 +4057,98 @@ struct OTARecoveryAndSyncCoordinatorTests {
         case let .target(version):
             try await manager.rollback(to: version)
             return version
+        }
+    }
+
+    @Test("查账期间目标到期：指定回滚保持原样，自动回滚跳过或回到基线", arguments: [0, 1, 2])
+    func expiryDuringRollbackLedgerWait(_ scenario: Int) async throws {
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_785_700_300))
+        let versions = scenario == 2 ? ["2.0.0", "3.0.0"] : ["1.0.0", "2.0.0", "3.0.0"]
+        let fixture = try await makeRollbackFixture(versions: versions, clock: clock, shortLived: "2.0.0")
+        do {
+            let bytes = try Data(contentsOf: fixture.archiveURL)
+            let gate = AsyncGate(label: "rollback.expiry")
+            await fixture.hookState.setVerifyMode(.suspendNonCooperative(gate))
+            let task = Task {
+                try await invokeRollback(scenario == 0 ? .target("2.0.0") : .previous, on: fixture.manager)
+            }
+            try await gate.waitUntilEntered()
+            clock.advance(by: 1)
+            await fixture.hookState.setVerifyMode(.pass)
+            gate.release()
+            if scenario == 0 {
+                do {
+                    _ = try await task.value
+                    Issue.record("不能报告到期的指定版本回滚成功")
+                } catch SpaceGuardError.signatureVerificationFailed(let reason) {
+                    #expect(reason.contains("过期"))
+                }
+                try await assertRollbackUnchanged(fixture, expectedBytes: bytes,
+                                                  expectedVersion: "3.0.0", expectedStack: versions)
+                #expect(await fixture.hookState.syncCalls == versions.count)
+            } else {
+                let expected: String? = scenario == 1 ? "1.0.0" : nil
+                #expect(try await task.value == expected)
+                #expect(await fixture.manager.activeOTAVersion() == expected)
+                #expect(try await fixture.ledger.activeRulePack(source: .ota)?.version == expected)
+                #expect(await fixture.hookState.syncCalls == versions.count + 1)
+            }
+        } catch {
+            await fixture.cleanup()
+            throw error
+        }
+        await fixture.cleanup()
+    }
+
+    @Test("签名恢复和更新在首次写入前再次取时，等于到期点时不得产生备份或新版本",
+          arguments: [false, true])
+    func expiryBeforeArchiveMutation(_ recovering: Bool) async throws {
+        let (directory, archive, database) = try makeTempOfflineWorkspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = Data("合成待恢复档案".utf8)
+        if recovering { try original.write(to: archive) }
+        let key = Curve25519.Signing.PrivateKey()
+        let base = Date(timeIntervalSince1970: 1_785_700_000)
+        let payload = try makeSignedPayload(
+            privateKey: key, packVersion: "1.0.0",
+            rulesEntries: [makeRuleEntry(id: "ota.expiry", packVersion: "1.0.0",
+                                         path: "~/Library/Caches/Expiry", defaultSelected: false)],
+            publishedAt: base, expiresAt: base.addingTimeInterval(301)
+        )
+        let ledger = try FeatureLedger(databaseURL: database)
+        do {
+            let clock = MutableClock(base.addingTimeInterval(300))
+            let manager = try await OTAManagerActor.openWithLedger(
+                archiveURL: archive, ledger: ledger, homeDirectory: otaFixtureHome,
+                publicKey: key.publicKey, builtinPack: makeBuiltinPack(), fetcher: MockOTAFetcher(payload: payload),
+                clock: {
+                    let observed = clock.now()
+                    clock.advance(by: 1)
+                    return observed
+                }
+            )
+            let before = await manager.currentStatusSnapshot()
+            #expect(before.isArchiveLocked == recovering)
+            let files = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+            do {
+                if recovering {
+                    _ = try await manager.recoverLockedArchive(with: payload, trustedMinimumPublishedAt: base.addingTimeInterval(-1))
+                } else {
+                    _ = try await manager.applyUpdate()
+                }
+                Issue.record("不得提交过期包")
+            } catch SpaceGuardError.signatureVerificationFailed(let reason) {
+                #expect(reason.contains("过期"))
+            }
+            #expect(clock.now() == base.addingTimeInterval(302))
+            #expect(await manager.currentStatusSnapshot() == before)
+            #expect(try await ledger.rulePackVersion(source: .ota, version: "1.0.0") == nil)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == files)
+            if recovering { #expect(try Data(contentsOf: archive) == original) }
+            try await ledger.close()
+        } catch {
+            try? await ledger.close()
+            throw error
         }
     }
 
