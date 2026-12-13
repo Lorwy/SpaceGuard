@@ -399,6 +399,7 @@ struct InstalledAppsUninstallPage: View {
     @State private var uninstall: SingleAppUninstallController
     @State private var selectedCatalogItem: InstalledAppListItem?
     @State private var panel: NSOpenPanel?
+    @State private var recovery = UninstallAccessRecovery()
 
     init(
         catalogController: InstalledAppsListController = InstalledAppsListController(),
@@ -431,6 +432,11 @@ struct InstalledAppsUninstallPage: View {
         VStack(alignment: .leading, spacing: 12) {
             headerBar
             controlsBar
+            if recovery.failedToOpen {
+                Text(word("未能打开系统设置。请手动前往「隐私与安全性」，然后刷新列表并重新选择应用。",
+                          "Could not open System Settings. Check Privacy & Security, refresh the list and reselect the app."))
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if hasDiscoveryNotice {
                 discoveryNoticeBanner
             }
@@ -448,7 +454,11 @@ struct InstalledAppsUninstallPage: View {
                 selectedCatalogItem = nil
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            recovery.recheck(catalog: catalogController, preview: detailController, uninstall: uninstall)
+        }
         .onDisappear {
+            recovery.cancel()
             catalogController.cancelLoading()
             uninstall.invalidate()
             let active = panel
@@ -482,6 +492,8 @@ struct InstalledAppsUninstallPage: View {
             }
             Spacer()
             Button(word("刷新列表", "Refresh")) {
+                recovery.cancel()
+                if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
                 catalogController.reload()
             }
             .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
@@ -531,6 +543,9 @@ struct InstalledAppsUninstallPage: View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle")
                 .foregroundStyle(.secondary)
+            if catalogController.rootIssues.contains(where: { $0.reason == .permissionDenied }) {
+                diagnosisGuidance(.readDenied(.applications))
+            }
             Text(discoveryNoticeText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -785,6 +800,9 @@ struct InstalledAppsUninstallPage: View {
 
             if let automatic = detailController.automatic {
                 SelectedAppAutomaticDetails(preview: automatic, isEnglish: isEnglish)
+                if automatic.cache == .readDenied, uninstall.outcome == nil {
+                    settingsButton(.readDenied(.cache))
+                }
             } else {
                 Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
             }
@@ -804,12 +822,18 @@ struct InstalledAppsUninstallPage: View {
                 Text(word("应用已移入系统废纸篓，缓存、设置和用户数据均保留。",
                           "App moved to Trash. Caches, preferences and user data were kept."))
             case .notExecuted:
-                Text(word("未卸载。请退出应用，确认它是“应用程序”目录下你有权限移除的非系统应用，再重新选择。",
-                          "Not uninstalled. Quit the app and reselect a removable, non-system app in Applications."))
+                Text(word("未卸载。应用和关联数据均保留。", "Not uninstalled. The app and related data were kept."))
+                diagnosisGuidance(uninstall.diagnosis ?? .preflightUnverified)
             case .unknown:
-                Text(word("无法确认卸载结果，已停止。请核实原位置和系统废纸篓，不要重复执行。",
-                          "Uninstall result unknown. Check the original location and Trash. Do not retry."))
+                Text(word("卸载结果未确认。缓存、设置和用户数据均保留。",
+                          "Uninstall unconfirmed. Caches, preferences and user data were kept."))
                     .foregroundStyle(.orange)
+                if let diagnosis = uninstall.diagnosis, diagnosis != .trashUnconfirmed {
+                    diagnosisGuidance(diagnosis)
+                }
+                if uninstall.diagnosis != .trashAccessDenied {
+                    diagnosisGuidance(.trashUnconfirmed)
+                }
             }
         } else if let prompt = uninstall.prompt {
             Text(word("确认卸载这 1 个应用？", "Uninstall this one app?")).font(.headline)
@@ -867,9 +891,27 @@ struct InstalledAppsUninstallPage: View {
         return snapshot.installation.bundleID.lowercased().hasPrefix("com.apple.")
     }
 
+    private func diagnosisGuidance(_ diagnosis: UninstallAccessDiagnosis) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: diagnosis.message(isEnglish: isEnglish))
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            if diagnosis.settings != nil { settingsButton(diagnosis) }
+        }
+    }
+
+    private func settingsButton(_ diagnosis: UninstallAccessDiagnosis) -> some View {
+        Button(word("打开系统设置…", "Open System Settings…")) {
+            if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
+            recovery.open(diagnosis)
+        }
+        .disabled(uninstall.isSubmitting || panel != nil)
+    }
+
     private func selectApp(_ item: InstalledAppListItem) {
         guard !uninstall.isSubmitting else { return }
         uninstall.invalidate()
+        recovery.cancel()
         selectedCatalogItem = item
         detailController.selectFromCatalog(item.asLastUseInstallation)
     }
@@ -877,6 +919,7 @@ struct InstalledAppsUninstallPage: View {
     private func pickCustomApp() {
         guard panel == nil, !uninstall.isSubmitting else { return }
         uninstall.invalidate()
+        recovery.cancel()
         let picker = NSOpenPanel()
         picker.canChooseFiles = true
         picker.canChooseDirectories = false

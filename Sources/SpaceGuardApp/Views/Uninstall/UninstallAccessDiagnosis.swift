@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SpaceGuardCore
+import SpaceGuardDeletion
 
 /// 仅用于解释当前一次失败。既不申请权限、探测额外路径，也不参与卸载判定。
 /// 只保留类型，不把路径、系统错误原文或底层日志带入界面。
@@ -37,6 +38,10 @@ enum UninstallAccessDiagnosis: Equatable, Sendable {
 
     /// 现有适配器会合并路径、所有者、文件标志等多种拒绝理由，EPERM 本身没有诊断特异性。
     static func preflightFailure(_ error: any Error) -> Self {
+        if let error = error as? SpaceGuardError,
+           case let .systemCallFailed(operation, _, code) = error, operation == SingleAppTrashAdapter.parentOperation {
+            return parentAccessFailure(errnoCode: code)
+        }
         if let error = error as? SpaceGuardError, case .toctouMismatch = error { return .installationChanged }
         return .preflightUnverified
     }
@@ -75,12 +80,12 @@ enum UninstallAccessDiagnosis: Equatable, Sendable {
         switch self {
         case .readDenied(.applications):
             isEnglish
-                ? "Access to an applications folder was denied. The list may be incomplete. Check Privacy & Security, then refresh the list."
-                : "应用目录读取受限，列表可能不完整。请检查「隐私与安全性」，返回后刷新列表。"
+                ? "Access to an applications folder was denied. The list may be incomplete. Check Privacy & Security, then return to refresh the list."
+                : "应用目录读取受限，列表可能不完整。请检查「隐私与安全性」，返回后将重新检查列表。"
         case .readDenied(.cache):
             isEnglish
-                ? "Cache access was denied. Check Privacy & Security, then select the app again. Reading a cache does not authorize its removal."
-                : "缓存目录读取受限。请检查「隐私与安全性」，返回后重新选择应用。允许读取不等于允许清理。"
+                ? "Cache access was denied. Check Privacy & Security, then return for a read-only check. Reading a cache does not authorize its removal."
+                : "缓存目录读取受限。请检查「隐私与安全性」，返回后仅重新读取。允许读取不等于允许清理。"
         case .readUnverified(.applications):
             isEnglish
                 ? "Could not verify the applications folder. Some apps may be missing from the list."

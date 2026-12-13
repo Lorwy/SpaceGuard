@@ -91,9 +91,10 @@ struct SelectedAppAutomaticDetails: View {
                  : "在 ~/Library/Caches 下未发现与 Bundle ID 同名的目录，仍可能存在其他数据。")
         case .protected:
             Text(isEnglish ? "Protected cache location. Not checked." : "缓存位置受保护，未检查。")
+        case .readDenied:
+            Text(verbatim: UninstallAccessDiagnosis.readDenied(.cache).message(isEnglish: isEnglish))
         case .unavailable:
-            Text(isEnglish ? "Could not verify the cache folder. Its presence is unknown."
-                 : "无法读取或核实缓存目录，是否存在未知。")
+            Text(verbatim: UninstallAccessDiagnosis.readUnverified(.cache).message(isEnglish: isEnglish))
         }
     }
 }

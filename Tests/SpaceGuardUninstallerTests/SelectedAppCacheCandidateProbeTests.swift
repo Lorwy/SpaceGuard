@@ -20,6 +20,18 @@ final class SelectedAppCacheCandidateProbeTests: XCTestCase {
         .init(volumeID: 8, fileID: 3, bundleID: bundle)
     }
 
+    func testDeniedReadIsNeitherMissingNorAConfirmedCache() throws {
+        try withHome { root, probe in
+            let folder = root.appendingPathComponent(app().bundleID, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            for target in [folder, root] {
+                XCTAssertEqual(chmod(target.path, 0o000), 0)
+                defer { _ = chmod(target.path, 0o700) }
+                XCTAssertEqual(probe.observe(installation: app()), .readDenied)
+            }
+        }
+    }
+
     func testOnlyExactEntryAndMissingUnderVerifiedParent() throws {
         try withHome { root, probe in
             let folder = root.appendingPathComponent(app().bundleID, isDirectory: true)
