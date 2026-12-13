@@ -181,12 +181,24 @@ final class MonitorGrowthBranchesTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         XCTAssertFalse(window.isVisible)
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        // 固定高分辨率渲染；不依赖当前显示器缩放或字典纠正文件名。
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(rect.width * 3), pixelsHigh: Int(rect.height * 3),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = rect.size
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let ocr = VNRecognizeTextRequest()
-        ocr.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
-        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([ocr])
-        let lines = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        // 路径是拉丁字符；中文识别器可能把 build 识别成 buid。对同一帧分别识别标题和路径。
+        let image = try XCTUnwrap(bitmap.cgImage)
+        var lines: [String] = []
+        for language in english ? ["en-US"] : ["zh-Hans", "en-US"] {
+            let ocr = VNRecognizeTextRequest()
+            ocr.usesLanguageCorrection = false
+            ocr.recognitionLanguages = [language]
+            try VNImageRequestHandler(cgImage: image).perform([ocr])
+            lines += (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        }
         return lines.joined().filter { !$0.isWhitespace }.lowercased()
     }
 }
