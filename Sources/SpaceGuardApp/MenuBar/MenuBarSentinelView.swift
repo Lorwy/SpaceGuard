@@ -33,21 +33,8 @@ struct MenuBarSentinelView: View {
             Divider()
             burstDirectoriesSection
             Divider()
-            let monitor = shellState.directoryMonitor
-            let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
-            Text(monitor.status(english: english)).font(.callout)
-            HStack {
-                Button(english ? "View growth" : "查看增长") {
-                    monitor.reveal()
-                    shellState.navigate(to: .growth)
-                    openWindow(id: SpaceGuardApp.mainWindowID)
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                }
-                if monitor.active {
-                    Button(english ? "Stop monitoring" : "停止监控") { monitor.stop() }
-                }
-            }
-            if !monitor.active { radarSection }
+            directoryMonitorSection
+            if !shellState.directoryMonitor.active { radarSection }
             Divider()
             footerActions
         }
@@ -119,6 +106,180 @@ struct MenuBarSentinelView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// 菜单栏展示的单个当期净增目录行（仅投影已核实快照结果）。
+    struct MonitorGrowthRow: Equatable, Identifiable {
+        var id: Data { Data(path.utf8) }
+        let path: String
+        let displayName: String
+        let deltaBytes: Int64
+    }
+
+    /// 菜单栏空间守护区块的确定性只读投影。
+    struct MonitorSummary: Equatable {
+        let monitoredPath: String?
+        let statusText: String
+        let currentRootDeltaBytes: Int64?
+        let topGrowingRows: [MonitorGrowthRow]
+        let hasInterruptionGap: Bool
+        let gapRootDeltaBytes: Int64?
+        let showsEventLossNotice: Bool
+        let showsRevocationFailure: Bool
+        let canStop: Bool
+    }
+
+    /// 基于当前语言与 `SelectedDirectoryMonitor` 状态计算菜单栏只读摘要，严禁混入重启断档净差。
+    var monitorSummary: MonitorSummary {
+        let monitor = shellState.directoryMonitor
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        let monitoredPath: String? = {
+            guard monitor.phase != .idle, let path = monitor.path, !path.isEmpty else { return nil }
+            return path
+        }()
+        let currentRootDeltaBytes: Int64? = {
+            guard monitor.active || monitor.phase == .stopped,
+                  case let .comparison(current, baseline, _) = monitor.comparison else { return nil }
+            return current.coverage.rootAllocatedBytes - baseline.coverage.rootAllocatedBytes
+        }()
+        let topGrowingRows: [MonitorGrowthRow] = {
+            guard monitor.active || monitor.phase == .stopped,
+                  case let .measured(rows, _, _) = monitor.changes?.growth else { return [] }
+            return rows.prefix(3).map { row in
+                let lastComponent = URL(fileURLWithPath: row.path).lastPathComponent
+                return MonitorGrowthRow(
+                    path: row.path,
+                    displayName: lastComponent.isEmpty ? row.path : lastComponent,
+                    deltaBytes: row.deltaBytes
+                )
+            }
+        }()
+        let gapRootDeltaBytes: Int64? = {
+            guard case let .comparison(current, prior, _) = monitor.interruptionGap?.comparison else { return nil }
+            return current.coverage.rootAllocatedBytes - prior.coverage.rootAllocatedBytes
+        }()
+        return MonitorSummary(
+            monitoredPath: monitoredPath,
+            statusText: monitor.status(english: english),
+            currentRootDeltaBytes: currentRootDeltaBytes,
+            topGrowingRows: topGrowingRows,
+            hasInterruptionGap: monitor.interruptionGap != nil,
+            gapRootDeltaBytes: gapRootDeltaBytes,
+            showsEventLossNotice: monitor.eventLossOccurred,
+            showsRevocationFailure: monitor.resumeRevocationFailed,
+            canStop: monitor.active
+        )
+    }
+
+    private var directoryMonitorSection: some View {
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        let monitor = shellState.directoryMonitor
+        let summary = monitorSummary
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(summary.statusText)
+                .font(.callout)
+
+            if let path = summary.monitoredPath {
+                Text(path)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .help(path)
+            }
+
+            if summary.showsRevocationFailure {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(english
+                         ? "Could not revoke saved resume config; old entry may remain on disk."
+                         : "未能撤销续跑配置，旧记录仍可能保留在磁盘上。")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Button(english ? "Retry revoking resume" : "重试撤销续跑") {
+                        monitor.retryRevokeResumeConfig()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if summary.showsEventLossNotice {
+                Text(english
+                     ? "Filesystem events were dropped; intermediate changes are unknown."
+                     : "监控期间曾丢失事件，中间变化未知。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if summary.hasInterruptionGap {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(english
+                             ? "Restart gap delta recorded (not continuous)"
+                             : "含重启断档净差（退出期间非连续监控）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let gapDelta = summary.gapRootDeltaBytes {
+                            Text(GrowthDiffViewModel.formatDeltaBytes(gapDelta))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(english
+                         ? "Open View growth to inspect both endpoints."
+                         : "点击「查看增长」查看断档两端快照。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let totalDelta = summary.currentRootDeltaBytes {
+                HStack {
+                    Text(english ? "Watched folder net change" : "监控目录净变化")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(GrowthDiffViewModel.formatDeltaBytes(totalDelta))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+            }
+
+            if !summary.topGrowingRows.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(english
+                         ? "Top 3 growing subfolders (verified)"
+                         : "增长最多的子目录前三（已核实快照）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(summary.topGrowingRows) { row in
+                        HStack {
+                            Text(row.displayName)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(row.path)
+                            Spacer()
+                            Text(GrowthDiffViewModel.formatDeltaBytes(row.deltaBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Button(english ? "View growth" : "查看增长") {
+                    monitor.reveal()
+                    shellState.navigate(to: .growth)
+                    openWindow(id: SpaceGuardApp.mainWindowID)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                if summary.canStop {
+                    Button(english ? "Stop monitoring" : "停止监控") { monitor.stop() }
                 }
             }
         }
