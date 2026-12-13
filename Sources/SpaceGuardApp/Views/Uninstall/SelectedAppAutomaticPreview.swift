@@ -11,7 +11,11 @@ struct SelectedAppAutomaticPreview: Sendable {
     let cache: SelectedAppCacheCandidateProbe.Outcome
 
     static func read(_ url: URL) async throws -> Self {
-        let task = Task.detached(priority: .userInitiated) { try inspect(url) }
+        try await read(url, expected: nil)
+    }
+
+    static func read(_ url: URL, expected: AppInstallationKey?) async throws -> Self {
+        let task = Task.detached(priority: .userInitiated) { try inspect(url, expected: expected) }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: { task.cancel() }
@@ -19,14 +23,31 @@ struct SelectedAppAutomaticPreview: Sendable {
 
     static func inspect(
         _ url: URL, spotlight: SelectedAppSpotlightReader = .init(),
+        expected: AppInstallationKey? = nil,
         probe: (AppInstallationKey) -> SelectedAppCacheCandidateProbe.Outcome = {
             SelectedAppCacheCandidateProbe().observe(installation: $0)
         }
     ) throws -> Self {
+        // 若由列表项传入预期安装键，在查询 Spotlight 与探测缓存路径之前先核对实际对象身份，避免探测未选中的替换副本。
+        if let expected {
+            let initial = try spotlight.observe(url)
+            guard expected.isValid,
+                  initial.installation == expected,
+                  initial.installation.bundleID.utf8.elementsEqual(expected.bundleID.utf8),
+                  initial.info.bundleID.utf8.elementsEqual(expected.bundleID.utf8) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         guard let record = spotlight.read(url), record.installation.path.utf8.elementsEqual(url.path.utf8)
         else { throw CocoaError(.fileReadUnknown) }
         let app = record.installation
         let key = app.installation
+        if let expected {
+            guard key == expected,
+                  key.bundleID.utf8.elementsEqual(expected.bundleID.utf8) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         try Task.checkCancellation()
         let cache = probe(key)
         try Task.checkCancellation()

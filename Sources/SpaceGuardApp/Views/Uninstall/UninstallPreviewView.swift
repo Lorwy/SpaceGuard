@@ -327,6 +327,28 @@ final class SelectedLocalAppPreviewController {
         confirm(confirmation, expected: nil)
     }
 
+    /// 列表项点击进入详情：强制绑定列表观测时的原始安装键与原始路径字节，在读取 Spotlight 与探测缓存之前即核对实际身份；
+    /// 若身份/路径/Bundle ID 不一致则立即失败为 `.unavailable` 并清空快照。
+    @discardableResult
+    func selectFromCatalog(
+        _ installation: AppLastUseInstallation,
+        preview: SelectedAppAutomaticPreview.Reader? = nil
+    ) -> Task<Void, Never>? {
+        guard installation.installation.isValid else {
+            cancel()
+            phase = .unavailable
+            return nil
+        }
+        let url = URL(fileURLWithPath: installation.path, isDirectory: true)
+        choose(url)
+        guard let confirmation = pendingConfirmation else { return nil }
+        let expected = SelectedAppsUsageController.Selection(app: installation, usage: nil)
+        let reader: SelectedAppAutomaticPreview.Reader = preview ?? { url in
+            try await SelectedAppAutomaticPreview.read(url, expected: installation.installation)
+        }
+        return confirm(confirmation, expected: expected, preview: reader)
+    }
+
     /// 比较页的“核对并查看”只允许重新读取这个副本。进入详情后仍需两次独立的卸载操作。
     func openComparisonDetail(
         from comparison: SelectedAppsUsageController, path: String, generation: UUID

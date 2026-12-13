@@ -529,7 +529,7 @@ public struct PosixScopedSignalRoot: Sendable, Equatable {
         return result
     }
 
-    private static func withMaterializationDisabled<T>(_ body: () throws -> T) throws -> T {
+    static func withMaterializationDisabled<T>(_ body: () throws -> T) throws -> T {
         errno = 0
         let previousPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         if previousPolicy == -1 {
