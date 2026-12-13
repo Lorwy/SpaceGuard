@@ -385,6 +385,87 @@ final class UninstallUITests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path), ["Synthetic.app"])
     }
 
+    @MainActor
+    private func loadComparison(_ urls: [URL], reader: SelectedAppSpotlightReader = .init(lookup: { _ in nil }))
+        async throws -> (SelectedAppsUsageController, UUID) {
+        let comparison = SelectedAppsUsageController(reader: reader)
+        comparison.choose(urls)
+        guard case .pending(let batch) = comparison.phase else { throw CocoaError(.coderReadCorrupt) }
+        await comparison.confirm(batch)?.value
+        guard case .loaded(let result) = comparison.phase else { throw CocoaError(.coderReadCorrupt) }
+        return (comparison, result.generation)
+    }
+
+    @MainActor
+    func testComparisonUsesOnlyClickedCopyAndDoesNotBorrowItsPeersDate() async throws {
+        let a = try makeSelectedAppFixture()
+        let b = try makeSelectedAppFixture()
+        defer {
+            try? FileManager.default.removeItem(at: a.root)
+            try? FileManager.default.removeItem(at: b.root)
+        }
+        let reader = SelectedAppSpotlightReader(lookup: { url in
+            url == a.app ? .init(path: url.path, bundleID: "example.selected", lastOpened: Date(timeIntervalSince1970: 1_700_000_000)) : nil
+        })
+        let (source, generation) = try await loadComparison([a.app, b.app], reader: reader)
+        source.showCopies(at: b.app.path, generation: generation)
+        let preview = SelectedLocalAppPreviewController()
+        let transfer = try XCTUnwrap(preview.openComparisonDetail(from: source, path: b.app.path, generation: generation))
+        XCTAssertEqual(source.phase, .idle)
+        await transfer.value
+        XCTAssertEqual(preview.confirmedLocation, b.app.path)
+        XCTAssertEqual(preview.appInfo?.name, "Synthetic Editor")
+        XCTAssertNotNil(preview.compared)
+        XCTAssertNil(preview.compared?.usage)
+        let identity = try PosixScopedSignalRoot.observeSelectedLocalApp(at: b.app).installation
+        XCTAssertEqual(preview.snapshot?.installation, identity)
+        preview.cancel()
+        XCTAssertNil(preview.compared)
+        XCTAssertNil(preview.openComparisonDetail(from: source, path: a.app.path, generation: generation))
+        let (fresh, newGeneration) = try await loadComparison([a.app, b.app], reader: reader)
+        XCTAssertNil(preview.openComparisonDetail(from: fresh, path: a.app.path, generation: generation))
+        await preview.openComparisonDetail(from: fresh, path: a.app.path, generation: newGeneration)?.value
+        XCTAssertEqual(preview.compared?.usage?.path, a.app.path)
+    }
+
+    @MainActor
+    func testComparisonRejectsMissingIdentityAndReplacedCopyAtSamePath() async throws {
+        let a = try makeSelectedAppFixture()
+        let b = try makeSelectedAppFixture()
+        defer {
+            try? FileManager.default.removeItem(at: a.root)
+            try? FileManager.default.removeItem(at: b.root)
+        }
+        let missing = a.root.appendingPathComponent("Missing.app", isDirectory: true)
+        let (source, generation) = try await loadComparison([a.app, missing])
+        let preview = SelectedLocalAppPreviewController()
+        XCTAssertNil(preview.openComparisonDetail(from: source, path: missing.path, generation: generation))
+        try FileManager.default.moveItem(at: a.app, to: a.root.appendingPathComponent("Old.app"))
+        try FileManager.default.moveItem(at: b.app, to: a.app)
+        await preview.openComparisonDetail(from: source, path: a.app.path, generation: generation)?.value
+        XCTAssertEqual(preview.phase, .unavailable)
+        XCTAssertNil(preview.snapshot)
+        XCTAssertNil(preview.compared)
+    }
+
+    @MainActor
+    func testComparisonReadFinishingLateCannotTakeOverNewSelection() async throws {
+        let app = try makeSelectedAppFixture(bundleID: "fixture.editor")
+        defer { try? FileManager.default.removeItem(at: app.root) }
+        let (source, generation) = try await loadComparison([app.app])
+        let reader = SelectedAppProbe()
+        let key = try PosixScopedSignalRoot.observeSelectedLocalApp(at: app.app).installation
+        let preview = SelectedLocalAppPreviewController(observe: { url in (await reader.read(url), key) })
+        let read = try XCTUnwrap(preview.openComparisonDetail(from: source, path: app.app.path, generation: generation))
+        try await reader.waitForRequests(1)
+        preview.choose(app.app)
+        await reader.completeFirst(with: .init(name: "Editor", bundleID: key.bundleID, version: nil))
+        await read.value
+        XCTAssertEqual(preview.phase, .awaitingConfirmation(app.app))
+        XCTAssertNil(preview.snapshot)
+        XCTAssertNil(preview.compared)
+    }
+
     private func makeSelectedAppFixture(
         bundleID: String? = "example.selected", displayPadding: String = ""
     ) throws -> (root: URL, app: URL) {

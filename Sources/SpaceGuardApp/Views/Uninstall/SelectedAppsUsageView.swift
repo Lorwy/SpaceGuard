@@ -156,6 +156,25 @@ final class SelectedAppsUsageController {
     private(set) var additionRejected = false
     private(set) var focused: Comparison?
 
+    /// 只传送一行已核实的安装信息。日期仅供展示，不能作为文件身份或卸载许可。
+    struct Selection {
+        let app: AppLastUseInstallation
+        let usage: AppLastUseRow?
+    }
+
+    /// 先核对当前可见范围及原始路径字节，同步消费批次；离开比较页后的回调不能重用。
+    func takeSelection(at path: String, generation: UUID) -> Selection? {
+        guard current == generation, case .loaded(let comparison) = phase,
+              comparison.generation == generation,
+              let app = (focused ?? comparison).details(at: path)?.installation,
+              app.installation.isValid, app.path.utf8.elementsEqual(path.utf8) else { return nil }
+        let usage = comparison.known.first {
+            $0.path.utf8.elementsEqual(path.utf8) && $0.installation == app.installation
+        }
+        cancel()
+        return Selection(app: app, usage: usage)
+    }
+
     func showCopies(at path: String, generation: UUID) {
         guard case .loaded(let comparison) = phase, comparison.generation == generation,
               focused == nil, let copies = comparison.copies(at: path) else { return }
@@ -259,6 +278,7 @@ struct SelectedAppsUsageView: View {
     @State private var panel: NSOpenPanel?
     let controller: SelectedAppsUsageController
     let close: () -> Void
+    var openDetails: ((String, UUID) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -332,6 +352,12 @@ struct SelectedAppsUsageView: View {
                 }
             }
             path(location)
+            if let openDetails {
+                let label = word("核对并查看卸载详情", "Verify and View Uninstall Details")
+                Button(label) { openDetails(location, comparison.generation) }
+                    .disabled(panel != nil || comparison.details(at: location) == nil)
+                    .accessibilityLabel(Text(verbatim: label + " · " + location))
+            }
             if controller.focused == nil, comparison.copies(at: location) != nil {
                 let title = word("只看这些副本", "Show only these copies")
                 Button(title) {
