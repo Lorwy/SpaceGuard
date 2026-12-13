@@ -314,6 +314,7 @@ public actor OTAManagerActor {
 
         // 提交前检查 3：在任何不可逆落盘前拦截取消，落盘后绝不再响应取消以保证双写同步完整
         try Task.checkCancellation()
+        try ensureUnexpiredBeforeWrite(verified.manifest.expiresAt)
         try archiveStore.save(nextState)
 
         if let ledger {
@@ -402,6 +403,7 @@ public actor OTAManagerActor {
             }
             // 提交前检查 2：首次落盘前拦截取消；落盘后保持双写完整语义
             try Task.checkCancellation()
+            guard clock() < verified.bundle.manifest.expiresAt else { continue }
             try archiveStore.save(nextState)
 
             if let ledger {
@@ -512,6 +514,7 @@ public actor OTAManagerActor {
         }
         // 提交前检查 2：首次落盘前拦截取消；落盘后保持双写完整语义
         try Task.checkCancellation()
+        try ensureUnexpiredBeforeWrite(verified.manifest.expiresAt)
         try archiveStore.save(nextState)
 
         if let ledger {
@@ -668,6 +671,8 @@ public actor OTAManagerActor {
             records: [verified.pack.packVersion: record]
         )
 
+        try Task.checkCancellation()
+        try ensureUnexpiredBeforeWrite(verified.manifest.expiresAt)
         let backupURL = try archiveStore.backupCorruptedArchiveIfPresent(suffix: UUID().uuidString)
         try archiveStore.save(nextState)
 
@@ -972,6 +977,13 @@ public actor OTAManagerActor {
         }
         guard !isTransitioning else {
             throw SpaceGuardError.invalidRulePack(reason: "OTA 状态正在切换中，拒绝并发修改")
+        }
+    }
+
+    /// 验签后可能等待查账。仅在首次写入前复核，不中断已开始的档案与账本同步。
+    private func ensureUnexpiredBeforeWrite(_ expiresAt: Date) throws {
+        guard clock() < expiresAt else {
+            throw SpaceGuardError.signatureVerificationFailed(reason: "OTA 规则包已过期")
         }
     }
 
