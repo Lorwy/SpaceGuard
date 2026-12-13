@@ -2,7 +2,7 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardUninstaller
 
-/// 一个实例只对应一轮明确的卸载请求。未接入正式界面、文件操作、持久化或撤销。
+/// 一个实例只对应一轮明确的卸载请求。正式单 App 详情通过专用控制器提交，不提供应用内撤销。
 /// 主线程同步核对两次观察，在首次挂起前消费确认；注入端缺失时连确认都不发出。
 @MainActor
 final class SingleAppUninstallIntent {
