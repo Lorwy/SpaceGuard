@@ -189,12 +189,44 @@ struct SelectedDirectoryMonitorView: View {
                     } else {
                         Text(word("没有足够的可比较目录度量。", "Not enough comparable directory measurements."))
                     }
+                    historyOccupancy(report)
                 }
             }.padding(.vertical, 8)
         } label: {
             Text(word("历史对比", "Compare saved history")).font(.headline)
         }
         .disabled(!history.expanded && !monitor.canReadHistory)
+    }
+
+    @ViewBuilder
+    private func historyOccupancy(_ report: MonitorHistory.Report) -> some View {
+        if let rows = report.laterOnly {
+            if !rows.isEmpty {
+                Text(word("仅后次快照可见的目录 · 占用前五", "Later snapshot only · top 5 by allocated size"))
+                    .font(.headline)
+                Text(word(
+                    "列出历史终点的占用，不代表创建时间、净增或已释放空间。父子目录不相加。",
+                    "Sizes at the history endpoint do not prove creation time, net growth or freed space. Do not sum parent and child folders."
+                )).font(.callout).foregroundStyle(.secondary)
+                ForEach(rows) { row in
+                    LabeledContent {
+                        Text(verbatim: row.allocatedBytes.map { GrowthDiffViewModel.formatBytes($0) } ?? word("未知", "Unknown"))
+                    } label: {
+                        Text(verbatim: relativeHistoryPath(row.path)).textSelection(.enabled).help(row.path)
+                    }
+                }
+            }
+        } else {
+            Text(word("历史目录覆盖不足，无法确认哪些目录仅后次可见。",
+                      "Insufficient coverage to identify folders seen only in the later snapshot."))
+        }
+    }
+
+    private func relativeHistoryPath(_ path: String) -> String {
+        guard let root = monitor.path else { return path }
+        let prefix = (root == "/" ? root : root + "/").utf8
+        guard path.utf8.starts(with: prefix) else { return path }
+        return String(decoding: path.utf8.dropFirst(prefix.count), as: UTF8.self)
     }
 
     private func loadHistory(_ window: GrowthTimeWindow) {

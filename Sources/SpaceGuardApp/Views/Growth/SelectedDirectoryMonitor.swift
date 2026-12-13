@@ -686,6 +686,16 @@ final class MonitorHistory {
         let period: SelectedDirectoryOverviewController.ComparisonPeriod
         let end: Date
         let branches: MonitorGrowthBranches?
+        let laterOnly: [SelectedDirectoryPresenceChanges.Row]?
+
+        /// 缺少完整存在性证据时不能把未知当作空列表；也不拿后次占用补作净差。
+        static func laterRows(
+            from result: ScanSnapshotHistoryRead, window: GrowthTimeWindow
+        ) -> [SelectedDirectoryPresenceChanges.Row]? {
+            guard case let .compared(changes) = SelectedDirectoryPresenceChanges.from(result, window: window)
+            else { return nil }
+            return Array(changes.appeared(in: .allocated).prefix(5))
+        }
     }
 
     enum State {
@@ -790,7 +800,8 @@ private extension MonitorSelection {
             isOlderThanWindow: span > window.timeInterval * SnapshotDiffEngine.staleBaselineRatioThreshold
         )
         let branches = MonitorGrowthBranches(result)
+        let laterOnly = MonitorHistory.Report.laterRows(from: result, window: window)
         guard !Task.isCancelled, matches() else { return nil }
-        return .init(period: period, end: anchor.end, branches: branches)
+        return .init(period: period, end: anchor.end, branches: branches, laterOnly: laterOnly)
     }
 }

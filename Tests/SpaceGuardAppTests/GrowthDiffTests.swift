@@ -4773,7 +4773,8 @@ extension GrowthDiffTests {
     /// 夹具写两次历史，当前基线由正式采集器读取。持有返回值不会保留写连接。
     @MainActor
     private func startHistoricalMonitor(
-        root: URL, support: URL, gate: GrowthHistoryCommitGate, samples: OSAllocatedUnfairLock<Int>
+        root: URL, support: URL, gate: GrowthHistoryCommitGate, samples: OSAllocatedUnfairLock<Int>,
+        laterFolders: [(String, Int)] = []
     ) async throws -> (SelectedDirectoryMonitor, Date) {
         let path = root.appendingPathComponent("Projects")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
@@ -4784,6 +4785,11 @@ extension GrowthDiffTests {
             capturedAt: then, baselineSpan: 86_400
         )
         try Data(repeating: 0x62, count: 2 << 20).write(to: path.appendingPathComponent("content"))
+        for (name, mib) in laterFolders {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(repeating: 0x35, count: mib << 20).write(to: folder.appendingPathComponent("payload"))
+        }
         let monitor = SelectedDirectoryMonitor(support: support, gate: gate) { capture, scope in
             samples.withLock { $0 += 1 }
             return await capture.prepare(expectedScope: scope)
@@ -4803,7 +4809,8 @@ extension GrowthDiffTests {
         let gate = GrowthHistoryCommitGate()
         let samples = OSAllocatedUnfairLock(initialState: 0)
         let (monitor, then) = try await startHistoricalMonitor(
-            root: f.root, support: f.support, gate: gate, samples: samples
+            root: f.root, support: f.support, gate: gate, samples: samples,
+            laterFolders: [("Archive", 1), ("Bravo", 8)]
         )
         defer { monitor.stop() }
         let original = try XCTUnwrap(monitor.latest)
@@ -4837,8 +4844,11 @@ extension GrowthDiffTests {
             XCTAssertEqual(first.period.actualSpan, end.timeIntervalSince(then))
             XCTAssertTrue(first.period.isOlderThanWindow)
             XCTAssertEqual(first.period.rootDeltaBytes, original.coverage.rootAllocatedBytes - 8192)
-            XCTAssertEqual(first.branches?.growing.first?.name, "Projects")
-            XCTAssertEqual(first.branches?.growing.first?.net, original.coverage.rootAllocatedBytes - 100)
+            XCTAssertEqual(first.branches?.growing.map(\.name), ["Projects"])
+            XCTAssertEqual(first.branches?.growing.first?.net, (2 << 20) - 100)
+            let rows = try XCTUnwrap(first.laterOnly)
+            XCTAssertEqual(rows.map(\.path), ["Bravo", "Archive"].map { f.root.appendingPathComponent($0).path })
+            XCTAssertEqual(rows.map(\.allocatedBytes), [8 << 20, 1 << 20])
 
             let options = ["1h", "24h", "7d", "30d"]
             try await waitForMonitorHistory {
@@ -4848,6 +4858,13 @@ extension GrowthDiffTests {
             let text = try renderedOffscreenRouteText(host, englishFirst: english)
             XCTAssertTrue(text.contains(english ? "historicalnetchange" : "历史净变化"), text)
             XCTAssertTrue(text.contains("projects"), text)
+            XCTAssertTrue(text.contains(english ? "latersnapshotonly" : "仅后次快照可见"), text)
+            let names = english ? text : try renderedOffscreenRouteText(host, englishFirst: true)
+            XCTAssertTrue(names.contains("bravo") && names.contains("archive"), names)
+            for bytes in [Int64(8 << 20), Int64(1 << 20)] {
+                let amount = Self.renderedRouteToken(GrowthDiffViewModel.formatBytes(bytes))
+                XCTAssertTrue(names.contains(amount), names)
+            }
             XCTAssertTrue(selectSegment(in: host, groupLabels: options, targetLabel: "24h", requireAction: true))
             try await waitForMonitorHistory {
                 if case .ready = history.state(on: monitor) { return history.window == .twentyFourHours }
@@ -4855,6 +4872,7 @@ extension GrowthDiffTests {
             }
             guard case let .ready(second) = history.state(on: monitor) else { return XCTFail("缺少一天对比") }
             XCTAssertEqual(second.period.baselineAt, then.addingTimeInterval(-86_400))
+            XCTAssertEqual(second.laterOnly, rows)
             XCTAssertEqual(second.period.rootDeltaBytes, original.coverage.rootAllocatedBytes - 4096)
             XCTAssertFalse(second.period.isOlderThanWindow)
             for choice in [GrowthTimeWindow.sevenDays, .thirtyDays] {
@@ -4964,5 +4982,35 @@ extension GrowthDiffTests {
         guard case .unavailable = history.state(on: monitor) else { return XCTFail("外部写入不能覆盖守护终点") }
         XCTAssertEqual(monitor.latest?.scan.id, current.scan.id)
         XCTAssertNil(monitor.comparison)
+    }
+}
+
+extension GrowthDiffTests {
+    @MainActor
+    func testMonitorSavedLaterOnlyRejectsCoverageGapsMovesAndReplacements() throws {
+        let before = rankingBatch([.init("/fixture/old", 2, 44), .init("/fixture/same", 3, 50)])
+        let rows: [RankingMeasurement] = [
+            .init("/fixture/moved", 2, 44), .init("/fixture/same", 4, 90),
+            .init("/fixture/small", 5, nil), .init("/fixture/big", 6, 101)
+        ]
+        func changes(_ missing: Int64) -> ScanSnapshotHistoryRead {
+            .comparison(current: rankingBatch(rows, id: 2, missingAccess: missing), baseline: before, actualSpan: 7200)
+        }
+        let valid = try XCTUnwrap(MonitorHistory.Report.laterRows(from: changes(0), window: .oneHour))
+        XCTAssertEqual(valid.map(\.path), ["/fixture/big", "/fixture/small"])
+        XCTAssertEqual(valid.map(\.allocatedBytes), [101, nil])
+        XCTAssertNil(MonitorHistory.Report.laterRows(from: changes(1), window: .oneHour))
+        XCTAssertNil(MonitorHistory.Report.laterRows(from: changes(0), window: .twentyFourHours))
+
+        // 无任何同身份可比目录时，不能丢掉单端占用；先按占用排序再截取。
+        let many: [RankingMeasurement] = (1...6).map {
+            .init("/fixture/d\($0)", UInt64($0 + 10), Int64($0 * 100))
+        }
+        let only = ScanSnapshotHistoryRead.comparison(
+            current: rankingBatch(many, id: 2), baseline: rankingBatch([]), actualSpan: 7200
+        )
+        XCTAssertNil(MonitorGrowthBranches(only))
+        let top = try XCTUnwrap(MonitorHistory.Report.laterRows(from: only, window: .oneHour))
+        XCTAssertEqual(top.map(\.allocatedBytes), [600, 500, 400, 300, 200])
     }
 }
