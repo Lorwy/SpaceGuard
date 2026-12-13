@@ -14,22 +14,24 @@ struct VolumeDrillView: View {
     @State private var page: VolumeDrill.Page?
     @State private var request = UUID()
     @State private var failed = false
+    @State private var branch = VolumeBranchSession()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(english ? "Current contents · no history here" : "当前明细 · 未留该层历史")
+                Text(english ? "Current folder" : "当前目录明细")
                     .font(.headline)
                 Spacer()
                 Button(english ? "Refresh" : "刷新") { navigate(route) }
-                    .disabled(page == nil && !failed)
+                    .disabled((page == nil && !failed) || branch.busy || branch.since != nil)
                 Button(page == nil && !failed ? (english ? "Cancel" : "取消") : (english ? "Close" : "关闭")) {
+                    branch.stop(leaving: true)
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
             }
-            Text(english ? "Allocated blocks in this branch now, not a historical change."
-                         : "按当前分支内已分配空间统计，不是历史增量。")
+            Text(english ? "Allocated blocks in this branch. No prior history is inferred."
+                         : "仅统计本分支已分配空间，未留该层历史，不推断过去变化。")
                 .foregroundStyle(.secondary)
             if let route {
                 ScrollView(.horizontal) {
@@ -42,7 +44,12 @@ struct VolumeDrillView: View {
                     }
                 }
             }
-            if let page {
+            if branch.failed {
+                Text(english ? "Coverage or identity could not be verified. Baseline cleared. Refresh to retry."
+                             : "无法确认覆盖或目录身份，已清空基线。请刷新重试。")
+                Spacer()
+            } else if let page = branch.latest ?? page {
+                VolumeBranchControls(session: branch, route: page.route, english: english)
                 contents(page)
             } else if failed {
                 Text(english ? "Cannot verify this folder or read its contents. Refresh the volume and try again."
@@ -55,6 +62,7 @@ struct VolumeDrillView: View {
         }
         .padding()
         .frame(minWidth: 580, minHeight: 380)
+        .onDisappear { branch.stop(leaving: true) }
         .task(id: request) { await read(request) }
     }
 
@@ -82,6 +90,9 @@ struct VolumeDrillView: View {
                         Image(systemName: child.kind == .directory ? "folder" : "doc")
                         Text(verbatim: child.relativePath).lineLimit(1).truncationMode(.middle).help(child.relativePath)
                         Spacer()
+                        if let change = branch.result?.changes[Data(child.relativePath.utf8)] {
+                            Text(change.text(english: english)).foregroundStyle(.secondary)
+                        }
                         Text(size(child)).monospacedDigit()
                         if child.kind == .directory { Image(systemName: "chevron.right") }
                     }.contentShape(Rectangle())
@@ -100,6 +111,7 @@ struct VolumeDrillView: View {
     }
 
     private func navigate(_ next: VolumeDrill?) {
+        branch.stop(leaving: true)
         page = nil
         failed = false
         route = next
