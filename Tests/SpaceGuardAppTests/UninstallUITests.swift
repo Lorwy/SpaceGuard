@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import os
 @testable import SpaceGuardApp
 import SpaceGuardCore
 @testable import SpaceGuardUninstaller
@@ -446,6 +447,107 @@ final class UninstallUITests: XCTestCase {
         XCTAssertEqual(preview.phase, .unavailable)
         XCTAssertNil(preview.snapshot)
         XCTAssertNil(preview.compared)
+        let returned = try XCTUnwrap(preview.returnToComparison(token: XCTUnwrap(preview.returnToken), uninstall: .init()))
+        guard case .pending(let draft) = returned.phase else { return XCTFail("保留其他项") }
+        XCTAssertEqual(draft.urls, [missing])
+        XCTAssertTrue(returned.requiresReselection)
+    }
+
+    @MainActor
+    func testCancelUninstallReturnsOriginalUnrankedURLsOnlyUntilReconfirmed() async throws {
+        let a = try makeSelectedAppFixture()
+        let b = try makeSelectedAppFixture()
+        let c = try makeSelectedAppFixture(bundleID: "example.other")
+        defer {
+            for root in [a.root, b.root, c.root] { try? FileManager.default.removeItem(at: root) }
+        }
+        let order = [a.app, c.app, b.app]
+        let calls = OSAllocatedUnfairLock(initialState: [URL]())
+        let reader = SelectedAppSpotlightReader(lookup: { url in
+            calls.withLock { $0.append(url) }
+            let date = Date(timeIntervalSince1970: url == b.app ? 1_600_000_000 : 1_700_000_000)
+            return .init(path: url.path, bundleID: url == c.app ? "example.other" : "example.selected", lastOpened: date)
+        })
+        let original = SelectedAppsUsageController(reader: reader)
+        original.choose(order)
+        guard case .pending(let previous) = original.phase else { return XCTFail("原始清单") }
+        await original.confirm(previous)?.value
+        guard case .loaded(let list) = original.phase else { return XCTFail("比较") }
+        XCTAssertEqual(list.known.first?.path, b.app.path)
+        original.showCopies(at: b.app.path, generation: list.generation)
+        XCTAssertNil(original.focused?.details(at: c.app.path))
+        let preview = SelectedLocalAppPreviewController()
+        await preview.openComparisonDetail(from: original, path: b.app.path, generation: list.generation)?.value
+        let token = try XCTUnwrap(preview.returnToken)
+        let session = SingleAppUninstallController(applications: b.root, support: b.root)
+        session.request(preview)
+        let prompt = try XCTUnwrap(session.prompt)
+        XCTAssertNil(preview.returnToComparison(token: token, uninstall: session))
+        XCTAssertEqual(session.prompt, prompt)
+        session.cancel(prompt)
+        let returned = try XCTUnwrap(preview.returnToComparison(token: token, uninstall: session, reader: reader))
+        XCTAssertNil(session.confirm(prompt))
+        XCTAssertNil(preview.snapshot)
+        XCTAssertNil(preview.compared)
+        XCTAssertNil(preview.automatic)
+        XCTAssertNil(preview.returnToken)
+        XCTAssertNil(returned.focused)
+        XCTAssertNil(returned.confirm(previous))
+        guard case .pending(let pending) = returned.phase else { return XCTFail("需再次明确确认") }
+        XCTAssertEqual(pending.urls, order)
+        XCTAssertNotEqual(previous, pending)
+        XCTAssertEqual(calls.withLock { $0 }, order)
+        await returned.confirm(pending)?.value
+        XCTAssertEqual(calls.withLock { $0 }, order + order)
+        guard case .loaded(let again) = returned.phase else { return XCTFail("重新读取") }
+        XCTAssertNotEqual(again.generation, list.generation)
+        await preview.openComparisonDetail(from: returned, path: a.app.path, generation: again.generation)?.value
+        XCTAssertNil(preview.returnToComparison(token: token, uninstall: session))
+        XCTAssertEqual(preview.confirmedLocation, a.app.path)
+        XCTAssertNotNil(preview.returnToken)
+        preview.choose(c.app)
+        XCTAssertNil(preview.returnToken)
+        XCTAssertNil(preview.compared)
+    }
+
+    @MainActor
+    func testReturnDuringRecheckInvalidatesLateResultAndRouteExitClearsDraft() async throws {
+        _ = NSApplication.shared
+        let a = try makeSelectedAppFixture()
+        defer { try? FileManager.default.removeItem(at: a.root) }
+        let (source, generation) = try await loadComparison([a.app])
+        let delayed = SelectedAppProbe()
+        let key = try PosixScopedSignalRoot.observeSelectedLocalApp(at: a.app).installation
+        let preview = SelectedLocalAppPreviewController(observe: { url in (await delayed.read(url), key) })
+        let task = try XCTUnwrap(preview.openComparisonDetail(from: source, path: a.app.path, generation: generation))
+        try await delayed.waitForRequests(1)
+        let returned = try XCTUnwrap(preview.returnToComparison(
+            token: XCTUnwrap(preview.returnToken), uninstall: .init(), reader: .init(lookup: { _ in nil })
+        ))
+        await delayed.completeFirst(with: .init(name: "Late", bundleID: key.bundleID, version: nil))
+        await task.value
+        XCTAssertEqual(preview.phase, .idle)
+        XCTAssertNil(preview.snapshot)
+        guard case .pending(let pending) = returned.phase else { return XCTFail("返回应取消前次读取") }
+        XCTAssertEqual(pending.urls, [a.app])
+        await returned.confirm(pending)?.value
+        guard case .loaded(let again) = returned.phase else { return XCTFail("新比较") }
+        let page = SelectedLocalAppPreviewController()
+        await page.openComparisonDetail(from: returned, path: a.app.path, generation: again.generation)?.value
+        let token = try XCTUnwrap(page.returnToken)
+        let host = NSHostingView(rootView: AnyView(SelectedLocalAppPreviewPage(controller: page)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 560),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        host.rootView = AnyView(EmptyView())
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        XCTAssertNil(page.returnToken)
+        XCTAssertNil(page.returnToComparison(token: token, uninstall: .init()))
     }
 
     @MainActor

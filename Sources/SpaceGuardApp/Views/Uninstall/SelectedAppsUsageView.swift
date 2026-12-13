@@ -13,6 +13,7 @@ final class SelectedAppsUsageController {
 
     struct Comparison: Equatable {
         let generation: UUID
+        fileprivate let orderedURLs: [URL]
         private(set) var known: [AppLastUseRow]
         private(set) var unknownPaths: [String]
 
@@ -99,6 +100,7 @@ final class SelectedAppsUsageController {
         init(_ results: [(URL, SelectedAppSpotlightReader.Result?)], now: Date, calendar: Calendar,
              generation: UUID = UUID()) {
             self.generation = generation
+            orderedURLs = results.map { $0.0 }
             var apps: [AppLastUseInstallation] = []
             var evidence: [AppLastUseEvidence] = []
             var unknown: [String] = []
@@ -162,17 +164,44 @@ final class SelectedAppsUsageController {
         let usage: AppLastUseRow?
     }
 
+    /// 只保存原始选择顺序和本次点击的下标；不保存比较结果、安装身份、日期或读取授权。
+    struct ReturnDraft {
+        let nonce = UUID()
+        fileprivate let urls: [URL]
+        fileprivate let index: Int
+
+        @MainActor
+        func restore(
+            outcome: SingleAppUninstallIntent.Outcome?, verificationFailed: Bool,
+            reader: SelectedAppSpotlightReader
+        ) -> SelectedAppsUsageController? {
+            guard outcome != .unknown else { return nil }
+            var selection = urls
+            let requiresReselection = verificationFailed || outcome == .notExecuted
+            if outcome == .movedToSystemTrash || requiresReselection {
+                selection.remove(at: index)
+            }
+            let result = SelectedAppsUsageController(reader: reader)
+            if !selection.isEmpty { result.choose(selection) }
+            result.requiresReselection = requiresReselection
+            return result
+        }
+    }
+
+    private(set) var requiresReselection = false
+
     /// 先核对当前可见范围及原始路径字节，同步消费批次；离开比较页后的回调不能重用。
-    func takeSelection(at path: String, generation: UUID) -> Selection? {
+    func takeSelection(at path: String, generation: UUID) -> (row: Selection, draft: ReturnDraft)? {
         guard current == generation, case .loaded(let comparison) = phase,
               comparison.generation == generation,
               let app = (focused ?? comparison).details(at: path)?.installation,
-              app.installation.isValid, app.path.utf8.elementsEqual(path.utf8) else { return nil }
+              app.installation.isValid, app.path.utf8.elementsEqual(path.utf8),
+              let index = comparison.orderedURLs.firstIndex(where: { $0.path.utf8.elementsEqual(path.utf8) }) else { return nil }
         let usage = comparison.known.first {
             $0.path.utf8.elementsEqual(path.utf8) && $0.installation == app.installation
         }
         cancel()
-        return Selection(app: app, usage: usage)
+        return (Selection(app: app, usage: usage), ReturnDraft(urls: comparison.orderedURLs, index: index))
     }
 
     func showCopies(at path: String, generation: UUID) {
@@ -242,6 +271,7 @@ final class SelectedAppsUsageController {
     @discardableResult
     func confirm(_ batch: Batch) -> Task<Void, Never>? {
         guard phase == .pending(batch) else { return nil }
+        requiresReselection = false
         current = batch.id
         phase = .reading
         let operation = Task { [weak self, reader, reference] in
@@ -264,6 +294,7 @@ final class SelectedAppsUsageController {
     }
 
     func cancel() {
+        requiresReselection = false
         additionRejected = false
         focused = nil
         current = nil
@@ -291,6 +322,11 @@ struct SelectedAppsUsageView: View {
             Text(word("确认后只读取所选 App 的基本信息和对应位置的 Spotlight 打开记录。记录可能来自较早的副本，不代表当前运行状态。",
                       "After confirmation, read only selected app details and Spotlight open dates at those paths. A date may refer to an earlier copy and does not indicate running status."))
                 .foregroundStyle(.secondary)
+            if controller.requiresReselection {
+                Text(word("刚才查看的应用未能核实或卸载，未放回清单。请核对后单独重新选择。",
+                          "The previous app could not be verified or uninstalled and was left off the list. Verify it and select it again separately."))
+                    .foregroundStyle(.orange)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     switch controller.phase {

@@ -26,6 +26,25 @@ final class SelectedAppsUsageTests: XCTestCase {
 
     private enum TestError: Error { case unexpectedPhase }
 
+    func testReturnDraftDistinguishesKnownRemovalFailureAndUnknownWithoutReadingAgain() async throws {
+        let peer = URL(fileURLWithPath: "/Synthetic/Backup/First.app", isDirectory: true)
+        let reader = Reader(observe: { url in Self.sample(url == peer ? 2 : 1) }, lookup: { _ in nil })
+        let controller = Controller(reader: reader)
+        controller.choose([app, peer])
+        await controller.confirm(try batch(controller))?.value
+        guard case .loaded(let list) = controller.phase else { return XCTFail("比较") }
+        let draft = try XCTUnwrap(controller.takeSelection(at: app.path, generation: list.generation)).draft
+        let success = try XCTUnwrap(draft.restore(outcome: .movedToSystemTrash, verificationFailed: false, reader: reader))
+        XCTAssertEqual(try batch(success).urls, [peer])
+        XCTAssertFalse(success.requiresReselection)
+        let failed = try XCTUnwrap(draft.restore(outcome: .notExecuted, verificationFailed: false, reader: reader))
+        XCTAssertEqual(try batch(failed).urls, [peer])
+        XCTAssertTrue(failed.requiresReselection)
+        failed.cancel()
+        XCTAssertFalse(failed.requiresReselection)
+        XCTAssertNil(draft.restore(outcome: .unknown, verificationFailed: false, reader: reader))
+    }
+
     func testRejectWholeInvalidBatchAndRequireCurrentConfirmation() async throws {
         let calls = OSAllocatedUnfairLock(initialState: [URL]())
         let controller = Controller(reader: Reader(observe: { url in
