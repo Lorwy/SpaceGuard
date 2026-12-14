@@ -14,6 +14,25 @@ struct VolumeHistoricalComparisonTests {
         return dir
     }
 
+    @Test func historyRanksGrowthAndPresenceSeparatelyAndKeepsFive() throws {
+        func change(_ path: String, _ evidence: DiskDepthSnapshot.Change.Evidence) -> DiskDepthSnapshot.Change {
+            .init(entry: .init(relativePath: path, identity: .init(volumeID: 1, fileID: 2),
+                               kind: .directory, allocatedBytes: 1), evidence: evidence)
+        }
+
+        let growing = (1...7).map { change("growth-\($0)", .net(Int64($0))) }
+        let appeared = (1...6).map { change("new-\($0)", .appeared(Int64($0 * 100))) }
+        let ties = [change("\u{E9}", .net(7)), change("e\u{301}", .net(7))]
+        let other = [change("unknown", .unknown), change("replaced", .replaced),
+                     change("smaller", .net(-1000)), change("gone", .disappeared(1000))]
+        let ranked = try VolumeHistoryRanking(Array((appeared + growing + ties + other).reversed()))
+        #expect(ranked.growing.map { Array($0.entry.relativePath.utf8) } ==
+            ["e\u{301}", "growth-7", "\u{E9}", "growth-6", "growth-5"].map { Array($0.utf8) })
+        #expect(ranked.appeared.map(\.entry.relativePath) == ["new-6", "new-5", "new-4", "new-3", "new-2"])
+        let none = try VolumeHistoryRanking(other)
+        #expect(none.growing.isEmpty && none.appeared.isEmpty)
+    }
+
     @Test func rejectInvalidAndOverlappingSelections() {
         let target = VolumeScanTarget(rootPath: "/Volumes/A", rootIdentity: .init(volumeID: 5, fileID: 2),
                                       volumeUUID: UUID())
@@ -124,6 +143,10 @@ struct VolumeHistoricalComparisonTests {
             let changed = try #require(diff.changes.first { $0.entry.relativePath == dir.lastPathComponent })
             let expected = totals[2] - totals[earlier]
             #expect(changed.evidence == .net(expected))
+            let ranking = try VolumeHistoryRanking(diff.changes)
+            #expect(ranking.growing.first?.entry.relativePath == dir.lastPathComponent)
+            #expect(ranking.growing.first?.evidence == .net(expected))
+            #expect(ranking.appeared.first?.entry.relativePath.hasSuffix("/sample-3") == true)
             if volume != nil { print("APFS history #\(old.id)→#\(last.id) bytes=\(expected)") }
         }
         try await history.clear()

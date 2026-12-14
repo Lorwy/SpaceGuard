@@ -67,6 +67,43 @@ struct VolumeHistoryScope: Hashable, Sendable {
     }
 }
 
+/// 只保留两组各五条；不改变历史中的证据，也不累加父子目录。
+struct VolumeHistoryRanking: Sendable {
+    typealias Change = DiskDepthSnapshot.Change
+    private static let limit = 5
+
+    private(set) var growing = [Change]()
+    private(set) var appeared = [Change]()
+
+    init(_ changes: [Change]) throws {
+        for (index, change) in changes.enumerated() {
+            if index.isMultiple(of: 1_024) { try Task.checkCancellation() }
+            switch change.evidence {
+            case .net(let bytes) where bytes > 0:
+                Self.insert(change, bytes: bytes, into: &growing)
+            case .appeared(let bytes):
+                Self.insert(change, bytes: bytes, into: &appeared)
+            default: continue
+            }
+        }
+    }
+
+    private static func insert(_ change: Change, bytes: Int64, into rows: inout [Change]) {
+        let index = rows.firstIndex { previous in
+            let amount: Int64
+            switch previous.evidence {
+            case .net(let value), .appeared(let value): amount = value
+            default: return false
+            }
+            if bytes != amount { return bytes > amount }
+            return change.entry.relativePath.utf8.lexicographicallyPrecedes(previous.entry.relativePath.utf8)
+        } ?? rows.endIndex
+        guard index < limit else { return }
+        rows.insert(change, at: index)
+        if rows.count > limit { rows.removeLast() }
+    }
+}
+
 /// 传入正式守护页持有的同一历史库，切卷、深度或库实例时重置全部选择。
 struct VolumeHistoricalComparison: View {
     let history: DiskDepthHistory
@@ -92,11 +129,16 @@ private struct VolumeHistoryPicker: View {
     @State private var options = [Header]()
     @State private var oldID: Int64?
     @State private var newID: Int64?
-    @State private var diff: DiskDepthSnapshot.Difference?
+    @State private var comparison: Comparison?
     @State private var page = 0
     @State private var failed = false
     @State private var busy = true
     @State private var refresh = UUID()
+
+    private struct Comparison {
+        let diff: DiskDepthSnapshot.Difference
+        let ranking: VolumeHistoryRanking
+    }
 
     private struct Request: Equatable {
         let old: Int64?
@@ -125,8 +167,8 @@ private struct VolumeHistoryPicker: View {
             Text(verbatim: String(decoding: scope.path, as: UTF8.self)).lineLimit(1).truncationMode(.middle)
             Text(english ? "Depth \(scope.depth) · allocated bytes · exclusion revision \(scope.revision)"
                          : "深度 \(scope.depth) · 已分配空间 · 排除规则版本 \(scope.revision)")
-            Text(english ? "Only the two observations are compared. Gaps between them cannot be ruled out."
-                         : "只对比两个采集时点，期间可能断档，不能推断连续变化。")
+            Text(english ? "Only the two observations are compared. Gaps are possible. Do not add parent and child paths."
+                         : "只对比两个采集时点，期间可能断档。父子目录不能相加。")
                 .foregroundStyle(.secondary)
             if options.count >= 2 {
                 picker(english ? "Earlier" : "较早快照", $oldID)
@@ -141,8 +183,8 @@ private struct VolumeHistoryPicker: View {
             } else if let old, let new, !VolumeHistoryScope.valid(old, new) {
                 Text(english ? "Choose distinct, non-overlapping snapshots in time order."
                              : "请选择不重复、时间先后正确且采集区间不重叠的快照。")
-            } else if let diff {
-                results(diff)
+            } else if let comparison {
+                results(comparison)
             }
             Spacer(minLength: 0)
         }
@@ -169,7 +211,7 @@ private struct VolumeHistoryPicker: View {
     }
 
     private func invalidate() {
-        diff = nil
+        comparison = nil
         page = 0
         busy = true
         failed = false
@@ -186,15 +228,21 @@ private struct VolumeHistoryPicker: View {
             guard let old, let new, VolumeHistoryScope.valid(old, new) else { return }
             let result = try await scope.compare(history, from: old, to: new)
             guard request == id, !Task.isCancelled else { return }
-            diff = result
+            let worker = Task.detached(priority: .userInitiated) { try VolumeHistoryRanking(result.changes) }
+            let ranking = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            guard request == id, !Task.isCancelled else { return }
+            comparison = Comparison(diff: result, ranking: ranking)
         } catch {
             guard request == id, !Task.isCancelled else { return }
             failed = true
         }
     }
 
-    /// 不在主线程构造全量行或按名称重新分组；沿用存储层逐字节排序，按页展示。
-    @ViewBuilder private func results(_ result: DiskDepthSnapshot.Difference) -> some View {
+    /// 明细仍沿用存储层逐字节顺序，榜单只渲染后台已选出的少数项。
+    @ViewBuilder private func results(_ value: Comparison) -> some View {
+        let result = value.diff
         let start = page * 100
         let end = min(start + 100, result.changes.count)
         HStack {
@@ -210,16 +258,31 @@ private struct VolumeHistoryPicker: View {
         if result.changes.isEmpty {
             Text(english ? "No recorded changes" : "没有已记录的变化")
         } else {
-            List(start..<end, id: \.self) { index in
-                let change = result.changes[index]
-                HStack {
-                    Image(systemName: change.entry.kind == .directory ? "folder" : "doc")
-                    Text(verbatim: change.entry.relativePath).lineLimit(1).truncationMode(.middle)
-                        .help(change.entry.relativePath)
-                    Spacer()
-                    Text(describe(change.evidence)).monospacedDigit()
+            List {
+                rankingSection(english ? "Largest growth" : "增长最多", value.ranking.growing)
+                rankingSection(english ? "Largest new paths" : "新出现且占用最多", value.ranking.appeared)
+                Section(english ? "All changes" : "全部变化") {
+                    ForEach(start..<end, id: \.self) { changeRow(result.changes[$0]) }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func rankingSection(_ title: String, _ rows: [DiskDepthSnapshot.Change]) -> some View {
+        if !rows.isEmpty {
+            Section(title) {
+                ForEach(rows.indices, id: \.self) { changeRow(rows[$0]) }
+            }
+        }
+    }
+
+    private func changeRow(_ change: DiskDepthSnapshot.Change) -> some View {
+        HStack {
+            Image(systemName: change.entry.kind == .directory ? "folder" : "doc")
+            Text(verbatim: change.entry.relativePath).lineLimit(1).truncationMode(.middle)
+                .help(change.entry.relativePath)
+            Spacer()
+            Text(describe(change.evidence)).monospacedDigit()
         }
     }
 
