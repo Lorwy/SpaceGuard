@@ -548,6 +548,21 @@ public actor OTAManagerActor {
         return currentEngine.classify(observation)
     }
 
+    /// 只取已验证的内存活动包。显式回滚到低于水位的旧版仍可照常分类，但不扩展缓存发现。
+    func activeDiscoverySnapshot() -> (pack: DeclarativeRulePack, expiry: Date, home: String, engine: RuleEngine)? {
+        guard !isTransitioning, !isArchiveLocked else { return nil }
+        evictExpiredOTACacheIfNeeded()
+        guard let pack = currentOTAPack, pack.source == .ota,
+              archiveState.activeVersion == pack.packVersion, let expiry = activeExpiresAt,
+              let record = archiveState.records[pack.packVersion],
+              let manifest = try? JSONDecoder().decode(OTAManifest.self, from: record.manifestData),
+              manifest.packVersion == pack.packVersion, manifest.expiresAt == expiry,
+              manifest.publishedAt == archiveState.highestPublishedAt else { return nil }
+        let now = clock()
+        guard manifest.publishedAt <= now, now < expiry else { return nil }
+        return (pack, expiry, validator.homeDirectory, currentEngine)
+    }
+
     /// 返回当前生效的 OTA 规则包版本号；未启用、已过期失效或档案锁定时返回 `nil`。
     public func activeOTAVersion() -> String? {
         evictExpiredOTACacheIfNeeded()
