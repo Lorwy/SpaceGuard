@@ -66,10 +66,34 @@ package enum XcodeCacheTransaction {
         let parts = path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false)
         if parts == ["ModuleCache.noindex"] { return true }
         if parts.count == 2, parts[1] == "Index.noindex" { return isProjectFolder(parts[0]) }
-        if parts.count == 3, parts[1] == "Build", parts[2] == "Intermediates.noindex" {
+        if parts.count == 7,
+           parts[1] == "Build",
+           parts[2] == "Intermediates.noindex",
+           parts[6] == "Objects-normal" {
             return isProjectFolder(parts[0])
+                && isSafeBuildComponent(parts[3], requireBuildSuffix: true)
+                && isSafeBuildComponent(parts[4], requireBuildSuffix: false)
+                && isSafeBuildComponent(parts[5], requireBuildSuffix: true)
         }
         return false
+    }
+
+    private static let blockedNames: Set<Substring> = [
+        "SourcePackages", "checkouts", "Archives", "ArchiveIntermediates",
+        "Settings", "Pods", "Products", "Carthage", "node_modules"
+    ]
+
+    private static func isSafeBuildComponent(_ name: Substring, requireBuildSuffix: Bool) -> Bool {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.hasPrefix("-"), !blockedNames.contains(name),
+              name.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                      || [32, 43, 45, 46, 95].contains($0)
+              })
+        else { return false }
+        if requireBuildSuffix {
+            return name.hasSuffix(".build") && name.count > ".build".count
+        }
+        return true
     }
 
     private static func isProjectFolder(_ name: Substring) -> Bool {

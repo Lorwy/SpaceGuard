@@ -21,8 +21,10 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         let pcm: URL
         let index: URL
         let intermediates: URL
+        let objectsNormal: URL
         let objectFile: URL
         let productsFile: URL
+        let xcBuildPrior: URL
         let checkout: URL
         let inventory: XcodeCacheInventory
 
@@ -35,27 +37,20 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             project = root.appendingPathComponent("Fixture-abcdefghijklmnopqrstuvwxyzab")
             index = project.appendingPathComponent("Index.noindex")
             intermediates = project.appendingPathComponent("Build/Intermediates.noindex")
-            objectFile = intermediates.appendingPathComponent("Fixture.build/Debug/Fixture.build/Objects-normal/arm64/Main.o")
+            objectsNormal = intermediates.appendingPathComponent("Fixture.build/Debug/Fixture.build/Objects-normal")
+            objectFile = objectsNormal.appendingPathComponent("arm64/Main.o")
             productsFile = project.appendingPathComponent("Build/Products/Debug/Fixture.txt")
+            xcBuildPrior = intermediates.appendingPathComponent("XCBuildData/prior-build-descriptions.txt")
             checkout = project.appendingPathComponent("SourcePackages/checkouts/user.swift")
             inventory = try XCTUnwrap(XcodeCacheInventory(fixture: home, age: 0))
             try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
-            let precompiledHeader = intermediates.appendingPathComponent("PrecompiledHeaders/Shared-ABC123/Prefix.pch")
-            let explicitModule = intermediates.appendingPathComponent("ExplicitPrecompiledModules/Core-ABC123.pcm")
-            let explicitTimestamp = intermediates.appendingPathComponent("ExplicitPrecompiledModules/modules.timestamp")
-            let swiftExplicitTimestamp = intermediates.appendingPathComponent("SwiftExplicitPrecompiledModules/modules.timestamp")
             let eagerTBD = intermediates.appendingPathComponent("EagerLinkingTBDs/Debug/Fixture.tbd")
-            let moduleMap = intermediates.appendingPathComponent("GeneratedModuleMaps/Fixture.modulemap")
+            let explicitTimestamp = intermediates.appendingPathComponent("ExplicitPrecompiledModules/modules.timestamp")
             let buildDB = intermediates.appendingPathComponent("XCBuildData/build.db")
-            let xcBuildManifest = intermediates.appendingPathComponent("XCBuildData/59c762d1c3fe27da68aa2e30c250c2f5.xcbuilddata/manifest.json")
-            let xcBuildAttach = intermediates.appendingPathComponent("XCBuildData/59c762d1c3fe27da68aa2e30c250c2f5.xcbuilddata/attachments/ad58f972b10089a135f82b04a4fae940")
-            let pifEntry = intermediates.appendingPathComponent("XCBuildData/PIFCache/target/0123abcd@v11_hash=4567ef")
-            let pifWorkspace = intermediates.appendingPathComponent("XCBuildData/PIFCache/workspace/WORKSPACE@v11_hash=(null)_subobjects=829f969eb013a8f55edce1ce0d660218-json")
             for file in [
                 pcm, checkout, index.appendingPathComponent("DataStore/v5/records/AB/Fixture.swift-12345AB"),
-                objectFile, precompiledHeader, explicitModule, explicitTimestamp, swiftExplicitTimestamp,
-                eagerTBD, moduleMap, buildDB, xcBuildManifest, xcBuildAttach, pifEntry, pifWorkspace, productsFile
+                objectFile, eagerTBD, explicitTimestamp, buildDB, xcBuildPrior, productsFile
             ] {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(repeating: 71, count: 16_384).write(to: file, options: .withoutOverwriting)
@@ -67,7 +62,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         let f = try Sample()
         defer { try? FileManager.default.removeItem(at: f.home) }
         let rows = try f.inventory.scan()
-        XCTAssertEqual(Set(rows.map(\.path)), [f.modules.path, f.index.path, f.intermediates.path])
+        XCTAssertEqual(Set(rows.map(\.path)), [f.modules.path, f.index.path, f.objectsNormal.path])
         XCTAssertTrue(rows.allSatisfy { ($0.evidence?.allocated ?? 0) >= 16_384 })
         let normalAge = try XCTUnwrap(XcodeCacheInventory(fixture: f.home))
         XCTAssertTrue(try normalAge.scan().allSatisfy { $0.evidence == nil })
@@ -82,14 +77,14 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         let pointer = f.modules.appendingPathComponent("Unsafe-XCODE123.pcm")
         try FileManager.default.createSymbolicLink(at: pointer, withDestinationURL: f.checkout)
         try FileManager.default.createDirectory(at: f.index.appendingPathComponent(".git"), withIntermediateDirectories: false)
-        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.intermediates.path }.allSatisfy { $0.evidence == nil })
+        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.objectsNormal.path }.allSatisfy { $0.evidence == nil })
         try FileManager.default.removeItem(at: pointer)
         try FileManager.default.linkItem(at: f.checkout, to: pointer)
-        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.intermediates.path }.allSatisfy { $0.evidence == nil })
+        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.objectsNormal.path }.allSatisfy { $0.evidence == nil })
         try FileManager.default.removeItem(at: pointer)
         try FileManager.default.createDirectory(at: f.modules.appendingPathComponent("SourcePackages/checkouts"),
                                                 withIntermediateDirectories: true)
-        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.intermediates.path }.allSatisfy { $0.evidence == nil })
+        XCTAssertTrue(try f.inventory.scan().filter { $0.path != f.objectsNormal.path }.allSatisfy { $0.evidence == nil })
     }
 
     func testNoSelectionCancelStaleAndLedgerRefusal() async throws {
@@ -184,63 +179,61 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         }
     }
 
-    func testIntermediatesIsolationAgeUnknownFilesAndUnsafeBuildParent() async throws {
+    func testBuildObjectsIsolationAgeUnknownFilesAndUnsafeAncestors() async throws {
         let f = try Sample()
         defer { try? FileManager.default.removeItem(at: f.home) }
         let rows = try f.inventory.scan()
-        let inter = try XCTUnwrap(rows.first { $0.path == f.intermediates.path })
-        XCTAssertEqual(inter.kind, .buildIntermediates)
-        let proof = try XCTUnwrap(inter.evidence)
+        let objRow = try XCTUnwrap(rows.first { $0.path == f.objectsNormal.path })
+        XCTAssertEqual(objRow.kind, .buildObjects)
+        let proof = try XCTUnwrap(objRow.evidence)
         XCTAssertTrue(f.inventory.unchanged(proof))
-        XCTAssertFalse(rows.contains { $0.path.contains("/Products") })
+        XCTAssertFalse(rows.contains { $0.path.contains("/Products") || $0.path.contains("/XCBuildData") })
 
-        // 15 分钟冷却窗拦截近期变更的编译中间产物。
+        // 15 分钟冷却窗拦截近期变更的编译对象目录。
         let normalAge = try XCTUnwrap(XcodeCacheInventory(fixture: f.home))
-        XCTAssertNil(try normalAge.scan().first { $0.path == f.intermediates.path }?.evidence)
+        XCTAssertNil(try normalAge.scan().first { $0.path == f.objectsNormal.path }?.evidence)
 
         // 未知文件或禁止目录使整项候选 evidence == nil。
         let unknownFiles = [
-            f.intermediates.appendingPathComponent("notes.txt"),
-            f.intermediates.appendingPathComponent("Fixture.build/Debug/Fixture.build/Objects-normal/arm64/user.swift"),
-            f.intermediates.appendingPathComponent("XCBuildData/personal.json")
+            f.objectsNormal.appendingPathComponent("notes.txt"),
+            f.objectsNormal.appendingPathComponent("arm64/user.swift")
         ]
         for bad in unknownFiles {
             try Data("bad".utf8).write(to: bad, options: .withoutOverwriting)
-            XCTAssertNil(try f.inventory.scan().first { $0.path == f.intermediates.path }?.evidence)
+            XCTAssertNil(try f.inventory.scan().first { $0.path == f.objectsNormal.path }?.evidence)
             try FileManager.default.removeItem(at: bad)
         }
 
-        let archiveDir = f.intermediates.appendingPathComponent("ArchiveIntermediates")
+        let archiveDir = f.objectsNormal.appendingPathComponent("ArchiveIntermediates")
         try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: false)
-        XCTAssertNil(try f.inventory.scan().first { $0.path == f.intermediates.path }?.evidence)
+        XCTAssertNil(try f.inventory.scan().first { $0.path == f.objectsNormal.path }?.evidence)
         try FileManager.default.removeItem(at: archiveDir)
 
         // 可执行位、软链与硬链均拒绝。
         XCTAssertEqual(chmod(f.objectFile.path, 0o755), 0)
-        XCTAssertNil(try f.inventory.scan().first { $0.path == f.intermediates.path }?.evidence)
+        XCTAssertNil(try f.inventory.scan().first { $0.path == f.objectsNormal.path }?.evidence)
         XCTAssertEqual(chmod(f.objectFile.path, 0o644), 0)
 
-        let linkTarget = f.intermediates.appendingPathComponent("XCBuildData/link-build.db")
+        let linkTarget = f.objectsNormal.appendingPathComponent("arm64/link-Main.o")
         try FileManager.default.createSymbolicLink(at: linkTarget, withDestinationURL: f.productsFile)
-        XCTAssertNil(try f.inventory.scan().first { $0.path == f.intermediates.path }?.evidence)
+        XCTAssertNil(try f.inventory.scan().first { $0.path == f.objectsNormal.path }?.evidence)
         try FileManager.default.removeItem(at: linkTarget)
 
         try FileManager.default.linkItem(at: f.productsFile, to: linkTarget)
-        XCTAssertNil(try f.inventory.scan().first { $0.path == f.intermediates.path }?.evidence)
+        XCTAssertNil(try f.inventory.scan().first { $0.path == f.objectsNormal.path }?.evidence)
         try FileManager.default.removeItem(at: linkTarget)
 
-        // Build 父目录组可写时 fail-closed（保留 rows 记录但 evidence == nil）。
+        // Build / Intermediates.noindex 祖先组可写时 fail-closed（不交付 evidence）。
         let buildDir = f.intermediates.deletingLastPathComponent()
         XCTAssertEqual(chmod(buildDir.path, 0o775), 0)
-        let unsafeRow = try XCTUnwrap(try f.inventory.scan().first { $0.path == f.intermediates.path })
-        XCTAssertNil(unsafeRow.evidence)
+        XCTAssertTrue(try f.inventory.scan().filter { $0.kind == .buildObjects }.allSatisfy { $0.evidence == nil })
         XCTAssertEqual(chmod(buildDir.path, 0o755), 0)
 
         // 通过正式控制器选定后若文件发生变化，confirm 返回 .retained 并保留原文件。
         let model = DeveloperCacheCleanupController(inventory: f.inventory, support: f.support)
         await model.scan()
         if model.phase == .busy { throw XCTSkip("Xcode 正在运行，按生产要求禁选") }
-        let readyRow = try XCTUnwrap(model.rows.first { $0.path == f.intermediates.path })
+        let readyRow = try XCTUnwrap(model.rows.first { $0.path == f.objectsNormal.path })
         model.select(readyRow.id, checked: true)
         model.review(readyRow.id)
         let token = try XCTUnwrap(model.prompt?.manifest.id)
@@ -250,13 +243,16 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.objectFile.path))
     }
 
-    func testTransactionRejectsBuildRootProductsAndDeepSubpaths() async throws {
+    func testTransactionRejectsOutOfScopePaths() async throws {
         let f = try Sample()
         defer { try? FileManager.default.removeItem(at: f.home) }
         let buildDir = f.intermediates.deletingLastPathComponent()
         let productsDir = buildDir.appendingPathComponent("Products")
-        let subBuildDir = f.intermediates.appendingPathComponent("Fixture.build")
-        for forbidden in [buildDir, productsDir, subBuildDir] {
+        let xcBuildDir = f.intermediates.appendingPathComponent("XCBuildData")
+        let projectBuildDir = f.intermediates.appendingPathComponent("Fixture.build")
+        let targetBuildDir = f.objectsNormal.deletingLastPathComponent()
+        let archDir = f.objectsNormal.appendingPathComponent("arm64")
+        for forbidden in [buildDir, productsDir, f.intermediates, xcBuildDir, projectBuildDir, targetBuildDir, archDir] {
             var info = stat()
             XCTAssertEqual(lstat(forbidden.path, &info), 0)
             var parentInfo = stat()
@@ -287,7 +283,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         }
     }
 
-    func testRealSingleIntermediatesViaController() async throws {
+    func testRealSingleBuildObjectsViaController() async throws {
         guard ProcessInfo.processInfo.environment["SG471_OPT_IN_DISPOSABLE_TRASH"] == "1"
         else { throw XCTSkip("仅在明确启用的一次性临时目录实测中使用系统废纸篓") }
         let f = try Sample()
@@ -295,7 +291,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         let model = DeveloperCacheCleanupController(inventory: f.inventory, support: f.support)
         await model.scan()
         XCTAssertEqual(model.phase, .ready)
-        let selected = try XCTUnwrap(model.rows.first { $0.path == f.intermediates.path })
+        let selected = try XCTUnwrap(model.rows.first { $0.path == f.objectsNormal.path })
         let original = try XCTUnwrap(selected.evidence?.item.identity.fileID)
         var info = stat()
         XCTAssertEqual(lstat(f.productsFile.path, &info), 0)
@@ -303,19 +299,20 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         model.select(selected.id, checked: true)
         model.review(selected.id)
         let prompt = try XCTUnwrap(model.prompt)
-        XCTAssertEqual(prompt.manifest.items.map(\.canonicalPath), [f.intermediates.path])
+        XCTAssertEqual(prompt.manifest.items.map(\.canonicalPath), [f.objectsNormal.path])
         await model.confirm(prompt.manifest.id)
         XCTAssertEqual(model.phase, .moved)
         let target = try XCTUnwrap(model.destination)
         XCTAssertEqual(lstat(target, &info), 0)
         XCTAssertEqual(info.st_ino, original)
-        XCTAssertEqual(lstat(f.intermediates.path, &info), -1)
+        XCTAssertEqual(lstat(f.objectsNormal.path, &info), -1)
         XCTAssertEqual(errno, ENOENT)
         XCTAssertEqual(lstat(f.productsFile.path, &info), 0)
         XCTAssertEqual(info.st_ino, keepProduct)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.xcBuildPrior.path))
     }
 
-    func testIntermediatesRowRendersBilingualLabelOffscreen() async throws {
+    func testBuildObjectsRowRendersBilingualLabelOffscreen() async throws {
         let f = try Sample()
         defer { try? FileManager.default.removeItem(at: f.home) }
         let model = DeveloperCacheCleanupController(inventory: f.inventory, support: f.support)
@@ -338,7 +335,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             try VNImageRequestHandler(cgImage: cgImage).perform([ocr])
             let text = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }
                 .joined().filter { !$0.isWhitespace }.lowercased()
-            XCTAssertTrue(text.contains(english ? "buildintermediates" : "编译中间产物"), text)
+            XCTAssertTrue(text.contains(english ? "compiledobjectcache" : "编译对象缓存"), text)
             XCTAssertTrue(text.contains(english ? "rebuiltduringnextbuild" : "下次构建时重建"), text)
         }
     }
@@ -397,31 +394,35 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             return
         }
 
-        let intermediatesPath = projectDerived.appendingPathComponent("Build/Intermediates.noindex").path
-        XCTAssertTrue(FileManager.default.fileExists(atPath: intermediatesPath))
+        let expectedObjectsPath = projectDerived.appendingPathComponent(
+            "Build/Intermediates.noindex/Probe.build/Debug/Probe.build/Objects-normal"
+        ).path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expectedObjectsPath))
 
         // 1. 冷却期内默认 age=900 必须不可选。
         let cooled = try XCTUnwrap(XcodeCacheInventory(fixture: home))
-        let cooledRow = try XCTUnwrap(try cooled.scan().first { $0.path == intermediatesPath })
-        XCTAssertEqual(cooledRow.kind, .buildIntermediates)
+        let cooledRow = try XCTUnwrap(try cooled.scan().first { $0.path == expectedObjectsPath })
+        XCTAssertEqual(cooledRow.kind, .buildObjects)
         XCTAssertNil(cooledRow.evidence)
 
-        // 2. 冷却期满足后（age: 0），未删减的真实 xcodebuild 输出必须可核验并可选，且不含 Build/Products。
+        // 2. 冷却期满足后（age: 0），未删减的真实 xcodebuild 产出的 Objects-normal 必须可核验并可选，
+        // 且绝不列出 Build/Products 或 XCBuildData。
         let readyInventory = try XCTUnwrap(XcodeCacheInventory(fixture: home, age: 0))
         let rows = try readyInventory.scan()
-        XCTAssertFalse(rows.contains { $0.path.contains("/Products") })
-        let interRow = try XCTUnwrap(rows.first { $0.path == intermediatesPath })
-        XCTAssertEqual(interRow.kind, .buildIntermediates)
-        let evidence = try XCTUnwrap(interRow.evidence, "真实 xcodebuild 输出存在未覆盖产物，需检查 \(intermediatesPath)")
+        XCTAssertFalse(rows.contains { $0.path.contains("/Products") || $0.path.contains("/XCBuildData") })
+        let objRow = try XCTUnwrap(rows.first { $0.path == expectedObjectsPath })
+        XCTAssertEqual(objRow.kind, .buildObjects)
+        let children = (try? FileManager.default.subpathsOfDirectory(atPath: expectedObjectsPath)) ?? []
+        let evidence = try XCTUnwrap(objRow.evidence, "Objects-normal 存在未覆盖产物：\(children)")
         XCTAssertGreaterThan(evidence.allocated, 0)
         XCTAssertTrue(readyInventory.unchanged(evidence))
 
         // 3. 插入未知文件后整项立即不可选，移除后恢复。
-        let unknown = URL(fileURLWithPath: intermediatesPath).appendingPathComponent("notes.txt")
+        let unknown = URL(fileURLWithPath: expectedObjectsPath).appendingPathComponent("notes.txt")
         try Data("unknown".utf8).write(to: unknown, options: .withoutOverwriting)
-        XCTAssertNil(try readyInventory.scan().first { $0.path == intermediatesPath }?.evidence)
+        XCTAssertNil(try readyInventory.scan().first { $0.path == expectedObjectsPath }?.evidence)
         try FileManager.default.removeItem(at: unknown)
-        XCTAssertNotNil(try readyInventory.scan().first { $0.path == intermediatesPath }?.evidence)
+        XCTAssertNotNil(try readyInventory.scan().first { $0.path == expectedObjectsPath }?.evidence)
     }
 }
 #endif
