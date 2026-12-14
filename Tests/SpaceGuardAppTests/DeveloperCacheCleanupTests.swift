@@ -394,10 +394,16 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             return
         }
 
-        let expectedObjectsPath = projectDerived.appendingPathComponent(
-            "Build/Intermediates.noindex/Probe.build/Debug/Probe.build/Objects-normal"
-        ).path
-        XCTAssertTrue(FileManager.default.fileExists(atPath: expectedObjectsPath))
+        // 从真实构建结果独立枚举定位 Objects-normal 目录，不写死 Target 目录名（兼容 Xcode 26.2 Probe.build 与 27.3 Probe-p.build）。
+        let intermediatesDir = projectDerived.appendingPathComponent("Build/Intermediates.noindex")
+        let allSubpaths = try FileManager.default.subpathsOfDirectory(atPath: intermediatesDir.path)
+        let foundObjects = allSubpaths
+            .filter { $0.hasSuffix("/Objects-normal") }
+            .map { intermediatesDir.appendingPathComponent($0).path }
+        XCTAssertEqual(foundObjects.count, 1, "期望唯一 Objects-normal，实际：\(foundObjects)")
+        let expectedObjectsPath = try XCTUnwrap(foundObjects.first)
+        let objectChildren = try FileManager.default.subpathsOfDirectory(atPath: expectedObjectsPath)
+        XCTAssertTrue(objectChildren.contains { $0.hasSuffix(".o") }, "应包含真实 .o 编译产物：\(objectChildren)")
 
         // 1. 冷却期内默认 age=900 必须不可选。
         let cooled = try XCTUnwrap(XcodeCacheInventory(fixture: home))
@@ -412,8 +418,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         XCTAssertFalse(rows.contains { $0.path.contains("/Products") || $0.path.contains("/XCBuildData") })
         let objRow = try XCTUnwrap(rows.first { $0.path == expectedObjectsPath })
         XCTAssertEqual(objRow.kind, .buildObjects)
-        let children = (try? FileManager.default.subpathsOfDirectory(atPath: expectedObjectsPath)) ?? []
-        let evidence = try XCTUnwrap(objRow.evidence, "Objects-normal 存在未覆盖产物：\(children)")
+        let evidence = try XCTUnwrap(objRow.evidence, "Objects-normal 存在未覆盖产物：\(objectChildren)")
         XCTAssertGreaterThan(evidence.allocated, 0)
         XCTAssertTrue(readyInventory.unchanged(evidence))
 
@@ -423,6 +428,66 @@ final class DeveloperCacheCleanupTests: XCTestCase {
         XCTAssertNil(try readyInventory.scan().first { $0.path == expectedObjectsPath }?.evidence)
         try FileManager.default.removeItem(at: unknown)
         XCTAssertNotNil(try readyInventory.scan().first { $0.path == expectedObjectsPath }?.evidence)
+    }
+
+    func testBuildObjectsBudgetOverflowPreservesLegacyCategoriesAndMarksIncomplete() async throws {
+        let f = try Sample()
+        defer { try? FileManager.default.removeItem(at: f.home) }
+        for targetName in ["Alpha", "Beta", "Gamma"] {
+            let file = f.intermediates.appendingPathComponent(
+                "Fixture.build/Debug/\(targetName).build/Objects-normal/arm64/\(targetName).o"
+            )
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 71, count: 16_384).write(to: file, options: .withoutOverwriting)
+        }
+
+        // A. 对象行数超限：旧模块缓存与索引仍完整可选，对象类别明确标记不完整且不超过上限。
+        let rowLimited = try XCTUnwrap(XcodeCacheInventory(fixture: f.home, age: 0, objectRowLimit: 1))
+        let rowOut = try rowLimited.scanDetailed()
+        XCTAssertTrue(rowOut.buildObjectsIncomplete)
+        XCTAssertNotNil(rowOut.rows.first { $0.path == f.modules.path }?.evidence)
+        XCTAssertNotNil(rowOut.rows.first { $0.path == f.index.path }?.evidence)
+        XCTAssertLessThanOrEqual(rowOut.rows.filter { $0.kind == .buildObjects }.count, 1)
+
+        // B. 对象树节点预算耗尽：旧类别仍完整可选，且不返回任何漏验而可执行的对象行。
+        let treeLimited = try XCTUnwrap(XcodeCacheInventory(fixture: f.home, age: 0, objectTreeLimit: 1))
+        let treeOut = try treeLimited.scanDetailed()
+        XCTAssertTrue(treeOut.buildObjectsIncomplete)
+        XCTAssertNotNil(treeOut.rows.first { $0.path == f.modules.path }?.evidence)
+        XCTAssertNotNil(treeOut.rows.first { $0.path == f.index.path }?.evidence)
+        XCTAssertTrue(treeOut.rows.filter { $0.kind == .buildObjects }.allSatisfy { $0.evidence == nil })
+
+        // C. 对象枚举预算超限：旧类别仍完整可选，对象类别标记不完整。
+        let scanLimited = try XCTUnwrap(XcodeCacheInventory(fixture: f.home, age: 0, objectScanLimit: 2))
+        let scanOut = try scanLimited.scanDetailed()
+        XCTAssertTrue(scanOut.buildObjectsIncomplete)
+        XCTAssertNotNil(scanOut.rows.first { $0.path == f.modules.path }?.evidence)
+        XCTAssertNotNil(scanOut.rows.first { $0.path == f.index.path }?.evidence)
+
+        // D. 控制器与视图中英文离屏渲染正确展示不完整提示与旧类别行。
+        let model = DeveloperCacheCleanupController(inventory: rowLimited, support: f.support)
+        await model.scan()
+        if model.phase == .busy { throw XCTSkip("Xcode 正在运行，跳过就绪视图渲染") }
+        XCTAssertEqual(model.phase, .ready)
+        XCTAssertTrue(model.buildObjectsIncomplete)
+        for english in [false, true] {
+            let renderer = ImageRenderer(
+                content: DeveloperCacheCleanupView(english: english, model: model)
+                    .frame(width: 720, alignment: .leading)
+                    .environment(\.colorScheme, .light)
+                    .background(Color.white)
+            )
+            renderer.scale = 3.0
+            let cgImage = try XCTUnwrap(renderer.cgImage)
+            let ocr = VNRecognizeTextRequest()
+            ocr.recognitionLanguages = english ? ["en-US"] : ["zh-Hans", "en-US"]
+            ocr.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: cgImage).perform([ocr])
+            let text = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .joined().filter { !$0.isWhitespace }.lowercased()
+            XCTAssertTrue(text.contains(english ? "listispartial" : "列表不完整"), text)
+            XCTAssertTrue(text.contains(english ? "modulecache" : "模块缓存"), text)
+        }
     }
 }
 #endif

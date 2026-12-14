@@ -15,6 +15,11 @@ package struct XcodeCacheInventory: Sendable {
         package let evidence: Evidence?
     }
 
+    package struct ScanOutput: Sendable {
+        package let rows: [Row]
+        package let buildObjectsIncomplete: Bool
+    }
+
     package struct Evidence: Sendable, Equatable {
         package let item: OperationManifestItem
         package let parent: FileIdentity
@@ -45,40 +50,61 @@ package struct XcodeCacheInventory: Sendable {
 
     package let home: String
     private let age: TimeInterval
+    private let objectRowLimit: Int
+    private let objectScanLimit: Int
+    private let objectTreeLimit: Int
     private var root: String { home + "/Library/Developer/Xcode/DerivedData" }
     private static let flags = O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | O_RDONLY
 
     package init() {
         home = FileManager.default.homeDirectoryForCurrentUser.path
         age = 900
+        objectRowLimit = 128
+        objectScanLimit = 2048
+        objectTreeLimit = 120_000
     }
 
     #if DEBUG
-    package init?(fixture: URL, age: TimeInterval = 900) {
+    package init?(
+        fixture: URL, age: TimeInterval = 900,
+        objectRowLimit: Int = 128, objectScanLimit: Int = 2048, objectTreeLimit: Int = 120_000
+    ) {
         let prefix = "/private/tmp/SG471-"
         guard fixture.path.hasPrefix(prefix), UUID(uuidString: String(fixture.path.dropFirst(prefix.count))) != nil,
-              age >= 0 else { return nil }
+              age >= 0, objectRowLimit >= 1, objectScanLimit >= 1, objectTreeLimit >= 1 else { return nil }
         home = fixture.path
         self.age = age
+        self.objectRowLimit = objectRowLimit
+        self.objectScanLimit = objectScanLimit
+        self.objectTreeLimit = objectTreeLimit
     }
     #endif
 
-    /// 根读取不全、超预算时不交付任何可执行清单。无关工程目录的内容从不遍历。
+    /// 根读取不全、超预算时不交付任何可执行清单。新增编译对象类别独立预算，不拖垮原有模块和索引清理。
     package func scan() throws -> [Row] {
+        try scanDetailed().rows
+    }
+
+    package func scanDetailed() throws -> ScanOutput {
         try DatalessPolicyGuard.withMaterializationDisabled {
-            var rows: [Row] = []
-            var remaining = 120_000
+            var legacyRows: [Row] = []
+            var objectRows: [Row] = []
+            var legacyRemaining = 120_000
+            var objectTreeRemaining = objectTreeLimit
+            var objectScanCount = 0
+            var objectsIncomplete = false
             let fd = Darwin.open(root, Self.flags)
             guard fd >= 0 else { throw SpaceGuardError.permissionDenied(path: root, errnoCode: errno) }
             defer { _ = Darwin.close(fd) }
             guard let original = Self.directory(fd, path: root) else { throw SpaceGuardError.cancelled }
-            var count = 0
+            var legacyCount = 0
             let ok = Self.enumerate(fd) { name, _ in
-                count += 1
-                guard count <= 2048 else { return false }
-                var candidates: [(String, Kind)] = []
+                legacyCount += 1
+                guard legacyCount <= 2048 else { return false }
+                var legacyCandidates: [(String, Kind)] = []
+                var objectCandidates: [String] = []
                 if name == "ModuleCache.noindex" {
-                    candidates.append((root + "/" + name, .moduleCache))
+                    legacyCandidates.append((root + "/" + name, .moduleCache))
                 } else if Self.project(name) {
                     var info = stat()
                     guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
@@ -86,40 +112,57 @@ package struct XcodeCacheInventory: Sendable {
                     let indexTarget = projectPath + "/Index.noindex"
                     if info.st_mode & S_IFMT == S_IFDIR {
                         guard info.st_dev == original.st_dev, Self.safe(info) else {
-                            rows.append(Row(path: indexTarget, kind: .projectIndex, evidence: nil))
-                            return rows.count <= 128
+                            guard legacyRows.count < 128 else { return false }
+                            legacyRows.append(Row(path: indexTarget, kind: .projectIndex, evidence: nil))
+                            return legacyRows.count <= 128
                         }
                         let project = openat(fd, name, Self.flags)
                         if project >= 0 {
                             defer { _ = Darwin.close(project) }
                             var childInfo = stat()
                             if fstatat(project, "Index.noindex", &childInfo, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
-                                candidates.append((indexTarget, .projectIndex))
+                                legacyCandidates.append((indexTarget, .projectIndex))
                             }
-                            if !collectBuildObjects(
-                                projectFD: project, projectPath: projectPath, rootDev: original.st_dev,
-                                candidates: &candidates, rows: &rows, count: &count
-                            ) { return false }
+                            if !objectsIncomplete {
+                                collectBuildObjects(
+                                    projectFD: project, projectPath: projectPath, rootDev: original.st_dev,
+                                    candidates: &objectCandidates, rows: &objectRows,
+                                    scanCount: &objectScanCount, incomplete: &objectsIncomplete
+                                )
+                            }
                         } else {
-                            candidates.append((indexTarget, .projectIndex))
+                            legacyCandidates.append((indexTarget, .projectIndex))
                         }
                     } else {
-                        candidates.append((indexTarget, .projectIndex))
+                        legacyCandidates.append((indexTarget, .projectIndex))
                     }
                 } else { return true }
-                for (target, kind) in candidates {
-                    guard rows.count < 128 else { return false }
+                for (target, kind) in legacyCandidates {
+                    guard legacyRows.count < 128 else { return false }
                     let proof = capture(target, kind: kind, rootID: Self.identity(original),
-                                        itemID: UUID(), remaining: &remaining)
-                    rows.append(Row(path: target, kind: kind, evidence: proof))
-                    guard remaining > 0 else { return false }
+                                        itemID: UUID(), remaining: &legacyRemaining)
+                    legacyRows.append(Row(path: target, kind: kind, evidence: proof))
+                    guard legacyRemaining > 0 else { return false }
                 }
-                return rows.count <= 128
+                for target in objectCandidates where !objectsIncomplete {
+                    guard objectRows.count < objectRowLimit, objectTreeRemaining > 0 else {
+                        objectsIncomplete = true
+                        break
+                    }
+                    let proof = capture(target, kind: .buildObjects, rootID: Self.identity(original),
+                                        itemID: UUID(), remaining: &objectTreeRemaining)
+                    if objectTreeRemaining <= 0 { objectsIncomplete = true }
+                    objectRows.append(Row(path: target, kind: .buildObjects, evidence: proof))
+                }
+                return legacyRows.count <= 128
             }
             guard ok, let final = Self.directory(fd, path: root), Stamp(final) == Stamp(original) else {
                 throw SpaceGuardError.cancelled
             }
-            return rows.sorted { ($0.evidence?.allocated ?? -1) > ($1.evidence?.allocated ?? -1) }
+            let sorted = (legacyRows + objectRows).sorted {
+                ($0.evidence?.allocated ?? -1) > ($1.evidence?.allocated ?? -1)
+            }
+            return ScanOutput(rows: sorted, buildObjectsIncomplete: objectsIncomplete)
         }
     }
 
@@ -179,18 +222,27 @@ package struct XcodeCacheInventory: Sendable {
         return childFD >= 0 ? .opened(childFD) : .unsafe
     }
 
+    private func appendUnsafeObjectRow(_ path: String, rows: inout [Row], incomplete: inout Bool) -> Bool {
+        guard rows.count < objectRowLimit else {
+            incomplete = true
+            return false
+        }
+        rows.append(Row(path: path, kind: .buildObjects, evidence: nil))
+        return true
+    }
+
     private func collectBuildObjects(
         projectFD: Int32, projectPath: String, rootDev: dev_t,
-        candidates: inout [(String, Kind)], rows: inout [Row], count: inout Int
-    ) -> Bool {
+        candidates: inout [String], rows: inout [Row], scanCount: inout Int, incomplete: inout Bool
+    ) {
         let buildPath = projectPath + "/Build"
         let buildFD: Int32
         switch openSafeSubdir(parentFD: projectFD, name: "Build", rootDev: rootDev) {
-        case .absent: return true
-        case .error: return false
+        case .absent: return
+        case .error: incomplete = true; return
         case .unsafe:
-            rows.append(Row(path: buildPath + "/Intermediates.noindex", kind: .buildObjects, evidence: nil))
-            return rows.count <= 128
+            _ = appendUnsafeObjectRow(buildPath + "/Intermediates.noindex", rows: &rows, incomplete: &incomplete)
+            return
         case .opened(let fd): buildFD = fd
         }
         defer { _ = Darwin.close(buildFD) }
@@ -198,74 +250,76 @@ package struct XcodeCacheInventory: Sendable {
         let interPath = buildPath + "/Intermediates.noindex"
         let interFD: Int32
         switch openSafeSubdir(parentFD: buildFD, name: "Intermediates.noindex", rootDev: rootDev) {
-        case .absent: return true
-        case .error: return false
+        case .absent: return
+        case .error: incomplete = true; return
         case .unsafe:
-            rows.append(Row(path: interPath, kind: .buildObjects, evidence: nil))
-            return rows.count <= 128
+            _ = appendUnsafeObjectRow(interPath, rows: &rows, incomplete: &incomplete)
+            return
         case .opened(let fd): interFD = fd
         }
         defer { _ = Darwin.close(interFD) }
 
-        return Self.enumerate(interFD) { buildName, _ in
-            count += 1
-            guard count <= 2048 else { return false }
+        let finished = Self.enumerate(interFD) { buildName, _ in
+            scanCount += 1
+            guard scanCount <= objectScanLimit else { incomplete = true; return false }
             guard Tree.safeBuildComponent(buildName, requireBuildSuffix: true),
                   !Tree.blockedNames.contains(buildName) else { return true }
             let buildFolderPath = interPath + "/" + buildName
             let cfgParentFD: Int32
             switch openSafeSubdir(parentFD: interFD, name: buildName, rootDev: rootDev) {
             case .absent: return true
-            case .error: return false
+            case .error: incomplete = true; return false
             case .unsafe:
-                rows.append(Row(path: buildFolderPath, kind: .buildObjects, evidence: nil))
-                return rows.count <= 128
+                return appendUnsafeObjectRow(buildFolderPath, rows: &rows, incomplete: &incomplete)
             case .opened(let fd): cfgParentFD = fd
             }
             defer { _ = Darwin.close(cfgParentFD) }
 
             return Self.enumerate(cfgParentFD) { configName, _ in
-                count += 1
-                guard count <= 2048 else { return false }
+                scanCount += 1
+                guard scanCount <= objectScanLimit else { incomplete = true; return false }
                 guard Tree.safeBuildComponent(configName, requireBuildSuffix: false),
                       !Tree.blockedNames.contains(configName) else { return true }
                 let configPath = buildFolderPath + "/" + configName
                 let targetParentFD: Int32
                 switch openSafeSubdir(parentFD: cfgParentFD, name: configName, rootDev: rootDev) {
                 case .absent: return true
-                case .error: return false
+                case .error: incomplete = true; return false
                 case .unsafe:
-                    rows.append(Row(path: configPath, kind: .buildObjects, evidence: nil))
-                    return rows.count <= 128
+                    return appendUnsafeObjectRow(configPath, rows: &rows, incomplete: &incomplete)
                 case .opened(let fd): targetParentFD = fd
                 }
                 defer { _ = Darwin.close(targetParentFD) }
 
                 return Self.enumerate(targetParentFD) { targetName, _ in
-                    count += 1
-                    guard count <= 2048 else { return false }
+                    scanCount += 1
+                    guard scanCount <= objectScanLimit else { incomplete = true; return false }
                     guard Tree.safeBuildComponent(targetName, requireBuildSuffix: true),
                           !Tree.blockedNames.contains(targetName) else { return true }
                     let targetPath = configPath + "/" + targetName
                     let targetFD: Int32
                     switch openSafeSubdir(parentFD: targetParentFD, name: targetName, rootDev: rootDev) {
                     case .absent: return true
-                    case .error: return false
+                    case .error: incomplete = true; return false
                     case .unsafe:
-                        rows.append(Row(path: targetPath + "/Objects-normal", kind: .buildObjects, evidence: nil))
-                        return rows.count <= 128
+                        return appendUnsafeObjectRow(targetPath + "/Objects-normal", rows: &rows, incomplete: &incomplete)
                     case .opened(let fd): targetFD = fd
                     }
                     defer { _ = Darwin.close(targetFD) }
 
                     var objInfo = stat()
                     if fstatat(targetFD, "Objects-normal", &objInfo, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
-                        candidates.append((targetPath + "/Objects-normal", .buildObjects))
+                        if rows.count + candidates.count >= objectRowLimit {
+                            incomplete = true
+                            return false
+                        }
+                        candidates.append(targetPath + "/Objects-normal")
                     }
                     return true
                 }
             }
         }
+        if !finished { incomplete = true }
     }
 
     private func ancestorPaths(for path: String, kind: Kind) -> [String]? {

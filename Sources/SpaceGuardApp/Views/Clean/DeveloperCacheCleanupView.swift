@@ -56,6 +56,13 @@ struct DeveloperCacheCleanupView: View {
     @ViewBuilder private var result: some View {
         switch model.phase {
         case .ready:
+            if model.buildObjectsIncomplete {
+                Text(english ? "Compiled object folders exceeded the scan limit. The list is partial; unverified folders are kept."
+                     : "编译对象目录超出本次扫描上限，列表不完整；未完整核验的目录已保留禁选。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if model.rows.isEmpty {
                 Text(english ? "No supported module, index or compiled object folder found."
                      : "没有发现支持的模块、索引或编译对象目录。")
