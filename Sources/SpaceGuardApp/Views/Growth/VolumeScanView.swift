@@ -160,7 +160,7 @@ struct VolumeScanView: View {
             Text(label("磁盘空间用在哪里？", "What takes up space?")).font(.title2.bold())
             Text(label("只读所选本地卷的元数据。启动盘仅统计数据卷，不含只读系统卷。深层占用归入最后一层，不读取文件内容。",
                        "Local metadata only. Startup disk counts the Data volume, not read-only system files. Deeper usage rolls up at the chosen level. No file contents."))
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.secondary)
             HStack {
                 Button(label("启动盘 · 数据卷", "Startup · Data")) {
                     choose(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
@@ -208,7 +208,7 @@ struct VolumeScanView: View {
             }
             Text(label("可先扫描能访问的范围。需要更多覆盖时，在系统设置中允许 SpaceGuard，按系统提示重开后重新扫描。授权不等于所有目录都能读取。",
                        "Scan accessible locations now. For more coverage, allow SpaceGuard in Settings, reopen if prompted, then rescan. Some locations may still be unavailable."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.caption).foregroundStyle(.secondary)
             if let failure = active.failure { Text(message(failure)).foregroundStyle(.orange) }
             if let session { VolumeGrowthView(session: session, english: english, changes: $changes) }
             if changes, let summary = session?.summary, summary.compared {
