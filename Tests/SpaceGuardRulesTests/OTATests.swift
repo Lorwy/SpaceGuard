@@ -4480,3 +4480,115 @@ private actor CancelThenReturnPayloadOTAFetcher: OTAFetching {
         return payload
     }
 }
+
+/// 离线签名与固定时钟；所有路径只是规则文本，不创建或读取实际缓存。
+@Suite
+struct AppCacheDiscoveryTests {
+    private let app = "com.example.photos"
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func rule(_ id: String, leaf: String, version: String = "d1") -> [String: Any] {
+        var entry = makeRuleEntry(id: "app-cache-discovery." + id, packVersion: version,
+                                  path: "~/Library/Caches/" + leaf, scope: "exact")
+        entry["owner"] = app
+        return entry
+    }
+
+    @Test func onlySignedExactCacheLeavesSurviveLocalProtections() async throws {
+        let (directory, archive) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = Curve25519.Signing.PrivateKey()
+        let now = MutableClock(start)
+        var entries = [rule("z", leaf: app), rule("a", leaf: app), rule("render", leaf: app + ".RenderCache"),
+                       rule("r0", leaf: app + ".Readonly"), rule("r4", leaf: app + ".Protected")]
+        for (index, suffix) in ["2", ".", ".a.b", ".a/b", ".\u{0301}a", ".xx test", "._other"].enumerated() {
+            entries.append(rule("invalid\(index)", leaf: app + suffix))
+        }
+        for (key, value) in [("owner", "com.example.Photos"), ("owner", nil),
+                             ("id", "ordinary.cache"), ("id", "app-cache-discovery.")] {
+            var entry = rule("entry\(entries.count)", leaf: app + ".test\(entries.count)")
+            entry[key] = value
+            entries.append(entry)
+        }
+        var nonCache = rule("data", leaf: app + ".Data")
+        nonCache["category"] = "userData"
+        nonCache["risk"] = "R3"
+        nonCache["defaultSelected"] = false
+        entries.append(nonCache)
+        for (path, scope, type) in [("~/Library/Caches", "exact", "directory"),
+                                    ("~/Library/Caches/" + app + ".Child", "children", "directory"),
+                                    ("~/Library/Caches/" + app + ".File", "exact", "regularFile"),
+                                    ("~/Library/Caches/" + app + ".Any", "exact", "any"),
+                                    ("~/Library/Caches/com.example.Photos", "exact", "directory"),
+                                    ("~/Library/Other/" + app, "exact", "directory")] {
+            var entry = rule("selector\(entries.count)", leaf: app)
+            entry["match"] = ["path": path, "scope": scope, "entryType": type]
+            entries.append(entry)
+        }
+        let local = try RulePackParser.parse(makeRulesData(version: "l1", entries: [
+            makeRuleEntry(id: "protect", packVersion: "l1", path: "~/Library/Caches/" + app + ".Protected",
+                          scope: "exact", risk: "R4", defaultSelected: false),
+            makeRuleEntry(id: "readonly", packVersion: "l1", path: "~/Library/Caches/" + app + ".Readonly",
+                          scope: "exact", risk: "R0", defaultSelected: false)
+        ]), source: .local)
+        let expiry = start.addingTimeInterval(600)
+        let payload = try makeSignedPayload(privateKey: key, packVersion: "d1", rulesEntries: entries,
+                                            publishedAt: start, expiresAt: expiry)
+        let parsed = try RulePackParser.parse(payload.rulesData, source: .ota)
+        #expect(parsed.rules.count == entries.count)
+        let bad = OTAFetchPayload(manifestData: payload.manifestData, rulesData: payload.rulesData,
+                                  signatureData: Data(repeating: 0, count: 64))
+        let fetcher = MockOTAFetcher(payload: bad)
+        let manager = try OTAManagerActor(archiveURL: archive, homeDirectory: otaFixtureHome,
+                                          publicKey: key.publicKey, builtinPack: makeBuiltinPack(),
+                                          localPack: local, fetcher: fetcher, clock: { now.now() })
+        await #expect(throws: SpaceGuardError.self) { try await manager.applyUpdate() }
+        #expect(await manager.appCacheDiscoveryPlan(for: app).isEmpty)
+        await fetcher.setPayload(payload)
+        _ = try await manager.applyUpdate()
+        let result = await manager.appCacheDiscoveryPlan(for: app)
+        #expect(result.map(\.leafName) == [app, app + ".RenderCache"])
+        #expect(result.map(\.ruleID) == ["app-cache-discovery.a", "app-cache-discovery.render"])
+        #expect(result.allSatisfy {
+            $0.status == .unverified && $0.expiresAt == expiry && $0.source == .ota && $0.packVersion == "d1"
+        })
+        #expect(await manager.appCacheDiscoveryPlan(for: "com.example.Photos").isEmpty)
+        now.advance(by: 600)
+        #expect(await manager.appCacheDiscoveryPlan(for: app).isEmpty)
+        now.advance(by: -1)
+        #expect(await manager.appCacheDiscoveryPlan(for: app).isEmpty)
+    }
+
+    @Test func stableCapAndNoHintsDuringTransitionOrAfterRollback() async throws {
+        let (directory, archive) = try makeTempArchiveURL()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = Curve25519.Signing.PrivateKey()
+        let base = start
+        let leaves = (0..<24).map { app + ".x\($0)" }
+        let first = try makeSignedPayload(privateKey: key, packVersion: "d1",
+                                           rulesEntries: leaves.reversed().map { rule($0, leaf: $0) },
+                                           publishedAt: base, expiresAt: base.addingTimeInterval(600))
+        let fetcher = MockOTAFetcher(payload: first)
+        let manager = try OTAManagerActor(archiveURL: archive, homeDirectory: otaFixtureHome,
+                                          publicKey: key.publicKey, builtinPack: makeBuiltinPack(),
+                                          fetcher: fetcher, clock: { base.addingTimeInterval(10) })
+        _ = try await manager.applyUpdate()
+        let initial = await manager.appCacheDiscoveryPlan(for: app)
+        #expect(initial.map(\.leafName) == Array(leaves.sorted().prefix(16)))
+        let second = try makeSignedPayload(privateKey: key, packVersion: "d2",
+                                            rulesEntries: [rule("base", leaf: app, version: "d2")],
+                                            publishedAt: base.addingTimeInterval(1), expiresAt: base.addingTimeInterval(600))
+        await fetcher.setPayload(second)
+        let gate = await fetcher.armNextFetchSuspension(label: "discovery.d2")
+        defer { gate.release() }
+        let update = Task { try await manager.applyUpdate() }
+        try await gate.waitUntilEntered()
+        #expect(await manager.appCacheDiscoveryPlan(for: app).isEmpty)
+        gate.release()
+        _ = try await update.value
+        #expect(await manager.appCacheDiscoveryPlan(for: app).map(\.packVersion) == ["d2"])
+        _ = try await manager.rollbackToPrevious()
+        #expect(await manager.activeOTAVersion() == "d1")
+        #expect(await manager.appCacheDiscoveryPlan(for: app).isEmpty)
+    }
+}
