@@ -33,6 +33,86 @@ struct VolumeHistoricalComparisonTests {
         #expect(none.growing.isEmpty && none.appeared.isEmpty)
     }
 
+    @Test func rankingNeverPromotesDescendantsPastTheirParentEvidence() throws {
+        func change(_ path: String, _ evidence: DiskDepthSnapshot.Change.Evidence) -> DiskDepthSnapshot.Change {
+            .init(entry: .init(relativePath: path, identity: .init(volumeID: 1, fileID: 2),
+                               kind: .directory, allocatedBytes: 1), evidence: evidence)
+        }
+        let changes = [
+            change("", .net(100)), change("unknown", .unknown), change("unknown/child", .net(70)),
+            change("smaller", .net(-5)), change("smaller/child", .net(30)),
+            change("unchanged/new", .appeared(20)), change("new/file", .appeared(40))
+        ]
+        let deepOnly = try VolumeHistoryRanking(changes)
+        #expect(deepOnly.growing.isEmpty && deepOnly.hasDeeperGrowth)
+        #expect(deepOnly.appeared.isEmpty && deepOnly.hasDeeperAppeared)
+    }
+
+    /// 用同一卷上的真实文件和持久化快照证明另一个分支不会被挤出摘要。
+    @Test func realCompetingBranchesRemainVisibleAndKeepExactDetails() async throws {
+        let support = try temporary()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let root = support.appendingPathComponent("tree")
+        for dir in ["Projects/A/B/C", "Downloads"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(dir),
+                                                    withIntermediateDirectories: true)
+        }
+        let target = try VolumeScanTarget.withRoot(root.path, requireMount: false) { _, value in value }
+        let uuid = try #require(target.volumeUUID)
+        let history = try DiskDepthHistory(applicationSupport: support)
+        let scope = VolumeHistoryScope(target, depth: 5)
+        let project = root.appendingPathComponent("Projects/A/B/C/payload")
+        let download = root.appendingPathComponent("Downloads/payload")
+        let new = root.appendingPathComponent("new-at-root")
+        let nested = root.appendingPathComponent("Projects/A/B/C/new-below-root")
+        for file in [project, download] { try Data(repeating: 19, count: 4_096).write(to: file) }
+
+        func bytes(_ url: URL) throws -> Int64 {
+            var info = stat()
+            try #require(lstat(url.path, &info) == 0)
+            return Int64(info.st_blocks) * 512
+        }
+        func capture() async throws {
+            let report = try VolumeScan.measure(target, depth: 5, requireMount: false)
+            let batch = try DiskDepthSnapshot(
+                volumeUUID: uuid, rootIdentity: report.rootIdentity, rootPath: report.rootPath, depth: report.depth,
+                exclusionRevision: report.exclusionRevision, startedAt: report.startedAt, finishedAt: report.finishedAt,
+                rows: report.rows.map {
+                    .init(relativePath: $0.relativePath, identity: $0.identity,
+                          kind: $0.kind == .directory ? .directory : .file, allocatedBytes: $0.allocatedBytes)
+                })
+            _ = try await history.append(batch)
+        }
+        let (beforeProject, beforeDownload) = try (bytes(project), bytes(download))
+        try await capture()
+        try await Task.sleep(for: .milliseconds(10_100))
+        let mib = 1_048_576
+        for (file, count) in [(project, 16 * mib), (download, 4 * mib)] {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(repeating: 74, count: count))
+        }
+        try Data(repeating: 11, count: 32_768).write(to: new)
+        try Data(repeating: 21, count: 65_536).write(to: nested)
+        try await capture()
+
+        let snapshots = try await scope.headers(history)
+        try #require(snapshots.count == 2)
+        let diff = try await scope.compare(history, from: snapshots[1], to: snapshots[0])
+        let (projectBytes, downloadBytes, rootNew, nestedBytes) = try
+            (bytes(project) - beforeProject, bytes(download) - beforeDownload, bytes(new), bytes(nested))
+        let ranked = try VolumeHistoryRanking(diff.changes)
+        #expect(ranked.growing.map(\.entry.relativePath) == ["Projects", "Downloads"])
+        #expect(ranked.growing.map(\.evidence) == [.net(projectBytes + nestedBytes), .net(downloadBytes)])
+        #expect(diff.rootNetBytes == projectBytes + downloadBytes + rootNew + nestedBytes)
+        #expect(ranked.appeared.map(\.entry.relativePath) == ["new-at-root"])
+        #expect(ranked.hasDeeperGrowth && ranked.hasDeeperAppeared)
+        #expect(diff.changes.contains { $0.entry.relativePath == "Projects/A/B/C/payload" && $0.evidence == .net(projectBytes) })
+        #expect(diff.changes.contains { $0.entry.relativePath == "Projects/A/B/C/new-below-root" && $0.evidence == .appeared(nestedBytes) })
+        try await history.close()
+    }
+
     @Test func rejectInvalidAndOverlappingSelections() {
         let target = VolumeScanTarget(rootPath: "/Volumes/A", rootIdentity: .init(volumeID: 5, fileID: 2),
                                       volumeUUID: UUID())
@@ -146,7 +226,8 @@ struct VolumeHistoricalComparisonTests {
             let ranking = try VolumeHistoryRanking(diff.changes)
             #expect(ranking.growing.first?.entry.relativePath == dir.lastPathComponent)
             #expect(ranking.growing.first?.evidence == .net(expected))
-            #expect(ranking.appeared.first?.entry.relativePath.hasSuffix("/sample-3") == true)
+            #expect(ranking.appeared.isEmpty && ranking.hasDeeperAppeared)
+            #expect(diff.changes.contains { $0.entry.relativePath.hasSuffix("/sample-3") })
             if volume != nil { print("APFS history #\(old.id)→#\(last.id) bytes=\(expected)") }
         }
         try await history.clear()
