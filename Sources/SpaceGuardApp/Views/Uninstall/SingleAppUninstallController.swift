@@ -13,6 +13,8 @@ import SpaceGuardUninstaller
 final class SingleAppUninstallController {
     typealias Intent = SingleAppUninstallIntent
     typealias Snapshot = SelectedLocalAppPreviewController.Snapshot
+    private(set) var cacheRequest: ManualCacheRemoval?
+    private(set) var cacheOutcome: Intent.Outcome?
     private(set) var prompt: Intent.Confirmation?
     private(set) var outcome: Intent.Outcome?
     private(set) var diagnosis: UninstallAccessDiagnosis?
@@ -30,7 +32,7 @@ final class SingleAppUninstallController {
         self.support = support
     }
 
-    func request(_ preview: SelectedLocalAppPreviewController) {
+    func request(_ preview: SelectedLocalAppPreviewController, selectedCache: InstalledAppsListController? = nil) {
         guard !isSubmitting, outcome == nil, prompt == nil else { return }
         guard let selected = preview.snapshot, preview.confirmedLocation == selected.path, let support else {
             diagnosis = .preflightUnverified
@@ -46,6 +48,19 @@ final class SingleAppUninstallController {
             return
         }
         let limit = ContinuousClock.now.advanced(by: .seconds(60))
+        let cache: ManualCacheRemoval?
+        if let list = selectedCache {
+            guard list.cacheGeneration == selected.generation, let frozenCache = ManualCacheRemoval(selected: selected, preview: preview.automatic, list: list,
+                                                       applications: applications, deadline: limit) else {
+                cacheOutcome = .notExecuted
+                outcome = .notExecuted
+                return
+            }
+            cache = frozenCache
+        } else {
+            cache = nil
+        }
+        cacheRequest = cache
         let intent = Intent(denylist: HardcodedDenylist(), observe: { [weak self, weak preview, applications] in
             guard let current = preview?.snapshot,
                   preview?.confirmedLocation == current.path, current == selected else {
@@ -68,7 +83,7 @@ final class SingleAppUninstallController {
             defer {
                 if self?.intent != nil { self?.diagnosis = failure.withLock { $0 } }
             }
-            return try await Self.submit(input, applications: applications, support: support, deadline: limit) { event in
+            return try await Self.submit(input, applications: applications, support: support, deadline: limit, cache: cache) { event in
                 failure.withLock { diagnosis in
                     switch event {
                     case .installationChanged: diagnosis = .installationChanged
@@ -85,12 +100,15 @@ final class SingleAppUninstallController {
 
     func cancel(_ confirmation: Intent.Confirmation) {
         guard prompt == confirmation else { return }
+        cacheRequest = nil
         intent?.cancel(confirmation)
         intent = nil
         prompt = nil
     }
 
     func invalidate() {
+        cacheRequest = nil
+        cacheOutcome = nil
         worker?.cancel()
         intent?.invalidate()
         intent = nil
@@ -108,7 +126,12 @@ final class SingleAppUninstallController {
             await intent.confirmMoveToSystemTrash(confirmation)
             if self.intent === intent {
                 if case let .finished(result) = intent.phase {
-                    outcome = result
+                    if let cacheRequest, let support {
+                        let cacheResult = result == .movedToSystemTrash
+                            ? await Self.submitCache(cacheRequest, support: support) : Intent.Outcome.notExecuted
+                        if self.intent === intent { cacheOutcome = cacheResult }
+                    }
+                    if self.intent === intent { outcome = result }
                 } else {
                     outcome = .unknown
                 }
@@ -163,18 +186,36 @@ final class SingleAppUninstallController {
 
     private nonisolated static func submit(
         _ input: Intent.Input, applications: URL, support: URL, deadline: ContinuousClock.Instant,
-        onFailure: @escaping @Sendable (SingleAppTrashAdapter.Failure) -> Void
+        cache: ManualCacheRemoval?, onFailure: @escaping @Sendable (SingleAppTrashAdapter.Failure) -> Void
     ) async throws -> Intent.Outcome {
         let manifest = input.manifest
-        guard let parent = input.observation?.originalParent, let item = manifest.items.first,
-              !Task.isCancelled, ContinuousClock.now < deadline else { return .notExecuted }
-        let authority = AuthorizationAuthority()
+        guard let parent = input.observation?.originalParent,
+              !Task.isCancelled, ContinuousClock.now < deadline,
+              cache?.valid(appMoved: false) != false else { return .notExecuted }
         let adapter = try SingleAppTrashAdapter(manifest: manifest, parent: parent, deadline: deadline, onFailure: onFailure) {
+            guard cache?.valid(appMoved: false) != false else { throw SpaceGuardError.cancelled }
             try validate(input.selected, applications: applications)
         }
+        return try await execute(manifest: manifest, adapter: adapter, support: support,
+                                 reason: "确认仅将所选安装副本移入系统废纸篓，缓存需独立授权")
+    }
+
+    private nonisolated static func submitCache(_ cache: ManualCacheRemoval, support: URL) async -> Intent.Outcome {
+        guard cache.valid(appMoved: true) else { return .notExecuted }
+        do {
+            return try await execute(manifest: cache.manifest, adapter: ConfirmedCacheAdapter(plan: cache), support: support,
+                                     reason: "用户手动勾选并再次确认一个可能关联的缓存目录，独占归属不确定")
+        } catch { return .unknown }
+    }
+
+    private nonisolated static func execute(
+        manifest: OperationManifest, adapter: any TrashAdapting, support: URL, reason: String
+    ) async throws -> Intent.Outcome {
+        guard manifest.items.count == 1, let item = manifest.items.first else { return .notExecuted }
+        let authority = AuthorizationAuthority()
         let confirmation = RiskConfirmation(
             manifest: manifest, isR1Confirmed: true, isR2ExplicitlyConfirmed: true, isR3ExtraConfirmed: true,
-            r3ConfirmationReason: "用户再次确认仅将所选安装副本移入系统废纸篓，保留关联数据", r3ConfirmedItemCount: 1
+            r3ConfirmationReason: reason, r3ConfirmedItemCount: 1
         )
         let executor: DeletionExecutorActor
         let authorization: DeletionAuthorization
@@ -225,5 +266,35 @@ final class SingleAppUninstallController {
             }
         }
         return database
+    }
+}
+
+/// 仅在应用本体成功并持久记账后构造。候选、选择与确认阶段均不持有可执行适配器。
+private struct ConfirmedCacheAdapter: TrashAdapting {
+    let plan: ManualCacheRemoval
+
+    func moveToTrash(at verifiedPath: String) throws -> String {
+        throw SpaceGuardError.invalidPath(path: verifiedPath, reason: "不能凭路径移除可能关联的缓存")
+    }
+
+    /// 在执行器末次挂起之后复核，系统 URL API 不提供原子源身份交换保证。
+    func moveToTrash(verifiedItem: OperationManifestItem, resolvedPath: String) throws -> String {
+        let path = plan.path
+        guard plan.manifest.items == [verifiedItem], resolvedPath.utf8.elementsEqual(path.utf8),
+              verifiedItem.canonicalPath.utf8.elementsEqual(path.utf8), plan.valid(appMoved: true) else {
+            throw SpaceGuardError.toctouMismatch(path: path, reason: "缓存或安装覆盖变化")
+        }
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: URL(fileURLWithPath: path, isDirectory: true),
+                                         resultingItemURL: &destination)
+        var moved = stat()
+        var source = stat()
+        guard let url = destination as URL?, url.isFileURL, url.host?.isEmpty != false,
+              lstat(url.path, &moved) == 0, moved.st_mode & S_IFMT == S_IFDIR,
+              moved.st_ino == verifiedItem.identity.fileID, UInt64(UInt32(bitPattern: moved.st_dev)) == verifiedItem.identity.volumeID,
+              lstat(path, &source) != 0, errno == ENOENT else {
+            throw SpaceGuardError.storageError(reason: "无法核实缓存移入结果")
+        }
+        return url.path
     }
 }

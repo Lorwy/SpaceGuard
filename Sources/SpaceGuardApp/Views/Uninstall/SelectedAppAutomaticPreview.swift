@@ -10,6 +10,8 @@ struct SelectedAppAutomaticPreview: Sendable {
     let usage: AppLastUseRow
     let cache: SelectedAppCacheCandidateProbe.Outcome
 
+    private(set) var manualCache: ManualCacheEvidence? = nil
+
     static func read(_ url: URL) async throws -> Self {
         try await read(url, expected: nil)
     }
@@ -24,9 +26,7 @@ struct SelectedAppAutomaticPreview: Sendable {
     static func inspect(
         _ url: URL, spotlight: SelectedAppSpotlightReader = .init(),
         expected: AppInstallationKey? = nil,
-        probe: (AppInstallationKey) -> SelectedAppCacheCandidateProbe.Outcome = {
-            SelectedAppCacheCandidateProbe().observe(installation: $0)
-        }
+        probe: ((AppInstallationKey) -> SelectedAppCacheCandidateProbe.Outcome)? = nil
     ) throws -> Self {
         // 若由列表项传入预期安装键，在查询 Spotlight 与探测缓存路径之前先核对实际对象身份，避免探测未选中的替换副本。
         if let expected {
@@ -49,7 +49,15 @@ struct SelectedAppAutomaticPreview: Sendable {
             }
         }
         try Task.checkCancellation()
-        let cache = probe(key)
+        let cache: SelectedAppCacheCandidateProbe.Outcome
+        let proof: ManualCacheEvidence?
+        if let probe {
+            (cache, proof) = (probe(key), nil)
+        } else if expected != nil {
+            (cache, proof) = SelectedAppCacheCandidateProbe().manualCandidate(installation: key)
+        } else {
+            (cache, proof) = (SelectedAppCacheCandidateProbe().observe(installation: key), nil)
+        }
         try Task.checkCancellation()
         // 即使缓存检查无结果，也不能把先前的观测交给后来同名、同标识的副本。
         let final = try spotlight.observe(url)
@@ -66,13 +74,17 @@ struct SelectedAppAutomaticPreview: Sendable {
         )
         guard let row = directory.recordedOldestFirst.first ?? directory.unknown.first
         else { throw CocoaError(.fileReadUnknown) }
-        return Self(info: final.info, usage: row, cache: cache)
+        var result = Self(info: final.info, usage: row, cache: cache)
+        result.manualCache = proof
+        return result
     }
 }
 
 struct SelectedAppAutomaticDetails: View {
     let preview: SelectedAppAutomaticPreview
     let isEnglish: Bool
+
+    var manual: Bool = false
 
     var body: some View {
         Text(verbatim: preview.usage.label(isEnglish: isEnglish))
@@ -84,8 +96,14 @@ struct SelectedAppAutomaticDetails: View {
                 .font(.headline)
             Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(isEnglish ? "Ownership unverified. Contents not read. This folder will be kept."
-                 : "归属未核实，未读目录内容。卸载时会保留此目录。").foregroundStyle(.secondary)
+            if manual {
+                Text(isEnglish ? "Possible match only. Ownership is unverified. Only metadata was checked."
+                     : "仅为可能关联，不能证明独占。只核对元数据，未读取文件内容。")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(isEnglish ? "Ownership unverified. Contents not read. This folder will be kept."
+                     : "归属未核实，未读目录内容。卸载时会保留此目录。").foregroundStyle(.secondary)
+            }
         case .missing:
             Text(isEnglish ? "No exact Bundle ID folder in ~/Library/Caches. Other data may exist."
                  : "在 ~/Library/Caches 下未发现与 Bundle ID 同名的目录，仍可能存在其他数据。")

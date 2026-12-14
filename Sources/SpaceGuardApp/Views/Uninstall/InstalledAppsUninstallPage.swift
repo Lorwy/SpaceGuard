@@ -61,6 +61,8 @@ final class InstalledAppsListController {
         var id: String { rawValue }
     }
 
+    var selectedCatalogItem: InstalledAppListItem?
+    var cacheGeneration: UUID?
     private(set) var phase: Phase = .idle
     private(set) var items: [InstalledAppListItem] = []
     private(set) var rootIssues: [LocalInstalledAppCatalog.RootIssue] = []
@@ -76,7 +78,7 @@ final class InstalledAppsListController {
     @ObservationIgnored private var loadGeneration = UUID()
     @ObservationIgnored private var worker: Task<Void, Never>?
 
-    private let catalog: LocalInstalledAppCatalog
+    let catalog: LocalInstalledAppCatalog
     private let spotlightReader: SelectedAppSpotlightReader
     private let runningBundleIDsProvider: @Sendable () -> Set<String>
     private let currentBundleID: String?
@@ -113,6 +115,7 @@ final class InstalledAppsListController {
     /// 立即重新扫描本机应用列表，并以代次令牌丢弃过期异步结果。
     @discardableResult
     func reload() -> Task<Void, Never> {
+        cacheGeneration = nil
         let captured = UUID()
         loadGeneration = captured
         worker?.cancel()
@@ -248,6 +251,23 @@ final class InstalledAppsListController {
         if phase == .loading {
             phase = items.isEmpty ? .idle : .loaded
         }
+    }
+
+    /// 切换安装副本时丢弃旧的缓存选择与待确认项。
+    @discardableResult
+    func open(_ item: InstalledAppListItem, detail: SelectedLocalAppPreviewController,
+              uninstall: SingleAppUninstallController) -> Task<Void, Never>? {
+        guard !uninstall.isSubmitting, phase == .loaded, items.contains(item) else { return nil }
+        uninstall.invalidate()
+        cacheGeneration = nil
+        selectedCatalogItem = item
+        return detail.selectFromCatalog(item.asLastUseInstallation)
+    }
+
+    func requestRemoval(_ detail: SelectedLocalAppPreviewController, uninstall: SingleAppUninstallController) {
+        let checked = cacheGeneration != nil && cacheGeneration == detail.snapshot?.generation
+        uninstall.request(detail, selectedCache: checked ? self : nil)
+        cacheGeneration = nil
     }
 
     /// 卸载确认成功后，立即从列表中移除精确匹配的副本并重算多副本冲突提示。
@@ -397,7 +417,6 @@ struct InstalledAppsUninstallPage: View {
     @State private var catalogController: InstalledAppsListController
     @State private var detailController: SelectedLocalAppPreviewController
     @State private var uninstall: SingleAppUninstallController
-    @State private var selectedCatalogItem: InstalledAppListItem?
     @State private var panel: NSOpenPanel?
     @State private var recovery = UninstallAccessRecovery()
 
@@ -417,7 +436,7 @@ struct InstalledAppsUninstallPage: View {
 
     /// 仅当详情页已完成核验且安装键与原始路径字节均与点击时锁定的列表条目完全一致，才允许复用列表衍生提示。
     private var verifiedSelectedCatalogItem: InstalledAppListItem? {
-        guard let item = selectedCatalogItem,
+        guard let item = catalogController.selectedCatalogItem,
               let snapshot = detailController.snapshot,
               let confirmedPath = detailController.confirmedLocation,
               snapshot.installation == item.entry.installation,
@@ -449,15 +468,17 @@ struct InstalledAppsUninstallPage: View {
             await catalogController.loadIfNeeded()?.value
         }
         .onChange(of: uninstall.outcome) { _, outcome in
-            if outcome == .movedToSystemTrash, let item = selectedCatalogItem {
+            if outcome == .movedToSystemTrash, let item = catalogController.selectedCatalogItem {
                 catalogController.removeItem(atPath: item.entry.path)
-                selectedCatalogItem = nil
+                catalogController.selectedCatalogItem = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             recovery.recheck(catalog: catalogController, preview: detailController, uninstall: uninstall)
         }
         .onDisappear {
+            catalogController.cacheGeneration = nil
+            catalogController.selectedCatalogItem = nil
             recovery.cancel()
             catalogController.cancelLoading()
             uninstall.invalidate()
@@ -494,6 +515,7 @@ struct InstalledAppsUninstallPage: View {
             Button(word("刷新列表", "Refresh")) {
                 recovery.cancel()
                 if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
+                catalogController.cacheGeneration = nil
                 catalogController.reload()
             }
             .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
@@ -636,7 +658,7 @@ struct InstalledAppsUninstallPage: View {
     }
 
     private func appRowButton(_ item: InstalledAppListItem) -> some View {
-        let isSelected = selectedCatalogItem?.entry.path.utf8.elementsEqual(item.entry.path.utf8) == true
+        let isSelected = catalogController.selectedCatalogItem?.entry.path.utf8.elementsEqual(item.entry.path.utf8) == true
         return Button {
             selectApp(item)
         } label: {
@@ -734,18 +756,16 @@ struct InstalledAppsUninstallPage: View {
                         }
                     }
                 } else if case .unavailable = detailController.phase {
-                    Text(selectedCatalogItem != nil
+                    Text(catalogController.selectedCatalogItem != nil
                          ? word("所选路径的应用副本已变化或无法核实，已禁用卸载。请点击「刷新列表」后重新选择。",
                                 "The app copy at this path has changed or could not be verified. Uninstall is disabled. Refresh the list and select it again.")
                          : word("无法核实该应用包的本地范围或读取必要信息。",
                                 "Could not verify the local bundle or read its required info."))
-                        .foregroundStyle(selectedCatalogItem != nil ? .orange : .secondary)
+                        .foregroundStyle(catalogController.selectedCatalogItem != nil ? .orange : .secondary)
                 } else if let info = detailController.appInfo {
                     detailContent(info)
                 } else if uninstall.outcome == .movedToSystemTrash {
-                    Text(word("应用已移入系统废纸篓，缓存、设置和用户数据均保留。",
-                              "App moved to Trash. Caches, preferences and user data were kept."))
-                        .font(.headline)
+                    removalReport
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(word("选择左侧应用查看详情", "Select an app from the list"))
@@ -799,7 +819,25 @@ struct InstalledAppsUninstallPage: View {
             }
 
             if let automatic = detailController.automatic {
-                SelectedAppAutomaticDetails(preview: automatic, isEnglish: isEnglish)
+                SelectedAppAutomaticDetails(preview: automatic, isEnglish: isEnglish, manual: true)
+                if case .unverified = automatic.cache, uninstall.prompt == nil,
+                   !uninstall.isSubmitting, uninstall.outcome == nil {
+                    if let item = verifiedSelectedCatalogItem, let snapshot = detailController.snapshot,
+                       automatic.manualCache != nil, ManualCacheRemoval.eligible(snapshot, list: catalogController),
+                       item.isUninstallEligible {
+                        Toggle(word("同时移入这个缓存目录及其中所有项目（默认保留）",
+                                    "Also move this cache folder and everything inside to Trash (off by default)"),
+                               isOn: Binding(get: { catalogController.cacheGeneration == snapshot.generation }, set: { checked in
+                                   guard detailController.snapshot == snapshot, uninstall.prompt == nil else { return }
+                                   catalogController.cacheGeneration = checked ? snapshot.generation : nil
+                               }))
+                        Text(word("归属未核实，可能影响其他应用。不能确定时请保留。", "Ownership is uncertain. Other apps may be affected. Keep it if unsure."))
+                            .font(.caption).foregroundStyle(.orange)
+                    } else {
+                        Text(word("保留此目录：无法完整排除副本冲突、受保护项目或未识别数据。",
+                                  "Kept: copies, protected items or unrecognized data cannot be ruled out."))
+                    }
+                }
                 if automatic.cache == .readDenied, uninstall.outcome == nil {
                     settingsButton(.readDenied(.cache))
                 }
@@ -812,6 +850,21 @@ struct InstalledAppsUninstallPage: View {
     }
 
     @ViewBuilder
+    private var removalReport: some View {
+        Text(word("应用已移入系统废纸篓。", "App moved to Trash."))
+        switch uninstall.cacheOutcome {
+        case .movedToSystemTrash:
+            Text(word("已勾选的缓存目录已移入废纸篓。", "Selected cache folder moved to Trash."))
+        case .notExecuted:
+            Text(word("勾选的缓存未移动：复核未通过。", "Selected cache not moved: verification failed."))
+        case .unknown:
+            Text(word("缓存结果未知，请检查原位置和废纸篓，不要重试。", "Cache result unknown. Check its location and Trash. Do not retry."))
+        case nil:
+            Text(word("保留缓存、设置和用户数据。", "Caches, preferences and user data were kept."))
+        }
+    }
+
+    @ViewBuilder
     private var uninstallSection: some View {
         Divider()
         if uninstall.isSubmitting {
@@ -819,10 +872,12 @@ struct InstalledAppsUninstallPage: View {
         } else if let result = uninstall.outcome {
             switch result {
             case .movedToSystemTrash:
-                Text(word("应用已移入系统废纸篓，缓存、设置和用户数据均保留。",
-                          "App moved to Trash. Caches, preferences and user data were kept."))
+                removalReport
             case .notExecuted:
                 Text(word("未卸载。应用和关联数据均保留。", "Not uninstalled. The app and related data were kept."))
+                if uninstall.cacheRequest != nil || uninstall.cacheOutcome != nil {
+                    Text(word("已选缓存未执行。请刷新并重新核对应用和目录。", "Selected cache not moved. Refresh and check the app and folder again."))
+                }
                 diagnosisGuidance(uninstall.diagnosis ?? .preflightUnverified)
             case .unknown:
                 Text(word("卸载结果未确认。缓存、设置和用户数据均保留。",
@@ -840,9 +895,17 @@ struct InstalledAppsUninstallPage: View {
             Text(verbatim: prompt.path).font(.body.monospaced()).textSelection(.enabled)
                 .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
             Text(verbatim: prompt.bundleID).textSelection(.enabled)
-            Text(verbatim: prompt.warning(isEnglish: isEnglish))
-            Text(word("保留缓存、设置和用户数据。确认在 60 秒内有效。",
-                      "Caches, preferences and user data are kept. Confirm within 60 seconds."))
+            if let cache = uninstall.cacheRequest {
+                Text(word("本体卸载成功后，同时将以下目录及全部内容移入废纸篓。归属不确定，可能影响其他应用。无应用内撤销，60 秒内确认。",
+                          "After the app, move this folder and all contents to Trash. Ownership uncertain; other apps may be affected. No in-app undo. Confirm within 60 seconds."))
+                    .foregroundStyle(.orange)
+                Text(verbatim: cache.path).font(.body.monospaced()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(verbatim: prompt.warning(isEnglish: isEnglish))
+                Text(word("保留缓存、设置和用户数据。确认在 60 秒内有效。",
+                          "Caches, preferences and user data are kept. Confirm within 60 seconds."))
+            }
             HStack {
                 Button(word("取消", "Cancel")) { uninstall.cancel(prompt) }.keyboardShortcut(.cancelAction)
                 Button(word("确认移入废纸篓", "Confirm Move to Trash"), role: .destructive) {
@@ -865,7 +928,7 @@ struct InstalledAppsUninstallPage: View {
             }
         } else {
             Button(word("卸载这个应用…", "Uninstall This App…"), role: .destructive) {
-                uninstall.request(detailController)
+                catalogController.requestRemoval(detailController, uninstall: uninstall)
             }
             .disabled(detailController.confirmedLocation == nil)
         }
@@ -910,15 +973,14 @@ struct InstalledAppsUninstallPage: View {
 
     private func selectApp(_ item: InstalledAppListItem) {
         guard !uninstall.isSubmitting else { return }
-        uninstall.invalidate()
         recovery.cancel()
-        selectedCatalogItem = item
-        detailController.selectFromCatalog(item.asLastUseInstallation)
+        catalogController.open(item, detail: detailController, uninstall: uninstall)
     }
 
     private func pickCustomApp() {
         guard panel == nil, !uninstall.isSubmitting else { return }
         uninstall.invalidate()
+        catalogController.cacheGeneration = nil
         recovery.cancel()
         let picker = NSOpenPanel()
         picker.canChooseFiles = true
@@ -933,7 +995,7 @@ struct InstalledAppsUninstallPage: View {
             guard panel === picker else { return }
             panel = nil
             guard response == .OK, let url = picker.url else { return }
-            selectedCatalogItem = nil
+            catalogController.selectedCatalogItem = nil
             detailController.pickerCompleted(url, embedded: false)
         }
     }
