@@ -4,9 +4,14 @@ import SpaceGuardCore
 
 /// 只枚举 Xcode 标准目录。候选包含本次扫描的完整元数据，不包含文件内容或执行权限。
 package struct XcodeCacheInventory: Sendable {
+    package enum Kind: Sendable, Equatable {
+        case moduleCache, projectIndex, buildIntermediates
+    }
+
     package struct Row: Identifiable, Sendable {
         package let id = UUID()
         package let path: String
+        package let kind: Kind
         package let evidence: Evidence?
     }
 
@@ -14,7 +19,9 @@ package struct XcodeCacheInventory: Sendable {
         package let item: OperationManifestItem
         package let parent: FileIdentity
         package let allocated: Int64
+        fileprivate let kind: Kind
         fileprivate let root: FileIdentity
+        fileprivate let project: FileIdentity?
         fileprivate let tree: [Data: Stamp]
     }
 
@@ -69,31 +76,61 @@ package struct XcodeCacheInventory: Sendable {
             let ok = Self.enumerate(fd) { name, _ in
                 count += 1
                 guard count <= 2048 else { return false }
-                let target: String
+                var candidates: [(String, Kind)] = []
                 if name == "ModuleCache.noindex" {
-                    target = root + "/" + name
+                    candidates.append((root + "/" + name, .moduleCache))
                 } else if Self.project(name) {
                     var info = stat()
                     guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
-                    target = root + "/" + name + "/Index.noindex"
+                    let projectPath = root + "/" + name
+                    let indexTarget = projectPath + "/Index.noindex"
+                    let intermediatesTarget = projectPath + "/Build/Intermediates.noindex"
                     if info.st_mode & S_IFMT == S_IFDIR {
                         guard info.st_dev == original.st_dev, Self.safe(info) else {
-                            rows.append(Row(path: target, evidence: nil))
+                            rows.append(Row(path: indexTarget, kind: .projectIndex, evidence: nil))
                             return rows.count <= 128
                         }
                         let project = openat(fd, name, Self.flags)
                         if project >= 0 {
                             defer { _ = Darwin.close(project) }
-                            if fstatat(project, "Index.noindex", &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT {
-                                return true
+                            var childInfo = stat()
+                            if fstatat(project, "Index.noindex", &childInfo, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
+                                candidates.append((indexTarget, .projectIndex))
                             }
+                            if fstatat(project, "Build", &childInfo, AT_SYMLINK_NOFOLLOW) == 0 {
+                                if childInfo.st_mode & S_IFMT == S_IFDIR, childInfo.st_dev == original.st_dev,
+                                   Self.safe(childInfo) {
+                                    let buildFD = openat(project, "Build", Self.flags)
+                                    if buildFD >= 0 {
+                                        defer { _ = Darwin.close(buildFD) }
+                                        if fstatat(buildFD, "Intermediates.noindex", &childInfo, AT_SYMLINK_NOFOLLOW) == 0
+                                            || errno != ENOENT {
+                                            candidates.append((intermediatesTarget, .buildIntermediates))
+                                        }
+                                    } else {
+                                        rows.append(Row(path: intermediatesTarget, kind: .buildIntermediates, evidence: nil))
+                                    }
+                                } else {
+                                    rows.append(Row(path: intermediatesTarget, kind: .buildIntermediates, evidence: nil))
+                                }
+                            } else if errno != ENOENT {
+                                return false
+                            }
+                        } else {
+                            candidates.append((indexTarget, .projectIndex))
                         }
+                    } else {
+                        candidates.append((indexTarget, .projectIndex))
                     }
                 } else { return true }
-                guard rows.count < 128 else { return false }
-                let proof = capture(target, rootID: Self.identity(original), itemID: UUID(), remaining: &remaining)
-                rows.append(Row(path: target, evidence: proof))
-                return remaining > 0
+                for (target, kind) in candidates {
+                    guard rows.count < 128 else { return false }
+                    let proof = capture(target, kind: kind, rootID: Self.identity(original),
+                                        itemID: UUID(), remaining: &remaining)
+                    rows.append(Row(path: target, kind: kind, evidence: proof))
+                    guard remaining > 0 else { return false }
+                }
+                return rows.count <= 128
             }
             guard ok, let final = Self.directory(fd, path: root), Stamp(final) == Stamp(original) else {
                 throw SpaceGuardError.cancelled
@@ -105,7 +142,7 @@ package struct XcodeCacheInventory: Sendable {
     package func unchanged(_ evidence: Evidence) -> Bool {
         (try? DatalessPolicyGuard.withMaterializationDisabled {
             var remaining = 120_000
-            return capture(evidence.item.canonicalPath, rootID: evidence.root,
+            return capture(evidence.item.canonicalPath, kind: evidence.kind, rootID: evidence.root,
                            itemID: evidence.item.id, remaining: &remaining) == evidence
         }) == true
     }
@@ -139,11 +176,17 @@ package struct XcodeCacheInventory: Sendable {
         return info
     }
 
-    private func capture(_ path: String, rootID: FileIdentity, itemID: UUID, remaining: inout Int) -> Evidence? {
+    private func capture(
+        _ path: String, kind: Kind, rootID: FileIdentity, itemID: UUID, remaining: inout Int
+    ) -> Evidence? {
         let parentPath = (path as NSString).deletingLastPathComponent
         let rootFD = Darwin.open(root, Self.flags)
         guard rootFD >= 0 else { return nil }
         defer { _ = Darwin.close(rootFD) }
+        var projectFD: Int32 = -1
+        var projectID: FileIdentity?
+        var projectPath = ""
+        defer { if projectFD >= 0 { _ = Darwin.close(projectFD) } }
         let parent = Darwin.open(parentPath, Self.flags)
         guard parent >= 0 else { return nil }
         defer { _ = Darwin.close(parent) }
@@ -157,16 +200,28 @@ package struct XcodeCacheInventory: Sendable {
               let info = Self.directory(fd, path: path), info.st_dev == base.st_dev,
               fstatfs(fd, &fs) == 0, fs.f_flags & UInt32(MNT_LOCAL | MNT_RDONLY) == UInt32(MNT_LOCAL)
         else { return nil }
-        var tree = Tree(module: parentPath == root, cutoff: Date().timeIntervalSince1970 - age)
+        if kind == .buildIntermediates {
+            projectPath = (parentPath as NSString).deletingLastPathComponent
+            projectFD = Darwin.open(projectPath, Self.flags)
+            guard projectFD >= 0, let projectInfo = Self.directory(projectFD, path: projectPath),
+                  projectInfo.st_dev == base.st_dev else { return nil }
+            projectID = Self.identity(projectInfo)
+        }
+        var tree = Tree(kind: kind, cutoff: Date().timeIntervalSince1970 - age)
         guard tree.visit(fd, info, path, [], &remaining), tree.files > 0,
               let end = Self.directory(fd, path: path), Stamp(end) == Stamp(info),
               Self.directory(parent, path: parentPath).map(Self.identity) == Self.identity(folder),
               Self.directory(rootFD, path: root).map(Self.identity) == rootID else { return nil }
+        if kind == .buildIntermediates,
+           Self.directory(projectFD, path: projectPath).map(Self.identity) != projectID {
+            return nil
+        }
         let item = OperationManifestItem(id: itemID, identity: Self.identity(info), canonicalPath: path,
             fileType: .directory, logicalBytes: info.st_size,
             modifiedAt: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9),
             riskLevel: .r3)
-        return Evidence(item: item, parent: Self.identity(folder), allocated: tree.bytes, root: rootID, tree: tree.facts)
+        return Evidence(item: item, parent: Self.identity(folder), allocated: tree.bytes,
+                        kind: kind, root: rootID, project: projectID, tree: tree.facts)
     }
 
     private static func enumerate(_ fd: Int32, _ visit: (String, UInt64) -> Bool) -> Bool {
@@ -190,44 +245,177 @@ package struct XcodeCacheInventory: Sendable {
         (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
     }
 
-    /// 只接受已知模块产物和 v5 索引记录的目录形状。未知后代使整个候选不可选。
+    /// 只接受已知模块产物、v5 索引记录与编译中间产物的目录形状。未知后代使整个候选不可选。
     private struct Tree {
-        let module: Bool
+        let kind: Kind
         let cutoff: Double
         let deny = HardcodedDenylist()
         var facts: [Data: Stamp] = [:]
         var bytes: Int64 = 0
         var files = 0
 
+        private static let blockedNames: Set<String> = [
+            "SourcePackages", "checkouts", "Archives", "ArchiveIntermediates",
+            "Settings", "Pods", "Products", "Carthage", "node_modules"
+        ]
+
         func allowed(_ segments: [String], directory: Bool) -> Bool {
-            guard let name = segments.last, !name.hasPrefix("."),
-                  name.utf8.allSatisfy({ alphaNumeric($0) || [45, 46, 95].contains($0) }),
-                  !["SourcePackages", "checkouts", "Archives", "Settings", "Pods"].contains(name)
+            guard let name = segments.last, !name.isEmpty, !name.hasPrefix("."),
+                  !name.utf8.contains(0), !name.utf8.contains(47), !Self.blockedNames.contains(name)
             else { return false }
-            func hash(_ word: String) -> Bool {
-                word.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) }
+            switch kind {
+            case .moduleCache:
+                return allowedModule(name, depth: segments.count, directory: directory)
+            case .projectIndex:
+                return allowedIndex(segments, name: name, directory: directory)
+            case .buildIntermediates:
+                return allowedIntermediates(segments, name: name, directory: directory)
             }
-            if module {
-                if directory { return segments.count == 1 && (6...32).contains(name.count) && hash(name) }
-                if segments.count == 1 && name == "Session.modulevalidation" { return true }
-                guard name.hasSuffix(".pcm") || name.hasSuffix(".swiftmodule"),
-                      let dot = name.lastIndex(of: "."), let dash = name[..<dot].lastIndex(of: "-"),
-                      dash != name.startIndex else { return false }
-                let suffix = name[name.index(after: dash)..<dot]
-                return (6...32).contains(suffix.count) && hash(String(suffix))
-            }
+        }
+
+        private func allowedModule(_ name: String, depth: Int, directory: Bool) -> Bool {
+            guard name.utf8.allSatisfy({ alphaNumeric($0) || [45, 46, 95].contains($0) }) else { return false }
+            if directory { return depth == 1 && (6...32).contains(name.count) && Self.upperHexOrAlnum(name) }
+            if depth == 1 && name == "Session.modulevalidation" { return true }
+            guard name.hasSuffix(".pcm") || name.hasSuffix(".swiftmodule"),
+                  let dot = name.lastIndex(of: "."), let dash = name[..<dot].lastIndex(of: "-"),
+                  dash != name.startIndex else { return false }
+            let suffix = name[name.index(after: dash)..<dot]
+            return (6...32).contains(suffix.count) && Self.upperHexOrAlnum(String(suffix))
+        }
+
+        private func allowedIndex(_ segments: [String], name: String, directory: Bool) -> Bool {
+            guard name.utf8.allSatisfy({ alphaNumeric($0) || [45, 46, 95].contains($0) }) else { return false }
             switch segments.count {
             case 1: return directory && name == "DataStore"
             case 2: return directory && name == "v5"
             case 3: return directory && ["records", "units"].contains(name)
-            case 4 where segments[2] == "records": return directory && name.count == 2 && hash(name)
+            case 4 where segments[2] == "records":
+                return directory && name.count == 2 && Self.upperHexOrAlnum(name)
             case 4, 5:
                 guard !directory, let dash = name.lastIndex(of: "-"), dash != name.startIndex else { return false }
                 let suffix = name[name.index(after: dash)...]
-                guard (6...32).contains(suffix.count), hash(String(suffix)) else { return false }
+                guard (6...32).contains(suffix.count), Self.upperHexOrAlnum(String(suffix)) else { return false }
                 return segments.count == 4 || name.hasSuffix(segments[3])
             default: return false
             }
+        }
+
+        private func allowedIntermediates(_ segments: [String], name: String, directory: Bool) -> Bool {
+            guard (1...6).contains(segments.count) else { return false }
+            switch segments[0] {
+            case "PrecompiledHeaders":
+                return allowedCacheLeaf(segments, name: name, directory: directory,
+                                        extensions: [".pch", ".gch", ".pcm", ".d", ".dia", ".scan"])
+            case "ExplicitPrecompiledModules", "SwiftExplicitPrecompiledModules":
+                return allowedCacheLeaf(segments, name: name, directory: directory,
+                                        extensions: [".pcm", ".swiftmodule", ".swiftdoc", ".swiftsourceinfo", ".d", ".dia", ".scan"])
+            case "XCBuildData":
+                return allowedXCBuildData(segments, name: name, directory: directory)
+            default:
+                return allowedBuildFolder(segments, name: name, directory: directory)
+            }
+        }
+
+        private func allowedCacheLeaf(
+            _ segments: [String], name: String, directory: Bool, extensions: [String]
+        ) -> Bool {
+            guard name.utf8.allSatisfy({ alphaNumeric($0) || [45, 46, 95].contains($0) }) else { return false }
+            switch segments.count {
+            case 1: return directory
+            case 2:
+                if directory { return (1...64).contains(name.count) && !name.hasPrefix("-") }
+                return extensions.contains { name.hasSuffix($0) && name.count > $0.count }
+            case 3:
+                return !directory && extensions.contains { name.hasSuffix($0) && name.count > $0.count }
+            default: return false
+            }
+        }
+
+        private func allowedXCBuildData(_ segments: [String], name: String, directory: Bool) -> Bool {
+            switch segments.count {
+            case 1: return directory
+            case 2:
+                if directory { return name == "PIFCache" }
+                if ["build.db", "build.db-shm", "build.db-wal"].contains(name) { return true }
+                for suffix in ["-buildRequest.json", "-desc.xcbuild", "-targetGraph.txt"] where name.hasSuffix(suffix) {
+                    let prefix = name.dropLast(suffix.count)
+                    return (8...64).contains(prefix.count) && Self.lowerHex(prefix)
+                }
+                return false
+            case 3:
+                return directory && segments[1] == "PIFCache"
+                    && ["project", "target", "workspace", "package"].contains(name)
+            case 4:
+                guard !directory, segments[1] == "PIFCache",
+                      name.utf8.allSatisfy({ alphaNumeric($0) || [61, 64, 95, 45].contains($0) })
+                else { return false }
+                let head = name.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? Substring(name)
+                return (8...64).contains(head.count) && Self.lowerHex(head)
+            default: return false
+            }
+        }
+
+        private func allowedBuildFolder(_ segments: [String], name: String, directory: Bool) -> Bool {
+            guard Self.safeBuildComponent(segments[0], requireBuildSuffix: true) else { return false }
+            switch segments.count {
+            case 1: return directory
+            case 2: return directory && Self.safeBuildComponent(name, requireBuildSuffix: false)
+            case 3: return directory && Self.safeBuildComponent(name, requireBuildSuffix: true)
+            case 4:
+                if directory { return name == "Objects-normal" }
+                return Self.safeBuildArtifactName(name) && Self.targetMetadataSuffixes.contains {
+                    name == $0 || (name.hasSuffix($0) && name.count > $0.count)
+                }
+            case 5:
+                return directory && segments[3] == "Objects-normal" && Self.supportedArchitectures.contains(name)
+            case 6:
+                guard !directory, segments[3] == "Objects-normal", Self.safeBuildArtifactName(name) else { return false }
+                return Self.objectArtifactSuffixes.contains { name.hasSuffix($0) && name.count > $0.count }
+            default: return false
+            }
+        }
+
+        private static let supportedArchitectures: Set<String> = [
+            "arm64", "arm64e", "x86_64", "armv7", "arm64_32", "i386"
+        ]
+
+        private static let targetMetadataSuffixes: [String] = [
+            "all-product-headers.yaml", "build-state.dat", "dgph",
+            ".hmap", ".DependencyMetadataFileList", ".DependencyStaticMetadataFileList",
+            ".LinkFileList", ".OutputFileMap.json", ".xcfilelist", ".priors",
+            ".modulemap", ".abi.json", ".const.json", ".swiftconstvalues"
+        ]
+
+        private static let objectArtifactSuffixes: [String] = [
+            ".o", ".d", ".dia", ".bc", ".pcm", ".pch",
+            ".swiftdeps", ".swiftdeps~", ".swiftmodule", ".swiftdoc", ".swiftsourceinfo",
+            ".abi.json", ".const.json", ".swiftconstvalues", ".stringsdata",
+            ".LinkFileList", ".OutputFileMap.json", ".resp", ".yaml", ".priors",
+            ".swiftinterface", ".emit-module.d", ".emit-module.dia", "-Swift.h", ".dep", ".scan"
+        ]
+
+        private static func upperHexOrAlnum(_ word: String) -> Bool {
+            word.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) }
+        }
+
+        private static func lowerHex(_ word: Substring) -> Bool {
+            word.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+
+        private static func safeBuildComponent(_ name: String, requireBuildSuffix: Bool) -> Bool {
+            guard !name.isEmpty, !name.hasPrefix("."), !name.hasPrefix("-"),
+                  name.utf8.allSatisfy({ alphaNumeric($0) || [32, 43, 45, 46, 95].contains($0) })
+            else { return false }
+            if requireBuildSuffix {
+                return name.hasSuffix(".build") && name.count > ".build".count
+            }
+            return true
+        }
+
+        private static func safeBuildArtifactName(_ name: String) -> Bool {
+            !name.isEmpty && !name.hasPrefix(".") && !name.hasPrefix("-")
+                && name.utf8.allSatisfy { alphaNumeric($0) || [32, 43, 45, 46, 95, 126].contains($0) }
         }
 
         mutating func record(_ s: stat, _ path: String, _ remaining: inout Int) -> Bool {

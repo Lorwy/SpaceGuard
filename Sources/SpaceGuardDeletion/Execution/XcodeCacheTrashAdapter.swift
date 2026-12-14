@@ -65,10 +65,21 @@ package enum XcodeCacheTransaction {
         guard path.utf8.starts(with: root.utf8), !path.utf8.contains(0) else { return false }
         let parts = path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false)
         if parts == ["ModuleCache.noindex"] { return true }
-        guard parts.count == 2, parts[1] == "Index.noindex", !parts[0].hasPrefix("."),
-              let separator = parts[0].lastIndex(of: "-"), separator != parts[0].startIndex else { return false }
-        let suffix = parts[0][parts[0].index(after: separator)...]
-        return suffix.utf8.count == 28 && suffix.utf8.allSatisfy { (97...122).contains($0) }
+        if parts.count == 2, parts[1] == "Index.noindex" { return isProjectFolder(parts[0]) }
+        if parts.count == 3, parts[1] == "Build", parts[2] == "Intermediates.noindex" {
+            return isProjectFolder(parts[0])
+        }
+        return false
+    }
+
+    private static func isProjectFolder(_ name: Substring) -> Bool {
+        guard !name.hasPrefix("."), !name.hasPrefix("-"),
+              let separator = name.lastIndex(of: "-"), separator != name.startIndex else { return false }
+        let suffix = name[name.index(after: separator)...]
+        guard suffix.utf8.count == 28, suffix.utf8.allSatisfy({ (97...122).contains($0) }) else { return false }
+        return name.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [32, 45, 46, 95].contains($0)
+        }
     }
 
     /// 只在最后确认后建私有账本；不接受软链、共享目录和外部硬链接。

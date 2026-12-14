@@ -14,8 +14,8 @@ struct DeveloperCacheCleanupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(english ? "Developer caches" : "开发缓存").font(.title3.bold())
-            Text(english ? "Xcode DerivedData · Rebuildable modules and indexes only. Pause builds first."
-                 : "Xcode DerivedData · 仅检查可重建的模块与索引。请先停止构建。")
+            Text(english ? "Xcode DerivedData · Rebuildable modules, indexes and build intermediates only. Pause builds first."
+                 : "Xcode DerivedData · 仅检查可重建的模块、索引与编译中间产物。请先停止构建。")
                 .fixedSize(horizontal: false, vertical: true)
             if let request = model.prompt {
                 let token = request.manifest.id
@@ -57,13 +57,12 @@ struct DeveloperCacheCleanupView: View {
         switch model.phase {
         case .ready:
             if model.rows.isEmpty {
-                Text(english ? "No supported module or index folder found." : "没有发现支持的模块或索引目录。")
+                Text(english ? "No supported module, index or intermediates folder found."
+                     : "没有发现支持的模块、索引或编译中间产物目录。")
             }
             ForEach(model.rows) { row in
                 Divider()
-                let module = row.path.hasSuffix("/ModuleCache.noindex")
-                Text(module ? (english ? "Module cache · rebuilt during compilation" : "模块缓存 · 编译时重建")
-                     : (english ? "Project index · rebuilt by Xcode" : "工程索引 · Xcode 可重新生成"))
+                Text(kindTitle(row.kind))
                 filePath(row.path)
                 if let evidence = row.evidence {
                     let size = ByteCountFormatter.string(fromByteCount: evidence.allocated, countStyle: .file)
@@ -92,6 +91,17 @@ struct DeveloperCacheCleanupView: View {
             Text(english ? "One folder moved to Trash." : "已将一个目录移入废纸篓。")
             Text(notice)
         default: EmptyView()
+        }
+    }
+
+    private func kindTitle(_ kind: XcodeCacheInventory.Kind) -> String {
+        switch kind {
+        case .moduleCache:
+            english ? "Module cache · rebuilt during compilation" : "模块缓存 · 编译时重建"
+        case .projectIndex:
+            english ? "Project index · rebuilt by Xcode" : "工程索引 · Xcode 可重新生成"
+        case .buildIntermediates:
+            english ? "Build intermediates · rebuilt during next build" : "编译中间产物 · 下次构建时重建"
         }
     }
 
