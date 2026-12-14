@@ -67,22 +67,29 @@ struct VolumeHistoryScope: Hashable, Sendable {
     }
 }
 
-/// 只保留两组各五条；不改变历史中的证据，也不累加父子目录。
+/// 仅排名卷根的直属条目；深路径保留在明细，不累加父子目录。
 struct VolumeHistoryRanking: Sendable {
     typealias Change = DiskDepthSnapshot.Change
     private static let limit = 5
 
     private(set) var growing = [Change]()
     private(set) var appeared = [Change]()
+    private(set) var hasDeeperGrowth = false
+    private(set) var hasDeeperAppeared = false
 
     init(_ changes: [Change]) throws {
         for (index, change) in changes.enumerated() {
             if index.isMultiple(of: 1_024) { try Task.checkCancellation() }
+            let path = change.entry.relativePath
+            guard !path.isEmpty else { continue }
+            let isDeeper = path.utf8.contains(0x2F)
             switch change.evidence {
             case .net(let bytes) where bytes > 0:
-                Self.insert(change, bytes: bytes, into: &growing)
+                if isDeeper { hasDeeperGrowth = true }
+                else { Self.insert(change, bytes: bytes, into: &growing) }
             case .appeared(let bytes):
-                Self.insert(change, bytes: bytes, into: &appeared)
+                if isDeeper { hasDeeperAppeared = true }
+                else { Self.insert(change, bytes: bytes, into: &appeared) }
             default: continue
             }
         }
@@ -259,8 +266,10 @@ private struct VolumeHistoryPicker: View {
             Text(english ? "No recorded changes" : "没有已记录的变化")
         } else {
             List {
-                rankingSection(english ? "Largest growth" : "增长最多", value.ranking.growing)
-                rankingSection(english ? "Largest new paths" : "新出现且占用最多", value.ranking.appeared)
+                rankingSection(english ? "Largest top-level growth" : "首层增长最多", value.ranking.growing,
+                               deeper: value.ranking.hasDeeperGrowth)
+                rankingSection(english ? "Largest new top-level paths" : "首层新出现且占用最多", value.ranking.appeared,
+                               deeper: value.ranking.hasDeeperAppeared)
                 Section(english ? "All changes" : "全部变化") {
                     ForEach(start..<end, id: \.self) { changeRow(result.changes[$0]) }
                 }
@@ -268,10 +277,17 @@ private struct VolumeHistoryPicker: View {
         }
     }
 
-    @ViewBuilder private func rankingSection(_ title: String, _ rows: [DiskDepthSnapshot.Change]) -> some View {
-        if !rows.isEmpty {
+    @ViewBuilder private func rankingSection(
+        _ title: String, _ rows: [DiskDepthSnapshot.Change], deeper: Bool
+    ) -> some View {
+        if !rows.isEmpty || deeper {
             Section(title) {
                 ForEach(rows.indices, id: \.self) { changeRow(rows[$0]) }
+                if rows.isEmpty && deeper {
+                    Text(english ? "No qualifying top-level paths. See All changes for deeper paths."
+                                 : "首层没有符合条件的路径，更深的变化可在「全部变化」查看。")
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
