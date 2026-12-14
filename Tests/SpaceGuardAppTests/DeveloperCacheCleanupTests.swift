@@ -43,11 +43,19 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
             let precompiledHeader = intermediates.appendingPathComponent("PrecompiledHeaders/Shared-ABC123/Prefix.pch")
             let explicitModule = intermediates.appendingPathComponent("ExplicitPrecompiledModules/Core-ABC123.pcm")
+            let explicitTimestamp = intermediates.appendingPathComponent("ExplicitPrecompiledModules/modules.timestamp")
+            let swiftExplicitTimestamp = intermediates.appendingPathComponent("SwiftExplicitPrecompiledModules/modules.timestamp")
+            let eagerTBD = intermediates.appendingPathComponent("EagerLinkingTBDs/Debug/Fixture.tbd")
+            let moduleMap = intermediates.appendingPathComponent("GeneratedModuleMaps/Fixture.modulemap")
             let buildDB = intermediates.appendingPathComponent("XCBuildData/build.db")
+            let xcBuildManifest = intermediates.appendingPathComponent("XCBuildData/59c762d1c3fe27da68aa2e30c250c2f5.xcbuilddata/manifest.json")
+            let xcBuildAttach = intermediates.appendingPathComponent("XCBuildData/59c762d1c3fe27da68aa2e30c250c2f5.xcbuilddata/attachments/ad58f972b10089a135f82b04a4fae940")
             let pifEntry = intermediates.appendingPathComponent("XCBuildData/PIFCache/target/0123abcd@v11_hash=4567ef")
+            let pifWorkspace = intermediates.appendingPathComponent("XCBuildData/PIFCache/workspace/WORKSPACE@v11_hash=(null)_subobjects=829f969eb013a8f55edce1ce0d660218-json")
             for file in [
                 pcm, checkout, index.appendingPathComponent("DataStore/v5/records/AB/Fixture.swift-12345AB"),
-                objectFile, precompiledHeader, explicitModule, buildDB, pifEntry, productsFile
+                objectFile, precompiledHeader, explicitModule, explicitTimestamp, swiftExplicitTimestamp,
+                eagerTBD, moduleMap, buildDB, xcBuildManifest, xcBuildAttach, pifEntry, pifWorkspace, productsFile
             ] {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(repeating: 71, count: 16_384).write(to: file, options: .withoutOverwriting)
@@ -333,6 +341,87 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             XCTAssertTrue(text.contains(english ? "buildintermediates" : "编译中间产物"), text)
             XCTAssertTrue(text.contains(english ? "rebuiltduringnextbuild" : "下次构建时重建"), text)
         }
+    }
+
+    /// 使用本机真实 xcodebuild 构建无依赖最小 Swift 工程到独立临时 DerivedData，不删减任何生成物。
+    func testRealXcodeBuildOutputBecomesSelectableAfterCooldown() throws {
+        let xcodebuildPath = "/usr/bin/xcodebuild"
+        guard FileManager.default.isExecutableFile(atPath: xcodebuildPath) else {
+            throw XCTSkip("需要本机 /usr/bin/xcodebuild")
+        }
+        let home = URL(fileURLWithPath: "/private/tmp/SG471-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let packageDir = home.appendingPathComponent("WorkPkg", isDirectory: true)
+        let sourcesDir = packageDir.appendingPathComponent("Sources/Probe", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+        try """
+        // swift-tools-version: 6.0
+        import PackageDescription
+        let package = Package(
+            name: "Probe",
+            platforms: [.macOS(.v14)],
+            targets: [.executableTarget(name: "Probe")]
+        )
+        """.write(to: packageDir.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try """
+        print("probe-ok")
+        """.write(to: sourcesDir.appendingPathComponent("main.swift"), atomically: true, encoding: .utf8)
+
+        let derivedData = home.appendingPathComponent("Library/Developer/Xcode/DerivedData", isDirectory: true)
+        let projectDerived = derivedData.appendingPathComponent("Probe-abcdefghijklmnopqrstuvwxyzab", isDirectory: true)
+        let moduleCache = derivedData.appendingPathComponent("ModuleCache.noindex", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDerived, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: moduleCache, withIntermediateDirectories: true)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: xcodebuildPath)
+        process.currentDirectoryURL = packageDir
+        process.arguments = [
+            "-scheme", "Probe",
+            "-destination", "platform=macOS",
+            "-derivedDataPath", projectDerived.path,
+            "CLANG_MODULE_CACHE_PATH=" + moduleCache.path,
+            "build"
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let log = String(data: outputData, encoding: .utf8) ?? ""
+            XCTFail("xcodebuild 失败（exit \(process.terminationStatus)）：\(log)")
+            return
+        }
+
+        let intermediatesPath = projectDerived.appendingPathComponent("Build/Intermediates.noindex").path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: intermediatesPath))
+
+        // 1. 冷却期内默认 age=900 必须不可选。
+        let cooled = try XCTUnwrap(XcodeCacheInventory(fixture: home))
+        let cooledRow = try XCTUnwrap(try cooled.scan().first { $0.path == intermediatesPath })
+        XCTAssertEqual(cooledRow.kind, .buildIntermediates)
+        XCTAssertNil(cooledRow.evidence)
+
+        // 2. 冷却期满足后（age: 0），未删减的真实 xcodebuild 输出必须可核验并可选，且不含 Build/Products。
+        let readyInventory = try XCTUnwrap(XcodeCacheInventory(fixture: home, age: 0))
+        let rows = try readyInventory.scan()
+        XCTAssertFalse(rows.contains { $0.path.contains("/Products") })
+        let interRow = try XCTUnwrap(rows.first { $0.path == intermediatesPath })
+        XCTAssertEqual(interRow.kind, .buildIntermediates)
+        let evidence = try XCTUnwrap(interRow.evidence, "真实 xcodebuild 输出存在未覆盖产物，需检查 \(intermediatesPath)")
+        XCTAssertGreaterThan(evidence.allocated, 0)
+        XCTAssertTrue(readyInventory.unchanged(evidence))
+
+        // 3. 插入未知文件后整项立即不可选，移除后恢复。
+        let unknown = URL(fileURLWithPath: intermediatesPath).appendingPathComponent("notes.txt")
+        try Data("unknown".utf8).write(to: unknown, options: .withoutOverwriting)
+        XCTAssertNil(try readyInventory.scan().first { $0.path == intermediatesPath }?.evidence)
+        try FileManager.default.removeItem(at: unknown)
+        XCTAssertNotNil(try readyInventory.scan().first { $0.path == intermediatesPath }?.evidence)
     }
 }
 #endif

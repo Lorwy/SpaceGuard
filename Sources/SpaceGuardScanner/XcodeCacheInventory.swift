@@ -310,6 +310,10 @@ package struct XcodeCacheInventory: Sendable {
             case "ExplicitPrecompiledModules", "SwiftExplicitPrecompiledModules":
                 return allowedCacheLeaf(segments, name: name, directory: directory,
                                         extensions: [".pcm", ".swiftmodule", ".swiftdoc", ".swiftsourceinfo", ".d", ".dia", ".scan"])
+            case "EagerLinkingTBDs":
+                return allowedEagerLinkingTBDs(segments, name: name, directory: directory)
+            case let top where top == "GeneratedModuleMaps" || top.hasPrefix("GeneratedModuleMaps-"):
+                return allowedGeneratedModuleMaps(segments, name: name, directory: directory)
             case "XCBuildData":
                 return allowedXCBuildData(segments, name: name, directory: directory)
             default:
@@ -317,17 +321,43 @@ package struct XcodeCacheInventory: Sendable {
             }
         }
 
+        private func allowedEagerLinkingTBDs(_ segments: [String], name: String, directory: Bool) -> Bool {
+            switch segments.count {
+            case 1: return directory
+            case 2: return directory && Self.safeBuildComponent(name, requireBuildSuffix: false)
+            case 3:
+                if directory { return Self.safeBuildArtifactName(name) && name.hasSuffix(".framework") && name.count > ".framework".count }
+                return Self.safeBuildArtifactName(name) && name.hasSuffix(".tbd") && name.count > ".tbd".count
+            case 4:
+                return !directory && segments[2].hasSuffix(".framework")
+                    && Self.safeBuildArtifactName(name) && name.hasSuffix(".tbd") && name.count > ".tbd".count
+            default: return false
+            }
+        }
+
+        private func allowedGeneratedModuleMaps(_ segments: [String], name: String, directory: Bool) -> Bool {
+            switch segments.count {
+            case 1: return directory && (segments[0] == "GeneratedModuleMaps" || Self.safeBuildComponent(segments[0], requireBuildSuffix: false))
+            case 2:
+                guard !directory, Self.safeBuildArtifactName(name) else { return false }
+                return (name.hasSuffix(".modulemap") && name.count > ".modulemap".count)
+                    || (name.hasSuffix("-Swift.h") && name.count > "-Swift.h".count)
+            default: return false
+            }
+        }
+
         private func allowedCacheLeaf(
             _ segments: [String], name: String, directory: Bool, extensions: [String]
         ) -> Bool {
             guard name.utf8.allSatisfy({ alphaNumeric($0) || [45, 46, 95].contains($0) }) else { return false }
+            let exactMarkers = ["modules.timestamp", "Session.modulevalidation"]
             switch segments.count {
             case 1: return directory
             case 2:
                 if directory { return (1...64).contains(name.count) && !name.hasPrefix("-") }
-                return extensions.contains { name.hasSuffix($0) && name.count > $0.count }
+                return exactMarkers.contains(name) || extensions.contains { name.hasSuffix($0) && name.count > $0.count }
             case 3:
-                return !directory && extensions.contains { name.hasSuffix($0) && name.count > $0.count }
+                return !directory && (exactMarkers.contains(name) || extensions.contains { name.hasSuffix($0) && name.count > $0.count })
             default: return false
             }
         }
@@ -336,7 +366,9 @@ package struct XcodeCacheInventory: Sendable {
             switch segments.count {
             case 1: return directory
             case 2:
-                if directory { return name == "PIFCache" }
+                if directory {
+                    return name == "PIFCache" || Self.isXCBuildDataDir(name)
+                }
                 if ["build.db", "build.db-shm", "build.db-wal"].contains(name) { return true }
                 for suffix in ["-buildRequest.json", "-desc.xcbuild", "-targetGraph.txt"] where name.hasSuffix(suffix) {
                     let prefix = name.dropLast(suffix.count)
@@ -344,16 +376,52 @@ package struct XcodeCacheInventory: Sendable {
                 }
                 return false
             case 3:
-                return directory && segments[1] == "PIFCache"
-                    && ["project", "target", "workspace", "package"].contains(name)
+                if segments[1] == "PIFCache" {
+                    return directory && ["project", "target", "workspace", "package"].contains(name)
+                }
+                guard Self.isXCBuildDataDir(segments[1]) else { return false }
+                if directory { return name == "attachments" }
+                return Self.xcBuildDataFiles.contains(name)
             case 4:
-                guard !directory, segments[1] == "PIFCache",
-                      name.utf8.allSatisfy({ alphaNumeric($0) || [61, 64, 95, 45].contains($0) })
-                else { return false }
-                let head = name.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? Substring(name)
-                return (8...64).contains(head.count) && Self.lowerHex(head)
+                guard !directory else { return false }
+                if segments[1] == "PIFCache" {
+                    return Self.isPIFCacheEntry(name)
+                }
+                return Self.isXCBuildDataDir(segments[1]) && segments[2] == "attachments"
+                    && (16...64).contains(name.count) && Self.lowerHex(Substring(name))
             default: return false
             }
+        }
+
+        private static let xcBuildDataFiles: Set<String> = [
+            "manifest.json", "build-request.json", "target-graph.txt",
+            "description.msgpack", "task-store.msgpack", "build-description.xcbuild",
+            "version", "signature", "build.db", "build.db-shm", "build.db-wal"
+        ]
+
+        private static func isXCBuildDataDir(_ name: String) -> Bool {
+            let suffix = ".xcbuilddata"
+            guard name.hasSuffix(suffix) else { return false }
+            let prefix = name.dropLast(suffix.count)
+            return (8...64).contains(prefix.count) && lowerHex(prefix)
+        }
+
+        private static func isPIFCacheEntry(_ name: String) -> Bool {
+            guard name.utf8.allSatisfy({ alphaNumeric($0) || [40, 41, 45, 61, 64, 95].contains($0) }) else {
+                return false
+            }
+            if name.hasSuffix("-json"),
+               ["TARGET@v", "PROJECT@v", "PACKAGE@v", "WORKSPACE@v"].contains(where: { prefix in
+                   guard name.hasPrefix(prefix) else { return false }
+                   let rest = name.dropFirst(prefix.count)
+                   guard let split = rest.range(of: "_hash=") else { return false }
+                   let digits = rest[..<split.lowerBound]
+                   return (1...4).contains(digits.count) && digits.utf8.allSatisfy { (48...57).contains($0) }
+               }) {
+                return true
+            }
+            let head = name.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? Substring(name)
+            return (8...64).contains(head.count) && lowerHex(head)
         }
 
         private func allowedBuildFolder(_ segments: [String], name: String, directory: Bool) -> Bool {
@@ -364,16 +432,30 @@ package struct XcodeCacheInventory: Sendable {
             case 3: return directory && Self.safeBuildComponent(name, requireBuildSuffix: true)
             case 4:
                 if directory { return name == "Objects-normal" }
-                return Self.safeBuildArtifactName(name) && Self.targetMetadataSuffixes.contains {
+                guard Self.safeBuildArtifactName(name) else { return false }
+                if name.hasPrefix("empty-") && name.hasSuffix(".plist") && name.count > "empty-.plist".count {
+                    return true
+                }
+                return Self.targetMetadataSuffixes.contains {
                     name == $0 || (name.hasSuffix($0) && name.count > $0.count)
                 }
             case 5:
                 return directory && segments[3] == "Objects-normal" && Self.supportedArchitectures.contains(name)
             case 6:
                 guard !directory, segments[3] == "Objects-normal", Self.safeBuildArtifactName(name) else { return false }
+                if Self.isDependenciesJSON(name) { return true }
                 return Self.objectArtifactSuffixes.contains { name.hasSuffix($0) && name.count > $0.count }
             default: return false
             }
+        }
+
+        private static func isDependenciesJSON(_ name: String) -> Bool {
+            let marker = "-dependencies-"
+            let ext = ".json"
+            guard name.hasSuffix(ext), let range = name.range(of: marker, options: .backwards),
+                  range.lowerBound != name.startIndex else { return false }
+            let digits = name[range.upperBound..<name.index(name.endIndex, offsetBy: -ext.count)]
+            return (1...6).contains(digits.count) && digits.utf8.allSatisfy { (48...57).contains($0) }
         }
 
         private static let supportedArchitectures: Set<String> = [
@@ -383,7 +465,8 @@ package struct XcodeCacheInventory: Sendable {
         private static let targetMetadataSuffixes: [String] = [
             "all-product-headers.yaml", "build-state.dat", "dgph",
             ".hmap", ".DependencyMetadataFileList", ".DependencyStaticMetadataFileList",
-            ".LinkFileList", ".OutputFileMap.json", ".xcfilelist", ".priors",
+            ".LinkFileList", ".OutputFileMap.json", "-OutputFileMap.json",
+            ".SwiftFileList", ".SwiftConstValuesFileList", ".xcfilelist", ".priors",
             ".modulemap", ".abi.json", ".const.json", ".swiftconstvalues"
         ]
 
@@ -391,7 +474,10 @@ package struct XcodeCacheInventory: Sendable {
             ".o", ".d", ".dia", ".bc", ".pcm", ".pch",
             ".swiftdeps", ".swiftdeps~", ".swiftmodule", ".swiftdoc", ".swiftsourceinfo",
             ".abi.json", ".const.json", ".swiftconstvalues", ".stringsdata",
-            ".LinkFileList", ".OutputFileMap.json", ".resp", ".yaml", ".priors",
+            ".LinkFileList", ".SwiftFileList", ".SwiftConstValuesFileList",
+            ".OutputFileMap.json", "-OutputFileMap.json",
+            "_const_extract_protocols.json", "_dependency_info.dat",
+            ".resp", ".yaml", ".priors",
             ".swiftinterface", ".emit-module.d", ".emit-module.dia", "-Swift.h", ".dep", ".scan"
         ]
 
