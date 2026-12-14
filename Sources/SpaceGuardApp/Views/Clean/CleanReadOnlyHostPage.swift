@@ -394,19 +394,23 @@ struct CleanReadOnlyHostPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
+                DeveloperCacheCleanupView(english: isEnglish)
+                Text(isEnglish ? "Other read-only tools" : "其他只读工具").font(.headline)
 
                 Text(verbatim: scopedAccessDisclosure)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Picker(isEnglish ? "Mode" : "子视图", selection: $selectedSection) {
-                    Text(isEnglish ? "Selected Folder Dedupe" : "选定目录查重").tag(CleanHostSection.selectedDirectoryDedupe)
-                    Text(isEnglish ? "Rule Risk Tiers (Offline Sample)" : "规则风险分级（离线样例）").tag(CleanHostSection.ruleRiskPreview)
-                    Text(isEnglish ? "Dev Builds & Git Guard (Sample)" : "开发构建与 Git 保护（样例）").tag(CleanHostSection.devDiscoveryPreview)
-                    Text(isEnglish ? "Tx Preview & Tiered Confirm (Dry-Run)" : "事务预览与分层确认（干跑）").tag(CleanHostSection.transactionPreviewDrill)
+                ScrollView(.horizontal) {
+                    Picker(isEnglish ? "Mode" : "子视图", selection: $selectedSection) {
+                        Text(isEnglish ? "Selected Folder Dedupe" : "选定目录查重").tag(CleanHostSection.selectedDirectoryDedupe)
+                        Text(isEnglish ? "Rule Risk Tiers (Offline Sample)" : "规则风险分级（离线样例）").tag(CleanHostSection.ruleRiskPreview)
+                        Text(isEnglish ? "Dev Builds & Git Guard (Sample)" : "开发构建与 Git 保护（样例）").tag(CleanHostSection.devDiscoveryPreview)
+                        Text(isEnglish ? "Tx Preview & Tiered Confirm (Dry-Run)" : "事务预览与分层确认（干跑）").tag(CleanHostSection.transactionPreviewDrill)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
                 switch selectedSection {
                 case .selectedDirectoryDedupe:
@@ -459,7 +463,7 @@ struct CleanReadOnlyHostPage: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(localization.text(AppDestination.clean.titleKey))
                     .font(.title2.bold())
-                Text(localization.text(AppDestination.clean.subtitleKey))
+                Text(isEnglish ? "Developer caches and duplicate checks" : "开发缓存与重复文件检查")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
