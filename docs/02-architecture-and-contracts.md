@@ -76,6 +76,8 @@ SpaceGuard/
 
 ### 3.3 事务式删除 Manifest 与 TOCTOU 复核
 
+- **单 App 手选缓存（#408）**：仅正式安装列表精确匹配的一个用户缓存目录，归属未证实、默认不选。下发规则不授予删除权限，也不是用户主动选择的前提。仅在覆盖、身份、父目录和有界后代元数据复核均通过且无已知共享与保护冲突时提供 R3 手选；再次确认两项路径、本体成功记账后才发独立单项卸载清单。缓存失败不回滚、不自动重试，不提供应用内撤销。系统废纸篓 URL 操作不是源身份的原子比较与移动。
+
 - **`OperationManifest`**：不可变值对象，记录每项待删目标的 `(volumeID, fileID, canonicalPath, fileType, logicalBytes, modifiedAt, riskLevel)`。
 - **执行前复核**：执行器逐项调用 `lstat`，比对 `(volumeID, fileID, fileType, logicalBytes, modifiedAt)`，并确认未被替换为符号链接；任一不匹配立即跳过并标记 `toctouMismatch`。普通移除统一调用 `FileManager.default.trashItem(at:resultingItemURL:)`。
 

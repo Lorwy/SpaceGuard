@@ -17,6 +17,18 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
     init(denylist: HardcodedDenylist) { self.denylist = denylist }
 
     package func observe(installation: AppInstallationKey) -> Outcome {
+        observe(installation: installation, evidence: nil)
+    }
+
+    /// 仅正式列表详情请求受限的后代元数据核对。线索显示与安全操作资格互不替代。
+    package func manualCandidate(installation: AppInstallationKey) -> (Outcome, ManualCacheEvidence?) {
+        var proof: ManualCacheEvidence?
+        let outcome = observe(installation: installation) { proof = $0 }
+        guard case .unverified = outcome else { return (outcome, nil) }
+        return (outcome, proof)
+    }
+
+    private func observe(installation: AppInstallationKey, evidence: ((ManualCacheEvidence?) -> Void)?) -> Outcome {
         let name = installation.bundleID
         guard !Task.isCancelled, installation.isValid, name.utf8.count <= 255,
               name.contains("."), name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
@@ -40,7 +52,8 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
                 guard fd >= 0 else { return readFailure(errno) }
                 defer { _ = Darwin.close(fd) }
                 guard identity(fd) == anchor.rootIdentity, exactPath(fd, parent) else { return .unavailable }
-                let result = check(name, path: path, parent: fd, root: anchor.rootIdentity)
+                let result = check(name, path: path, parent: fd, root: anchor.rootIdentity,
+                                   installation: installation, evidence: evidence)
                 // 持有的句柄不能证明名字仍指向同一对象；重新从根验证命名空间。
                 guard !Task.isCancelled,
                       try SelectedDirectorySampler(selectedDirectoryURL: url).historyVolumeIdentity() == anchor,
@@ -57,7 +70,8 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
         code == EACCES || code == EPERM ? .readDenied : .unavailable
     }
 
-    private func check(_ name: String, path: String, parent: Int32, root: FileIdentity) -> Outcome {
+    private func check(_ name: String, path: String, parent: Int32, root: FileIdentity,
+                       installation: AppInstallationKey, evidence: ((ManualCacheEvidence?) -> Void)?) -> Outcome {
         var entry = stat()
         guard fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
             let code = errno
@@ -78,6 +92,10 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
               exactPath(child, path),
               fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, directory(entry) == expected,
               !Task.isCancelled else { return .unavailable }
+        evidence?(ManualCacheEvidence(installation: installation, parent: root, identity: expected, path: path,
+                                      parentFD: parent, childFD: child, denylist: denylist))
+        guard exactPath(child, path), fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+              directory(entry) == expected else { return .unavailable }
         return .unverified(path: path)
     }
 
