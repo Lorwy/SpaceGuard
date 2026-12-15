@@ -44,7 +44,8 @@ struct ManualCacheRemoval: Sendable {
         guard Self.eligible(selected, list: list), let proof = preview?.manualCache,
               case let .unverified(path) = preview?.cache, path.utf8.elementsEqual(proof.path.utf8),
               proof.installation == selected.installation,
-              proof.installation.bundleID.utf8.elementsEqual(selected.installation.bundleID.utf8)
+              proof.installation.bundleID.utf8.elementsEqual(selected.installation.bundleID.utf8),
+              list.cacheSelection.freeze(in: .init(selected), eligible: [.init(proof)]) == [.init(proof)]
         else { return nil }
         let standard = LocalInstalledAppCatalog.defaultApplicationRoots()
         let expected = list.catalog.roots.map { Data($0.path.utf8) }

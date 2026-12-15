@@ -63,7 +63,8 @@ final class InstalledAppsListController {
     }
 
     var selectedCatalogItem: InstalledAppListItem?
-    var cacheGeneration: UUID?
+    var cacheSelection = ManualCacheSelection()
+    var cacheGeneration: UUID? { cacheSelection.generation }
     private(set) var phase: Phase = .idle
     private(set) var items: [InstalledAppListItem] = []
     private(set) var rootIssues: [LocalInstalledAppCatalog.RootIssue] = []
@@ -116,7 +117,7 @@ final class InstalledAppsListController {
     /// 立即重新扫描本机应用列表，并以代次令牌丢弃过期异步结果。
     @discardableResult
     func reload() -> Task<Void, Never> {
-        cacheGeneration = nil
+        cacheSelection = ManualCacheSelection()
         let captured = UUID()
         loadGeneration = captured
         worker?.cancel()
@@ -260,7 +261,7 @@ final class InstalledAppsListController {
               uninstall: SingleAppUninstallController) -> Task<Void, Never>? {
         guard !uninstall.isSubmitting, phase == .loaded, items.contains(item) else { return nil }
         uninstall.invalidate()
-        cacheGeneration = nil
+        cacheSelection = ManualCacheSelection()
         selectedCatalogItem = item
         return detail.selectFromCatalog(item.asLastUseInstallation)
     }
@@ -272,15 +273,14 @@ final class InstalledAppsListController {
         filterMode = mode
         guard let selectedCatalogItem, !filteredItems.contains(selectedCatalogItem) else { return }
         self.selectedCatalogItem = nil
-        cacheGeneration = nil
+        cacheSelection = ManualCacheSelection()
         uninstall.invalidate()
         detail.cancel()
     }
 
     func requestRemoval(_ detail: SelectedLocalAppPreviewController, uninstall: SingleAppUninstallController) {
-        let checked = cacheGeneration != nil && cacheGeneration == detail.snapshot?.generation
-        uninstall.request(detail, selectedCache: checked ? self : nil)
-        cacheGeneration = nil
+        uninstall.request(detail, selectedCache: cacheGeneration == nil ? nil : self)
+        cacheSelection = ManualCacheSelection()
     }
 
     /// 卸载确认成功后，立即从列表中移除精确匹配的副本并重算多副本冲突提示。
@@ -498,7 +498,7 @@ struct InstalledAppsUninstallPage: View {
             recovery.recheck(catalog: catalogController, preview: detailController, uninstall: uninstall)
         }
         .onDisappear {
-            catalogController.cacheGeneration = nil
+            catalogController.cacheSelection = ManualCacheSelection()
             catalogController.selectedCatalogItem = nil
             recovery.cancel()
             catalogController.cancelLoading()
@@ -536,7 +536,7 @@ struct InstalledAppsUninstallPage: View {
             Button(word("刷新列表", "Refresh")) {
                 recovery.cancel()
                 if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
-                catalogController.cacheGeneration = nil
+                catalogController.cacheSelection = ManualCacheSelection()
                 catalogController.reload()
             }
             .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
@@ -852,11 +852,13 @@ struct InstalledAppsUninstallPage: View {
                     if let item = verifiedSelectedCatalogItem, let snapshot = detailController.snapshot,
                        let proof = automatic.manualCache, ManualCacheRemoval.eligible(snapshot, list: catalogController),
                        item.isUninstallEligible {
+                        let row = ManualCacheSelection.Row(proof)
+                        let scope = ManualCacheSelection.Scope(snapshot)
                         Toggle(word("同时移入这个缓存目录及其中所有项目（默认保留）",
                                     "Also move this cache folder and everything inside to Trash (off by default)"),
-                               isOn: Binding(get: { catalogController.cacheGeneration == snapshot.generation }, set: { checked in
+                               isOn: Binding(get: { catalogController.cacheSelection.contains(row, in: scope) }, set: { checked in
                                    guard detailController.snapshot == snapshot, uninstall.prompt == nil else { return }
-                                   catalogController.cacheGeneration = checked ? snapshot.generation : nil
+                                   catalogController.cacheSelection.set(row, checked: checked, in: scope)
                                }))
                         Text(verbatim: ManualCacheRemoval.usageText(proof.allocatedBytes, isEnglish: isEnglish))
                             .font(.caption).foregroundStyle(.secondary)
@@ -1010,7 +1012,7 @@ struct InstalledAppsUninstallPage: View {
     private func pickCustomApp() {
         guard panel == nil, !uninstall.isSubmitting else { return }
         uninstall.invalidate()
-        catalogController.cacheGeneration = nil
+        catalogController.cacheSelection = ManualCacheSelection()
         recovery.cancel()
         let picker = NSOpenPanel()
         picker.canChooseFiles = true

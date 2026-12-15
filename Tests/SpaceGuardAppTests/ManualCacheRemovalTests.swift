@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SpaceGuardCore
 @testable import SpaceGuardApp
@@ -55,6 +56,45 @@ final class ManualCacheRemovalTests: XCTestCase {
         }
     }
 
+    func testFolderChoicesFreezeOnlyCheckedRowsAndRejectStaleOrOverlappingEvidence() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/SG485-" + UUID().uuidString)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ path: String) throws -> ManualCacheSelection.Row {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url, withIntermediateDirectories: false)
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            return .init(path: url.path, identity: .init(volumeID: UInt64(UInt32(bitPattern: info.st_dev)),
+                                                        fileID: info.st_ino))
+        }
+        typealias Selection = ManualCacheSelection
+        let key = AppInstallationKey(volumeID: 1, fileID: 1, bundleID: "test.spaceguard.browser")
+        let selected = SelectedLocalAppPreviewController.Snapshot(generation: UUID(), path: "/Fixture/Browser.app",
+                                                                  installation: key)
+        let next = SelectedLocalAppPreviewController.Snapshot(generation: UUID(), path: selected.path, installation: key)
+        let scope = Selection.Scope(selected)
+        let a = try folder("Cache")
+        let b = try folder("Code Cache")
+        let relocated = Selection.Row(path: root.appendingPathComponent("Old Cache").path, identity: a.identity)
+        let child = try folder("Cache/thumb_cache")
+        var selection = Selection()
+        XCTAssertEqual(selection.freeze(in: scope, eligible: [a, b]), [])
+        selection.set(a, checked: true, in: scope)
+        XCTAssertEqual(selection.freeze(in: scope, eligible: [a, b]), [a])
+        XCTAssertNil(selection.freeze(in: scope, eligible: [a, a, b]))
+        XCTAssertNil(selection.freeze(in: scope, eligible: [relocated, b]))
+        XCTAssertNil(selection.freeze(in: .init(next), eligible: [a, b]))
+        selection.set(b, checked: true, in: scope)
+        XCTAssertEqual(selection.freeze(in: scope, eligible: [b, a]), [a, b])
+        selection.set(a, checked: false, in: scope)
+        XCTAssertEqual(selection.freeze(in: scope, eligible: [a, b]), [b])
+        selection.set(a, checked: true, in: scope)
+        selection.set(child, checked: true, in: scope)
+        XCTAssertNil(selection.freeze(in: scope, eligible: [a, b, child]))
+    }
+
     func testCacheUsageTextDoesNotPromiseReclaimedSpace() {
         XCTAssertEqual(ManualCacheRemoval.usageText(nil, isEnglish: false), "磁盘占用未知")
         XCTAssertEqual(ManualCacheRemoval.usageText(nil, isEnglish: true), "Disk usage unknown")
@@ -73,7 +113,8 @@ final class ManualCacheRemovalTests: XCTestCase {
         XCTAssertNil(controller.cacheRequest)
         let original = try XCTUnwrap(controller.prompt)
         controller.cancel(original)
-        list.cacheGeneration = try XCTUnwrap(detail.snapshot).generation
+        let snapshot = try XCTUnwrap(detail.snapshot)
+        list.cacheSelection.set(.init(fixture.proof), checked: true, in: .init(snapshot))
         list.requestRemoval(detail, uninstall: controller)
         #if DEBUG
         let prompt = try XCTUnwrap(controller.prompt)
@@ -93,7 +134,7 @@ final class ManualCacheRemovalTests: XCTestCase {
         XCTAssertNil(controller.cacheRequest)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.proof.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.base.appendingPathComponent("SpaceGuard-Uninstall").path))
-        list.cacheGeneration = detail.snapshot?.generation
+        list.cacheSelection.set(.init(fixture.proof), checked: true, in: .init(snapshot))
         await list.reload().value
         XCTAssertNil(list.cacheGeneration)
         controller.invalidate()
