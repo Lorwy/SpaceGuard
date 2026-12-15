@@ -42,6 +42,7 @@ enum LocalAITargetInspector {
         var fileCount = isDirectory ? 0 : 1
         var extensionHistogram: [String: Int] = [:]
         var sampleEntries: [String] = []
+        var directoryReadable = true
 
         if isDirectory {
             if let children = try? FileManager.default.contentsOfDirectory(
@@ -56,6 +57,8 @@ enum LocalAITargetInspector {
                     let key = ext.isEmpty ? "none" : ext
                     extensionHistogram[key, default: 0] += 1
                 }
+            } else {
+                directoryReadable = false
             }
         } else {
             sampleEntries = [url.lastPathComponent]
@@ -68,7 +71,10 @@ enum LocalAITargetInspector {
             modifiedAt: values?.contentModificationDate,
             firstSeenAt: Date()
         )
+        let metadataReadable = (values != nil) && directoryReadable
 
+        // 普通路径与浅层元数据采集不代表已完成 lstat/FileIdentity 目标绑定校验或可信扫描证据；
+        // 未验证状态必须保守保持 false/未知，交由 AIRiskPolicyGate 与 LocalRuleDistiller 执行风控。
         return AITargetSafetyContext(
             rawPath: path,
             isDirectory: isDirectory,
@@ -81,8 +87,11 @@ enum LocalAITargetInspector {
             timestamps: timestamps,
             gitStatusSummary: nil,
             baselineClientRisk: .r2,
-            hasVerifiedTargetBinding: true,
-            hasTrustedEvidence: true
+            hasVerifiedTargetBinding: false,
+            hasTrustedEvidence: false,
+            hasUnknownPermission: !metadataReadable,
+            hasUnknownOwnershipOrResidency: true,
+            hasUntrustedEvidence: !metadataReadable
         )
     }
 }

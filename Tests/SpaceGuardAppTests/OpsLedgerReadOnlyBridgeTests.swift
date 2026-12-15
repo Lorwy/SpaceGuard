@@ -4,6 +4,7 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardDeletion
 import SpaceGuardStorage
+import SQLite3
 import SwiftUI
 import Vision
 import XCTest
@@ -332,55 +333,116 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         }
     }
 
-    func testLocalOperationsLedgerProviderReturnsEmptyWhenMissingAndReadsRealFeatureLedgerWhenPresent() async throws {
-        let missingURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("spaceguard-missing-ops-\(UUID().uuidString)/operations.sqlite3")
+    @MainActor
+    func testLocalOperationsLedgerUnavailableLeavesLegacyFixtureSchemaAndBytesUntouchedAndNeverCreatesMissingDB() async throws {
+        _ = NSApplication.shared
+        // 1. 缺失账本路径：fail-closed 报错，绝不创建数据库文件或父目录
+        let missingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-missing-ops-\(UUID().uuidString)", isDirectory: true)
+        let missingURL = missingDir.appendingPathComponent("operations.sqlite3")
         let missingProvider = LocalOperationsLedgerProvider(databaseURL: missingURL)
-        let emptyRecords = try await missingProvider.loadReadOnlyHistory()
-        XCTAssertTrue(emptyRecords.isEmpty)
+        do {
+            _ = try await missingProvider.loadReadOnlyHistory()
+            XCTFail("纯只读接口未就绪时必须 fail-closed 抛出 readOnlyLedgerInterfaceUnavailable")
+        } catch let mismatch as OpsReadOnlyEvidenceMismatch {
+            XCTAssertEqual(mismatch, .readOnlyLedgerInterfaceUnavailable)
+        }
+        let missingVM = OpsReadOnlyHostViewModel(provider: missingProvider)
+        await missingVM.reload()
+        guard case .failed = missingVM.state else {
+            return XCTFail("缺失账本刷新必须进入 .failed，实际：\(missingVM.state)")
+        }
+        XCTAssertEqual(missingVM.evidenceMismatch, .readOnlyLedgerInterfaceUnavailable)
         XCTAssertFalse(FileManager.default.fileExists(atPath: missingURL.path), "账本不存在时绝不主动创建空库")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingDir.path), "账本不存在时绝不主动创建父目录")
 
+        // 默认未注入 provider 的 OpsReadOnlyHostPage 保持清晰不可用态，不触发建库
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+        let defaultPage = OpsReadOnlyHostPage(
+            fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)),
+            localization: localization
+        )
+        let defaultHost = NSHostingView(rootView: defaultPage)
+        defaultHost.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
+        defaultHost.layoutSubtreeIfNeeded()
+        XCTAssertNil(defaultHost.window)
+
+        // 2. 已有旧版 SQLite 夹具：验证 schema 与字节完全不变、目录无 -wal/-shm/.lock 产生
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("spaceguard-real-ops-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("spaceguard-legacy-ops-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let dbURL = tempDir.appendingPathComponent("operations.sqlite3")
-        let ledger = try FeatureLedger(databaseURL: dbURL)
-        let now = Date()
-        let itemID = UUID()
-        let manifest = OperationManifest(
-            id: UUID(),
-            createdAt: now,
-            operationType: .cleanup,
-            items: [
-                OperationManifestItem(
-                    id: itemID,
-                    identity: FileIdentity(volumeID: 1, fileID: 42),
-                    canonicalPath: tempDir.appendingPathComponent("cache.bin").path,
-                    fileType: .regularFile,
-                    logicalBytes: 2_048,
-                    modifiedAt: now,
-                    riskLevel: .r1,
-                    ruleID: "builtin.macos.user.caches"
-                )
-            ],
-            estimatedReclaimableBytes: 2_048
+        let legacyURL = tempDir.appendingPathComponent("operations.sqlite3")
+        var writerHandle: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_open_v2(legacyURL.path, &writerHandle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil),
+            SQLITE_OK
         )
-        try await ledger.storeOperationManifest(manifest)
-        try await ledger.recordOperationProgress(
-            id: manifest.id,
-            outcomes: [OperationItemOutcome(itemID: itemID, status: .completed, trashPath: "/tmp/Trash/cache.bin", error: nil)],
-            finalStatus: .completed,
-            measuredFreedBytes: 2_048
-        )
-        try await ledger.close()
+        let setupSQL = """
+        PRAGMA user_version = 1;
+        CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, note TEXT NOT NULL);
+        INSERT INTO legacy_marker (id, note) VALUES (1, 'preserve-me');
+        """
+        XCTAssertEqual(sqlite3_exec(writerHandle, setupSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close_v2(writerHandle)
+        writerHandle = nil
 
-        let realProvider = LocalOperationsLedgerProvider(databaseURL: dbURL)
-        let loaded = try await realProvider.loadReadOnlyHistory()
-        XCTAssertEqual(loaded.count, 1)
-        XCTAssertEqual(loaded.first?.id, manifest.id)
-        XCTAssertEqual(loaded.first?.actualFreedBytes, 2_048)
+        let rawBytesBefore = try Data(contentsOf: legacyURL)
+        let dirContentsBefore = try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted()
+
+        let legacyProvider = LocalOperationsLedgerProvider(databaseURL: legacyURL)
+        do {
+            _ = try await legacyProvider.loadReadOnlyHistory()
+            XCTFail("绝不允许对旧版夹具执行读写迁移打开")
+        } catch let mismatch as OpsReadOnlyEvidenceMismatch {
+            XCTAssertEqual(mismatch, .readOnlyLedgerInterfaceUnavailable)
+        }
+        let legacyVM = OpsReadOnlyHostViewModel(provider: legacyProvider)
+        await legacyVM.reload()
+        guard case .failed = legacyVM.state else {
+            return XCTFail("旧版夹具加载必须 fail-closed 进入 .failed，实际：\(legacyVM.state)")
+        }
+        XCTAssertEqual(legacyVM.evidenceMismatch, .readOnlyLedgerInterfaceUnavailable)
+
+        // 字节级与目录级零变更校验
+        XCTAssertEqual(try Data(contentsOf: legacyURL), rawBytesBefore)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted(), dirContentsBefore)
+
+        // 使用 SQLITE_OPEN_READONLY 校验 schema 与记录完好未迁移
+        var readerHandle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(legacyURL.path, &readerHandle, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { if let readerHandle { sqlite3_close_v2(readerHandle) } }
+
+        var versionStmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(readerHandle, "PRAGMA user_version;", -1, &versionStmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(versionStmt), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(versionStmt, 0), 1)
+        sqlite3_finalize(versionStmt)
+
+        var tablesStmt: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_prepare_v2(readerHandle, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;", -1, &tablesStmt, nil),
+            SQLITE_OK
+        )
+        var tableNames: [String] = []
+        while sqlite3_step(tablesStmt) == SQLITE_ROW {
+            if let ptr = sqlite3_column_text(tablesStmt, 0) {
+                tableNames.append(String(cString: ptr))
+            }
+        }
+        sqlite3_finalize(tablesStmt)
+        XCTAssertEqual(tableNames, ["legacy_marker"])
+
+        var rowStmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(readerHandle, "SELECT note FROM legacy_marker WHERE id = 1;", -1, &rowStmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(rowStmt), SQLITE_ROW)
+        let note = sqlite3_column_text(rowStmt, 0).map { String(cString: $0) }
+        XCTAssertEqual(note, "preserve-me")
+        sqlite3_finalize(rowStmt)
     }
 
     @MainActor
@@ -618,8 +680,8 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         for pref in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(pref)
             XCTAssertEqual(page.historySourceDisclosure, pref == .en
-                ? "Showing verified read-only operation records from the local ledger."
-                : "正在展示来自本机事务账本的只读核验记录。")
+                ? "Local operation ledger is unavailable: a pure read-only ledger interface is not yet connected, and this window never opens or migrates local databases read-write."
+                : "当前本机事务账本暂不可用：纯只读账本查询接口尚未接入，主窗口绝不以读写或迁移模式打开数据库。")
 
             let host = NSHostingView(rootView: MainWindowView(shellState: shellState))
             host.frame = NSRect(x: 0, y: 0, width: 1_040, height: 680)
@@ -662,8 +724,8 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
 
             let page = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization, provider: provider)
             XCTAssertEqual(page.historySourceDisclosure, pref == .en
-                ? "Showing verified read-only operation records from the local ledger."
-                : "正在展示来自本机事务账本的只读核验记录。")
+                ? "Showing verified read-only operation records from the supplied source."
+                : "正在展示由显式只读数据源提供的核验事务记录。")
             let view = NSHostingView(rootView: page.environment(\.locale, localization.locale))
             window.contentView = view
             view.layoutSubtreeIfNeeded()

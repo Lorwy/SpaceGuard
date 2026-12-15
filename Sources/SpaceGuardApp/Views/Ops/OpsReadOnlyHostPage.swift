@@ -84,8 +84,8 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
 
 /// 真实本机 `FeatureLedger` 只读历史提供器：
 /// - 默认指向 `~/Library/Application Support/SpaceGuard/operations.sqlite3`（可注入自定义路径供测试）；
-/// - 账本文件尚未创建时绝不主动建库或建目录，直接返回 `[]`；
-/// - 账本存在时通过 `FeatureLedger` 读取最近事务并执行 fail-closed 一致性校验。
+/// - 在纯只读账本查询接口就绪前，绝不调用 `FeatureLedger(databaseURL:)` 以读写/建库/迁移方式打开本地 SQLite；
+/// - 始终 fail-closed 抛出 `OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable`。
 struct LocalOperationsLedgerProvider: OpsReadOnlyHistoryProviding, Sendable {
     let sourceLabel: String
     let databaseURL: URL
@@ -113,14 +113,7 @@ struct LocalOperationsLedgerProvider: OpsReadOnlyHistoryProviding, Sendable {
         guard (1...500).contains(operationLimit) else {
             throw SpaceGuardError.storageError(reason: "只读事务历史加载上限超出安全范围 (1...500)")
         }
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            return []
-        }
-        let ledger = try FeatureLedger(databaseURL: databaseURL)
-        defer { Task { try? await ledger.close() } }
-        let operations = try await ledger.recentOperations(limit: operationLimit)
-        try Task.checkCancellation()
-        return try OpsHistoryEntryValidator.buildVerifiedEntries(from: operations, pendingByOperationID: [:])
+        throw OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable
     }
 }
 
@@ -253,9 +246,10 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
     }
 }
 
-/// 两个只读来源不一致时不给出空历史结论，也不输出条目的路径和标识。
+/// 两个只读来源不一致或只读接口未就绪时不给出空历史结论，也不输出条目的路径和标识。
 enum OpsReadOnlyEvidenceMismatch: LocalizedError {
     case emptyHistoryWithPendingReconciliation
+    case readOnlyLedgerInterfaceUnavailable
 
     var errorDescription: String? { message(isEnglish: false) }
 
@@ -265,6 +259,10 @@ enum OpsReadOnlyEvidenceMismatch: LocalizedError {
             return isEnglish
                 ? "Operation history is unavailable: the ledger returned no operations, but the reconciliation snapshot has pending records."
                 : "事务历史不可用：账本未返回事务，但对账快照仍有未决记录。"
+        case .readOnlyLedgerInterfaceUnavailable:
+            return isEnglish
+                ? "Operation history is unavailable: a pure read-only ledger interface is not yet connected, so opening or migrating local databases read-write is disabled."
+                : "事务历史暂不可用：纯只读账本查询接口尚未接入，已禁止以读写或迁移模式打开本机数据库。"
         }
     }
 }
@@ -357,8 +355,7 @@ struct OpsReadOnlyHostPage: View {
         localization: LocalizationController,
         provider: (any OpsReadOnlyHistoryProviding)? = nil
     ) {
-        let resolvedProvider = provider ?? LocalOperationsLedgerProvider()
-        self.init(localization: localization, viewModel: OpsReadOnlyHostViewModel(provider: resolvedProvider))
+        self.init(localization: localization, viewModel: OpsReadOnlyHostViewModel(provider: provider))
     }
 
     init(localization: LocalizationController, viewModel: OpsReadOnlyHostViewModel) {
@@ -390,12 +387,12 @@ struct OpsReadOnlyHostPage: View {
     var historySourceDisclosure: String {
         if hasSuppliedHistorySource {
             return isEnglish
-                ? "Showing verified read-only operation records from the local ledger."
-                : "正在展示来自本机事务账本的只读核验记录。"
+                ? "Showing verified read-only operation records from the supplied source."
+                : "正在展示由显式只读数据源提供的核验事务记录。"
         }
         return isEnglish
-            ? "No operation history source is selected."
-            : "当前未选择只读事务数据源。"
+            ? "Local operation ledger is unavailable: a pure read-only ledger interface is not yet connected, and this window never opens or migrates local databases read-write."
+            : "当前本机事务账本暂不可用：纯只读账本查询接口尚未接入，主窗口绝不以读写或迁移模式打开数据库。"
     }
 
     private var headerSection: some View {
@@ -446,8 +443,8 @@ struct OpsReadOnlyHostPage: View {
         case .unselected:
             Text(
                 isEnglish
-                ? "No operation history source is currently active."
-                : "当前未连接只读事务历史数据源。"
+                ? "Local operation history is currently unavailable: no pure read-only ledger interface is connected, and no database file will be opened, created, or migrated."
+                : "当前暂无法读取本机事务历史：纯只读账本查询接口尚未接入，主窗口不会打开、创建或迁移任何数据库文件。"
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)

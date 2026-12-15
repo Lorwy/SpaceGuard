@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Foundation
 @testable import SpaceGuardApp
 import SpaceGuardCore
@@ -7,7 +6,7 @@ import SpaceGuardCore
 import SwiftUI
 import XCTest
 
-/// 设置页策略规则与真实 OTA 热更宿主页单元测试。
+/// 设置页策略规则与 OTA 只读状态宿主页单元测试。
 final class OTARulesSettingsHostTests: XCTestCase {
     @MainActor
     func testInitialStateLoadsBuiltInRulesWithZeroDefaultSelectionAndDoesNotCreateArchiveFile() {
@@ -21,26 +20,31 @@ final class OTARulesSettingsHostTests: XCTestCase {
         XCTAssertTrue(vm.allRulesDefaultUnselected)
         XCTAssertFalse(vm.archiveExistsOnDisk)
         XCTAssertFalse(FileManager.default.fileExists(atPath: missingArchiveURL.path))
-        XCTAssertNil(vm.activeOTAVersion)
-        XCTAssertFalse(vm.canRollback)
+        XCTAssertFalse(vm.isArchiveCorrupted)
+        XCTAssertNil(vm.archivedOTAVersion)
+        XCTAssertNil(vm.lastErrorMessage)
     }
 
     @MainActor
-    func testValidateInputsRejectsNonHTTPSAndInvalidPublicKey() async {
-        let missingArchiveURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("spaceguard-ota-validate-\(UUID().uuidString)/ota-archive.json")
-        let vm = OTARulesSettingsViewModel(archiveURL: missingArchiveURL)
+    func testReadOnlyRefreshHandlesCorruptedArchiveFailClosedWithoutModifyingFile() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-ota-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        vm.endpointURLString = "http://insecure.example.org/ota"
-        vm.publicKeyBase64 = Data(repeating: 1, count: 32).base64EncodedString()
-        await vm.checkAndApplyUpdate()
-        XCTAssertNotNil(vm.lastErrorMessage)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingArchiveURL.path))
+        let archiveURL = tempDir.appendingPathComponent("ota-archive.json")
+        let corruptedBytes = Data("{not-valid-ota-archive".utf8)
+        try corruptedBytes.write(to: archiveURL)
 
-        vm.endpointURLString = "https://rules.example.org/ota"
-        vm.publicKeyBase64 = "not-valid-key"
-        await vm.checkAndApplyUpdate()
+        let vm = OTARulesSettingsViewModel(archiveURL: archiveURL)
+        XCTAssertTrue(vm.archiveExistsOnDisk)
+        XCTAssertTrue(vm.isArchiveCorrupted)
+        XCTAssertNil(vm.archivedOTAVersion)
         XCTAssertNotNil(vm.lastErrorMessage)
+
+        vm.refreshReadOnlyState()
+        XCTAssertTrue(vm.isArchiveCorrupted)
+        XCTAssertEqual(try Data(contentsOf: archiveURL), corruptedBytes)
     }
 
     @MainActor
