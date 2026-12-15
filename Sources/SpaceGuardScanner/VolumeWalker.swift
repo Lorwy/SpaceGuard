@@ -13,6 +13,8 @@ final class VolumeWalker {
     private var pathBytes = 0
     private var stopped = false
     private var exhausted = false
+    /// 条目、路径或硬链接表用尽会截断整次遍历；单支触及递归上限只影响该支及祖先的完整性。
+    var hasTruncatedDetails: Bool { exhausted || stopped }
     private var exclusions: Set<FileIdentity> = []
     private(set) var rows: [VolumeScanRow]
     private(set) var boundaries: [VolumeScanBoundary: Int] = [:]

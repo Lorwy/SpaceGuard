@@ -75,6 +75,44 @@ struct VolumeHistoricalComparisonTests {
         #expect(index.indices(in: Data("Project".utf8), page: 0).isEmpty)
     }
 
+    /// 一条过深的树只让它自身及祖先未知；相邻的完整目录仍可建立基线并记录新增。
+    @Test func deepSubtreeDoesNotBlockHealthyVolumeBranches() throws {
+        let root = try temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let deep = root.appendingPathComponent(String(repeating: "d/", count: 48))
+        let healthy = root.appendingPathComponent("healthy")
+        for directory in [deep, healthy] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try Data(repeating: 3, count: 4_096).write(to: deep.appendingPathComponent("hidden"))
+        let target = try VolumeScanTarget.withRoot(root.path, requireMount: false) { _, value in value }
+        let before = try VolumeScan.measure(target, depth: 5, requireMount: false)
+        #expect(before.boundaries[.budget] == 1)
+        let prior = try VolumeSnapshotBridge.snapshot(before)
+
+        let file = healthy.appendingPathComponent("new")
+        try Data(repeating: 5, count: 65_536).write(to: file)
+        var info = stat()
+        try #require(lstat(file.path, &info) == 0)
+        let bytes = Int64(info.st_blocks) * 512
+        try #require(bytes > 0)
+        let after = try VolumeScan.measure(target, depth: 5, requireMount: false)
+        let current = try VolumeSnapshotBridge.snapshot(after)
+        let partial = current.rows.filter { $0.relativePath.isEmpty || $0.relativePath.hasPrefix("d") }
+        #expect(partial.count == 6)
+        #expect(partial.allSatisfy { $0.allocatedBytes == nil })
+        let summary = try VolumeSnapshotBridge.Summary(current, prior: prior)
+        #expect(summary.net == nil)
+        #expect(summary.uncertain == 5)
+        #expect(summary.changes.map(\.path) == ["healthy", "healthy/new"])
+        #expect(summary.changes.map(\.appeared) == [false, true])
+        #expect(summary.changes.map(\.bytes) == [bytes, bytes])
+
+        // 同时耗尽全局明细预算时仍拒存，不能把截断快照误作可比较的局部缺口。
+        let truncated = try VolumeScan.measure(target, depth: 5, requireMount: false, limit: 2)
+        #expect(throws: VolumeSnapshotBridge.Failure.self) { try VolumeSnapshotBridge.snapshot(truncated) }
+    }
+
     /// 用同一卷上的真实文件和持久化快照证明另一个分支不会被挤出摘要。
     @Test func realCompetingBranchesRemainVisibleAndKeepExactDetails() async throws {
         let support = try temporary()

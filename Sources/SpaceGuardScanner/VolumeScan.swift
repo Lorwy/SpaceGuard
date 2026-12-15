@@ -79,6 +79,8 @@ public struct VolumeScanReport: Sendable {
     public let rows: [VolumeScanRow]
     public let visited: Int
     public let boundaries: [VolumeScanBoundary: Int]
+    /// 区分影响整批明细的预算耗尽与单支未知；展示仍按原有边界计数。
+    package let hasTruncatedDetails: Bool
 }
 
 /// 同步段内固定防实体化策略，由调用者放到后台任务运行。取消绝不返回半成品。
@@ -114,7 +116,8 @@ public enum VolumeScan {
             return VolumeScanReport(
                 volumeUUID: target.volumeUUID, rootIdentity: target.rootIdentity, rootPath: target.rootPath,
                 depth: depth, startedAt: start, finishedAt: Date(), rows: walk.rows,
-                visited: walk.visited, boundaries: walk.boundaries
+                visited: walk.visited, boundaries: walk.boundaries,
+                hasTruncatedDetails: walk.hasTruncatedDetails
             )
         }
     }

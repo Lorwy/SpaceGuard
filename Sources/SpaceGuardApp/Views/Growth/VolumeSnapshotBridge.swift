@@ -5,7 +5,7 @@ import SpaceGuardStorage
 /// 只有磁盘身份明确、明细未因预算截断的实采，才能持久化为可比较的基线。
 enum VolumeSnapshotBridge {
     static func snapshot(_ report: VolumeScanReport) throws -> DiskDepthSnapshot {
-        guard let uuid = report.volumeUUID, report.boundaries[.budget] == nil else {
+        guard let uuid = report.volumeUUID, !report.hasTruncatedDetails else {
             throw Failure.incomplete
         }
         return try DiskDepthSnapshot(
