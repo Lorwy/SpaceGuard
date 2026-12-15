@@ -28,17 +28,37 @@ package struct SelectedAppCacheCandidateProbe: Sendable {
         return (outcome, proof)
     }
 
-    private func observe(installation: AppInstallationKey, evidence: ((ManualCacheEvidence?) -> Void)?) -> Outcome {
-        let name = installation.bundleID
-        guard !Task.isCancelled, installation.isValid, name.utf8.count <= 255,
-              name.contains("."), name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
-                  !$0.isEmpty && $0.utf8.allSatisfy { byte in
-                      switch byte {
-                      case 45, 48...57, 65...90, 97...122: true
-                      default: false
-                      }
-                  }
-              }), let home = denylist.homeDirectory else { return .unavailable }
+    /// 只读复核已由调用方验证的规则叶名；不会生成可用于清理的证据。
+    package func observeRuleCandidate(installation: AppInstallationKey, leafName: String) -> Outcome {
+        let bundle = installation.bundleID
+        let bytes = Array(leafName.utf8)
+        let prefix = Array((bundle + ".").utf8)
+        guard bytes.count <= 255,
+              bytes.elementsEqual(bundle.utf8) ||
+              (bytes.starts(with: prefix) && Self.isSafeSegment(bytes.dropFirst(prefix.count)))
+        else { return .unavailable }
+        return observe(installation: installation, leafName: leafName, evidence: nil)
+    }
+
+    private static func isSafeSegment(_ bytes: some Collection<UInt8>) -> Bool {
+        !bytes.isEmpty && bytes.allSatisfy {
+            switch $0 {
+            case 45, 48...57, 65...90, 97...122: true
+            default: false
+            }
+        }
+    }
+
+    private func observe(
+        installation: AppInstallationKey, leafName: String? = nil,
+        evidence: ((ManualCacheEvidence?) -> Void)?
+    ) -> Outcome {
+        let bundle = installation.bundleID
+        guard !Task.isCancelled, installation.isValid, bundle.utf8.count <= 255,
+              bundle.contains("."),
+              bundle.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ Self.isSafeSegment($0.utf8) }),
+              let home = denylist.homeDirectory else { return .unavailable }
+        let name = leafName ?? bundle
         let parent = home + "/Library/Caches"
         let path = parent + "/" + name
         guard !denylist.isBlocked(path: parent), !denylist.isBlocked(path: path) else { return .protected }
