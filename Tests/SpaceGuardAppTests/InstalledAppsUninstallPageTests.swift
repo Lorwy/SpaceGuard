@@ -81,7 +81,11 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         let detail = SelectedLocalAppPreviewController()
         let uninstall = SingleAppUninstallController()
         controller.selectedCatalogItem = byPath[fixture.recentApp.path]
-        controller.cacheGeneration = UUID()
+        let selected = try XCTUnwrap(controller.selectedCatalogItem)
+        let snapshot = SelectedLocalAppPreviewController.Snapshot(generation: UUID(), path: selected.entry.path,
+                                                                  installation: selected.entry.installation)
+        controller.cacheSelection.set(.init(path: "/Fixture/Cache", identity: .init(volumeID: 1, fileID: 1)),
+                                      checked: true, in: .init(snapshot))
         controller.applyFilter(.lastRecordedOpen90DaysAgo, detail: detail, uninstall: uninstall)
         XCTAssertEqual(controller.filteredItems.map(\.entry.path), [fixture.oldApp.path])
         XCTAssertNil(controller.selectedCatalogItem)
