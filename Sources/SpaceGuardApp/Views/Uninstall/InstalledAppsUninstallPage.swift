@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import SpaceGuardUninstaller
@@ -31,6 +32,49 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
             displayName: entry.info.name,
             path: entry.path
         )
+    }
+}
+
+/// 仅为已出现的列表行按安装副本读取系统图标，不参与卸载判断。
+@MainActor
+struct InstalledAppRowIcon: View {
+    let entry: LocalInstalledAppCatalog.Entry
+    @State private var icon: NSImage?
+
+    var body: some View {
+        Group {
+            if let icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: "app")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 32, height: 32)
+        .accessibilityHidden(true)
+        .task {
+            if icon == nil, !Task.isCancelled {
+                icon = Self.loadIcon(for: entry)
+            }
+        }
+    }
+
+    static func loadIcon(
+        for entry: LocalInstalledAppCatalog.Entry,
+        workspaceIcon: (String) -> NSImage = { NSWorkspace.shared.icon(forFile: $0) }
+    ) -> NSImage? {
+        var info = stat()
+        // 列表可能过期：不要向系统请求已消失、已替换或已变成符号链接的应用。
+        guard lstat(entry.path, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              info.st_flags & UInt32(SF_DATALESS) == 0,
+              UInt64(UInt32(bitPattern: info.st_dev)) == entry.installation.volumeID,
+              UInt64(info.st_ino) == entry.installation.fileID else { return nil }
+
+        return workspaceIcon(entry.path)
     }
 }
 
@@ -692,33 +736,37 @@ struct InstalledAppsUninstallPage: View {
         return Button {
             selectApp(item)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(verbatim: item.entry.info.name)
-                        .font(.headline)
+            HStack(spacing: 10) {
+                InstalledAppRowIcon(entry: item.entry)
+                    .id(item.entry.installation)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: item.entry.info.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if let version = item.entry.info.version {
+                            Text(verbatim: version)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        statusBadges(for: item)
+                    }
+                    Text(verbatim: item.entry.info.bundleID)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if let version = item.entry.info.version {
-                        Text(verbatim: version)
-                            .font(.caption)
+                    HStack(spacing: 6) {
+                        Text(verbatim: compactRootLabel(item.entry.rootPath))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.secondary)
+                        Text(verbatim: item.lastUseRow.label(isEnglish: isEnglish))
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                    statusBadges(for: item)
-                }
-                Text(verbatim: item.entry.info.bundleID)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(verbatim: compactRootLabel(item.entry.rootPath))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("·").foregroundStyle(.secondary)
-                    Text(verbatim: item.lastUseRow.label(isEnglish: isEnglish))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
             }
             .padding(10)
