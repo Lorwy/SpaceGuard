@@ -48,6 +48,33 @@ struct VolumeHistoricalComparisonTests {
         #expect(deepOnly.appeared.isEmpty && deepOnly.hasDeeperAppeared)
     }
 
+    @Test func branchFilterSeparatesExactPathsAndPaginatesRecordedDescendants() throws {
+        typealias Change = DiskDepthSnapshot.Change
+        func change(_ path: String, _ evidence: Change.Evidence, directory: Bool = false) -> Change {
+            .init(entry: .init(relativePath: path, identity: .init(volumeID: 1, fileID: 2),
+                               kind: directory ? .directory : .file, allocatedBytes: 1), evidence: evidence)
+        }
+        let root = change("", .unknown, directory: true)
+        let samePrefix = [change("Projects-old", .net(40), directory: true), change("Projects-old/a", .net(40))]
+        let files = (0..<103).map { change("Projects/deeper/row-\($0)", .unknown) }
+        let entries = [root] + samePrefix + files + [
+            change("Projects/added", .appeared(4)), change("Projects/removed", .disappeared(4)),
+            change("e\u{301}/a", .net(1)), change("\u{e9}/a", .net(2)),
+            change("root-file", .appeared(1))
+        ]
+        let index = try VolumeHistoryBranches(entries)
+        #expect(index.branches == ["Projects", "Projects-old", "e\u{301}", "\u{e9}"].map { Data($0.utf8) })
+        let branch = Data("Projects".utf8)
+        #expect(index.count(in: branch) == 105)
+        #expect(index.range(in: branch, page: 0) == 0..<100)
+        #expect(index.range(in: branch, page: 1) == 100..<105)
+        #expect(index.indices(in: branch, page: 0) == Array(3..<103))
+        #expect(index.indices(in: branch, page: 1) == Array(103..<108))
+        #expect(index.indices(in: branch, page: 2).isEmpty)
+        #expect(index.indices(in: nil, page: 0).first == 0)
+        #expect(index.indices(in: Data("Project".utf8), page: 0).isEmpty)
+    }
+
     /// 用同一卷上的真实文件和持久化快照证明另一个分支不会被挤出摘要。
     @Test func realCompetingBranchesRemainVisibleAndKeepExactDetails() async throws {
         let support = try temporary()
@@ -110,6 +137,11 @@ struct VolumeHistoricalComparisonTests {
         #expect(ranked.hasDeeperGrowth && ranked.hasDeeperAppeared)
         #expect(diff.changes.contains { $0.entry.relativePath == "Projects/A/B/C/payload" && $0.evidence == .net(projectBytes) })
         #expect(diff.changes.contains { $0.entry.relativePath == "Projects/A/B/C/new-below-root" && $0.evidence == .appeared(nestedBytes) })
+        let branches = try VolumeHistoryBranches(diff.changes)
+        let scoped = branches.indices(in: Data("Projects".utf8), page: 0).map { diff.changes[$0] }
+        #expect(scoped.contains { $0.entry.relativePath == "Projects/A/B/C/new-below-root" })
+        #expect(scoped.allSatisfy { $0.entry.relativePath == "Projects" || $0.entry.relativePath.hasPrefix("Projects/") })
+
         try await history.close()
     }
 

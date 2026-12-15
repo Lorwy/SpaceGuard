@@ -111,6 +111,50 @@ struct VolumeHistoryRanking: Sendable {
     }
 }
 
+/// 只索引这对快照已有的变化，不读当前磁盘，也不汇总父子行。
+struct VolumeHistoryBranches: Sendable {
+    static let pageSize = 100
+    let branches: [Data]
+    private let rows: [Data: [Int]]
+    private let total: Int
+
+    init(_ changes: [DiskDepthSnapshot.Change]) throws {
+        var indexed = [Data: [Int]]()
+        for (index, change) in changes.enumerated() {
+            if index.isMultiple(of: 1_024) { try Task.checkCancellation() }
+            let path = change.entry.relativePath.utf8
+            guard !path.isEmpty else { continue }
+            if let separator = path.firstIndex(of: 0x2F) {
+                indexed[Data(path[..<separator]), default: []].append(index)
+            } else if change.entry.kind == .directory {
+                indexed[Data(path), default: []].append(index)
+            }
+        }
+        branches = indexed.keys.sorted { $0.lexicographicallyPrecedes($1) }
+        rows = indexed
+        total = changes.count
+    }
+
+    func count(in branch: Data?) -> Int {
+        branch.map { rows[$0]?.count ?? 0 } ?? total
+    }
+
+    func range(in branch: Data?, page: Int) -> Range<Int> {
+        let count = count(in: branch)
+        guard page >= 0, count > 0, page <= (count - 1) / Self.pageSize else { return 0..<0 }
+        let start = page * Self.pageSize
+        return start..<min(start + Self.pageSize, count)
+    }
+
+    func indices(in branch: Data?, page: Int) -> [Int] {
+        let range = range(in: branch, page: page)
+        if let branch, let items = rows[branch] {
+            return Array(items[range])
+        }
+        return branch == nil ? Array(range) : []
+    }
+}
+
 /// 传入正式守护页持有的同一历史库，切卷、深度或库实例时重置全部选择。
 struct VolumeHistoricalComparison: View {
     let history: DiskDepthHistory
@@ -137,14 +181,16 @@ private struct VolumeHistoryPicker: View {
     @State private var oldID: Int64?
     @State private var newID: Int64?
     @State private var comparison: Comparison?
+    @State private var branch: Data?
     @State private var page = 0
     @State private var failed = false
     @State private var busy = true
     @State private var refresh = UUID()
 
-    private struct Comparison {
+    private struct Comparison: Sendable {
         let diff: DiskDepthSnapshot.Difference
         let ranking: VolumeHistoryRanking
+        let branches: VolumeHistoryBranches
     }
 
     private struct Request: Equatable {
@@ -219,6 +265,7 @@ private struct VolumeHistoryPicker: View {
 
     private func invalidate() {
         comparison = nil
+        branch = nil
         page = 0
         busy = true
         failed = false
@@ -235,12 +282,15 @@ private struct VolumeHistoryPicker: View {
             guard let old, let new, VolumeHistoryScope.valid(old, new) else { return }
             let result = try await scope.compare(history, from: old, to: new)
             guard request == id, !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .userInitiated) { try VolumeHistoryRanking(result.changes) }
-            let ranking = try await withTaskCancellationHandler {
+            let worker = Task.detached(priority: .userInitiated) {
+                try Comparison(diff: result, ranking: VolumeHistoryRanking(result.changes),
+                               branches: VolumeHistoryBranches(result.changes))
+            }
+            let projected = try await withTaskCancellationHandler {
                 try await worker.value
             } onCancel: { worker.cancel() }
             guard request == id, !Task.isCancelled else { return }
-            comparison = Comparison(diff: result, ranking: ranking)
+            comparison = projected
         } catch {
             guard request == id, !Task.isCancelled else { return }
             failed = true
@@ -250,28 +300,49 @@ private struct VolumeHistoryPicker: View {
     /// 明细仍沿用存储层逐字节顺序，榜单只渲染后台已选出的少数项。
     @ViewBuilder private func results(_ value: Comparison) -> some View {
         let result = value.diff
-        let start = page * 100
-        let end = min(start + 100, result.changes.count)
+        let count = value.branches.count(in: branch)
+        let range = value.branches.range(in: branch, page: page)
+        let indices = value.branches.indices(in: branch, page: page)
         HStack {
             Text(english ? "Root net change:" : "根目录净变化：")
             Text(result.rootNetBytes.map(signed) ?? (english ? "Partial coverage" : "覆盖不完整，未知"))
             Spacer()
-            if result.changes.count > 100 {
+            if count > VolumeHistoryBranches.pageSize {
                 Button(english ? "Previous" : "上一页") { page -= 1 }.disabled(page == 0)
-                Text("\(start + 1)–\(end) / \(result.changes.count)")
-                Button(english ? "Next" : "下一页") { page += 1 }.disabled(end == result.changes.count)
+                Text("\(range.lowerBound + 1)–\(range.upperBound) / \(count)")
+                Button(english ? "Next" : "下一页") { page += 1 }.disabled(range.upperBound == count)
+            }
+        }
+        if !value.branches.branches.isEmpty {
+            Picker(english ? "Folder branch" : "目录分支", selection: Binding(get: { branch }, set: { selected in
+                guard branch != selected else { return }
+                branch = selected
+                page = 0
+            })) {
+                Text(english ? "Entire volume" : "整个卷").tag(nil as Data?)
+                ForEach(value.branches.branches, id: \.self) { key in
+                    Text(verbatim: String(decoding: key, as: UTF8.self)).tag(Optional(key))
+                }
+            }
+            if branch != nil {
+                Text(english ? "Only changes already recorded in these snapshots are shown."
+                             : "仅显示所选快照已记录的变化，不扫描当前目录。")
+                    .foregroundStyle(.secondary)
             }
         }
         if result.changes.isEmpty {
             Text(english ? "No recorded changes" : "没有已记录的变化")
         } else {
             List {
-                rankingSection(english ? "Largest top-level growth" : "首层增长最多", value.ranking.growing,
-                               deeper: value.ranking.hasDeeperGrowth)
-                rankingSection(english ? "Largest new top-level paths" : "首层新出现且占用最多", value.ranking.appeared,
-                               deeper: value.ranking.hasDeeperAppeared)
-                Section(english ? "All changes" : "全部变化") {
-                    ForEach(start..<end, id: \.self) { changeRow(result.changes[$0]) }
+                if branch == nil {
+                    rankingSection(english ? "Largest top-level growth" : "首层增长最多", value.ranking.growing,
+                                   deeper: value.ranking.hasDeeperGrowth)
+                    rankingSection(english ? "Largest new top-level paths" : "首层新出现且占用最多",
+                                   value.ranking.appeared, deeper: value.ranking.hasDeeperAppeared)
+                }
+                Section(branch == nil ? (english ? "All changes" : "全部变化") :
+                            (english ? "Folder changes" : "分支变化")) {
+                    ForEach(indices, id: \.self) { changeRow(result.changes[$0]) }
                 }
             }
         }
