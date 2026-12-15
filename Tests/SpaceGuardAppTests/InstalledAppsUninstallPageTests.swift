@@ -11,6 +11,41 @@ import XCTest
 
 @MainActor
 final class InstalledAppsUninstallPageTests: XCTestCase {
+    func testRowIconUsesExactPathForEachInstallationAndSkipsStalePaths() throws {
+        let fixture = try makeSyntheticAppsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+        let firstURL = try makeApp(
+            in: fixture.systemRoot, folder: "IconFirst.app", name: "Icon First",
+            bundleID: "com.example.icon-test", version: "1"
+        )
+        let secondURL = try makeApp(
+            in: fixture.userRoot, folder: "IconSecond.app", name: "Icon Second",
+            bundleID: "com.example.icon-test", version: "1"
+        )
+        let entries = LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]).scan().apps
+        let first = try XCTUnwrap(entries.first { $0.path == firstURL.path })
+        let second = try XCTUnwrap(entries.first { $0.path == secondURL.path })
+        XCTAssertNotEqual(first.installation, second.installation)
+
+        let firstIcon = NSImage(size: NSSize(width: 12, height: 12))
+        let secondIcon = NSImage(size: NSSize(width: 24, height: 24))
+        var requestedPaths: [String] = []
+        let iconLookup: (String) -> NSImage = { path in
+            requestedPaths.append(path)
+            return path == first.path ? firstIcon : secondIcon
+        }
+
+        XCTAssertTrue(InstalledAppRowIcon.loadIcon(for: first, workspaceIcon: iconLookup) === firstIcon)
+        XCTAssertTrue(InstalledAppRowIcon.loadIcon(for: second, workspaceIcon: iconLookup) === secondIcon)
+
+        try FileManager.default.removeItem(at: firstURL)
+        XCTAssertNil(InstalledAppRowIcon.loadIcon(for: first, workspaceIcon: iconLookup))
+        try FileManager.default.createSymbolicLink(at: firstURL, withDestinationURL: secondURL)
+        XCTAssertNil(InstalledAppRowIcon.loadIcon(for: first, workspaceIcon: iconLookup))
+        XCTAssertEqual(requestedPaths, [first.path, second.path])
+    }
+
     func testListControllerLoadsClassifiesFiltersSortsAndRemovesItem() async throws {
         let fixture = try makeSyntheticAppsFixture()
         defer { try? FileManager.default.removeItem(at: fixture.base) }
