@@ -23,12 +23,13 @@ final class DeveloperCacheCleanupController {
     private let inventory: Inventory
     private let support: URL?
     private(set) var rows: [Inventory.Row] = []
+    private(set) var buildObjectsIncomplete = false
     private(set) var phase = Phase.idle
     private(set) var selection: UUID?
     private(set) var prompt: Prompt?
     private(set) var destination: String?
     private var generation = UUID()
-    @ObservationIgnored private var worker: Task<[Inventory.Row]?, Never>?
+    @ObservationIgnored private var worker: Task<Inventory.ScanOutput?, Never>?
 
     init(inventory: Inventory = Inventory(), support: URL? = FileManager.default.urls(
         for: .applicationSupportDirectory, in: .userDomainMask
@@ -47,6 +48,7 @@ final class DeveloperCacheCleanupController {
         worker = nil
         generation = UUID()
         rows.removeAll()
+        buildObjectsIncomplete = false
         selection = nil
         prompt = nil
         destination = nil
@@ -59,14 +61,15 @@ final class DeveloperCacheCleanupController {
         guard !Self.xcodeOpen() else { phase = .busy; return }
         let ticket = generation
         phase = .scanning
-        let job = Task.detached(priority: .userInitiated) { [inventory] in try? inventory.scan() }
+        let job = Task.detached(priority: .userInitiated) { [inventory] in try? inventory.scanDetailed() }
         worker = job
         let result = await job.value
         guard ticket == generation else { return }
         worker = nil
         guard !Self.xcodeOpen() else { phase = .busy; return }
         guard let result, !Task.isCancelled else { phase = .unavailable; return }
-        rows = result
+        rows = result.rows
+        buildObjectsIncomplete = result.buildObjectsIncomplete
         phase = .ready
     }
 
