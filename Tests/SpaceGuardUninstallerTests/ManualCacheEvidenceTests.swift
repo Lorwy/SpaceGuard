@@ -42,6 +42,23 @@ final class ManualCacheEvidenceTests: XCTestCase {
         }
     }
 
+    func testAllocatedUsageMatchesActualFixtureBlocksWithoutUsingDirectoryLogicalSize() throws {
+        try inspect { cache, observe in
+            let child = cache.appendingPathComponent("thumb_cache", isDirectory: true)
+            try manager.createDirectory(at: child, withIntermediateDirectories: false)
+            let file = child.appendingPathComponent("data.cache")
+            try Data(repeating: 23, count: 65_537).write(to: file)
+            let proof = try XCTUnwrap(observe())
+            let expected = [cache, child, file].reduce(Int64(0)) { total, url in
+                var info = stat()
+                XCTAssertEqual(lstat(url.path, &info), 0, "无法 stat 自建夹具")
+                return total + Int64(info.st_blocks) * 512
+            }
+            XCTAssertGreaterThan(expected, proof.bytes)
+            XCTAssertEqual(proof.allocatedBytes, expected)
+        }
+    }
+
     func testRejectsProtectedAndUnknownDescendantsWithoutLosingClue() throws {
         for name in [".ssh", "Message", "accounts.sqlite", "note.pdf", "shared", "data.plist", ".git"] {
             try inspect { cache, observe in

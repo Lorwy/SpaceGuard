@@ -55,6 +55,13 @@ final class ManualCacheRemovalTests: XCTestCase {
         }
     }
 
+    func testCacheUsageTextDoesNotPromiseReclaimedSpace() {
+        XCTAssertEqual(ManualCacheRemoval.usageText(nil, isEnglish: false), "磁盘占用未知")
+        XCTAssertEqual(ManualCacheRemoval.usageText(nil, isEnglish: true), "Disk usage unknown")
+        XCTAssertTrue(ManualCacheRemoval.usageText(8192, isEnglish: false).contains("不是可释放空间"))
+        XCTAssertTrue(ManualCacheRemoval.usageText(8192, isEnglish: true).contains("not space reclaimed"))
+    }
+
     func testDefaultCancelReselectAndManifestAreIndependent() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.base) }
