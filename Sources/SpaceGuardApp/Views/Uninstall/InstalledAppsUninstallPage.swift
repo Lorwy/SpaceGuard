@@ -435,15 +435,18 @@ struct InstalledAppsUninstallPage: View {
     @State private var uninstall: SingleAppUninstallController
     @State private var panel: NSOpenPanel?
     @State private var recovery = UninstallAccessRecovery()
+    private let ruleCacheReader: SelectedAppRuleCacheDetails.Reader?
 
     init(
         catalogController: InstalledAppsListController = InstalledAppsListController(),
         detailController: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
-        uninstall: SingleAppUninstallController = SingleAppUninstallController()
+        uninstall: SingleAppUninstallController = SingleAppUninstallController(),
+        ruleCacheReader: SelectedAppRuleCacheDetails.Reader? = nil
     ) {
         _catalogController = State(initialValue: catalogController)
         _detailController = State(initialValue: detailController)
         _uninstall = State(initialValue: uninstall)
+        self.ruleCacheReader = ruleCacheReader
     }
 
     private var isEnglish: Bool {
@@ -847,6 +850,12 @@ struct InstalledAppsUninstallPage: View {
 
             if let automatic = detailController.automatic {
                 SelectedAppAutomaticDetails(preview: automatic, isEnglish: isEnglish, manual: true)
+                if let reader = ruleCacheReader, let snapshot = detailController.snapshot,
+                   verifiedSelectedCatalogItem != nil {
+                    SelectedAppRuleCacheDetails(snapshot: snapshot, cache: automatic.cache, reader: reader,
+                                                isEnglish: isEnglish)
+                        .id(snapshot.generation)
+                }
                 if case .unverified = automatic.cache, uninstall.prompt == nil,
                    !uninstall.isSubmitting, uninstall.outcome == nil {
                     if let item = verifiedSelectedCatalogItem, let snapshot = detailController.snapshot,
