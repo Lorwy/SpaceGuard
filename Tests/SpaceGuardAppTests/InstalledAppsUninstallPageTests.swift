@@ -16,8 +16,11 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.base) }
 
         let now = Date(timeIntervalSince1970: 1_765_000_000)
-        let oldestDate = now.addingTimeInterval(-86_400 * 10)
-        let recentDate = now.addingTimeInterval(-86_400 * 2)
+        let oldestDate = now.addingTimeInterval(-86_400 * 90)
+        let recentDate = now.addingTimeInterval(-86_400 * 89)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let calendar = utc
 
         let controller = InstalledAppsListController(
             catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
@@ -31,12 +34,15 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                 if url == fixture.runningApp {
                     return .init(path: url.path, bundleID: "com.example.running", lastOpened: oldestDate.addingTimeInterval(-86_400))
                 }
+                if url == fixture.caseCopyApp {
+                    return .init(path: url.path, bundleID: "com.example.editor", lastOpened: now.addingTimeInterval(86_400))
+                }
                 return nil
             }),
             runningBundleIDsProvider: { ["com.example.running"] },
             currentBundleID: "com.lorwy.SpaceGuard",
             currentBundlePath: nil,
-            referenceDate: { (now, Calendar(identifier: .gregorian)) }
+            referenceDate: { (now, calendar) }
         )
 
         XCTAssertEqual(controller.phase, .idle)
@@ -70,6 +76,19 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         XCTAssertEqual(controller.filteredItems.map(\.entry.path), [fixture.runningApp.path])
         controller.filterMode = .removable
         XCTAssertEqual(controller.filteredItems.count, 3)
+
+        // 到达 90 天应入选，而 89 天、运行中、未知与未来记录不能入选。
+        let detail = SelectedLocalAppPreviewController()
+        let uninstall = SingleAppUninstallController()
+        controller.selectedCatalogItem = byPath[fixture.recentApp.path]
+        controller.cacheGeneration = UUID()
+        controller.applyFilter(.lastRecordedOpen90DaysAgo, detail: detail, uninstall: uninstall)
+        XCTAssertEqual(controller.filteredItems.map(\.entry.path), [fixture.oldApp.path])
+        XCTAssertNil(controller.selectedCatalogItem)
+        XCTAssertNil(controller.cacheGeneration)
+        XCTAssertNil(uninstall.prompt)
+        controller.applyFilter(.all, detail: detail, uninstall: uninstall)
+        XCTAssertEqual(controller.filteredItems.count, 5)
 
         // 搜索
         controller.filterMode = .all
