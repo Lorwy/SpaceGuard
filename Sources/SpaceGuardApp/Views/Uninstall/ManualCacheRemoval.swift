@@ -16,6 +16,18 @@ struct ManualCacheRemoval: Sendable {
     let manifest: OperationManifest
     var path: String { proof.path }
 
+    func usageText(isEnglish: Bool) -> String {
+        Self.usageText(proof.allocatedBytes, isEnglish: isEnglish)
+    }
+
+    static func usageText(_ allocatedBytes: Int64?, isEnglish: Bool) -> String {
+        guard let allocatedBytes else {
+            return isEnglish ? "Disk usage unknown" : "磁盘占用未知"
+        }
+        let amount = ByteCountFormatter.string(fromByteCount: allocatedBytes, countStyle: .file)
+        return isEnglish ? "Disk usage: \(amount) (not space reclaimed)" : "磁盘占用：\(amount)（不是可释放空间）"
+    }
+
     @MainActor
     static func eligible(_ snapshot: Snapshot, list: InstalledAppsListController) -> Bool {
         guard list.phase == .loaded, !list.wasTruncated, list.skippedCount == 0,

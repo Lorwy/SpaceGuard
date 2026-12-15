@@ -823,7 +823,7 @@ struct InstalledAppsUninstallPage: View {
                 if case .unverified = automatic.cache, uninstall.prompt == nil,
                    !uninstall.isSubmitting, uninstall.outcome == nil {
                     if let item = verifiedSelectedCatalogItem, let snapshot = detailController.snapshot,
-                       automatic.manualCache != nil, ManualCacheRemoval.eligible(snapshot, list: catalogController),
+                       let proof = automatic.manualCache, ManualCacheRemoval.eligible(snapshot, list: catalogController),
                        item.isUninstallEligible {
                         Toggle(word("同时移入这个缓存目录及其中所有项目（默认保留）",
                                     "Also move this cache folder and everything inside to Trash (off by default)"),
@@ -831,6 +831,8 @@ struct InstalledAppsUninstallPage: View {
                                    guard detailController.snapshot == snapshot, uninstall.prompt == nil else { return }
                                    catalogController.cacheGeneration = checked ? snapshot.generation : nil
                                }))
+                        Text(verbatim: ManualCacheRemoval.usageText(proof.allocatedBytes, isEnglish: isEnglish))
+                            .font(.caption).foregroundStyle(.secondary)
                         Text(word("归属未核实，可能影响其他应用。不能确定时请保留。", "Ownership is uncertain. Other apps may be affected. Keep it if unsure."))
                             .font(.caption).foregroundStyle(.orange)
                     } else {
@@ -901,6 +903,7 @@ struct InstalledAppsUninstallPage: View {
                     .foregroundStyle(.orange)
                 Text(verbatim: cache.path).font(.body.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: cache.usageText(isEnglish: isEnglish)).foregroundStyle(.secondary)
             } else {
                 Text(verbatim: prompt.warning(isEnglish: isEnglish))
                 Text(word("保留缓存、设置和用户数据。确认在 60 秒内有效。",
