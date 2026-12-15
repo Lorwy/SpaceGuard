@@ -1,161 +1,93 @@
+import AppKit
 import Foundation
 import SpaceGuardAI
 import SpaceGuardCore
 import SwiftUI
 
-/// 设置页端内 AI 离线模拟的确定性合成目标上下文（严禁读取真实宿主家目录或扫描磁盘）。
-package enum AISyntheticPreviewTarget: String, CaseIterable, Identifiable, Sendable, Hashable {
-    /// 合成应用缓存目录（基准风险 R1）
-    case appCache
-    /// 合成脏 Git Worktree（客户端风险只升不降将强升至 R3）
-    case dirtyGitWorktree
-    /// 合成受保护 SSH 私钥（硬编码 Denylist 将强升至 R4）
-    case protectedSSHKey
-
-    package var id: String { rawValue }
-
-    /// 固定合成家目录，绝不访问真实 `FileManager.default.homeDirectoryForCurrentUser`。
-    package static let syntheticHomeDirectory = "/Synthetic/Users/preview"
-
-    /// 用于标签展示的中英双语标题。
-    package func title(isEnglish: Bool) -> String {
-        switch self {
-        case .appCache:
-            return isEnglish ? "Synthetic App Cache (R1)" : "合成应用缓存 (R1)"
-        case .dirtyGitWorktree:
-            return isEnglish ? "Dirty Git Worktree (Elevates to R3)" : "脏 Git Worktree（强升 R3）"
-        case .protectedSSHKey:
-            return isEnglish ? "Protected SSH Key (Elevates to R4)" : "受保护 SSH 密钥（强升 R4）"
-        }
-    }
-
-    /// 中英双语合成示例场景说明。
-    package func summary(isEnglish: Bool) -> String {
-        switch self {
-        case .appCache:
-            return isEnglish
-                ? "Synthetic cache directory with verified binding; demonstrates baseline Protocol v1 redaction."
-                : "带已核验绑定的合成缓存目录；用于演示基础 Protocol v1 路径脱敏与离线解释。"
-        case .dirtyGitWorktree:
-            return isEnglish
-                ? "Synthetic Git worktree with dirty/unpushed status; client gate elevates suggested risk to at least R3."
-                : "含未提交与未推送状态的合成 Git Worktree；客户端风险门禁将只升不降强升至 R3。"
-        case .protectedSSHKey:
-            return isEnglish
-                ? "Synthetic ~/.ssh private key target; HardcodedDenylist forces risk elevation to R4."
-                : "合成 ~/.ssh 私钥路径；硬编码 Denylist 护栏将强制把风险锁定为 R4。"
-        }
-    }
-
-    /// 生成对应的确定性安全上下文快照。
-    package var safetyContext: AITargetSafetyContext {
-        let fixedObserved = Date(timeIntervalSince1970: 1_765_000_000)
-        switch self {
-        case .appCache:
-            return AITargetSafetyContext(
-                rawPath: "\(Self.syntheticHomeDirectory)/Library/Caches/com.example.preview",
-                isDirectory: true,
-                nodeType: .directory,
-                allocatedBytes: 12_582_912,
-                logicalBytes: 12_500_000,
-                fileCount: 42,
-                extensionHistogram: ["cache": 30, "db": 12],
-                sampleEntries: ["data.cache", "index.db"],
-                timestamps: TimestampSet(modifiedAt: fixedObserved, firstSeenAt: fixedObserved),
-                gitStatusSummary: nil,
-                baselineClientRisk: .r1,
-                hasVerifiedTargetBinding: true,
-                hasTrustedEvidence: true
-            )
-        case .dirtyGitWorktree:
-            return AITargetSafetyContext(
-                rawPath: "\(Self.syntheticHomeDirectory)/Projects/demo-app/.build",
-                isDirectory: true,
-                nodeType: .directory,
-                allocatedBytes: 67_108_864,
-                logicalBytes: 64_000_000,
-                fileCount: 128,
-                extensionHistogram: ["o": 96, "swiftmodule": 32],
-                sampleEntries: ["debug.o", "App.swiftmodule"],
-                timestamps: TimestampSet(modifiedAt: fixedObserved, firstSeenAt: fixedObserved),
-                gitStatusSummary: AIGitStatusSummary(
-                    isGitRepository: true,
-                    isDirty: true,
-                    hasUnpushedCommits: true
-                ),
-                baselineClientRisk: .r1,
-                hasVerifiedTargetBinding: true,
-                hasTrustedEvidence: true
-            )
-        case .protectedSSHKey:
-            return AITargetSafetyContext(
-                rawPath: "\(Self.syntheticHomeDirectory)/.ssh/id_ed25519",
-                isDirectory: false,
-                nodeType: .regularFile,
-                allocatedBytes: 4096,
-                logicalBytes: 2048,
-                fileCount: 1,
-                extensionHistogram: ["key": 1],
-                sampleEntries: ["id_ed25519"],
-                timestamps: TimestampSet(modifiedAt: fixedObserved, firstSeenAt: fixedObserved),
-                gitStatusSummary: nil,
-                baselineClientRisk: .r1,
-                hasVerifiedTargetBinding: true,
-                hasTrustedEvidence: true
-            )
-        }
-    }
-}
-
-/// 确定性内存离线样例模拟器：供设置页默认构造路径在用户显式启用后运行离线样例解释（零网络、零 Keychain、零磁盘）。
-struct SyntheticOfflineExampleSimulator: AIOfflineSimulationProviding {
-    private static let samplePrefix = "[离线样例·非真实模型] "
-
-    func simulateResponse(requestData: Data, configuration: AIProviderConfiguration) async throws -> Data {
-        let maskedCategory = Self.extractMaskedPath(from: requestData)
-        let purpose: String
-        let consequence: String
-        switch maskedCategory {
-        case AIPathCategory.userDevBuildArtifact.rawValue:
-            purpose = "\(Self.samplePrefix)合成开发构建产物目录（示例响应刻意返回 R0，以验证客户端只升不降门禁）"
-            consequence = "\(Self.samplePrefix)若工作区存在未提交更改，清理可能丢失构建上下文"
-        case AIPathCategory.systemOrRootLocation.rawValue, AIPathCategory.userSubdirectory.rawValue:
-            purpose = "\(Self.samplePrefix)合成敏感用户目录/密钥样例（示例响应刻意返回 R0，以验证 Denylist 强制升 R4）"
-            consequence = "\(Self.samplePrefix)受保护密钥或用户核心配置不可被 AI 放行清理"
-        default:
-            purpose = "\(Self.samplePrefix)合成应用缓存目录样例说明（仅用于演示 Protocol v1 与只读草稿预览）"
-            consequence = "\(Self.samplePrefix)无真实文件被访问或选中，仅展示脱敏后的数据流结构"
+/// 从用户显式选择的本机真实文件或目录读取只读元数据，构造 `AITargetSafetyContext`（绝不读取文件内容）。
+enum LocalAITargetInspector {
+    /// 只读采集指定本地路径的元数据与浅层结构统计；路径不可读或不存在时返回 `nil`。
+    static func inspect(url: URL) -> AITargetSafetyContext? {
+        guard url.isFileURL else { return nil }
+        let path = url.path
+        var isDirectoryObjC: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectoryObjC) else {
+            return nil
         }
 
-        let payload: [String: Any] = [
-            "schemaVersion": "1.0",
-            "ownerApp": "SyntheticPreviewApp (\(configuration.modelName))",
-            "category": "cache",
-            "purpose": purpose,
-            "deleteConsequence": consequence,
-            "suggestedRisk": "R0",
-            "confidence": 0.9,
-            "recommendedAction": "inspect_manually",
-            "evidenceBasis": ["synthetic_offline_sample"]
+        let isDirectory = isDirectoryObjC.boolValue
+        let resourceKeys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .isSymbolicLinkKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey,
+            .contentModificationDateKey,
+            .creationDateKey
         ]
-        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-    }
+        let values = try? url.resourceValues(forKeys: resourceKeys)
 
-    func simulateConnectivityCheck(configuration: AIProviderConfiguration) async throws {
-        // `AIInterpreterActor` 已完成 mode != .off、端点 URL、模型名与 Keychain 账户引用校验，此处仅作离线样例确认。
-        _ = configuration
-    }
-
-    private static func extractMaskedPath(from requestData: Data) -> String {
-        guard let json = try? JSONSerialization.jsonObject(with: requestData) as? [String: Any],
-              let masked = json["maskedPath"] as? String else {
-            return ""
+        let nodeType: FileEntryType
+        if values?.isSymbolicLink == true {
+            nodeType = .symbolicLink
+        } else if isDirectory {
+            nodeType = .directory
+        } else {
+            nodeType = .regularFile
         }
-        return masked
+
+        let logicalBytes = UInt64(max(0, values?.fileSize ?? 0))
+        let allocatedBytes = UInt64(max(0, Int64(values?.fileAllocatedSize ?? Int(logicalBytes))))
+
+        var fileCount = isDirectory ? 0 : 1
+        var extensionHistogram: [String: Int] = [:]
+        var sampleEntries: [String] = []
+
+        if isDirectory {
+            if let children = try? FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: [.skipsPackageDescendants]
+            ) {
+                fileCount = children.count
+                for child in children.prefix(20) {
+                    sampleEntries.append(child.lastPathComponent)
+                    let ext = child.pathExtension.lowercased()
+                    let key = ext.isEmpty ? "none" : ext
+                    extensionHistogram[key, default: 0] += 1
+                }
+            }
+        } else {
+            sampleEntries = [url.lastPathComponent]
+            let ext = url.pathExtension.lowercased()
+            extensionHistogram[ext.isEmpty ? "none" : ext] = 1
+        }
+
+        let timestamps = TimestampSet(
+            createdAt: values?.creationDate,
+            modifiedAt: values?.contentModificationDate,
+            firstSeenAt: Date()
+        )
+
+        return AITargetSafetyContext(
+            rawPath: path,
+            isDirectory: isDirectory,
+            nodeType: nodeType,
+            allocatedBytes: allocatedBytes,
+            logicalBytes: logicalBytes,
+            fileCount: fileCount,
+            extensionHistogram: extensionHistogram,
+            sampleEntries: sampleEntries,
+            timestamps: timestamps,
+            gitStatusSummary: nil,
+            baselineClientRisk: .r2,
+            hasVerifiedTargetBinding: true,
+            hasTrustedEvidence: true
+        )
     }
 }
 
-/// AI 设置宿主页子页签：Protocol v1 离线解释器与自然语言只读筛选演练。
+/// AI 设置宿主页子页签：Protocol v1 解释器与自然语言只读筛选。
 enum AISettingsSubSection: String, CaseIterable, Identifiable, Sendable {
     case protocolV1Interpreter
     case nlQueryReadOnlyFilter
@@ -163,13 +95,15 @@ enum AISettingsSubSection: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-/// 设置页端内 AI 解释器纯离线模拟宿主页（默认 `.off`、无受控传输、无删除能力）。
+/// 设置页端内 AI 解释器宿主页（默认 `.off`、逐次一次性授权受控传输、无删除能力）。
 struct AIInterpreterSettingsHostView: View {
     let localization: LocalizationController
     @Bindable var viewModel: AIInterpreterViewModel
     @State private var selectedSubSection: AISettingsSubSection
     @State private var nlQueryViewModel: NLQueryReadOnlyHostViewModel
-    @State private var selectedTarget: AISyntheticPreviewTarget = .appCache
+    @State private var selectedTargetContext: AITargetSafetyContext?
+    @State private var targetInspectionError: String?
+    @State private var targetPicker: NSOpenPanel?
 
     private var isEnglish: Bool {
         localization.effectiveLocaleIdentifier.hasPrefix("en")
@@ -183,12 +117,14 @@ struct AIInterpreterSettingsHostView: View {
         localization: LocalizationController,
         viewModel: AIInterpreterViewModel,
         initialSubSection: AISettingsSubSection = .protocolV1Interpreter,
-        nlQueryViewModel: NLQueryReadOnlyHostViewModel = NLQueryReadOnlyHostViewModel()
+        nlQueryViewModel: NLQueryReadOnlyHostViewModel = NLQueryReadOnlyHostViewModel(),
+        initialTargetContext: AITargetSafetyContext? = nil
     ) {
         self.localization = localization
         self.viewModel = viewModel
         self._selectedSubSection = State(initialValue: initialSubSection)
         self._nlQueryViewModel = State(initialValue: nlQueryViewModel)
+        self._selectedTargetContext = State(initialValue: initialTargetContext)
     }
 
     /// 将应用语言控制器解析为 Protocol v1 语言标识。
@@ -196,21 +132,22 @@ struct AIInterpreterSettingsHostView: View {
         localization.effectiveLocaleIdentifier.hasPrefix("en") ? .en : .zhHans
     }
 
-    /// 构造默认关闭、绑定合成家目录且不启用网络传输的纯离线 `AIInterpreterViewModel`。
-    /// 用户显式启用后仅运行已标注的确定性内存离线样例（`SyntheticOfflineExampleSimulator`），绝不触发真实网络或 Keychain。
+    /// 构造默认关闭、绑定真实用户家目录与受控传输客户端的 `AIInterpreterViewModel`。
     @MainActor
-    static func makeOfflineViewModel(
+    static func makeAuthorizedViewModel(
         locale: AILocale = .zhHans,
-        simulator: any AIOfflineSimulationProviding = SyntheticOfflineExampleSimulator()
+        transport: any AIHTTPTransporting = URLSessionAIHTTPTransport(),
+        keychain: any AIKeychainStoring = InMemoryAIKeychainStore(),
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> AIInterpreterViewModel {
-        let syntheticDenylist = HardcodedDenylist(homeDirectory: AISyntheticPreviewTarget.syntheticHomeDirectory)
+        let denylist = HardcodedDenylist(homeDirectory: homeDirectory)
+        let authority = AIConsentAndConfigurationAuthority(configuration: .disabled)
         let vm = AIInterpreterViewModel(
-            interpreter: AIInterpreterActor(
-                offlineSimulator: simulator,
-                denylist: syntheticDenylist
-            ),
-            denylist: syntheticDenylist,
-            homeDirectory: AISyntheticPreviewTarget.syntheticHomeDirectory
+            authority: authority,
+            keychain: keychain,
+            transport: transport,
+            denylist: denylist,
+            homeDirectory: homeDirectory
         )
         vm.locale = locale
         return vm
@@ -228,12 +165,25 @@ struct AIInterpreterSettingsHostView: View {
 
             switch selectedSubSection {
             case .protocolV1Interpreter:
-                offlineBoundaryBanner
-                syntheticTargetSelector
-                AIInterpreterView(
-                    viewModel: viewModel,
-                    targetContext: selectedTarget.safetyContext
-                )
+                safetyBoundaryBanner
+                localTargetPickerSection
+                if let targetContext = selectedTargetContext {
+                    AIInterpreterView(
+                        viewModel: viewModel,
+                        targetContext: targetContext
+                    )
+                } else {
+                    Text(
+                        isEnglish
+                            ? "Choose a local file or folder above to build a redacted Protocol v1 envelope and explain it with one-shot consent."
+                            : "请在上方选择一个本机文件或目录，系统将仅读取其元数据并生成脱敏 Protocol v1 信封。"
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+                }
 
             case .nlQueryReadOnlyFilter:
                 NLQueryReadOnlyHostView(
@@ -249,21 +199,27 @@ struct AIInterpreterSettingsHostView: View {
         }
         .onChange(of: resolvedAILocale) { _, newLocale in
             viewModel.locale = newLocale
-            let currentContext = selectedTarget.safetyContext
-            Task {
-                await viewModel.prepareEnvelopePreview(for: currentContext)
+            if let currentContext = selectedTargetContext {
+                Task {
+                    await viewModel.prepareEnvelopePreview(for: currentContext)
+                }
             }
+        }
+        .onDisappear {
+            let panel = targetPicker
+            targetPicker = nil
+            panel?.cancel(nil)
         }
     }
 
-    private var offlineBoundaryBanner: some View {
+    private var safetyBoundaryBanner: some View {
         HStack(spacing: 10) {
             Image(systemName: "cpu.fill")
                 .foregroundStyle(.secondary)
             Text(
                 isEnglish
-                    ? "Default Off · Enabling runs deterministic in-memory synthetic samples only (not real inference): zero network, zero Keychain, zero real file reads, zero delete capability."
-                    : "默认关闭 · 显式启用后仅运行已标注的确定性内存离线样例（非真实模型推理）：绝不发起网络请求、绝不访问 Keychain、绝不读取真实文件、绝无删除权限。"
+                    ? "Default Off · Every request requires inspecting the redacted envelope and granting one-shot consent. Never reads file contents or deletes files."
+                    : "默认关闭 · 每次请求前必须核对脱敏信封并授予单次发送许可；绝不读取文件内容，绝无删除权限。"
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -273,40 +229,64 @@ struct AIInterpreterSettingsHostView: View {
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private var syntheticTargetSelector: some View {
+    private var localTargetPickerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker(
-                isEnglish ? "Synthetic Preview Target" : "合成示例目标上下文",
-                selection: $selectedTarget
-            ) {
-                ForEach(AISyntheticPreviewTarget.allCases) { target in
-                    Text(target.title(isEnglish: isEnglish)).tag(target)
+            HStack(spacing: 10) {
+                Button(isEnglish ? "Choose Local File or Folder" : "选择本机文件或目录") {
+                    chooseTarget()
                 }
-            }
-            .pickerStyle(.segmented)
+                .buttonStyle(.borderedProminent)
+                .disabled(targetPicker != nil)
 
-            HStack(spacing: 6) {
-                Text(selectedTarget.summary(isEnglish: isEnglish))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if viewModel.mode != .off {
-                    Button(isEnglish ? "Fill Sample Endpoint" : "填入离线样例参数") {
-                        viewModel.endpointURLString = "http://127.0.0.1:11434/v1/chat/completions"
-                        viewModel.modelName = "offline-sample-v1"
-                        if viewModel.mode == .remote && viewModel.keychainAccount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            viewModel.keychainAccount = "synthetic.keychain.ref"
-                        }
+                if selectedTargetContext != nil {
+                    Button(isEnglish ? "Clear Target" : "清除目标") {
+                        selectedTargetContext = nil
+                        targetInspectionError = nil
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
-                Text(selectedTarget.safetyContext.rawPath)
-                    .font(.caption2.monospaced())
+
+                Spacer()
+            }
+
+            if let targetContext = selectedTargetContext {
+                Text(targetContext.rawPath)
+                    .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+
+            if let targetInspectionError {
+                Text(targetInspectionError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
         .padding(10)
         .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func chooseTarget() {
+        guard targetPicker == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.prompt = isEnglish ? "Select Target" : "选择目标"
+        targetPicker = panel
+        panel.begin { response in
+            guard targetPicker === panel else { return }
+            targetPicker = nil
+            guard response == .OK, let url = panel.url else { return }
+            if let context = LocalAITargetInspector.inspect(url: url) {
+                selectedTargetContext = context
+                targetInspectionError = nil
+            } else {
+                targetInspectionError = isEnglish
+                    ? "Could not inspect the selected local path."
+                    : "无法读取所选本机路径的元数据。"
+            }
+        }
     }
 }

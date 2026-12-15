@@ -81,14 +81,16 @@ public struct AIInterpreterView: View {
                     }
                 }
 
-                HStack {
-                    Button("离线模拟连通性检查") {
-                        Task { await viewModel.testConnectivityOfflineSimulation() }
-                    }
-                    .disabled(viewModel.isBusy)
+                if !viewModel.isAuthorizedTransportEnabled {
+                    HStack {
+                        Button("离线模拟连通性检查") {
+                            Task { await viewModel.testConnectivityOfflineSimulation() }
+                        }
+                        .disabled(viewModel.isBusy)
 
-                    if let diagnostic = viewModel.connectivityDiagnostic {
-                        diagnosticBadge(diagnostic)
+                        if let diagnostic = viewModel.connectivityDiagnostic {
+                            diagnosticBadge(diagnostic)
+                        }
                     }
                 }
             }

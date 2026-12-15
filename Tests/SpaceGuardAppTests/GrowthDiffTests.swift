@@ -899,195 +899,48 @@ final class GrowthDiffTests: XCTestCase {
     }
 
     @MainActor
-    func testExampleDatasetStandardScenarioCoversFourWindowsTopFiveAndMissingAsUnknown() {
-        let payload = InsightExampleDataset.payload(for: .standard)
-        XCTAssertFalse(OverviewDashboardViewModel.allowsDirectDeletion)
-        XCTAssertEqual(payload.currentBatch?.rootPath, InsightExampleDataset.rootPath)
-        XCTAssertTrue(payload.currentBatch?.rootPath.hasPrefix("spaceguard-example:/") ?? false)
-        XCTAssertEqual(payload.capacityBreakdown?.logicalBytes, 42_800_000_000)
-        XCTAssertEqual(payload.capacityBreakdown?.allocatedBytes, 36_200_000_000)
-        XCTAssertEqual(payload.capacityBreakdown?.estimatedReclaimableBytes, 4_800_000_000)
-        XCTAssertNil(payload.capacityBreakdown?.actualFreedBytes)
-        XCTAssertEqual(payload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
-        XCTAssertTrue(payload.coverageSummary?.isCompleteCoverage ?? false)
-
-        let overviewVM = OverviewDashboardViewModel(
-            capacityBreakdown: payload.capacityBreakdown,
-            coverageSummary: payload.coverageSummary,
-            historicalBatches: payload.historicalBatches,
-            currentBatch: payload.currentBatch,
-            topGrowthWindow: .oneHour
+    func testOverviewPageReadsRealVolumeCapacityAndSyncsMenuBarWithoutTriggeringFDAProbe() throws {
+        let probe = SpyFDAProbe(outcome: .unknown)
+        let checker = FDAChecker(
+            probe: probe,
+            observableScope: .unverified,
+            openURLHandler: { _ in XCTFail("总览页自动挂载不得打开系统设置") }
         )
-        let growthVM = GrowthDiffViewModel(
-            historicalBatches: payload.historicalBatches,
-            currentBatch: payload.currentBatch,
-            recentItems: payload.recentItems,
-            selectedWindow: .oneHour,
-            referenceDate: payload.referenceDate
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
         )
-
-        var netDeltas: [GrowthTimeWindow: Int64] = [:]
-        for window in GrowthTimeWindow.allCases {
-            overviewVM.topGrowthWindow = window
-            growthVM.selectedWindow = window
-
-            let report = growthVM.diffReport
-            XCTAssertTrue(report.comparability.isComparable, "窗口 \(window.shortLabel) 应保持同卷同根可比")
-            XCTAssertFalse(report.isStaleBaselineForWindow, "窗口 \(window.shortLabel) 应匹配对应基线而非陈旧基线")
-            XCTAssertNotNil(report.totalNetDeltaBytes)
-            netDeltas[window] = report.totalNetDeltaBytes
-
-            // 6 个净增长目录在总览严格截断为 Top 5，且不包含缺失或缩减目录
-            let topFive = overviewVM.topGrowthEntries
-            XCTAssertEqual(topFive.count, 5)
-            XCTAssertTrue(topFive.allSatisfy { ($0.deltaBytes ?? 0) > 0 && ($0.status == .expanded || $0.status == .added) })
-
-            // 缩减目录保持 .shrunk
-            let shrunk = report.entries.first { $0.displayName == "TempExports" }
-            XCTAssertEqual(shrunk?.status, .shrunk)
-            XCTAssertLessThan(shrunk?.deltaBytes ?? 0, 0)
-
-            // 当前批次缺席但无独立存在性证据的目录必须保守标为 .unknown，绝不误判为 .removed
-            let missing = report.entries.first { $0.displayName == "ThresholdArchive" }
-            XCTAssertEqual(missing?.status, .unknown)
-            XCTAssertNil(missing?.deltaBytes)
-            XCTAssertFalse(topFive.contains { $0.displayName == "ThresholdArchive" })
-        }
-
-        // 四个窗口的全局净增长应严格递增：1h < 24h < 7d < 30d
-        XCTAssertLessThan(netDeltas[.oneHour] ?? 0, netDeltas[.twentyFourHours] ?? 0)
-        XCTAssertLessThan(netDeltas[.twentyFourHours] ?? 0, netDeltas[.sevenDays] ?? 0)
-        XCTAssertLessThan(netDeltas[.sevenDays] ?? 0, netDeltas[.thirtyDays] ?? 0)
-
-        // 近期新增三时间口径与 30 天边界校验（不把首次观测当创建）
-        let sections = growthVM.recentSections
-        XCTAssertEqual(
-            sections.map(\.group),
-            [.today, .lastSevenDays, .lastThirtyDays, .olderOriginRecentlyDiscovered]
+        var syncedSummary: DiskCapacitySummary?
+        let expectedSummary = DiskCapacitySummary(
+            totalBytes: 500_000_000_000,
+            availableBytes: 120_000_000_000,
+            usedBytes: 380_000_000_000
         )
-        XCTAssertFalse(sections.flatMap(\.items).contains { $0.name == "old-baseline-snapshot.bin" })
-        let todayItem = sections[0].items.first
-        XCTAssertEqual(todayItem?.formattedDateAddedAt(), "—")
-        XCTAssertEqual(todayItem?.isFirstSeenBackedByPersistentLedger, false)
-        let olderItem = sections[3].items.first
-        XCTAssertEqual(olderItem?.name, "legacy-sdk-archive.tar")
-        XCTAssertNotEqual(olderItem?.formattedFirstSeen(), olderItem?.formattedCreatedAt())
+        let baselineProbeCalls = probe.callCount
+
+        let page = OverviewPage(
+            fdaChecker: checker,
+            localization: localization,
+            capacitySummary: nil,
+            onUpdateCapacitySummary: { syncedSummary = $0 },
+            readVolumeCapacity: { expectedSummary },
+            onGuideNavigate: { _ in }
+        )
+        let host = NSHostingView(rootView: page)
+        host.frame = NSRect(x: 0, y: 0, width: 1_000, height: 700)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(probe.callCount, baselineProbeCalls, "总览挂载不应触发 FDA 探针")
+        XCTAssertEqual(syncedSummary, expectedSummary)
+        XCTAssertNotNil(LocalVolumeCapacityReader.readCapacity(), "本机根目录 / 卷容量应可真实读取")
     }
 
     @MainActor
-    func testExampleDatasetUnknownCoverageAndEmptyScenarios() {
-        let unknownPayload = InsightExampleDataset.payload(for: .unknownCoverage)
-        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedEstimatedReclaimableBytes, "未知")
-        XCTAssertEqual(unknownPayload.capacityBreakdown?.formattedActualFreedBytes, "暂无 / 0 B")
-        XCTAssertEqual(unknownPayload.coverageSummary?.isCompleteCoverage, false)
-        XCTAssertTrue(unknownPayload.coverageSummary?.honestCoverageLabel.contains("未达 100%") ?? false)
-
-        let unknownGrowthVM = GrowthDiffViewModel(
-            historicalBatches: unknownPayload.historicalBatches,
-            currentBatch: unknownPayload.currentBatch,
-            recentItems: unknownPayload.recentItems,
-            selectedWindow: .twentyFourHours,
-            referenceDate: unknownPayload.referenceDate
-        )
-        let unknownReport = unknownGrowthVM.diffReport
-        XCTAssertFalse(unknownReport.comparability.isComparable)
-        XCTAssertNil(unknownReport.totalNetDeltaBytes)
-        XCTAssertEqual(GrowthDiffViewModel.formatDeltaBytes(unknownReport.totalNetDeltaBytes), "未知")
-        XCTAssertTrue(unknownReport.topGrowthEntries(limit: 5).isEmpty)
-        XCTAssertTrue(unknownReport.entries.allSatisfy { $0.status == .unknown && $0.deltaBytes == nil })
-
-        let emptyPayload = InsightExampleDataset.payload(for: .empty)
-        XCTAssertNil(emptyPayload.capacityBreakdown)
-        XCTAssertNil(emptyPayload.coverageSummary)
-        let emptyGrowthVM = GrowthDiffViewModel(
-            historicalBatches: emptyPayload.historicalBatches,
-            currentBatch: emptyPayload.currentBatch,
-            recentItems: emptyPayload.recentItems,
-            selectedWindow: .twentyFourHours,
-            referenceDate: emptyPayload.referenceDate
-        )
-        XCTAssertFalse(emptyGrowthVM.diffReport.comparability.isComparable)
-        XCTAssertTrue(emptyGrowthVM.diffReport.entries.isEmpty)
-        XCTAssertNil(emptyGrowthVM.diffReport.totalNetDeltaBytes)
-        XCTAssertTrue(emptyGrowthVM.recentSections.isEmpty)
-    }
-
-    @MainActor
-    func testExampleScenarioSwitchingAndReadOnlyGuideNavigation() {
-        var navigated: [AppDestination] = []
-        let standard = InsightExampleDataset.payload(for: .standard)
-        let overviewVM = OverviewDashboardViewModel(
-            capacityBreakdown: standard.capacityBreakdown,
-            coverageSummary: standard.coverageSummary,
-            historicalBatches: standard.historicalBatches,
-            currentBatch: standard.currentBatch,
-            onRequestNavigate: { destination in
-                navigated.append(destination.appDestination)
-            }
-        )
-        let growthVM = GrowthDiffViewModel(
-            historicalBatches: standard.historicalBatches,
-            currentBatch: standard.currentBatch,
-            recentItems: standard.recentItems,
-            referenceDate: standard.referenceDate
-        )
-
-        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
-        XCTAssertFalse(growthVM.recentSections.isEmpty)
-
-        let unknown = InsightExampleDataset.payload(for: .unknownCoverage)
-        overviewVM.updateOverview(
-            capacityBreakdown: unknown.capacityBreakdown,
-            coverageSummary: unknown.coverageSummary,
-            historicalBatches: unknown.historicalBatches,
-            currentBatch: unknown.currentBatch
-        )
-        growthVM.updateData(
-            historicalBatches: unknown.historicalBatches,
-            currentBatch: unknown.currentBatch,
-            recentItems: unknown.recentItems,
-            referenceDate: unknown.referenceDate
-        )
-        XCTAssertTrue(overviewVM.topGrowthEntries.isEmpty)
-        XCTAssertNil(overviewVM.capacityBreakdown?.estimatedReclaimableBytes)
-        XCTAssertTrue(growthVM.recentSections.isEmpty)
-
-        let empty = InsightExampleDataset.payload(for: .empty)
-        overviewVM.updateOverview(
-            capacityBreakdown: empty.capacityBreakdown,
-            coverageSummary: empty.coverageSummary,
-            historicalBatches: empty.historicalBatches,
-            currentBatch: empty.currentBatch
-        )
-        growthVM.updateData(
-            historicalBatches: empty.historicalBatches,
-            currentBatch: empty.currentBatch,
-            recentItems: empty.recentItems,
-            referenceDate: empty.referenceDate
-        )
-        XCTAssertNil(overviewVM.capacityBreakdown)
-        XCTAssertNil(overviewVM.coverageSummary)
-        XCTAssertTrue(growthVM.diffReport.entries.isEmpty)
-
-        overviewVM.updateOverview(
-            capacityBreakdown: standard.capacityBreakdown,
-            coverageSummary: standard.coverageSummary,
-            historicalBatches: standard.historicalBatches,
-            currentBatch: standard.currentBatch
-        )
-        XCTAssertEqual(overviewVM.topGrowthEntries.count, 5)
-
-        overviewVM.navigate(to: .radar)
-        overviewVM.navigate(to: .growth)
-        overviewVM.navigate(to: .clean)
-        XCTAssertEqual(navigated, [.radar, .growth, .clean])
-    }
-
-    @MainActor
-    func testMainWindowMountsOverviewAndGrowthExamplePagesAcrossRouteSwitches() {
+    func testMainWindowMountsOverviewAndGrowthHistoryPagesAcrossRouteSwitches() {
         let shellState = AppShellState(selectedDestination: .overview)
         let hostingView = NSHostingView(rootView: MainWindowView(shellState: shellState))
-        hostingView.frame = NSRect(x: 0, y: 0, width: 1100, height: 720)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 1_100, height: 720)
         hostingView.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
         XCTAssertGreaterThan(hostingView.fittingSize.height, 0)
@@ -1099,520 +952,13 @@ final class GrowthDiffTests: XCTestCase {
             hostingView.layoutSubtreeIfNeeded()
         }
 
-        // 在主窗口最小允许尺寸下验证布局无崩溃
         hostingView.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
         hostingView.layoutSubtreeIfNeeded()
         XCTAssertEqual(shellState.selectedDestination, .growth)
     }
 
     @MainActor
-    func testMainWindowPreservesFDAGuideCardForOverviewAndGrowthWithInjectedStates() throws {
-        let openURLs = OSAllocatedUnfairLock<[URL]>(initialState: [])
-        let expectedSettingsURL = try XCTUnwrap(FDAChecker.systemSettingsPrivacyURL)
-        let localization = LocalizationController(
-            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
-            catalog: LocalizedCatalog.load()
-        )
-        let recheckTitle = localization.text("fda.action.recheck")
-        let settingsTitle = localization.text("fda.action.open_settings")
-
-        // 1. 阳性对照（可移植）：使用同一套 LocalFDAGuideSection(.interactiveGuide) 验证动作开放与副作用真实触发
-        let deniedProbe = SpyFDAProbe(outcome: .denied)
-        let deniedChecker = FDAChecker(
-            probe: deniedProbe,
-            observableScope: .unverified,
-            openURLHandler: { url in
-                openURLs.withLock { $0.append(url) }
-            }
-        )
-        let deniedPositiveBaseline = deniedProbe.callCount
-        let positiveDenied = LocalFDAGuideSection(
-            fdaChecker: deniedChecker,
-            localization: localization,
-            mode: .interactiveGuide
-        )
-        XCTAssertEqual(positiveDenied.presentation.actions, [.recheck, .openSystemSettings])
-        XCTAssertTrue(positiveDenied.perform(.recheck))
-        XCTAssertEqual(deniedProbe.callCount, deniedPositiveBaseline + 1)
-        XCTAssertTrue(positiveDenied.perform(.openSystemSettings))
-        XCTAssertEqual(openURLs.withLock { $0 }, [expectedSettingsURL])
-        openURLs.withLock { $0.removeAll() }
-
-        // 2. 示例页在未授权/有缺口状态下必须只消费 .passiveNoticeOnly，零操作动作、零副作用
-        let deniedAfterPositive = deniedProbe.callCount
-        XCTAssertEqual(OverviewExamplePage.fdaPresentationMode, .passiveNoticeOnly)
-        XCTAssertEqual(GrowthExamplePage.fdaPresentationMode, .passiveNoticeOnly)
-
-        let deniedOverviewPage = OverviewExamplePage(
-            fdaChecker: deniedChecker,
-            localization: localization,
-            onGuideNavigate: { _ in }
-        )
-        let deniedOverviewNotice = deniedOverviewPage.fdaNoticeSection
-        XCTAssertEqual(deniedOverviewNotice.mode, .passiveNoticeOnly)
-        XCTAssertTrue(deniedOverviewNotice.presentation.actions.isEmpty)
-        XCTAssertFalse(deniedOverviewNotice.perform(.recheck))
-        XCTAssertFalse(deniedOverviewNotice.perform(.openSystemSettings))
-        XCTAssertTrue(deniedOverviewNotice.presentation.passiveScopeDisclosure.contains("无需开启「完全磁盘访问权限」"))
-        XCTAssertEqual(deniedOverviewNotice.presentation.coverageGaps.map(\.id), deniedChecker.coverageGaps.map(\.id))
-
-        let deniedGrowthPage = GrowthExamplePage(
-            fdaChecker: deniedChecker,
-            localization: localization
-        )
-        let deniedGrowthNotice = try XCTUnwrap(deniedGrowthPage.fdaNoticeSection)
-        XCTAssertEqual(deniedGrowthNotice.mode, .passiveNoticeOnly)
-        XCTAssertTrue(deniedGrowthNotice.presentation.actions.isEmpty)
-        XCTAssertFalse(deniedGrowthNotice.perform(.recheck))
-        XCTAssertFalse(deniedGrowthNotice.perform(.openSystemSettings))
-        XCTAssertEqual(deniedGrowthNotice.presentation.coverageGaps.map(\.id), deniedChecker.coverageGaps.map(\.id))
-        XCTAssertEqual(deniedProbe.callCount, deniedAfterPositive)
-        XCTAssertTrue(openURLs.withLock { $0.isEmpty })
-
-        // 3. 离屏主窗口挂载烟雾验证（不依赖进程级 AX 窗口发现）
-        let deniedState = AppShellState(
-            selectedDestination: .overview,
-            localization: localization,
-            fdaChecker: deniedChecker
-        )
-        let deniedTitle = "SpaceGuard-Test-Denied-\(UUID().uuidString)"
-        let (deniedWindow, deniedHosting) = mountMainWindow(shellState: deniedState, title: deniedTitle, size: NSSize(width: 1100, height: 760))
-        defer {
-            deniedWindow.orderOut(nil)
-            deniedWindow.contentView = nil
-        }
-        deniedState.navigate(to: .growth)
-        pumpWindow(deniedWindow, hostingView: deniedHosting)
-        deniedState.navigate(to: .overview)
-        pumpWindow(deniedWindow, hostingView: deniedHosting)
-
-        // 可选额外证据：桌面 AX 可用时叠加文本与无操作按钮文案核验
-        if let deniedAX = findAXWindow(title: deniedTitle) {
-            var texts = collectAXTexts(in: deniedAX)
-            var segments = collectSegmentedControls(in: deniedHosting)
-            XCTAssertTrue(texts.contains(deniedOverviewNotice.presentation.headerTitle))
-            XCTAssertTrue(texts.contains(deniedOverviewNotice.presentation.passiveScopeDisclosure))
-            for gap in deniedOverviewNotice.presentation.coverageGaps {
-                XCTAssertTrue(texts.contains(gap.title))
-            }
-            XCTAssertFalse(texts.contains(recheckTitle))
-            XCTAssertFalse(texts.contains(settingsTitle))
-            XCTAssertTrue(texts.contains("示例数据"))
-            XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
-
-            deniedState.navigate(to: .growth)
-            pumpWindow(deniedWindow, hostingView: deniedHosting)
-            XCTAssertEqual(selectedSegmentIndex(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
-            XCTAssertTrue(selectSegment(in: deniedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
-            pumpWindow(deniedWindow, hostingView: deniedHosting)
-            texts = collectAXTexts(in: deniedAX)
-            segments = collectSegmentedControls(in: deniedHosting)
-            XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.headerTitle))
-            XCTAssertTrue(texts.contains(deniedGrowthNotice.presentation.passiveScopeDisclosure))
-            for gap in deniedGrowthNotice.presentation.coverageGaps {
-                XCTAssertTrue(texts.contains(gap.title))
-            }
-            XCTAssertFalse(texts.contains(recheckTitle))
-            XCTAssertFalse(texts.contains(settingsTitle))
-            XCTAssertTrue(texts.contains("示例数据"))
-            XCTAssertTrue(segments.contains { $0.labels == ["标准示例", "未知覆盖", "空数据"] })
-            XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
-        }
-
-        // 4. 已授权且完整覆盖时：阳性对照仅开放 recheck；示例总览保留被动说明，增长页按原门控隐藏为 nil
-        let grantedProbe = SpyFDAProbe(outcome: .explicitlyConfirmedGranted)
-        let grantedChecker = FDAChecker(
-            probe: grantedProbe,
-            observableScope: .verifiedComplete,
-            openURLHandler: { url in
-                openURLs.withLock { $0.append(url) }
-            }
-        )
-        let grantedPositiveBaseline = grantedProbe.callCount
-        XCTAssertFalse(grantedChecker.hasCoverageGap)
-        let positiveGranted = LocalFDAGuideSection(
-            fdaChecker: grantedChecker,
-            localization: localization,
-            mode: .interactiveGuide
-        )
-        XCTAssertEqual(positiveGranted.presentation.actions, [.recheck])
-        XCTAssertTrue(positiveGranted.perform(.recheck))
-        XCTAssertEqual(grantedProbe.callCount, grantedPositiveBaseline + 1)
-        XCTAssertFalse(positiveGranted.perform(.openSystemSettings))
-        XCTAssertTrue(openURLs.withLock { $0.isEmpty })
-
-        let grantedAfterPositive = grantedProbe.callCount
-        let grantedOverviewPage = OverviewExamplePage(
-            fdaChecker: grantedChecker,
-            localization: localization,
-            onGuideNavigate: { _ in }
-        )
-        let grantedOverviewNotice = grantedOverviewPage.fdaNoticeSection
-        XCTAssertEqual(grantedOverviewNotice.mode, .passiveNoticeOnly)
-        XCTAssertTrue(grantedOverviewNotice.presentation.actions.isEmpty)
-        XCTAssertFalse(grantedOverviewNotice.perform(.recheck))
-        XCTAssertFalse(grantedOverviewNotice.perform(.openSystemSettings))
-        XCTAssertTrue(grantedOverviewNotice.presentation.coverageGaps.isEmpty)
-
-        let grantedGrowthPage = GrowthExamplePage(
-            fdaChecker: grantedChecker,
-            localization: localization
-        )
-        XCTAssertNil(grantedGrowthPage.fdaNoticeSection, "已授权且无覆盖缺口时增长页应隐藏被动说明")
-
-        let grantedState = AppShellState(
-            selectedDestination: .overview,
-            localization: localization,
-            fdaChecker: grantedChecker
-        )
-        let grantedTitle = "SpaceGuard-Test-Granted-\(UUID().uuidString)"
-        let (grantedWindow, grantedHosting) = mountMainWindow(shellState: grantedState, title: grantedTitle, size: NSSize(width: 1100, height: 760))
-        defer {
-            grantedWindow.orderOut(nil)
-            grantedWindow.contentView = nil
-        }
-        grantedState.navigate(to: .growth)
-        pumpWindow(grantedWindow, hostingView: grantedHosting)
-
-        if let grantedAX = findAXWindow(title: grantedTitle) {
-            grantedState.navigate(to: .overview)
-            pumpWindow(grantedWindow, hostingView: grantedHosting)
-            var texts = collectAXTexts(in: grantedAX)
-            XCTAssertTrue(texts.contains(grantedOverviewNotice.presentation.headerTitle))
-            XCTAssertTrue(texts.contains(grantedOverviewNotice.presentation.passiveScopeDisclosure))
-            XCTAssertFalse(texts.contains(recheckTitle))
-            XCTAssertFalse(texts.contains(settingsTitle))
-
-            grantedState.navigate(to: .growth)
-            pumpWindow(grantedWindow, hostingView: grantedHosting)
-            XCTAssertEqual(selectedSegmentIndex(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
-            XCTAssertTrue(selectSegment(in: grantedHosting, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
-            pumpWindow(grantedWindow, hostingView: grantedHosting)
-            texts = collectAXTexts(in: grantedAX)
-            let segments = collectSegmentedControls(in: grantedHosting)
-            XCTAssertFalse(texts.contains(grantedOverviewNotice.presentation.headerTitle))
-            XCTAssertFalse(texts.contains(recheckTitle))
-            XCTAssertFalse(texts.contains(settingsTitle))
-            XCTAssertTrue(texts.contains("示例数据"))
-            XCTAssertTrue(segments.contains { $0.labels == ["目录暴涨排行", "近期新增文件"] })
-        }
-
-        XCTAssertEqual(deniedProbe.callCount, deniedAfterPositive, "示例页不应新增触发 denied probe")
-        XCTAssertEqual(grantedProbe.callCount, grantedAfterPositive, "示例页不应新增触发 granted probe")
-        XCTAssertTrue(openURLs.withLock { $0.isEmpty }, "示例页不应触发系统设置 URL 打开")
-    }
-
-    @MainActor
-    func testExampleOverviewAndGrowthOmitFDAActionsAcrossAllStatesInBothLanguages() throws {
-        let expectedSettingsURL = try XCTUnwrap(FDAChecker.systemSettingsPrivacyURL)
-        let locales: [AppLanguagePreference] = [.zhHans, .en]
-        let states: [(name: String, outcome: FDAProbeOutcome, scope: ObservableScanScope)] = [
-            ("unknown", .unknown, .unverified),
-            ("denied", .denied, .unverified),
-            ("granted", .explicitlyConfirmedGranted, .verifiedComplete),
-        ]
-
-        XCTAssertEqual(OverviewExamplePage.fdaPresentationMode, .passiveNoticeOnly)
-        XCTAssertEqual(GrowthExamplePage.fdaPresentationMode, .passiveNoticeOnly)
-
-        for locale in locales {
-            let localization = LocalizationController(
-                store: InMemoryLanguagePreferenceStore(initial: locale),
-                catalog: LocalizedCatalog.load()
-            )
-            let recheckTitle = localization.text("fda.action.recheck")
-            let settingsTitle = localization.text("fda.action.open_settings")
-            let requiredDisclosureFragment = locale == .en
-                ? "Full Disk Access is not required"
-                : "无需开启「完全磁盘访问权限」"
-
-            for state in states {
-                let openedURLs = OSAllocatedUnfairLock<[URL]>(initialState: [])
-                let probe = SpyFDAProbe(outcome: state.outcome)
-                let checker = FDAChecker(
-                    probe: probe,
-                    observableScope: state.scope,
-                    openURLHandler: { url in
-                        openedURLs.withLock { $0.append(url) }
-                    }
-                )
-                let positiveBaselineCalls = probe.callCount
-
-                // 1. 阳性对照（绝不跳过）：同一组件在 .interactiveGuide 下必须暴露动作并真实触发副作用
-                let positiveSection = LocalFDAGuideSection(
-                    fdaChecker: checker,
-                    localization: localization,
-                    mode: .interactiveGuide
-                )
-                if state.outcome == .explicitlyConfirmedGranted {
-                    XCTAssertEqual(positiveSection.presentation.actions, [.recheck])
-                    XCTAssertTrue(positiveSection.perform(.recheck))
-                    XCTAssertEqual(probe.callCount, positiveBaselineCalls + 1)
-                    XCTAssertFalse(positiveSection.perform(.openSystemSettings))
-                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
-                } else {
-                    XCTAssertEqual(positiveSection.presentation.actions, [.recheck, .openSystemSettings])
-                    XCTAssertTrue(positiveSection.perform(.recheck))
-                    XCTAssertEqual(probe.callCount, positiveBaselineCalls + 1)
-                    XCTAssertTrue(positiveSection.perform(.openSystemSettings))
-                    XCTAssertEqual(openedURLs.withLock { $0 }, [expectedSettingsURL])
-                }
-                openedURLs.withLock { $0.removeAll() }
-
-                // 2. 示例页生产配置与副作用阴性断言（可移植，零 NSButton 私有桥接依赖）
-                let pageBaselineCalls = probe.callCount
-                let overviewPage = OverviewExamplePage(
-                    fdaChecker: checker,
-                    localization: localization,
-                    onGuideNavigate: { _ in }
-                )
-                let growthPage = GrowthExamplePage(
-                    fdaChecker: checker,
-                    localization: localization
-                )
-
-                var noticesToCheck: [(pageName: String, notice: LocalFDAGuideSection)] = [
-                    ("overview", overviewPage.fdaNoticeSection),
-                ]
-                if checker.hasCoverageGap {
-                    let growthNotice = try XCTUnwrap(
-                        growthPage.fdaNoticeSection,
-                        "[\(locale.rawValue)/\(state.name)/growth] 存在覆盖缺口时应保留被动说明"
-                    )
-                    noticesToCheck.append(("growth", growthNotice))
-                } else {
-                    XCTAssertNil(
-                        growthPage.fdaNoticeSection,
-                        "[\(locale.rawValue)/\(state.name)/growth] 无覆盖缺口时应隐藏被动说明"
-                    )
-                }
-
-                for (pageName, notice) in noticesToCheck {
-                    let model = notice.presentation
-                    XCTAssertEqual(
-                        model.mode, .passiveNoticeOnly,
-                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 示例页必须固定使用被动只读模式"
-                    )
-                    XCTAssertTrue(
-                        model.actions.isEmpty,
-                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 被动说明不允许暴露任何操作动作"
-                    )
-                    XCTAssertFalse(notice.perform(.recheck))
-                    XCTAssertFalse(notice.perform(.openSystemSettings))
-                    XCTAssertEqual(probe.callCount, pageBaselineCalls)
-                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
-
-                    XCTAssertTrue(
-                        model.passiveScopeDisclosure.contains(requiredDisclosureFragment),
-                        "[\(locale.rawValue)/\(state.name)/\(pageName)] 被动说明应明确无需开启完全磁盘访问权限"
-                    )
-                    XCTAssertFalse(model.headerTitle.contains(recheckTitle))
-                    XCTAssertFalse(model.headerTitle.contains(settingsTitle))
-                    XCTAssertFalse(model.passiveScopeDisclosure.contains(recheckTitle))
-                    XCTAssertFalse(model.passiveScopeDisclosure.contains(settingsTitle))
-                    XCTAssertEqual(model.statusText, localization.text(checker.statusTitleKey))
-                    XCTAssertEqual(model.scopeText, localization.text(checker.observableScope.titleKey))
-                    XCTAssertEqual(model.coverageBanner, localization.text(checker.coverageBannerKey))
-
-                    if state.outcome != .explicitlyConfirmedGranted {
-                        XCTAssertTrue(model.hasCoverageGap)
-                        XCTAssertFalse(model.coverageGaps.isEmpty)
-                        XCTAssertEqual(
-                            model.coverageGaps.map(\.id),
-                            checker.coverageGaps.map(\.id)
-                        )
-                    } else {
-                        XCTAssertFalse(model.hasCoverageGap)
-                        XCTAssertTrue(model.coverageGaps.isEmpty)
-                    }
-                }
-
-                // 3. 离屏主窗口挂载烟雾验证（可选叠加 AX 文本与无操作按钮文案断言）
-                for destination in [AppDestination.overview, AppDestination.growth] {
-                    let shellState = AppShellState(
-                        selectedDestination: destination,
-                        localization: localization,
-                        fdaChecker: checker
-                    )
-                    let title = "SpaceGuard-FDA-Matrix-\(locale.rawValue)-\(state.name)-\(destination.rawValue)-\(UUID().uuidString)"
-                    let (window, hosting) = mountMainWindow(
-                        shellState: shellState,
-                        title: title,
-                        size: NSSize(width: 1100, height: 760)
-                    )
-                    defer {
-                        window.orderOut(nil)
-                        window.contentView = nil
-                    }
-                    XCTAssertEqual(probe.callCount, pageBaselineCalls)
-                    XCTAssertTrue(openedURLs.withLock { $0.isEmpty })
-
-                    if let axWindow = findAXWindow(title: title) {
-                        var texts = collectAXTexts(in: axWindow)
-                        let shouldShowNotice = destination == .overview || checker.hasCoverageGap
-                        XCTAssertFalse(texts.contains(settingsTitle))
-                        XCTAssertFalse(texts.contains(recheckTitle))
-                        if destination == .growth {
-                            // 默认页必须展示真实磁盘入口，不能用示例说明冒充实际覆盖。
-                            let english = locale == .en
-                            let modes = english ? ["Disk usage", "Folder monitor"] : ["磁盘占用", "指定目录守护"]
-                            XCTAssertEqual(selectedSegmentIndex(in: hosting, groupLabels: modes), 0)
-                            XCTAssertFalse(texts.contains(overviewPage.fdaNoticeSection.presentation.passiveScopeDisclosure))
-                            let sample = localization.text("growth.history.example")
-                            let tabs = [english ? "Monitor" : "空间守护", localization.text("growth.history.title"), sample]
-                            XCTAssertTrue(selectSegment(in: hosting, groupLabels: tabs, targetLabel: sample))
-                            pumpWindow(window, hostingView: hosting)
-                            texts = collectAXTexts(in: axWindow)
-                            XCTAssertFalse(texts.contains(settingsTitle))
-                            XCTAssertFalse(texts.contains(recheckTitle))
-                        }
-                        XCTAssertEqual(
-                            texts.contains(overviewPage.fdaNoticeSection.presentation.passiveScopeDisclosure),
-                            shouldShowNotice
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func testMainWindowInteractiveExampleFlowSwitchingAndReturnReset() throws {
-        let checker = FDAChecker(
-            probe: StaticFDAProbe(outcome: .denied),
-            observableScope: .unverified,
-            openURLHandler: { _ in }
-        )
-        let shellState = AppShellState(
-            selectedDestination: .overview,
-            localization: LocalizationController(
-                store: InMemoryLanguagePreferenceStore(initial: .zhHans), catalog: LocalizedCatalog.load()
-            ),
-            fdaChecker: checker
-        )
-        let windowTitle = "SpaceGuard-Test-Interactive-\(UUID().uuidString)"
-        let (window, hostingView) = mountMainWindow(shellState: shellState, title: windowTitle, size: NSSize(width: 1100, height: 760))
-        defer {
-            window.orderOut(nil)
-            window.contentView = nil
-        }
-        let axWindow = try XCTUnwrap(findAXWindow(title: windowTitle))
-
-        // 1. 总览页初始渲染与场景切换：「标准示例」->「未知覆盖」->「空数据」->「标准示例」
-        var texts = collectAXTexts(in: axWindow)
-        XCTAssertTrue(texts.contains("示例数据"))
-        XCTAssertTrue(texts.contains("四口径容量拆解"))
-        XCTAssertTrue(texts.contains("DerivedData"))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
-        texts = collectAXTexts(in: axWindow)
-        XCTAssertTrue(texts.contains("当前无法安全对比历史增长："))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
-        texts = collectAXTexts(in: axWindow)
-        XCTAssertTrue(texts.contains("当前为示例空数据场景（无合成快照），未读取本机扫描结果。"))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "标准示例"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("DerivedData"))
-
-        // 2. 总览页时间窗口切换：1h -> 30d -> 24h
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "1h"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 0)
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "30d"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 3)
-
-        // 保留非默认场景离开总览，才能验证回到总览时确有重置。
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("当前为示例空数据场景（无合成快照），未读取本机扫描结果。"))
-
-        // 3. 通过真实 AXButton 点击「查看完整增长追踪」跳转到增长页
-        XCTAssertTrue(pressAXButton(in: axWindow, matching: OverviewGuideDestination.growth.actionTitle))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(shellState.selectedDestination, .growth)
-        texts = collectAXTexts(in: axWindow)
-        XCTAssertTrue(texts.contains("未知/不可比"))
-
-        // 4. 增长页真实控件点击：切换「未知覆盖」->「空数据」->「标准示例」，并切换分栏与时间窗口
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("快照不可比：已拦截潜在误报"))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "空数据"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 2)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("示例空数据：暂无目录变化记录"))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "标准示例"))
-        pumpWindow(window, hostingView: hostingView)
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["目录暴涨排行", "近期新增文件"], targetLabel: "近期新增文件"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertFalse(
-            collectSegmentedControls(in: hostingView).contains { $0.labels == ["1h", "24h", "7d", "30d"] },
-            "切换到近期新增分栏后时间窗口选择器应隐藏"
-        )
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("legacy-sdk-archive.tar"))
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["目录暴涨排行", "近期新增文件"], targetLabel: "目录暴涨排行"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"], targetLabel: "7d"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 2)
-
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"], targetLabel: "未知覆盖"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 1)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("快照不可比：已拦截潜在误报"))
-
-        // 5. 正式雷达先等待选择，不加载独立 Demo Disk 样例，也不打开选择器。
-        shellState.navigate(to: .radar)
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(shellState.selectedDestination, .radar)
-        let radarTexts = collectAXTexts(in: axWindow)
-        XCTAssertTrue(radarTexts.contains("尚未加载空间扫描结果"))
-        XCTAssertTrue(radarTexts.contains("选择一个本地目录查看空间地图。确认前不会扫描任何内容。"))
-        XCTAssertFalse(radarTexts.contains("Demo Disk"))
-
-        shellState.navigate(to: .clean)
-        pumpWindow(window, hostingView: hostingView)
-        let duplicateFilesHeading = shellState.localization.effectiveLocaleIdentifier == "en"
-            ? "Duplicate files (read only)"
-            : "重复文件（只读）"
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains(duplicateFilesHeading))
-
-        window.setContentSize(NSSize(width: 840, height: 560))
-        shellState.navigate(to: .growth)
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"]), 0)
-        XCTAssertTrue(selectSegment(in: hostingView, groupLabels: ["空间守护", "本机快照", "示例"], targetLabel: "示例"))
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
-
-        shellState.navigate(to: .overview)
-        pumpWindow(window, hostingView: hostingView)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["标准示例", "未知覆盖", "空数据"]), 0)
-        XCTAssertEqual(selectedSegmentIndex(in: hostingView, groupLabels: ["1h", "24h", "7d", "30d"]), 1)
-        XCTAssertTrue(collectAXTexts(in: axWindow).contains("DerivedData"))
-    }
-
-    @MainActor
-    func testOffscreenMainRouteOpensIdleRadarAndResetsNondefaultInsightControlsOnReturn() async throws {
+    func testOffscreenMainRouteOpensIdleRadarAndGrowthShowsRealTabsOnly() async throws {
         _ = NSApplication.shared
         let localization = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: .en), catalog: LocalizedCatalog.load()
@@ -1622,8 +968,8 @@ final class GrowthDiffTests: XCTestCase {
             observableScope: .verifiedComplete,
             openURLHandler: { _ in XCTFail("离屏测试不得尝试打开系统设置") }
         )
-        let state = AppShellState(selectedDestination: .overview, localization: localization, fdaChecker: checker)
-        let frame = NSRect(x: 0, y: 0, width: 1260, height: 1120)
+        let state = AppShellState(selectedDestination: .growth, localization: localization, fdaChecker: checker)
+        let frame = NSRect(x: 0, y: 0, width: 1_260, height: 900)
         let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
@@ -1631,86 +977,18 @@ final class GrowthDiffTests: XCTestCase {
             .environment(\.colorScheme, .light).background(Color.white))
         host.frame = frame
         window.contentView = host
+        host.layoutSubtreeIfNeeded()
 
-        let scenarios = ["标准示例", "未知覆盖", "空数据"]
-        let windows = ["1h", "24h", "7d", "30d"]
-        let tabs = ["目录暴涨排行", "近期新增文件"]
-        func selected(_ labels: [String]) -> Int? {
-            selectedSegmentIndex(in: host, groupLabels: labels)
-        }
-        func wait(_ condition: () -> Bool) async {
-            let clock = ContinuousClock()
-            let limit = clock.now.advanced(by: .seconds(2))
-            repeat {
-                host.layoutSubtreeIfNeeded()
-                if condition() { return }
-                await Task.yield()
-            } while clock.now < limit
-        }
-        func act(_ labels: [String], _ label: String, index: Int) async {
-            await wait { selected(labels) != nil }
-            XCTAssertTrue(selectSegment(in: host, groupLabels: labels, targetLabel: label, requireAction: true))
-            await wait { selected(labels) == index }
-            XCTAssertEqual(selected(labels), index)
-        }
-        func renderedContains(_ token: String) throws -> Bool {
-            try renderedOffscreenRouteText(host).contains(Self.renderedRouteToken(token))
-        }
-
-        await wait { selected(scenarios) == 0 && selected(windows) == 1 }
-        XCTAssertEqual(selected(scenarios), 0)
-        XCTAssertEqual(selected(windows), 1)
-        XCTAssertTrue(try renderedContains("DerivedData"), "总览默认确实显示标准样例")
-        await act(windows, "30d", index: 3)
-        await act(scenarios, "空数据", index: 2)
-        // 分段控件先切换索引，随后 onChange 更新总览。等同一帧出现空态正文且旧排行消失。
-        let emptyMarker = Self.renderedRouteToken("空数据场景")
-        let previousMarker = Self.renderedRouteToken("DerivedData")
-        let deadline = ContinuousClock.now + .seconds(4)
-        var overviewText: String
-        repeat {
-            await Task.yield()
-            overviewText = try renderedOffscreenRouteText(host)
-            if overviewText.contains(emptyMarker), !overviewText.contains(previousMarker) { break }
-        } while ContinuousClock.now < deadline
-        XCTAssertTrue(overviewText.contains(emptyMarker), "必须实际显示空数据场景正文")
-        XCTAssertFalse(overviewText.contains(previousMarker), "原生场景控件须实际更新页面，而不是只更改控件索引")
-
-        state.navigate(to: .growth)
-        let modes = ["Monitor", "Local snapshots", "Example"]
-        await wait { selected(modes) == 0 }
-        XCTAssertEqual(selected(modes), 0)
-        await act(modes, "Example", index: 2)
-        await wait { selected(tabs) == 0 }
-        XCTAssertEqual(selected(tabs), 0)
-        await act(scenarios, "未知覆盖", index: 1)
-        await act(windows, "7d", index: 2)
-        await act(tabs, "近期新增文件", index: 1)
-        await wait { selected(windows) == nil }
-        XCTAssertNil(selected(windows), "分栏实际生效时应移除窗口控件")
+        let modes = ["Monitor", "Local snapshots"]
+        XCTAssertEqual(selectedSegmentIndex(in: host, groupLabels: modes), 0)
 
         state.navigate(to: .radar)
-        await wait { selected(scenarios) == nil && selected(tabs) == nil }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
         let radarText = try renderedOffscreenRouteText(host, englishFirst: true)
         XCTAssertEqual(state.selectedDestination, .radar)
-        XCTAssertTrue(radarText.contains(Self.renderedRouteToken("No Scan Loaded")), "真实雷达应在等待目录，而非显示旧示例")
-        XCTAssertTrue(radarText.contains(Self.renderedRouteToken("Choose a local directory")))
+        XCTAssertTrue(radarText.contains(Self.renderedRouteToken("No Scan Loaded")), "真实雷达应在等待目录，而非显示示例")
         XCTAssertFalse(radarText.contains(Self.renderedRouteToken("Demo Disk")))
-
-        state.navigate(to: .growth)
-        await wait { selected(modes) == 0 }
-        XCTAssertEqual(selected(modes), 0)
-        await act(modes, "Example", index: 2)
-        await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == 0 }
-        XCTAssertEqual(selected(scenarios), 0)
-        XCTAssertEqual(selected(windows), 1)
-        XCTAssertEqual(selected(tabs), 0)
-        state.navigate(to: .overview)
-        await wait { selected(scenarios) == 0 && selected(windows) == 1 && selected(tabs) == nil }
-        XCTAssertEqual(selected(scenarios), 0)
-        XCTAssertEqual(selected(windows), 1)
-        XCTAssertNil(selected(tabs))
-        XCTAssertTrue(try renderedContains("DerivedData"), "返回实际恢复标准内容，而不仅更新控件索引")
         XCTAssertFalse(window.isVisible || window.isKeyWindow)
     }
 

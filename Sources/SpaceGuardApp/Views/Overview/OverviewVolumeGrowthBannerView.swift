@@ -14,8 +14,8 @@ struct OverviewVolumeGrowthBannerView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(english
-                     ? "Live Disk Volume Monitor (real local data, not sample)"
-                     : "实时磁盘卷守护（本机实测，非示例数据）")
+                     ? "Live Disk Volume Monitor"
+                     : "实时磁盘卷守护")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 if let onOpenUninstall {

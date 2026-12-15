@@ -332,6 +332,57 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         }
     }
 
+    func testLocalOperationsLedgerProviderReturnsEmptyWhenMissingAndReadsRealFeatureLedgerWhenPresent() async throws {
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-missing-ops-\(UUID().uuidString)/operations.sqlite3")
+        let missingProvider = LocalOperationsLedgerProvider(databaseURL: missingURL)
+        let emptyRecords = try await missingProvider.loadReadOnlyHistory()
+        XCTAssertTrue(emptyRecords.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingURL.path), "账本不存在时绝不主动创建空库")
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spaceguard-real-ops-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("operations.sqlite3")
+        let ledger = try FeatureLedger(databaseURL: dbURL)
+        let now = Date()
+        let itemID = UUID()
+        let manifest = OperationManifest(
+            id: UUID(),
+            createdAt: now,
+            operationType: .cleanup,
+            items: [
+                OperationManifestItem(
+                    id: itemID,
+                    identity: FileIdentity(volumeID: 1, fileID: 42),
+                    canonicalPath: tempDir.appendingPathComponent("cache.bin").path,
+                    fileType: .regularFile,
+                    logicalBytes: 2_048,
+                    modifiedAt: now,
+                    riskLevel: .r1,
+                    ruleID: "builtin.macos.user.caches"
+                )
+            ],
+            estimatedReclaimableBytes: 2_048
+        )
+        try await ledger.storeOperationManifest(manifest)
+        try await ledger.recordOperationProgress(
+            id: manifest.id,
+            outcomes: [OperationItemOutcome(itemID: itemID, status: .completed, trashPath: "/tmp/Trash/cache.bin", error: nil)],
+            finalStatus: .completed,
+            measuredFreedBytes: 2_048
+        )
+        try await ledger.close()
+
+        let realProvider = LocalOperationsLedgerProvider(databaseURL: dbURL)
+        let loaded = try await realProvider.loadReadOnlyHistory()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded.first?.id, manifest.id)
+        XCTAssertEqual(loaded.first?.actualFreedBytes, 2_048)
+    }
+
     @MainActor
     func testReadOnlyRowsShowReconciliationBeforeHistoryInBothLanguages() async throws {
         _ = NSApplication.shared
@@ -486,7 +537,7 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             }
             XCTAssertTrue(showsOnePending, "外事务记录不应计入本事务，识别到：\(lines.map(\.text))")
             let displayedText = Set(lines.map { RenderedLine.normalized($0.text) })
-            let safeControls = english ? ["Reload", "Clear"] : ["刷新核验", "清除快照"]
+            let safeControls = english ? ["Reload"] : ["刷新核验"]
             let forbidden = english ? ["Undo", "Retry", "Delete", "Restored", "Ledger recorded: Restored"]
                 : ["安全撤销", "重试", "删除", "已还原", "账本记载：已还原"]
             XCTAssertTrue(safeControls.allSatisfy { displayedText.contains(RenderedLine.normalized($0)) })
@@ -567,8 +618,8 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         for pref in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(pref)
             XCTAssertEqual(page.historySourceDisclosure, pref == .en
-                ? "The local operation ledger is not connected. The offline sample does not require Full Disk Access."
-                : "当前未接入本机事务账本。离线示例无需开启「完全磁盘访问权限」。")
+                ? "Showing verified read-only operation records from the local ledger."
+                : "正在展示来自本机事务账本的只读核验记录。")
 
             let host = NSHostingView(rootView: MainWindowView(shellState: shellState))
             host.frame = NSRect(x: 0, y: 0, width: 1_040, height: 680)
@@ -611,8 +662,8 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
 
             let page = OpsReadOnlyHostPage(fdaChecker: fdaChecker, localization: localization, provider: provider)
             XCTAssertEqual(page.historySourceDisclosure, pref == .en
-                ? "Only the supplied read-only snapshot is shown. It may not contain all operation records."
-                : "仅显示提供的只读快照，不代表全部事务记录。")
+                ? "Showing verified read-only operation records from the local ledger."
+                : "正在展示来自本机事务账本的只读核验记录。")
             let view = NSHostingView(rootView: page.environment(\.locale, localization.locale))
             window.contentView = view
             view.layoutSubtreeIfNeeded()

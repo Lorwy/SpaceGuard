@@ -56,13 +56,13 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         language: AppLanguagePreference = .zhHans,
         probe: FDAProbe = StaticProbe(outcome: .unknown),
         onNavigate: @escaping (OverviewGuideDestination) -> Void = { _ in }
-    ) -> (OverviewExamplePage, LocalizationController, FDAChecker) {
+    ) -> (OverviewPage, LocalizationController, FDAChecker) {
         let localization = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: language),
             catalog: LocalizedCatalog.load()
         )
         let checker = FDAChecker(probe: probe, observableScope: .unverified)
-        let page = OverviewExamplePage(
+        let page = OverviewPage(
             monitor: monitor,
             fdaChecker: checker,
             localization: localization,
@@ -124,7 +124,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
     }
 
     /// 离屏宿主不暴露按钮子节点。只识别右上方失败提示行的按钮，避免整页缩放误识小号中文。
-    private func assertRetryButton(_ page: OverviewExamplePage, english: Bool) throws {
+    private func assertRetryButton(_ page: OverviewPage, english: Bool) throws {
         let size = NSSize(width: 960, height: 680)
         let scale: CGFloat = 4
         let image = try renderImage(page, size: size, scale: scale)
@@ -139,7 +139,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         XCTAssertEqual(titles, [english ? "Retry revoking resume" : "重试撤销续跑"])
     }
 
-    private func renderNormalizedText(_ page: OverviewExamplePage, english: Bool) throws -> String {
+    private func renderNormalizedText(_ page: OverviewPage, english: Bool) throws -> String {
         try renderNormalizedView(page, english: english)
     }
 
@@ -147,10 +147,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
     private func assertMainActions(_ window: MainWindowView, english: Bool) throws {
         let text = try renderNormalizedView(window, english: english, size: NSSize(width: 840, height: 560))
         XCTAssertTrue(text.contains(english ? "uninstallapp" : "卸载app"), text)
-        XCTAssertFalse(text.contains(english ? "read-onlyshell" : "只读洞察外壳"), text)
         XCTAssertEqual(text.components(separatedBy: english ? "openspacemonitor" : "打开空间守护").count, 2, text)
-        XCTAssertTrue(text.contains(english ? "savedfoldersummary" : "已存目录摘要"), text)
-        XCTAssertTrue(text.contains(english ? "example" : "示例"), text)
     }
 
     func testMainWindowOffersBothActionsAndRoutesWithoutStartingAnything() throws {
@@ -261,7 +258,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         }
 
         // 无可比端点（gapRootDeltaBytes == nil）时，必须提示断档净变化未知，绝不误称已记录净差。
-        let unknownGapSummary = OverviewExamplePage.LiveMonitorSummary(
+        let unknownGapSummary = OverviewPage.LiveMonitorSummary(
             monitoredPath: f.root.path,
             statusText: process2.status(english: false),
             currentRootDeltaBytes: nil,

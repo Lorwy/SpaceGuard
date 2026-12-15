@@ -845,28 +845,57 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertFalse(wrapper.child(at: 4).isTruncationNotice)
     }
 
-    // MARK: - #45 真实主窗口入口使用的合成数据与展示模型
+    // MARK: - #45 选定目录展示模型与布局回归
+
+    private static func makeTestTreeRoot() -> RadarTreeNode {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("radar-test-root", isDirectory: true).path
+        let studio = base + "/Studio"
+        let renders = studio + "/Renders"
+        let assets = base + "/Assets"
+        let empty = base + "/Empty"
+        let makeNode: (UInt64, String, String, FileEntryType, Int64, [RadarTreeNode]) -> RadarTreeNode = { id, name, path, type, bytes, children in
+            RadarTreeNode(
+                identity: FileIdentity(volumeID: 0, fileID: id),
+                name: name,
+                path: path,
+                entryType: type,
+                size: SizeMetrics(logicalBytes: bytes, allocatedBytes: bytes),
+                timestamps: TimestampSet(firstSeenAt: Date(timeIntervalSince1970: 1_700_000_000)),
+                permissionState: .unknown,
+                datalessState: .unknown,
+                cloneStatus: .unknown,
+                isResolvedFileURLConfirmed: false,
+                children: children
+            )
+        }
+        let makeFile: (UInt64, String, String, Int64) -> RadarTreeNode = { id, name, dir, mb in
+            makeNode(id, name, dir + "/" + name, .regularFile, mb * 1_000_000, [])
+        }
+        let makeDir: (UInt64, String, String, [RadarTreeNode]) -> RadarTreeNode = { id, name, path, children in
+            let sum = children.reduce(Int64(0)) { $0 + $1.size.allocatedBytes }
+            return makeNode(id, name, path, .directory, sum, children)
+        }
+        return makeDir(1, "TestRoot", base, [
+            makeDir(2, "Studio", studio, [
+                makeDir(3, "Renders", renders, [
+                    makeFile(4, "teaser.mov", renders, 380),
+                    makeFile(5, "preview.mp4", renders, 170)
+                ]),
+                makeFile(6, "soundtrack.aac", studio, 140)
+            ]),
+            makeDir(7, "Assets", assets, [
+                makeFile(8, "textures.pack", assets, 290),
+                makeFile(9, "fonts.pack", assets, 110)
+            ]),
+            makeFile(10, "notes.pdf", base, 125),
+            makeDir(11, "Empty", empty, [])
+        ])
+    }
 
     @MainActor
-    func testExample45NeverProvidesFileActionsOrRealScanEvidence() {
-        let root = RadarExampleTree.root
-        var unchecked = [root]
-        var ids: Set<String> = []
-        while let item = unchecked.popLast() {
-            XCTAssertTrue(ids.insert(item.id).inserted)
-            XCTAssertTrue(item.path.hasPrefix("spaceguard-example:/"))
-            XCTAssertFalse(item.isResolvedFileURLConfirmed)
-            XCTAssertEqual(item.permissionState, .unknown)
-            XCTAssertEqual(item.datalessState, .unknown)
-            XCTAssertEqual(item.cloneStatus, .unknown)
-            XCTAssertNil(item.rawPathAllocatedBytes)
-            if item.isDirectory {
-                XCTAssertEqual(item.size.allocatedBytes, item.children.reduce(0) { $0 + $1.size.allocatedBytes })
-            }
-            unchecked.append(contentsOf: item.children)
-        }
-        XCTAssertEqual(ids.count, 11)
-        XCTAssertFalse(RadarMapPresentation.example.allowsFileActions)
+    func testSelectedDirectoryPresentationNeverProvidesFileActionsWithoutScan() {
+        let root = Self.makeTestTreeRoot()
+        XCTAssertFalse(RadarMapPresentation.selectedDirectory.allowsFileActions)
         XCTAssertTrue(RadarMapPresentation.scan.allowsFileActions)
 
         let model = RadarViewModel(rootNode: root)
@@ -877,14 +906,14 @@ final class RadarLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testExample45SelectionDrillAndReturnRemainConsistentAcrossResize() throws {
-        let root = RadarExampleTree.root
+    func testSelectedDirectorySelectionDrillAndReturnRemainConsistentAcrossResize() throws {
+        let root = Self.makeTestTreeRoot()
         let model = RadarViewModel(rootNode: root)
         let narrow = CGRect(x: 0, y: 0, width: 620, height: 205)
         let wide = CGRect(x: 0, y: 0, width: 930, height: 275)
-        XCTAssertFalse(RadarMapPresentation.example.showsSideInspector(at: narrow.width))
-        XCTAssertTrue(RadarMapPresentation.example.showsSideInspector(at: wide.width))
-        XCTAssertFalse(RadarMapPresentation.example.showsSideInspector(at: .infinity))
+        XCTAssertFalse(RadarMapPresentation.selectedDirectory.showsSideInspector(at: narrow.width))
+        XCTAssertTrue(RadarMapPresentation.selectedDirectory.showsSideInspector(at: wide.width))
+        XCTAssertFalse(RadarMapPresentation.selectedDirectory.showsSideInspector(at: .infinity))
 
         let assets = try XCTUnwrap(root.children.first { $0.name == "Assets" })
         let assetsTile = try XCTUnwrap(model.treemapItems(in: narrow).first { $0.nodeID == assets.id })
@@ -909,16 +938,15 @@ final class RadarLayoutTests: XCTestCase {
         XCTAssertEqual(model.currentRootNode, root)
     }
 
-
     @MainActor
-    func testExample45OutlineProjectsSelectionOnFirstMountAndRootReplacement() throws {
-        let root = RadarExampleTree.root
+    func testOutlineProjectsSelectionOnFirstMountAndRootReplacement() throws {
+        let root = Self.makeTestTreeRoot()
         let studio = try XCTUnwrap(root.children.first)
         let representable = RadarOutlineViewRepresentable(
             rootNode: root, selectedNodeID: studio.id,
             onSelectNode: { _ in XCTFail("应用模型选中时不应反写暂时未就绪的 UI") },
             onDrillDown: { _ in XCTFail("投影不会导航") },
-            onRequestQuickLook: { XCTFail("示例不能调用 Quick Look") }
+            onRequestQuickLook: { XCTFail("只读模式不应调用 Quick Look") }
         )
         let outline = RadarSpaceOutlineView()
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("radar.col.name"))
@@ -1127,7 +1155,7 @@ final class RadarLayoutTests: XCTestCase {
     @MainActor
     private func mountRealRadarWindow(
         viewModel: RadarViewModel,
-        mode: RadarMapPresentation = .example,
+        mode: RadarMapPresentation = .selectedDirectory,
         width: CGFloat = 1120
     ) throws -> (window: NSWindow, outlineView: RadarSpaceOutlineView) {
         _ = NSApplication.shared
@@ -1846,11 +1874,9 @@ extension RadarLayoutTests {
         let root = makeSyntheticTree()
         let model = RadarViewModel(rootNode: root)
         let selected = SpaceRadarMapView(viewModel: model, mode: .selectedDirectory)
-        let example = SpaceRadarMapView(viewModel: model, mode: .example)
         let scan = SpaceRadarMapView(viewModel: model, mode: .scan)
 
         XCTAssertFalse(RadarMapPresentation.selectedDirectory.allowsFileActions)
-        XCTAssertNil(example.compactEvidenceSelection(at: 729))
         XCTAssertNil(scan.compactEvidenceSelection(at: 729))
         XCTAssertNil(selected.compactEvidenceSelection(at: 730))
         XCTAssertNil(selected.compactEvidenceSelection(at: .infinity))
@@ -1953,16 +1979,7 @@ extension RadarLayoutTests {
         XCTAssertFalse(coordinator.drillDownFromKeyboard(at: rowCount))
         XCTAssertEqual(selectedOutline.numberOfRows, rowCount)
         XCTAssertEqual(model.currentRootNode?.id, previousRoot)
-
-        let example = RadarViewModel(rootNode: makeSyntheticTree())
-        let (exampleWindow, exampleOutline) = try mountRealRadarWindow(viewModel: example, mode: .example)
-        defer { exampleWindow.close() }
-        XCTAssertNil(exampleOutline.onReturnKeyPressed)
-        let folder = try XCTUnwrap(findLoadedRow(in: exampleOutline) { $0.node.id == "projects-dir" })
-        exampleOutline.selectRowIndexes(IndexSet(integer: folder.row), byExtendingSelection: false)
-        try pressOutlineReturn(exampleOutline)
-        XCTAssertEqual(example.currentRootNode?.id, "root")
-        XCTAssertFalse(selectedWindow.isVisible || exampleWindow.isVisible)
+        XCTAssertFalse(selectedWindow.isVisible)
     }
 
     @MainActor

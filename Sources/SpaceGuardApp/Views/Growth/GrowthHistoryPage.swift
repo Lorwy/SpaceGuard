@@ -7,15 +7,13 @@ import SpaceGuardScanner
 import SpaceGuardStorage
 import SwiftUI
 
-/// 正式入口默认展示目录守护，手动快照与示例显式分开。
-struct GrowthExamplePage: View {
+/// 增长追踪与空间守护主视图：直接展示本机真实目录守护与已选目录历史快照对比。
+struct GrowthHistoryPage: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
-
-    @State private var scenario: InsightExampleScenario = .standard
-    @State private var viewModel: GrowthDiffViewModel
     let monitor: SelectedDirectoryMonitor
-    private enum Tab { case monitor, manual, example }
+
+    private enum Tab { case monitor, manual }
     @State private var tab = Tab.monitor
     @State private var history = GrowthHistoryController(commitGate: .pageWrites)
     @State private var folderPanel: NSOpenPanel?
@@ -28,16 +26,6 @@ struct GrowthExamplePage: View {
         self.monitor = monitor
         self.fdaChecker = fdaChecker
         self.localization = localization
-        let initial = InsightExampleDataset.payload(for: .standard)
-        _viewModel = State(
-            initialValue: GrowthDiffViewModel(
-                historicalBatches: initial.historicalBatches,
-                currentBatch: initial.currentBatch,
-                recentItems: initial.recentItems,
-                selectedWindow: .twentyFourHours,
-                referenceDate: initial.referenceDate
-            )
-        )
     }
 
     var body: some View {
@@ -46,61 +34,21 @@ struct GrowthExamplePage: View {
             Picker("", selection: $tab) {
                 Text(english ? "Monitor" : "空间守护").tag(Tab.monitor)
                 Text(text("title")).tag(Tab.manual)
-                Text(text("example")).tag(Tab.example)
-            }.pickerStyle(.segmented).labelsHidden().padding(12)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(12)
+
             switch tab {
             case .monitor:
                 VolumeScanHost(monitor: monitor, checker: fdaChecker, english: english)
-            case .manual: liveHistory
-            case .example: exampleContent
+            case .manual:
+                liveHistory
             }
         }
         .onChange(of: monitor.revealRequest) { _, _ in tab = .monitor }
         .onChange(of: tab) { _, next in if next != .manual { dismissSelection() } }
         .onDisappear { dismissSelection() }
-    }
-
-    /// 示例增长页固定使用被动只读说明模式，不暴露 FDA 操作入口。
-    static let fdaPresentationMode: LocalFDAPresentationMode = .passiveNoticeOnly
-
-    /// 生产渲染实际消费的本机权限被动说明组件（无覆盖缺口时为 `nil`）。
-    var fdaNoticeSection: LocalFDAGuideSection? {
-        guard MainWindowView.shouldShowFDAGuide(for: .growth, fdaChecker: fdaChecker) else {
-            return nil
-        }
-        return LocalFDAGuideSection(
-            fdaChecker: fdaChecker,
-            localization: localization,
-            mode: Self.fdaPresentationMode
-        )
-    }
-
-    private var exampleContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            InsightExampleBanner(
-                title: localization.text(AppDestination.growth.titleKey),
-                scenario: $scenario
-            )
-
-            if let fdaNoticeSection {
-                fdaNoticeSection
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                Divider()
-                    .padding(.top, 10)
-            }
-
-            GrowthDiffView(viewModel: viewModel, presentation: .example)
-        }
-        .onChange(of: scenario) { _, nextScenario in
-            let payload = InsightExampleDataset.payload(for: nextScenario)
-            viewModel.updateData(
-                historicalBatches: payload.historicalBatches,
-                currentBatch: payload.currentBatch,
-                recentItems: payload.recentItems,
-                referenceDate: payload.referenceDate
-            )
-        }
     }
 
     private var liveHistory: some View {
@@ -135,10 +83,11 @@ struct GrowthExamplePage: View {
                 }
 
                 if history.phase == .saved || history.phase == .historyLoaded {
-                    GrowthHistoryModePicker(
-                        history: history, title: text("window"),
-                        isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
-                    )
+                    Picker(text("window"), selection: $history.window) {
+                        ForEach(GrowthTimeWindow.allCases) { window in Text(window.shortLabel).tag(window) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: history.window) { _, _ in Task { await history.refresh() } }
                     historyResult
                 }
                 Divider()
@@ -156,7 +105,7 @@ struct GrowthExamplePage: View {
         case let .comparison(current, baseline, span):
             captured(current)
             if let date = baseline.scan.finishedAt {
-                LabeledContent(text("baseline")) { observationTime(date) }
+                LabeledContent(text("baseline")) { Text(date, format: .dateTime) }
             }
             LabeledContent(text("span")) { Text(elapsed(span)) }
             LabeledContent(text("delta")) {
@@ -192,15 +141,14 @@ struct GrowthExamplePage: View {
 
     private var unavailableNotice: some View {
         GrowthHistoryUnavailableNotice(
-            result: history.result, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en"),
-            recent: history.recent
+            result: history.result, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en")
         )
     }
 
     private func captured(_ batch: ScanSnapshotBatch) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let date = batch.scan.finishedAt {
-                LabeledContent(text("captured")) { observationTime(date) }
+                LabeledContent(text("captured")) { Text(date, format: .dateTime) }
             }
             LabeledContent(text("rootBytes")) {
                 Text(GrowthDiffViewModel.formatBytes(batch.coverage.rootAllocatedBytes))
@@ -208,18 +156,8 @@ struct GrowthExamplePage: View {
         }
     }
 
-    private func observationTime(_ date: Date) -> Text {
-        if history.recent {
-            return Text(date, format: .dateTime.year().month().day().hour().minute().second())
-        }
-        return Text(date, format: .dateTime)
-    }
-
     private func elapsed(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds > 0, seconds < 100 * 365 * 86_400 else { return text("unknownBaseline") }
-        if history.recent {
-            return GrowthHistoryModePicker.spanText(seconds, isEnglish: localization.effectiveLocaleIdentifier.hasPrefix("en"))
-        }
         let formatter = DateComponentsFormatter()
         var calendar = Calendar.current
         calendar.locale = localization.locale
@@ -256,7 +194,6 @@ struct GrowthExamplePage: View {
     private func text(_ key: String) -> String { localization.text("growth.history." + key) }
 }
 
-/// 保存成功后的回读异常，与缺少历史快照分开显示。
 struct GrowthSavedReadFeedback: View {
     let isEnglish: Bool
     let onRetry: () -> Void
