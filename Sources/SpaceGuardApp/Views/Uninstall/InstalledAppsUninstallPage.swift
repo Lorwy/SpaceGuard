@@ -57,6 +57,7 @@ final class InstalledAppsListController {
         case all
         case removable
         case running
+        case lastRecordedOpen90DaysAgo
 
         var id: String { rawValue }
     }
@@ -264,6 +265,18 @@ final class InstalledAppsListController {
         return detail.selectFromCatalog(item.asLastUseInstallation)
     }
 
+    /// 筛选隐藏了所选安装副本时，清空缓存选择及未确认的卸载目标。
+    func applyFilter(_ mode: FilterMode, detail: SelectedLocalAppPreviewController,
+                     uninstall: SingleAppUninstallController) {
+        guard mode != filterMode, !uninstall.isSubmitting else { return }
+        filterMode = mode
+        guard let selectedCatalogItem, !filteredItems.contains(selectedCatalogItem) else { return }
+        self.selectedCatalogItem = nil
+        cacheGeneration = nil
+        uninstall.invalidate()
+        detail.cancel()
+    }
+
     func requestRemoval(_ detail: SelectedLocalAppPreviewController, uninstall: SingleAppUninstallController) {
         let checked = cacheGeneration != nil && cacheGeneration == detail.snapshot?.generation
         uninstall.request(detail, selectedCache: checked ? self : nil)
@@ -293,6 +306,9 @@ final class InstalledAppsListController {
                 guard item.isUninstallEligible else { return false }
             case .running:
                 guard item.isRunning else { return false }
+            case .lastRecordedOpen90DaysAgo:
+                guard !item.isRunning, case .recordedLastOpened = item.lastUseRow.state,
+                      let days = item.lastUseRow.elapsedDays, days >= 90 else { return false }
             }
             if let duplicateFocusBundleID {
                 let targetFolded = Self.asciiLowercasedBundleID(duplicateFocusBundleID)
@@ -451,6 +467,11 @@ struct InstalledAppsUninstallPage: View {
         VStack(alignment: .leading, spacing: 12) {
             headerBar
             controlsBar
+            if catalogController.filterMode == .lastRecordedOpen90DaysAgo {
+                Text(word("只显示系统上次记录打开已满 90 天的应用；不包含运行中或没有记录的应用。",
+                          "Only apps last recorded opened at least 90 days ago. Running apps and missing records are excluded."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if recovery.failedToOpen {
                 Text(word("未能打开系统设置。请手动前往「隐私与安全性」，然后刷新列表并重新选择应用。",
                           "Could not open System Settings. Check Privacy & Security, refresh the list and reselect the app."))
@@ -531,14 +552,20 @@ struct InstalledAppsUninstallPage: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 200, maxWidth: 320)
 
-            Picker(word("筛选", "Filter"), selection: $catalogController.filterMode) {
+            Picker(word("筛选", "Filter"), selection: Binding(
+                get: { catalogController.filterMode },
+                set: { catalogController.applyFilter($0, detail: detailController, uninstall: uninstall) }
+            )) {
                 Text(word("全部", "All")).tag(InstalledAppsListController.FilterMode.all)
                 Text(word("可卸载", "Removable")).tag(InstalledAppsListController.FilterMode.removable)
+                Text(word("上次记录打开 ≥90 天", "Last recorded open ≥90 days"))
+                    .tag(InstalledAppsListController.FilterMode.lastRecordedOpen90DaysAgo)
                 Text(word("运行中", "Running")).tag(InstalledAppsListController.FilterMode.running)
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             .labelsHidden()
             .frame(maxWidth: 220)
+            .disabled(uninstall.isSubmitting)
 
             Spacer()
 
