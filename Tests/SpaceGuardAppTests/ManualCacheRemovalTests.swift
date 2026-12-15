@@ -143,6 +143,60 @@ final class ManualCacheRemovalTests: XCTestCase {
         XCTAssertEqual(controller.outcome, .notExecuted)
     }
 
+    func testNonExecutableFinderReferenceDoesNotConcealCopiesOrUnknownEntries() async throws {
+        let fixture = try Fixture()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: fixture.base) }
+        let alias = fixture.apps.appendingPathComponent("Reference.app")
+        let catalog = LocalInstalledAppCatalog(roots: [fixture.apps])
+        func mark(_ header: String, aliasBit: UInt8) throws {
+            let metadata = Array(header.utf8) + [aliasBit] + [UInt8](repeating: 0, count: 23)
+            let result = metadata.withUnsafeBytes {
+                setxattr(alias.path, "com.apple.FinderInfo", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+            }
+            try XCTSkipIf(result != 0 && errno == ENOTSUP, "夹具卷不支持 FinderInfo")
+            XCTAssertEqual(result, 0)
+        }
+        try Data("fixture".utf8).write(to: alias)
+        XCTAssertTrue(catalog.scan().hasUnverifiedSkips)
+        try mark("fapaMACS", aliasBit: 0)
+        XCTAssertTrue(catalog.scan().hasUnverifiedSkips)
+        try mark("fakeMACS", aliasBit: 0x80)
+        XCTAssertTrue(catalog.scan().hasUnverifiedSkips)
+        try mark("fapaMACS", aliasBit: 0x80)
+        let list = await fixture.makeList()
+        let detail = try await fixture.load(list)
+        let snapshot = try XCTUnwrap(detail.snapshot)
+        XCTAssertEqual(list.skippedCount, 1)
+        XCTAssertEqual(list.skippedReferences.count, 1)
+        XCTAssertTrue(ManualCacheRemoval.eligible(snapshot, list: list))
+        let initial = list.skippedReferences
+        XCTAssertEqual(catalog.scan().skippedReferences, initial)
+
+        let moved = fixture.base.appendingPathComponent("old")
+        try fm.moveItem(at: alias, to: moved)
+        try Data("fixture".utf8).write(to: alias)
+        try mark("fapaMACS", aliasBit: 0x80)
+        XCTAssertNotEqual(catalog.scan().skippedReferences, initial)
+        XCTAssertEqual(chmod(alias.path, 0o700), 0)
+        XCTAssertTrue(catalog.scan().hasUnverifiedSkips)
+        XCTAssertEqual(chmod(alias.path, 0o600), 0)
+
+        let other = fixture.apps.appendingPathComponent("Other.app")
+        try fm.copyItem(at: fixture.app, to: other)
+        await list.reload().value
+        list.selectedCatalogItem = list.items.first { $0.entry.path == fixture.app.path }
+        XCTAssertFalse(list.hasUnverifiedSkips)
+        XCTAssertFalse(ManualCacheRemoval.eligible(snapshot, list: list))
+        try fm.removeItem(at: other)
+        try fm.createSymbolicLink(at: other, withDestinationURL: fixture.app)
+        await list.reload().value
+        list.selectedCatalogItem = list.items.first { $0.entry.path == fixture.app.path }
+        XCTAssertEqual(list.skippedCount, 2)
+        XCTAssertTrue(list.hasUnverifiedSkips)
+        XCTAssertFalse(ManualCacheRemoval.eligible(snapshot, list: list))
+    }
+
     func testDuplicateAndUnreadableCatalogCannotBecomeSelections() async throws {
         let fixture = try Fixture()
         let fm = FileManager.default
