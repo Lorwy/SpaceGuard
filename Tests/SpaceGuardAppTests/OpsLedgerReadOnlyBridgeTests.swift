@@ -336,34 +336,28 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
     @MainActor
     func testLocalOperationsLedgerUnavailableLeavesLegacyFixtureSchemaAndBytesUntouchedAndNeverCreatesMissingDB() async throws {
         _ = NSApplication.shared
-        // 1. 缺失账本路径：fail-closed 报错，绝不创建数据库文件或父目录
-        let missingDir = FileManager.default.temporaryDirectory
+        // 1. 缺失私有账本目录：冷读返回「未创建」且绝不创建数据库文件或父目录
+        let missingSupport = URL(fileURLWithPath: "/private/tmp")
             .appendingPathComponent("spaceguard-missing-ops-\(UUID().uuidString)", isDirectory: true)
-        let missingURL = missingDir.appendingPathComponent("operations.sqlite3")
-        let missingProvider = LocalOperationsLedgerProvider(databaseURL: missingURL)
-        do {
-            _ = try await missingProvider.loadReadOnlyHistory()
-            XCTFail("纯只读接口未就绪时必须 fail-closed 抛出 readOnlyLedgerInterfaceUnavailable")
-        } catch let mismatch as OpsReadOnlyEvidenceMismatch {
-            XCTAssertEqual(mismatch, .readOnlyLedgerInterfaceUnavailable)
-        }
+        try FileManager.default.createDirectory(at: missingSupport, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: missingSupport) }
+
+        let missingProvider = LocalOperationsLedgerProvider(scope: .uninstall, applicationSupportURL: missingSupport)
         let missingVM = OpsReadOnlyHostViewModel(provider: missingProvider)
         await missingVM.reload()
-        guard case .failed = missingVM.state else {
-            return XCTFail("缺失账本刷新必须进入 .failed，实际：\(missingVM.state)")
-        }
-        XCTAssertEqual(missingVM.evidenceMismatch, .readOnlyLedgerInterfaceUnavailable)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingURL.path), "账本不存在时绝不主动创建空库")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingDir.path), "账本不存在时绝不主动创建父目录")
+        XCTAssertEqual(missingVM.state, .verified([]))
+        XCTAssertTrue(missingVM.isLocalLedgerNotCreated)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: missingSupport.path).isEmpty, "账本不存在时绝不主动创建子目录或数据库")
 
-        // 默认未注入 provider 的 OpsReadOnlyHostPage 保持清晰不可用态，不触发建库
+        // 默认未注入 provider 的 OpsReadOnlyHostPage 保持未读取状态，不触发建库
         let localization = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: .zhHans),
             catalog: LocalizedCatalog.load()
         )
         let defaultPage = OpsReadOnlyHostPage(
             fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)),
-            localization: localization
+            localization: localization,
+            localApplicationSupportURL: missingSupport
         )
         let defaultHost = NSHostingView(rootView: defaultPage)
         defaultHost.frame = NSRect(x: 0, y: 0, width: 840, height: 560)
@@ -371,12 +365,15 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         XCTAssertNil(defaultHost.window)
 
         // 2. 已有旧版 SQLite 夹具：验证 schema 与字节完全不变、目录无 -wal/-shm/.lock 产生
-        let tempDir = FileManager.default.temporaryDirectory
+        let tempSupport = URL(fileURLWithPath: "/private/tmp")
             .appendingPathComponent("spaceguard-legacy-ops-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let scopeDir = tempSupport.appendingPathComponent(LocalOperationLedgerScope.uninstall.directoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: scopeDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(chmod(tempSupport.path, 0o700), 0)
+        XCTAssertEqual(chmod(scopeDir.path, 0o700), 0)
+        defer { try? FileManager.default.removeItem(at: tempSupport) }
 
-        let legacyURL = tempDir.appendingPathComponent("operations.sqlite3")
+        let legacyURL = scopeDir.appendingPathComponent(LocalOperationLedgerScope.databaseFileName)
         var writerHandle: OpaquePointer?
         XCTAssertEqual(
             sqlite3_open_v2(legacyURL.path, &writerHandle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil),
@@ -392,25 +389,25 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         writerHandle = nil
 
         let rawBytesBefore = try Data(contentsOf: legacyURL)
-        let dirContentsBefore = try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted()
+        let dirContentsBefore = try FileManager.default.contentsOfDirectory(atPath: scopeDir.path).sorted()
 
-        let legacyProvider = LocalOperationsLedgerProvider(databaseURL: legacyURL)
+        let legacyProvider = LocalOperationsLedgerProvider(scope: .uninstall, applicationSupportURL: tempSupport)
         do {
             _ = try await legacyProvider.loadReadOnlyHistory()
             XCTFail("绝不允许对旧版夹具执行读写迁移打开")
         } catch let mismatch as OpsReadOnlyEvidenceMismatch {
-            XCTAssertEqual(mismatch, .readOnlyLedgerInterfaceUnavailable)
+            XCTAssertEqual(mismatch, .localLedgerUnavailable)
         }
         let legacyVM = OpsReadOnlyHostViewModel(provider: legacyProvider)
         await legacyVM.reload()
         guard case .failed = legacyVM.state else {
             return XCTFail("旧版夹具加载必须 fail-closed 进入 .failed，实际：\(legacyVM.state)")
         }
-        XCTAssertEqual(legacyVM.evidenceMismatch, .readOnlyLedgerInterfaceUnavailable)
+        XCTAssertEqual(legacyVM.evidenceMismatch, .localLedgerUnavailable)
 
         // 字节级与目录级零变更校验
         XCTAssertEqual(try Data(contentsOf: legacyURL), rawBytesBefore)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted(), dirContentsBefore)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scopeDir.path).sorted(), dirContentsBefore)
 
         // 使用 SQLITE_OPEN_READONLY 校验 schema 与记录完好未迁移
         var readerHandle: OpaquePointer?
@@ -680,8 +677,8 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
         for pref in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(pref)
             XCTAssertEqual(page.historySourceDisclosure, pref == .en
-                ? "Local operation ledger is unavailable: a pure read-only ledger interface is not yet connected, and this window never opens or migrates local databases read-write."
-                : "当前本机事务账本暂不可用：纯只读账本查询接口尚未接入，主窗口绝不以读写或迁移模式打开数据库。")
+                ? "Read-only cold inspection: only copies flushed ledgers from this app's private directories into memory when requested, never creates directories/databases/lock files, and provides no delete or undo actions."
+                : "纯只读冷读核验：仅在点击读取后从本应用私有目录复制已落盘账本到内存只读核验，绝不创建目录、数据库或锁文件，且不提供删除或撤销操作。")
 
             let host = NSHostingView(rootView: MainWindowView(shellState: shellState))
             host.frame = NSRect(x: 0, y: 0, width: 1_040, height: 680)
@@ -938,6 +935,244 @@ final class OpsLedgerReadOnlyBridgeTests: XCTestCase {
             )
             XCTAssertTrue(host.window === window)
             XCTAssertFalse(window.isVisible || window.isKeyWindow)
+        }
+    }
+
+    @MainActor
+    func testLocalOperationsLedgerProviderReadsRealTempUninstallAndXcodeCacheLedgersWithoutModifyingFiles() async throws {
+        let support = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("sg-ops-bridge-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let uninstallOpID = UUID()
+        let uninstallItemID = UUID()
+        let cacheOpID = UUID()
+        let cacheItemID = UUID()
+
+        for (scope, opID, itemID, opType, path) in [
+            (LocalOperationLedgerScope.uninstall, uninstallOpID, uninstallItemID, OperationType.uninstall, "/private/tmp/Demo.app"),
+            (LocalOperationLedgerScope.xcodeCache, cacheOpID, cacheItemID, OperationType.cleanup, "/private/tmp/DerivedData/ModuleCache.noindex")
+        ] {
+            let dir = support.appendingPathComponent(scope.directoryName, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let dbURL = dir.appendingPathComponent(LocalOperationLedgerScope.databaseFileName)
+            let ledger = try FeatureLedger(databaseURL: dbURL)
+            let manifest = OperationManifest(
+                id: opID,
+                createdAt: fixedDate,
+                operationType: opType,
+                items: [
+                    OperationManifestItem(
+                        id: itemID,
+                        identity: FileIdentity(volumeID: 1, fileID: 777),
+                        canonicalPath: path,
+                        fileType: .directory,
+                        logicalBytes: 8_192,
+                        modifiedAt: fixedDate,
+                        riskLevel: .r2,
+                        ruleID: opType == .uninstall ? "uninstall.app" : "xcode.cache"
+                    )
+                ],
+                estimatedReclaimableBytes: 8_192
+            )
+            try await ledger.storeOperationManifest(manifest)
+            try await ledger.recordOperationProgress(
+                id: opID,
+                outcomes: [OperationItemOutcome(itemID: itemID, status: .completed, trashPath: "/private/tmp/.Trash/moved", error: nil)],
+                finalStatus: .completed,
+                measuredFreedBytes: 8_192
+            )
+            try await ledger.close()
+
+            let contentsBefore = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+            let provider = LocalOperationsLedgerProvider(scope: scope, applicationSupportURL: support)
+            let vm = OpsReadOnlyHostViewModel(provider: provider)
+            await vm.reload()
+
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted(), contentsBefore)
+            XCTAssertFalse(vm.isLocalLedgerNotCreated)
+            guard case let .verified(entries) = vm.state, entries.count == 1 else {
+                return XCTFail("预期加载 \(scope.directoryName) 1 条记录，实际：\(vm.state)")
+            }
+            XCTAssertEqual(entries[0].id, opID)
+            XCTAssertEqual(entries[0].manifest.operationType, opType)
+            XCTAssertNil(entries[0].observedVolumeDeltaBytes)
+        }
+    }
+
+    @MainActor
+    func testLocalOperationsLedgerProviderFailsClosedOnCorruptedOrUnmatchedReconciliationWithoutLeakingSecrets() async throws {
+        let support = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("sg-ops-bridge-recon-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let dir = support.appendingPathComponent(LocalOperationLedgerScope.uninstall.directoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let dbURL = dir.appendingPathComponent(LocalOperationLedgerScope.databaseFileName)
+        let reconURL = dir.appendingPathComponent(LocalOperationLedgerScope.reconciliationFileName)
+
+        let opID = UUID()
+        let itemID = UUID()
+        let foreignOpID = UUID()
+        let secretPath = "/private/tmp/SecretUserApp.app"
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+
+        let ledger = try FeatureLedger(databaseURL: dbURL)
+        try await ledger.storeOperationManifest(
+            OperationManifest(
+                id: opID,
+                createdAt: fixedDate,
+                operationType: .uninstall,
+                items: [
+                    OperationManifestItem(
+                        id: itemID,
+                        identity: FileIdentity(volumeID: 1, fileID: 888),
+                        canonicalPath: secretPath,
+                        fileType: .directory,
+                        logicalBytes: 4_096,
+                        modifiedAt: fixedDate,
+                        riskLevel: .r2,
+                        ruleID: "uninstall.app"
+                    )
+                ],
+                estimatedReclaimableBytes: 4_096
+            )
+        )
+        try await ledger.close()
+
+        let provider = LocalOperationsLedgerProvider(scope: .uninstall, applicationSupportURL: support)
+
+        // 1. 损坏的 .reconciliation.json -> .localLedgerUnavailable 且不泄露路径
+        try Data("{broken-json".utf8).write(to: reconURL)
+        let brokenVM = OpsReadOnlyHostViewModel(provider: provider)
+        await brokenVM.reload()
+        guard case let .failed(brokenReason) = brokenVM.state else {
+            return XCTFail("损坏对账 JSON 必须 fail-closed")
+        }
+        XCTAssertEqual(brokenVM.evidenceMismatch, .localLedgerUnavailable)
+        XCTAssertFalse(brokenReason.contains(support.path))
+
+        // 2. 合法 JSON 但属于窗口外事务 -> .unmatchedPendingReconciliation 且不泄露路径或 ID
+        let foreignRecord = ReconciliationRecord(
+            operationID: foreignOpID,
+            itemID: UUID(),
+            originalPath: secretPath,
+            trashPath: nil,
+            state: .unresolvedDestination,
+            errorReason: nil,
+            updatedAt: fixedDate
+        )
+        try JSONEncoder().encode([foreignRecord]).write(to: reconURL)
+        let unmatchedVM = OpsReadOnlyHostViewModel(provider: provider)
+        await unmatchedVM.reload()
+        guard case let .failed(unmatchedReason) = unmatchedVM.state else {
+            return XCTFail("未匹配对账记录必须 fail-closed")
+        }
+        XCTAssertEqual(unmatchedVM.evidenceMismatch, .unmatchedPendingReconciliation)
+        XCTAssertFalse(unmatchedReason.contains(secretPath))
+        XCTAssertFalse(unmatchedReason.contains(foreignOpID.uuidString))
+
+        // 3. 匹配当前事务的未决对账记录 -> 成功挂入 pendingReconciliationRecords
+        let matchedRecord = ReconciliationRecord(
+            operationID: opID,
+            itemID: itemID,
+            originalPath: secretPath,
+            trashPath: nil,
+            state: .unresolvedUndo,
+            errorReason: nil,
+            updatedAt: fixedDate
+        )
+        try JSONEncoder().encode([matchedRecord]).write(to: reconURL)
+        let matchedVM = OpsReadOnlyHostViewModel(provider: provider)
+        await matchedVM.reload()
+        guard case let .verified(entries) = matchedVM.state, entries.count == 1 else {
+            return XCTFail("匹配对账记录应成功进入 .verified，实际：\(matchedVM.state)")
+        }
+        XCTAssertEqual(entries[0].pendingReconciliationRecords, [matchedRecord])
+    }
+
+    @MainActor
+    func testOpsReadOnlyHostPageLocalModeRendersSelectorAndLoadedRecordsInBothLanguagesWithoutUndoActions() async throws {
+        _ = NSApplication.shared
+        let support = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("sg-ops-bridge-ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let dir = support.appendingPathComponent(LocalOperationLedgerScope.uninstall.directoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let dbURL = dir.appendingPathComponent(LocalOperationLedgerScope.databaseFileName)
+        let fixedDate = Date(timeIntervalSince1970: 1_765_000_000)
+        let opID = UUID()
+        let itemID = UUID()
+
+        let ledger = try FeatureLedger(databaseURL: dbURL)
+        try await ledger.storeOperationManifest(
+            OperationManifest(
+                id: opID,
+                createdAt: fixedDate,
+                operationType: .uninstall,
+                items: [
+                    OperationManifestItem(
+                        id: itemID,
+                        identity: FileIdentity(volumeID: 1, fileID: 999),
+                        canonicalPath: "/private/tmp/SampleLocal.app",
+                        fileType: .directory,
+                        logicalBytes: 4_096,
+                        modifiedAt: fixedDate,
+                        riskLevel: .r2,
+                        ruleID: "uninstall.app"
+                    )
+                ],
+                estimatedReclaimableBytes: 4_096
+            )
+        )
+        try await ledger.recordOperationProgress(
+            id: opID,
+            outcomes: [OperationItemOutcome(itemID: itemID, status: .completed, trashPath: "/private/tmp/.Trash/SampleLocal.app", error: nil)],
+            finalStatus: .completed,
+            measuredFreedBytes: 4_096
+        )
+        try await ledger.close()
+
+        let localization = LocalizationController(
+            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
+            catalog: LocalizedCatalog.load()
+        )
+
+        for pref in [AppLanguagePreference.zhHans, .en] {
+            localization.setPreference(pref)
+            let english = pref == .en
+            let vm = OpsReadOnlyHostViewModel()
+            let page = OpsReadOnlyHostPage(
+                localization: localization,
+                viewModel: vm,
+                localApplicationSupportURL: support
+            )
+
+            let host = NSHostingView(rootView: page.environment(\.locale, localization.locale))
+            host.frame = NSRect(x: 0, y: 0, width: 960, height: 760)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(vm.state, .unselected, "默认进入局部冷读模式绝不静默读盘")
+
+            let initialLines = try renderedLines(in: host, english: english)
+            let readButtonText = english ? "Read Local Ledger" : "读取本机账本"
+            XCTAssertTrue(initialLines.contains { $0.contains(readButtonText) }, "缺少读取按钮文案：\(initialLines.map(\.text))")
+
+            await vm.load(provider: LocalOperationsLedgerProvider(scope: .uninstall, applicationSupportURL: support))
+            host.layoutSubtreeIfNeeded()
+            let loadedLines = try renderedLines(in: host, english: english)
+            XCTAssertTrue(loadedLines.contains { $0.contains("/private/tmp/SampleLocal.app") }, "应渲染真实本机事务条目")
+            XCTAssertTrue(
+                loadedLines.contains { $0.contains(english ? "App uninstall records are history only" : "应用卸载仅保留历史记录") },
+                "应渲染应用卸载不提供应用内撤销提示"
+            )
+            let forbidden = english ? ["Undo", "Retry", "Delete"] : ["安全撤销", "重试", "删除"]
+            let renderedNormalized = Set(loadedLines.map { RenderedLine.normalized($0.text) })
+            XCTAssertFalse(forbidden.contains { renderedNormalized.contains(RenderedLine.normalized($0)) })
         }
     }
 }

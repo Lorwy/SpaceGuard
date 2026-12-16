@@ -82,38 +82,101 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
     }
 }
 
-/// 真实本机 `FeatureLedger` 只读历史提供器：
-/// - 默认指向 `~/Library/Application Support/SpaceGuard/operations.sqlite3`（可注入自定义路径供测试）；
-/// - 在纯只读账本查询接口就绪前，绝不调用 `FeatureLedger(databaseURL:)` 以读写/建库/迁移方式打开本地 SQLite；
-/// - 始终 fail-closed 抛出 `OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable`。
+/// 真实本机私有 `FeatureLedger` 只读历史提供器：
+/// - 仅接受固定私有作用域（`SpaceGuard-Uninstall` 或 `SpaceGuard-XcodeCache`），绝不打开任意路径；
+/// - 通过 `OperationLedgerColdReader` 在纯内存只读镜像中核验并返回快照，零建目录、零建库、零建锁文件；
+/// - 任何热 WAL、活跃排他锁、损坏数据或未匹配对账记录均 fail-closed 抛出错误。
 struct LocalOperationsLedgerProvider: OpsReadOnlyHistoryProviding, Sendable {
+    let scope: LocalOperationLedgerScope
     let sourceLabel: String
-    let databaseURL: URL
+    let applicationSupportURL: URL?
     private let operationLimit: Int
+    private let reconciliationLimit: Int
 
     init(
-        databaseURL: URL = LocalOperationsLedgerProvider.defaultDatabaseURL(),
-        operationLimit: Int = 50
+        scope: LocalOperationLedgerScope = .uninstall,
+        applicationSupportURL: URL? = LocalOperationsLedgerProvider.defaultApplicationSupportURL(),
+        operationLimit: Int = 50,
+        reconciliationLimit: Int = 500
     ) {
-        self.databaseURL = databaseURL
-        self.sourceLabel = databaseURL.path
+        self.scope = scope
+        self.sourceLabel = "\(scope.directoryName)/\(LocalOperationLedgerScope.databaseFileName)"
+        self.applicationSupportURL = applicationSupportURL
         self.operationLimit = operationLimit
+        self.reconciliationLimit = reconciliationLimit
     }
 
-    static func defaultDatabaseURL() -> URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return support
-            .appendingPathComponent("SpaceGuard", isDirectory: true)
-            .appendingPathComponent("operations.sqlite3", isDirectory: false)
+    static func defaultApplicationSupportURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     }
 
     func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+        try await loadLocalSnapshot().entries
+    }
+
+    func loadLocalSnapshot() async throws -> (entries: [OpsReadOnlyHistoryEntry], ledgerNotCreated: Bool) {
         try Task.checkCancellation()
-        guard (1...500).contains(operationLimit) else {
-            throw SpaceGuardError.storageError(reason: "只读事务历史加载上限超出安全范围 (1...500)")
+        guard (1...OperationLedgerColdReader.maximumOperationLimit).contains(operationLimit),
+              (1...2_000).contains(reconciliationLimit),
+              let supportURL = applicationSupportURL else {
+            throw OpsReadOnlyEvidenceMismatch.localLedgerUnavailable
         }
-        throw OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable
+
+        let coldResult: OperationLedgerColdReadResult
+        do {
+            coldResult = try OperationLedgerColdReader.read(
+                scope: scope,
+                in: supportURL,
+                operationLimit: operationLimit
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw OpsReadOnlyEvidenceMismatch.localLedgerUnavailable
+        }
+
+        switch coldResult {
+        case .notCreated:
+            return ([], true)
+        case let .loaded(snapshot):
+            let pendingRecords: [ReconciliationRecord]
+            if let data = snapshot.reconciliationData {
+                do {
+                    pendingRecords = try JSONDecoder().decode([ReconciliationRecord].self, from: data)
+                } catch {
+                    throw OpsReadOnlyEvidenceMismatch.localLedgerUnavailable
+                }
+                guard pendingRecords.count <= reconciliationLimit else {
+                    throw OpsReadOnlyEvidenceMismatch.localLedgerUnavailable
+                }
+            } else {
+                pendingRecords = []
+            }
+
+            if snapshot.operations.isEmpty, !pendingRecords.isEmpty {
+                throw OpsReadOnlyEvidenceMismatch.emptyHistoryWithPendingReconciliation
+            }
+            if !pendingRecords.isEmpty {
+                let knownOperationIDs = Set(snapshot.operations.map(\.manifest.id))
+                let pendingOperationIDs = Set(pendingRecords.map(\.operationID))
+                guard pendingOperationIDs.isSubset(of: knownOperationIDs) else {
+                    throw OpsReadOnlyEvidenceMismatch.unmatchedPendingReconciliation
+                }
+            }
+
+            let pendingByOperationID = Dictionary(grouping: pendingRecords, by: \.operationID)
+            do {
+                let entries = try OpsHistoryEntryValidator.buildVerifiedEntries(
+                    from: snapshot.operations,
+                    pendingByOperationID: pendingByOperationID
+                )
+                return (entries, false)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw OpsReadOnlyEvidenceMismatch.localLedgerUnavailable
+            }
+        }
     }
 }
 
@@ -246,10 +309,11 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
     }
 }
 
-/// 两个只读来源不一致或只读接口未就绪时不给出空历史结论，也不输出条目的路径和标识。
+/// 两个只读来源不一致或本机私有账本无法只读核验时不给出空历史结论，也不输出条目的路径和标识。
 enum OpsReadOnlyEvidenceMismatch: LocalizedError {
     case emptyHistoryWithPendingReconciliation
-    case readOnlyLedgerInterfaceUnavailable
+    case unmatchedPendingReconciliation
+    case localLedgerUnavailable
 
     var errorDescription: String? { message(isEnglish: false) }
 
@@ -259,10 +323,14 @@ enum OpsReadOnlyEvidenceMismatch: LocalizedError {
             return isEnglish
                 ? "Operation history is unavailable: the ledger returned no operations, but the reconciliation snapshot has pending records."
                 : "事务历史不可用：账本未返回事务，但对账快照仍有未决记录。"
-        case .readOnlyLedgerInterfaceUnavailable:
+        case .unmatchedPendingReconciliation:
             return isEnglish
-                ? "Operation history is unavailable: a pure read-only ledger interface is not yet connected, so opening or migrating local databases read-write is disabled."
-                : "事务历史暂不可用：纯只读账本查询接口尚未接入，已禁止以读写或迁移模式打开本机数据库。"
+                ? "Operation history is unavailable: pending reconciliation records could not be matched to the verified operation window."
+                : "事务历史不可用：存在未能归属到当前已核验事务窗口的未决对账记录。"
+        case .localLedgerUnavailable:
+            return isEnglish
+                ? "Local operation ledger could not be verified read-only (it may be actively writing, contain an unflushed WAL, or fail integrity checks)."
+                : "本机私有账本暂不可只读核验（可能正在写入、存在未落盘 WAL 或未通过完整性校验）。"
         }
     }
 }
@@ -282,6 +350,7 @@ public final class OpsReadOnlyHostViewModel {
     public private(set) var activeSourceLabel: String?
     public private(set) var state: OpsReadOnlyHostState = .unselected
     private(set) var evidenceMismatch: OpsReadOnlyEvidenceMismatch?
+    private(set) var isLocalLedgerNotCreated = false
 
     private var activeProvider: (any OpsReadOnlyHistoryProviding)?
     @ObservationIgnored private var loadEpoch: UInt64 = 0
@@ -300,6 +369,7 @@ public final class OpsReadOnlyHostViewModel {
 
     public func reload() async {
         evidenceMismatch = nil
+        isLocalLedgerNotCreated = false
         guard let provider = activeProvider else {
             invalidateInFlightLoads()
             state = .unselected
@@ -313,19 +383,39 @@ public final class OpsReadOnlyHostViewModel {
         state = .loading
 
         do {
-            let loaded = try await provider.loadReadOnlyHistory()
+            let loaded: [OpsReadOnlyHistoryEntry]
+            let notCreated: Bool
+            if let localProvider = provider as? LocalOperationsLedgerProvider {
+                let snapshot = try await localProvider.loadLocalSnapshot()
+                loaded = snapshot.entries
+                notCreated = snapshot.ledgerNotCreated
+            } else {
+                loaded = try await provider.loadReadOnlyHistory()
+                notCreated = false
+            }
             guard activeLoadID == loadID, capturedEpoch == loadEpoch else {
                 return
             }
             activeLoadID = nil
+            isLocalLedgerNotCreated = notCreated
             state = .verified(loaded)
+        } catch is CancellationError {
+            guard activeLoadID == loadID, capturedEpoch == loadEpoch else {
+                return
+            }
+            activeLoadID = nil
+            state = .unselected
         } catch {
             guard activeLoadID == loadID, capturedEpoch == loadEpoch else {
                 return
             }
             activeLoadID = nil
             evidenceMismatch = error as? OpsReadOnlyEvidenceMismatch
-            state = .failed("只读核验历史快照失败，已暂停展示：\(error.localizedDescription)")
+            if let mismatch = evidenceMismatch {
+                state = .failed(mismatch.message(isEnglish: false))
+            } else {
+                state = .failed("只读核验历史快照失败，已暂停展示：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -334,6 +424,7 @@ public final class OpsReadOnlyHostViewModel {
         activeSourceLabel = nil
         invalidateInFlightLoads()
         evidenceMismatch = nil
+        isLocalLedgerNotCreated = false
         state = .unselected
     }
 
@@ -347,20 +438,32 @@ public final class OpsReadOnlyHostViewModel {
 struct OpsReadOnlyHostPage: View {
     let localization: LocalizationController
     private let hasSuppliedHistorySource: Bool
+    private let localApplicationSupportURL: URL?
 
     @State private var viewModel: OpsReadOnlyHostViewModel
+    @State private var selectedLocalScope: LocalOperationLedgerScope = .uninstall
 
     init(
         fdaChecker _: FDAChecker, // 保留原路由构造兼容；此页不请求权限。
         localization: LocalizationController,
-        provider: (any OpsReadOnlyHistoryProviding)? = nil
+        provider: (any OpsReadOnlyHistoryProviding)? = nil,
+        localApplicationSupportURL: URL? = LocalOperationsLedgerProvider.defaultApplicationSupportURL()
     ) {
-        self.init(localization: localization, viewModel: OpsReadOnlyHostViewModel(provider: provider))
+        self.init(
+            localization: localization,
+            viewModel: OpsReadOnlyHostViewModel(provider: provider),
+            localApplicationSupportURL: localApplicationSupportURL
+        )
     }
 
-    init(localization: LocalizationController, viewModel: OpsReadOnlyHostViewModel) {
+    init(
+        localization: LocalizationController,
+        viewModel: OpsReadOnlyHostViewModel,
+        localApplicationSupportURL: URL? = LocalOperationsLedgerProvider.defaultApplicationSupportURL()
+    ) {
         self.localization = localization
         self.hasSuppliedHistorySource = viewModel.activeSourceLabel != nil
+        self.localApplicationSupportURL = localApplicationSupportURL
         self._viewModel = State(initialValue: viewModel)
     }
 
@@ -378,7 +481,7 @@ struct OpsReadOnlyHostPage: View {
             .padding(20)
         }
         .task {
-            if viewModel.activeSourceLabel != nil, case .unselected = viewModel.state {
+            if hasSuppliedHistorySource, viewModel.activeSourceLabel != nil, case .unselected = viewModel.state {
                 await viewModel.reload()
             }
         }
@@ -391,8 +494,17 @@ struct OpsReadOnlyHostPage: View {
                 : "正在展示由显式只读数据源提供的核验事务记录。"
         }
         return isEnglish
-            ? "Local operation ledger is unavailable: a pure read-only ledger interface is not yet connected, and this window never opens or migrates local databases read-write."
-            : "当前本机事务账本暂不可用：纯只读账本查询接口尚未接入，主窗口绝不以读写或迁移模式打开数据库。"
+            ? "Read-only cold inspection: only copies flushed ledgers from this app's private directories into memory when requested, never creates directories/databases/lock files, and provides no delete or undo actions."
+            : "纯只读冷读核验：仅在点击读取后从本应用私有目录复制已落盘账本到内存只读核验，绝不创建目录、数据库或锁文件，且不提供删除或撤销操作。"
+    }
+
+    private func localScopeLabel(_ scope: LocalOperationLedgerScope) -> String {
+        switch scope {
+        case .uninstall:
+            return isEnglish ? "App Uninstall" : "应用卸载"
+        case .xcodeCache:
+            return isEnglish ? "Developer Cache" : "开发缓存"
+        }
     }
 
     private var headerSection: some View {
@@ -410,11 +522,39 @@ struct OpsReadOnlyHostPage: View {
                     .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if viewModel.activeSourceLabel != nil {
-                    Button(isEnglish ? "Reload" : "刷新核验") {
-                        Task { await viewModel.reload() }
+                if hasSuppliedHistorySource {
+                    if viewModel.activeSourceLabel != nil {
+                        Button(isEnglish ? "Reload" : "刷新核验") {
+                            Task { await viewModel.reload() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Button(
+                        viewModel.state == .unselected
+                            ? (isEnglish ? "Read Local Ledger" : "读取本机账本")
+                            : (isEnglish ? "Reload" : "刷新核验")
+                    ) {
+                        let provider = LocalOperationsLedgerProvider(
+                            scope: selectedLocalScope,
+                            applicationSupportURL: localApplicationSupportURL
+                        )
+                        Task { await viewModel.load(provider: provider) }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.state == .loading)
+                }
+            }
+
+            if !hasSuppliedHistorySource {
+                Picker(isEnglish ? "Ledger Source" : "账本来源", selection: $selectedLocalScope) {
+                    ForEach(LocalOperationLedgerScope.allCases, id: \.self) { scope in
+                        Text(verbatim: localScopeLabel(scope)).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: selectedLocalScope) { _, _ in
+                    viewModel.clearProvider()
                 }
             }
 
@@ -442,9 +582,13 @@ struct OpsReadOnlyHostPage: View {
         switch viewModel.state {
         case .unselected:
             Text(
-                isEnglish
-                ? "Local operation history is currently unavailable: no pure read-only ledger interface is connected, and no database file will be opened, created, or migrated."
-                : "当前暂无法读取本机事务历史：纯只读账本查询接口尚未接入，主窗口不会打开、创建或迁移任何数据库文件。"
+                hasSuppliedHistorySource
+                ? (isEnglish
+                    ? "Local operation history is currently unavailable: no pure read-only ledger interface is connected, and no database file will be opened, created, or migrated."
+                    : "当前暂无法读取本机事务历史：纯只读账本查询接口尚未接入，主窗口不会打开、创建或迁移任何数据库文件。")
+                : (isEnglish
+                    ? "Select a private ledger source above and click \"Read Local Ledger\" to inspect flushed records read-only. Nothing is read or created automatically."
+                    : "请在上方选择本机私有账本来源并点击「读取本机账本」以只读核验已落盘记录；未点击前不会读取或创建任何文件。")
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)
@@ -472,12 +616,20 @@ struct OpsReadOnlyHostPage: View {
 
         case let .verified(summaries):
             if summaries.isEmpty {
-                Text(isEnglish ? "Verified: no operation records in this snapshot." : "已核验：当前只读快照内暂无事务记录。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+                Text(
+                    viewModel.isLocalLedgerNotCreated
+                    ? (isEnglish
+                        ? "No local operation records for this category yet (private ledger has not been created; no files were written)."
+                        : "尚未产生此类本机事务记录（未创建私有账本，本次检查未写入任何文件）。")
+                    : (isEnglish
+                        ? "Verified: no operation records in this snapshot."
+                        : "已核验：当前只读快照内暂无事务记录。")
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
             } else {
                 ForEach(summaries) { summary in
                     readOnlyOperationCard(summary)

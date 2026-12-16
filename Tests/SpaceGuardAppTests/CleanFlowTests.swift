@@ -3669,8 +3669,8 @@ final class CleanFlowTests: XCTestCase {
             fdaChecker: shellState.fdaChecker,
             localization: shellState.localization,
             provider: LocalOperationsLedgerProvider(
-                databaseURL: FileManager.default.temporaryDirectory
-                    .appendingPathComponent("nonexistent-\(UUID().uuidString).sqlite3")
+                scope: .uninstall,
+                applicationSupportURL: nil
             )
         )
         let pageHost = NSHostingView(rootView: page)

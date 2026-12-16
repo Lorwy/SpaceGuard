@@ -140,7 +140,26 @@ extension FeatureLedger {
 
     /// 通过单条读语句按创建时间倒序批量加载最近事务及其明细（绝不跨连接撕裂读）。
     public func recentOperations(limit: Int = 50) throws -> [StoredOperation] {
+        try Self.readRecentOperations(from: database, limit: limit)
+    }
+
+    /// 供同模块账本读取与只读冷读共用的最近事务查询实现；冷读可开启孤儿主表行核验。
+    static func readRecentOperations(
+        from database: SQLiteDatabase,
+        limit: Int,
+        verifyNoOrphanOperations: Bool = false
+    ) throws -> [StoredOperation] {
         guard limit > 0 else { throw invalid("recentOperations limit must be positive") }
+
+        let expectedIDs: [UUID]?
+        if verifyNoOrphanOperations {
+            expectedIDs = try database.query(
+                "SELECT id FROM Operation ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                [.integer(Int64(limit))]
+            ) { try $0.ledgerUUID(0) }
+        } else {
+            expectedIDs = nil
+        }
 
         let rows = try database.query(
             """
@@ -205,6 +224,10 @@ extension FeatureLedger {
             } else {
                 groupedRows[row.opID]?.append(row)
             }
+        }
+
+        if let expectedIDs, orderedIDs != expectedIDs {
+            throw invalid("operation ledger contains orphan operations")
         }
 
         return orderedIDs.compactMap { opID in
