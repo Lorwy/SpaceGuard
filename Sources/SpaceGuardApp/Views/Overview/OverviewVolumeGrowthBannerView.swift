@@ -10,13 +10,16 @@ struct OverviewVolumeGrowthBannerView: View {
     let onResume: () -> Void
     let onStop: () -> Void
 
+    static func titleText(english: Bool) -> String {
+        english ? "Live Disk Volume Monitor" : "实时磁盘卷守护"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(english
-                     ? "Live Disk Volume Monitor"
-                     : "实时磁盘卷守护")
-                    .font(.subheadline.weight(.semibold))
+                Text(Self.titleText(english: english))
+                    .font(.headline)
+                    .accessibilityIdentifier("overview.volumeGrowth.title")
                 Spacer()
                 if let onOpenUninstall {
                     Button(english ? "Uninstall App" : "卸载 App", action: onOpenUninstall)

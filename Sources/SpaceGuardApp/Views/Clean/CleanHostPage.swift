@@ -37,11 +37,23 @@ enum CleanPreviewBytesTotalState: Sendable, Equatable {
     case overflowUnavailable
 }
 
+/// 选定目录规则分级汇总（明确分离「底层扫描覆盖」与「预览条目截断」）。
+struct CleanRulePreviewSummary: Sendable, Equatable {
+    let rootPath: String
+    let entries: [CleanRulePreviewEntry]
+    let isScanCoverageComplete: Bool
+    let totalScannedEntries: Int
+    let previewLimit: Int
+
+    var previewedCount: Int { entries.count }
+    var isPreviewTruncated: Bool { totalScannedEntries > entries.count }
+}
+
 /// 目录规则分级加载状态。
 enum CleanRulePreviewLoadState: Sendable, Equatable {
     case unselected
     case scanning(rootPath: String)
-    case verified(rootPath: String, entries: [CleanRulePreviewEntry], isCompleteCoverage: Bool)
+    case verified(CleanRulePreviewSummary)
     case failed(String)
 }
 
@@ -49,6 +61,8 @@ enum CleanRulePreviewLoadState: Sendable, Equatable {
 @MainActor
 @Observable
 final class SelectedDirectoryRuleScanViewModel {
+    static let defaultPreviewLimit = 500
+
     private(set) var loadState: CleanRulePreviewLoadState = .unselected
     var riskFilter: RiskLevel?
     var selectedEntryID: UUID?
@@ -57,13 +71,16 @@ final class SelectedDirectoryRuleScanViewModel {
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
     private let homeDirectory: String
+    private let previewLimit: Int
     private let runDirectoryScan: @Sendable (URL) async throws -> ScanResult
 
     init(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        previewLimit: Int = SelectedDirectoryRuleScanViewModel.defaultPreviewLimit,
         runDirectoryScan: (@Sendable (URL) async throws -> ScanResult)? = nil
     ) {
         self.homeDirectory = homeDirectory
+        self.previewLimit = max(1, previewLimit)
         self.runDirectoryScan = runDirectoryScan ?? { url in
             let sampler = try SelectedDirectorySampler(selectedDirectoryURL: url)
             let scanner = ScannerActor(sampler: sampler)
@@ -87,8 +104,9 @@ final class SelectedDirectoryRuleScanViewModel {
         loadState = .scanning(rootPath: url.path)
 
         let home = homeDirectory
+        let limit = previewLimit
         let executeScan = runDirectoryScan
-        let worker = Task.detached(priority: .userInitiated) { () throws -> (String, [CleanRulePreviewEntry], Bool) in
+        let worker = Task.detached(priority: .userInitiated) { () throws -> CleanRulePreviewSummary in
             try Task.checkCancellation()
             let scanResult = try await executeScan(url)
             try Task.checkCancellation()
@@ -100,15 +118,18 @@ final class SelectedDirectoryRuleScanViewModel {
             }
 
             let engine = try BuiltInRulePack.makeEngine(homeDirectory: home)
-            let isComplete = scanResult.coverageScope.isComplete && scanResult.inaccessibleCount == 0
-            let coverage: RuleScanCoverage = isComplete ? .complete : .partial
+            let isScanCoverageComplete = scanResult.coverageScope.isComplete && scanResult.inaccessibleCount == 0
+            let coverage: RuleScanCoverage = isScanCoverageComplete ? .complete : .partial
 
+            var totalScannedEntries = 0
             var entries: [CleanRulePreviewEntry] = []
-            entries.reserveCapacity(min(scanResult.entries.count, 500))
-            for scanned in scanResult.entries.prefix(500) {
+            entries.reserveCapacity(min(scanResult.entries.count, limit))
+            for scanned in scanResult.entries {
                 try Task.checkCancellation()
                 let node = scanned.node
                 guard node.path != scanResult.rootPath else { continue }
+                totalScannedEntries += 1
+                guard entries.count < limit else { continue }
                 let permission: PermissionState = node.permissionState == .accessible ? .accessible : .denied
                 let residency: RuleResidency = scanned.datalessState == .local ? .local : .dataless
                 let observation = RuleObservation(
@@ -135,22 +156,28 @@ final class SelectedDirectoryRuleScanViewModel {
                     )
                 )
             }
-            return (scanResult.rootPath, entries, isComplete)
+            return CleanRulePreviewSummary(
+                rootPath: scanResult.rootPath,
+                entries: entries,
+                isScanCoverageComplete: isScanCoverageComplete,
+                totalScannedEntries: totalScannedEntries,
+                previewLimit: limit
+            )
         }
         activeTask = Task { [weak self] in
             do {
-                let (rootPath, entries, isComplete) = try await withTaskCancellationHandler {
+                let summary = try await withTaskCancellationHandler {
                     try await worker.value
                 } onCancel: {
                     worker.cancel()
                 }
                 guard let self, self.scanEpoch == capturedEpoch else { return }
                 self.activeTask = nil
-                if let failure = Self.validateFailClosed(entries) {
+                if let failure = Self.validateFailClosed(summary.entries) {
                     self.loadState = .failed(failure)
                     return
                 }
-                self.loadState = .verified(rootPath: rootPath, entries: entries, isCompleteCoverage: isComplete)
+                self.loadState = .verified(summary)
             } catch is CancellationError {
                 guard let self, self.scanEpoch == capturedEpoch else { return }
                 self.activeTask = nil
@@ -174,9 +201,17 @@ final class SelectedDirectoryRuleScanViewModel {
         loadState = .unselected
     }
 
+    var currentSummary: CleanRulePreviewSummary? {
+        guard case let .verified(summary) = loadState else { return nil }
+        return summary
+    }
+
+    var isPreviewTruncated: Bool {
+        currentSummary?.isPreviewTruncated ?? false
+    }
+
     var currentEntries: [CleanRulePreviewEntry] {
-        guard case let .verified(_, entries, _) = loadState else { return [] }
-        return entries
+        currentSummary?.entries ?? []
     }
 
     var filteredEntries: [CleanRulePreviewEntry] {
@@ -599,16 +634,47 @@ struct CleanHostPage: View {
             case let .failed(message):
                 errorCard(message)
 
-            case let .verified(rootPath, entries, isComplete):
-                verifiedRuleContent(rootPath: rootPath, totalCount: entries.count, isComplete: isComplete)
+            case let .verified(summary):
+                verifiedRuleContent(summary: summary)
             }
         }
     }
 
-    private func verifiedRuleContent(rootPath: String, totalCount: Int, isComplete: Bool) -> some View {
+    func ruleScanCoverageLabel(for summary: CleanRulePreviewSummary) -> String {
+        isEnglish
+            ? "Scan coverage: \(summary.isScanCoverageComplete ? "Complete" : "Partial")"
+            : "扫描覆盖：\(summary.isScanCoverageComplete ? "完整" : "部分覆盖")"
+    }
+
+    func rulePreviewScopeLabel(for summary: CleanRulePreviewSummary) -> String {
+        if summary.isPreviewTruncated {
+            return isEnglish
+                ? "Preview showing \(summary.previewedCount)/\(summary.totalScannedEntries) (truncated; candidate counts and bytes reflect previewed subset only)"
+                : "预览仅显示 \(summary.previewedCount)/\(summary.totalScannedEntries)（已截断，候选数与体积仅为预览子集，非全目录统计）"
+        }
+        return isEnglish
+            ? "Preview showing \(summary.previewedCount)/\(summary.totalScannedEntries)"
+            : "预览显示 \(summary.previewedCount)/\(summary.totalScannedEntries)"
+    }
+
+    func ruleCandidateCountTitle(isTruncated: Bool) -> String {
+        if isTruncated {
+            return isEnglish ? "Reviewable Candidates (R1/R3 · Preview Subset)" : "可预览候选数（R1/R3 · 仅预览子集）"
+        }
+        return isEnglish ? "Reviewable Candidates (R1/R3)" : "可预览候选数（仅 R1/R3）"
+    }
+
+    func ruleCandidateBytesTitle(isTruncated: Bool) -> String {
+        if isTruncated {
+            return isEnglish ? "Candidate Bytes (Preview Subset Only)" : "候选体积（仅预览子集）"
+        }
+        return isEnglish ? "Candidate Bytes" : "候选体积（不含 R0/R4/缺证据）"
+    }
+
+    private func verifiedRuleContent(summary: CleanRulePreviewSummary) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(rootPath)
+                Text(summary.rootPath)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -616,7 +682,7 @@ struct CleanHostPage: View {
 
                 HStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isEnglish ? "Reviewable Candidates (R1/R3)" : "可预览候选数（仅 R1/R3）")
+                        Text(ruleCandidateCountTitle(isTruncated: summary.isPreviewTruncated))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text("\(ruleScanViewModel.reviewableCandidateCount)")
@@ -626,7 +692,7 @@ struct CleanHostPage: View {
                     Divider().frame(height: 28)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isEnglish ? "Candidate Bytes" : "候选体积（不含 R0/R4/缺证据）")
+                        Text(ruleCandidateBytesTitle(isTruncated: summary.isPreviewTruncated))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(formattedCandidateBytes)
@@ -635,13 +701,27 @@ struct CleanHostPage: View {
 
                     Spacer()
 
-                    Text(
-                        isEnglish
-                            ? "Scanned entries: \(totalCount) · \(isComplete ? "Complete" : "Partial")"
-                            : "已扫描条目：\(totalCount) · \(isComplete ? "覆盖完整" : "部分覆盖")"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(isComplete ? Color.secondary : Color.orange)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(ruleScanCoverageLabel(for: summary))
+                            .font(.caption)
+                            .foregroundStyle(summary.isScanCoverageComplete ? Color.secondary : Color.orange)
+                        Text(rulePreviewScopeLabel(for: summary))
+                            .font(.caption2)
+                            .foregroundStyle(summary.isPreviewTruncated ? Color.orange : Color.secondary)
+                    }
+                }
+
+                if summary.isPreviewTruncated {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(rulePreviewScopeLabel(for: summary))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 }
 
                 HStack(spacing: 8) {
