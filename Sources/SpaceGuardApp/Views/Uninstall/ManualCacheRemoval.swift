@@ -12,6 +12,7 @@ struct ManualCacheRemoval: Sendable {
     private let proof: ManualCacheEvidence
     private let catalog: LocalInstalledAppCatalog
     private let roots: Set<Data>
+    private let references: Set<LocalInstalledAppCatalog.SkippedReference>
     let deadline: ContinuousClock.Instant
     let manifest: OperationManifest
     var path: String { proof.path }
@@ -30,7 +31,7 @@ struct ManualCacheRemoval: Sendable {
 
     @MainActor
     static func eligible(_ snapshot: Snapshot, list: InstalledAppsListController) -> Bool {
-        guard list.phase == .loaded, !list.wasTruncated, list.skippedCount == 0,
+        guard list.phase == .loaded, !list.wasTruncated, !list.hasUnverifiedSkips,
               list.rootIssues.isEmpty, !list.scannedRoots.isEmpty,
               let row = list.items.first(where: { $0.entry.path.utf8.elementsEqual(snapshot.path.utf8) }),
               row == list.selectedCatalogItem, row.entry.installation == snapshot.installation, row.isUninstallEligible,
@@ -67,6 +68,7 @@ struct ManualCacheRemoval: Sendable {
         self.selected = selected
         self.proof = proof
         self.catalog = list.catalog
+        self.references = list.skippedReferences
         self.roots = Set(list.scannedRoots.map { Data($0.utf8) })
         self.deadline = deadline
         manifest = OperationManifest(operationType: .uninstall, items: [
@@ -80,7 +82,8 @@ struct ManualCacheRemoval: Sendable {
         guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
         let current = catalog.scan()
         let key = selected.installation
-        guard !current.wasTruncated, current.skippedCount == 0, current.rootIssues.isEmpty,
+        guard !current.wasTruncated, !current.hasUnverifiedSkips, current.rootIssues.isEmpty,
+              current.skippedReferences == references,
               Set(current.scannedRoots.map { Data($0.utf8) }) == roots,
               NSRunningApplication.runningApplications(withBundleIdentifier: key.bundleID).isEmpty else { return false }
         let copies = current.apps.filter { $0.info.bundleID.lowercased() == key.bundleID.lowercased() }

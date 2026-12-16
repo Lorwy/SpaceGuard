@@ -113,6 +113,8 @@ final class InstalledAppsListController {
     private(set) var items: [InstalledAppListItem] = []
     private(set) var rootIssues: [LocalInstalledAppCatalog.RootIssue] = []
     private(set) var skippedCount = 0
+    private(set) var skippedReferences = Set<LocalInstalledAppCatalog.SkippedReference>()
+    private(set) var hasUnverifiedSkips = false
     private(set) var scannedRoots: [String] = []
     private(set) var wasTruncated = false
 
@@ -275,6 +277,8 @@ final class InstalledAppsListController {
             self.items = builtItems
             self.rootIssues = snapshot.rootIssues
             self.skippedCount = snapshot.skippedCount
+            self.skippedReferences = snapshot.skippedReferences
+            self.hasUnverifiedSkips = snapshot.hasUnverifiedSkips
             self.scannedRoots = snapshot.scannedRoots
             self.wasTruncated = snapshot.wasTruncated
             self.phase = .loaded
@@ -654,9 +658,15 @@ struct InstalledAppsUninstallPage: View {
 
     private var discoveryNoticeText: String {
         var parts: [String] = []
-        if catalogController.skippedCount > 0 {
-            parts.append(word("已跳过 \(catalogController.skippedCount) 个符号链接或无法核实的包",
-                              "Skipped \(catalogController.skippedCount) symlinked or unreadable bundles"))
+        let references = catalogController.skippedReferences.count
+        if references > 0 {
+            parts.append(word("已跳过 \(references) 个系统链接或应用替身，未访问目标",
+                              "Skipped \(references) system links or app aliases without opening their targets"))
+        }
+        let unknown = catalogController.skippedCount - references
+        if unknown > 0 {
+            parts.append(word("另有 \(unknown) 项无法核实，卸载时将保留缓存",
+                              "\(unknown) unverified entries. Caches will be kept during uninstall."))
         }
         if catalogController.wasTruncated {
             parts.append(word("达到单目录扫描上限，列表可能未包含全部应用",

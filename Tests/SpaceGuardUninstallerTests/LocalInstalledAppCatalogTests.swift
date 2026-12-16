@@ -69,6 +69,8 @@ final class LocalInstalledAppCatalogTests: XCTestCase {
 
         XCTAssertEqual(snapshot.apps.map(\.info.bundleID), ["com.example.valid"])
         XCTAssertEqual(snapshot.skippedCount, 1)
+        XCTAssertTrue(snapshot.hasUnverifiedSkips)
+        XCTAssertTrue(snapshot.skippedReferences.isEmpty)
         XCTAssertEqual(snapshot.rootIssues.count, 1)
         XCTAssertEqual(snapshot.rootIssues.first?.reason, .symlinkRejected)
     }
@@ -96,7 +98,35 @@ final class LocalInstalledAppCatalogTests: XCTestCase {
 
         XCTAssertEqual(snapshot.apps.map(\.info.bundleID), ["com.example.good"])
         XCTAssertEqual(snapshot.skippedCount, 3)
+        XCTAssertTrue(snapshot.hasUnverifiedSkips)
+        XCTAssertTrue(snapshot.skippedReferences.isEmpty)
         XCTAssertTrue(snapshot.rootIssues.isEmpty)
+    }
+
+    func testSystemReferenceRequiresExactSystemLocationTargetAndProtectedOwner() {
+        var system = stat()
+        system.st_uid = 0
+        system.st_flags = UInt32(SF_RESTRICTED)
+        system.st_mode = mode_t(S_IFLNK)
+        let target = "../System/Cryptexes/App/System/Applications/Safari.app"
+        func recognized(root: String = "/Applications", name: String = "Safari.app",
+                        destination: String? = nil) -> Bool {
+            LocalInstalledAppCatalog.isSystemReference(root: root, name: name, info: system,
+                                                       target: Array((destination ?? target).utf8))
+        }
+        XCTAssertTrue(recognized())
+        XCTAssertFalse(recognized(root: "/private/tmp/Applications"))
+        XCTAssertFalse(recognized(name: "Other.app"))
+        XCTAssertFalse(recognized(destination: target + "/extra"))
+        XCTAssertFalse(recognized(destination: "Safari.app"))
+        system.st_uid = 501
+        XCTAssertFalse(recognized())
+        system.st_uid = 0
+        system.st_flags = 0
+        XCTAssertFalse(recognized())
+        system.st_flags = UInt32(SF_RESTRICTED)
+        system.st_mode = mode_t(S_IFREG)
+        XCTAssertFalse(recognized())
     }
 
     func testMaxEntriesPerRootTruncatesAndReportsIssue() throws {
