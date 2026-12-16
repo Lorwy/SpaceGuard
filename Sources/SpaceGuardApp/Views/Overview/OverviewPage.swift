@@ -1,23 +1,26 @@
 import SwiftUI
 
-/// 主窗口总览：真实功能入口与守护状态在前，下方的示例与已存摘要独立切换。
-struct OverviewExamplePage: View {
+/// 主窗口总览页：完全基于本机真实磁盘容量、FDA 授权状态、实时空间守护与已存目录摘要。
+struct OverviewPage: View {
     let monitor: SelectedDirectoryMonitor
     let volumeGrowth: VolumeGrowthSession?
     let fdaChecker: FDAChecker
     let localization: LocalizationController
+    let capacitySummary: DiskCapacitySummary?
+    let onUpdateCapacitySummary: (DiskCapacitySummary?) -> Void
     let onOpenUninstall: (() -> Void)?
     let onGuideNavigate: (OverviewGuideDestination) -> Void
 
-    @State private var showingSavedDirectory = false
-    @State private var scenario: InsightExampleScenario = .standard
-    @State private var viewModel: OverviewDashboardViewModel
+    private let readVolumeCapacity: @Sendable () -> DiskCapacitySummary?
 
     init(
         monitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         volumeGrowth: VolumeGrowthSession? = nil,
         fdaChecker: FDAChecker,
         localization: LocalizationController,
+        capacitySummary: DiskCapacitySummary? = nil,
+        onUpdateCapacitySummary: @escaping (DiskCapacitySummary?) -> Void = { _ in },
+        readVolumeCapacity: @escaping @Sendable () -> DiskCapacitySummary? = { LocalVolumeCapacityReader.readCapacity() },
         onOpenUninstall: (() -> Void)? = nil,
         onGuideNavigate: @escaping (OverviewGuideDestination) -> Void
     ) {
@@ -25,22 +28,14 @@ struct OverviewExamplePage: View {
         self.volumeGrowth = volumeGrowth
         self.fdaChecker = fdaChecker
         self.localization = localization
+        self.capacitySummary = capacitySummary
+        self.onUpdateCapacitySummary = onUpdateCapacitySummary
+        self.readVolumeCapacity = readVolumeCapacity
         self.onOpenUninstall = onOpenUninstall
         self.onGuideNavigate = onGuideNavigate
-        let initial = InsightExampleDataset.payload(for: .standard)
-        _viewModel = State(
-            initialValue: OverviewDashboardViewModel(
-                capacityBreakdown: initial.capacityBreakdown,
-                coverageSummary: initial.coverageSummary,
-                historicalBatches: initial.historicalBatches,
-                currentBatch: initial.currentBatch,
-                topGrowthWindow: .twentyFourHours,
-                onRequestNavigate: onGuideNavigate
-            )
-        )
     }
 
-    /// 总览页顶部独立展示的实时空间守护只读摘要（与下方示例/已存目录数据严格隔离）。
+    /// 总览页顶部独立展示的实时空间守护只读摘要。
     struct LiveMonitorSummary: Equatable {
         let monitoredPath: String?
         let statusText: String
@@ -63,7 +58,7 @@ struct OverviewExamplePage: View {
         }
     }
 
-    /// 监控空闲且无待重试撤销时返回 `nil`，完全保留原总览页交互。
+    /// 监控空闲且无待重试撤销时返回 `nil`。
     var liveMonitorSummary: LiveMonitorSummary? {
         guard monitor.phase != .idle || monitor.resumeRevocationFailed else { return nil }
         let monitoredPath = monitor.path.flatMap { $0.isEmpty ? nil : $0 }
@@ -87,7 +82,7 @@ struct OverviewExamplePage: View {
         )
     }
 
-    /// 真实卷守护处于空闲态时返回 `nil`，确保默认总览页布局零变化。
+    /// 真实卷守护处于空闲态时返回 `nil`。
     var liveVolumeGrowthSummary: MenuBarVolumeGrowthSummary? {
         guard let volumeGrowth else { return nil }
         return MenuBarVolumeGrowthSummary.from(volumeGrowth, english: isEnglish)
@@ -99,12 +94,12 @@ struct OverviewExamplePage: View {
         onGuideNavigate(.growth)
     }
 
-    /// 切回空间守护页查看真实卷守护，不强制切到旧单目录选项卡。
+    /// 切回空间守护页查看真实卷守护。
     func openVolumeMonitor() {
         onGuideNavigate(.growth)
     }
 
-    /// 渲染真实卷守护顶部只读横幅（支持测试直接注入合成摘要）。
+    /// 渲染真实卷守护顶部只读横幅。
     func liveVolumeGrowthBanner(
         _ summary: MenuBarVolumeGrowthSummary,
         showsUninstallButton: Bool = true
@@ -119,6 +114,8 @@ struct OverviewExamplePage: View {
             onStop: { volumeGrowth?.stop() }
         )
     }
+
+    private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -147,17 +144,115 @@ struct OverviewExamplePage: View {
                 Divider()
                     .padding(.top, 10)
             }
-            HStack {
-                Button(localization.text("growth.history.example")) { showingSavedDirectory = false }
-                    .disabled(!showingSavedDirectory)
-                Button(isEnglish ? "Saved folder summary" : "已存目录摘要") { showingSavedDirectory = true }
-                    .disabled(showingSavedDirectory)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    headerSection
+                    volumeCapacityCard
+                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
+                    quickNavigationSection
+                    Divider()
+                    SelectedDirectoryOverviewView(isEnglish: isEnglish)
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .padding(12)
-            if showingSavedDirectory {
-                SelectedDirectoryOverviewView(isEnglish: isEnglish)
-            } else {
-                exampleContent
+        }
+        .onAppear {
+            if capacitySummary == nil, let measured = readVolumeCapacity() {
+                onUpdateCapacitySummary(measured)
+            }
+        }
+    }
+
+    private var headerSection: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(localization.text(AppDestination.overview.titleKey))
+                    .font(.title2.bold())
+                Text(localization.text(AppDestination.overview.subtitleKey))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Label(localization.text("app.readonly.badge"), systemImage: "lock.shield")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+        }
+    }
+
+    private var volumeCapacityCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(
+                        isEnglish ? "Local System Volume (/)" : "本机系统卷实时容量 (/)",
+                        systemImage: "internaldrive"
+                    )
+                    .font(.headline)
+                    Spacer()
+                    Button(isEnglish ? "Refresh Volume" : "刷新卷容量") {
+                        onUpdateCapacitySummary(readVolumeCapacity())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let capacity = capacitySummary {
+                    ProgressView(value: capacity.usedRatio)
+                        .tint(capacity.isLowSpaceWarning ? .orange : .accentColor)
+
+                    HStack(spacing: 20) {
+                        capacityMetric(
+                            title: isEnglish ? "Total" : "总容量",
+                            bytes: capacity.totalBytes
+                        )
+                        capacityMetric(
+                            title: isEnglish ? "Used" : "已用空间",
+                            bytes: capacity.usedBytes
+                        )
+                        capacityMetric(
+                            title: isEnglish ? "Available" : "可用空间",
+                            bytes: capacity.availableBytes
+                        )
+                    }
+                } else {
+                    Text(
+                        isEnglish
+                            ? "System volume capacity has not been loaded yet. Click Refresh Volume to read real disk usage."
+                            : "尚未读取本机系统卷容量，点击「刷新卷容量」获取真实磁盘占用。"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func capacityMetric(title: String, bytes: UInt64) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file))
+                .font(.subheadline.monospacedDigit().bold())
+        }
+    }
+
+    private var quickNavigationSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(isEnglish ? "Quick Navigation" : "快捷导航")
+                .font(.headline)
+            HStack(spacing: 10) {
+                ForEach(OverviewGuideDestination.allCases) { destination in
+                    Button(destination.actionTitle) {
+                        onGuideNavigate(destination)
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
         }
     }
@@ -178,9 +273,7 @@ struct OverviewExamplePage: View {
     func liveMonitorBanner(_ summary: LiveMonitorSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(isEnglish
-                     ? "Live Space Monitor (real local data, not sample)"
-                     : "实时空间守护（本机实测，非示例数据）")
+                Text(isEnglish ? "Live Space Monitor" : "实时空间守护")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 uninstallButton.controlSize(.small)
@@ -249,44 +342,5 @@ struct OverviewExamplePage: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
         )
-    }
-
-    /// 示例总览页固定使用被动只读说明模式，不暴露 FDA 操作入口。
-    static let fdaPresentationMode: LocalFDAPresentationMode = .passiveNoticeOnly
-
-    /// 生产渲染实际消费的本机权限被动说明组件。
-    var fdaNoticeSection: LocalFDAGuideSection {
-        LocalFDAGuideSection(
-            fdaChecker: fdaChecker,
-            localization: localization,
-            mode: Self.fdaPresentationMode
-        )
-    }
-
-    private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
-
-    private var exampleContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            InsightExampleBanner(
-                title: localization.text(AppDestination.overview.titleKey),
-                scenario: $scenario
-            )
-
-            OverviewDashboardView(viewModel: viewModel, presentation: .example) {
-                VStack(alignment: .leading, spacing: 14) {
-                    fdaNoticeSection
-                    Divider()
-                }
-            }
-        }
-        .onChange(of: scenario) { _, nextScenario in
-            let payload = InsightExampleDataset.payload(for: nextScenario)
-            viewModel.updateOverview(
-                capacityBreakdown: payload.capacityBreakdown,
-                coverageSummary: payload.coverageSummary,
-                historicalBatches: payload.historicalBatches,
-                currentBatch: payload.currentBatch
-            )
-        }
     }
 }

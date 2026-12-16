@@ -9,74 +9,13 @@ import XCTest
 /// 主窗口 `.leftovers` 只读宿主页与可注入置信度证据预览单元测试。
 final class LeftoversReadOnlyHostPageTests: XCTestCase {
     @MainActor
-    func testSamplePreviewRunsRealClassifierCoveringAllFourConfidenceLevelsAndNeverCountsL2ToL4() async {
+    func testUnverifiedSourceExcludesL1RecommendationsAndClearsCleanly() async {
         let viewModel = LeftoversReadOnlyHostViewModel()
         XCTAssertEqual(viewModel.loadState, .unselected)
         XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
         XCTAssertNil(viewModel.l1KnownBytes)
         XCTAssertEqual(viewModel.l1BytesTotalState, .noVerifiedSnapshot)
 
-        await viewModel.loadSamplePreview()
-
-        guard case let .verified(snapshot) = viewModel.loadState else {
-            return XCTFail("离线示例快照应进入 verified 状态，实际为：\(viewModel.loadState)")
-        }
-
-        XCTAssertEqual(snapshot.sourceKind, .example)
-        XCTAssertFalse(snapshot.hasHistoryOverflow)
-        XCTAssertFalse(snapshot.hasGraphCoverageGap)
-        XCTAssertEqual(snapshot.entries.count, 5)
-        XCTAssertTrue(snapshot.entries.allSatisfy { $0.isExampleSample })
-        XCTAssertTrue(snapshot.entries.allSatisfy { !$0.decision.defaultSelected })
-
-        XCTAssertEqual(viewModel.count(for: .l1), 1)
-        XCTAssertEqual(viewModel.count(for: .l2), 1)
-        XCTAssertEqual(viewModel.count(for: .l3), 1)
-        XCTAssertEqual(viewModel.count(for: .l4), 2)
-
-        // `.injectedUnverified` 来源不参与高置信推荐，但在测试示例（.example）中 L1 仅建议预览、L2-L4 不计入
-        XCTAssertEqual(viewModel.l1PreviewCandidateCount, 1)
-        XCTAssertEqual(viewModel.l1BytesTotalState, .bounded(bytes: 12_582_912, hasUnknown: false))
-        XCTAssertEqual(viewModel.l1KnownBytes, 12_582_912)
-        XCTAssertFalse(viewModel.l1HasUnknownBytes)
-
-        let l1Entry = snapshot.entries.first { $0.decision.confidence == .l1 }
-        XCTAssertEqual(l1Entry?.decision.reason, .verifiedHistoricalOwner)
-        XCTAssertEqual(l1Entry?.decision.suggestsPreview, true)
-
-        for nonL1 in snapshot.entries where nonL1.decision.confidence != .l1 {
-            XCTAssertFalse(nonL1.decision.suggestsPreview)
-        }
-    }
-
-    @MainActor
-    func testConfidenceFilterAndClearSelectionResetStateCleanly() async {
-        let viewModel = LeftoversReadOnlyHostViewModel()
-        await viewModel.loadSamplePreview()
-
-        let ordered = viewModel.filteredEntries.map(\.decision.confidence)
-        XCTAssertEqual(ordered, [.l1, .l2, .l3, .l4, .l4])
-
-        viewModel.selectedEntryID = viewModel.filteredEntries.first?.id
-        viewModel.confidenceFilter = .l4
-        XCTAssertEqual(viewModel.filteredEntries.count, 2)
-        XCTAssertTrue(viewModel.filteredEntries.allSatisfy { $0.decision.confidence == .l4 })
-
-        viewModel.clearSelection()
-        XCTAssertEqual(viewModel.loadState, .unselected)
-        XCTAssertNil(viewModel.confidenceFilter)
-        XCTAssertNil(viewModel.selectedEntryID)
-        XCTAssertTrue(viewModel.filteredEntries.isEmpty)
-        XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
-        XCTAssertNil(viewModel.l1KnownBytes)
-        XCTAssertEqual(viewModel.l1BytesTotalState, .noVerifiedSnapshot)
-    }
-
-    @MainActor
-    func testUnverifiedSourceExcludesL1RecommendationsAndBoundedSumHandlesOverflowAndUnknown() async {
-        let viewModel = LeftoversReadOnlyHostViewModel()
-
-        // 1. `.injectedUnverified` 来源：即使携带 L1 + verifiedHistoricalOwner 也不计入高置信推荐
         let unverifiedSnapshot = LeftoversReadOnlySnapshot(
             sourceKind: .injectedUnverified,
             sourceLabel: "injected-raw",
@@ -84,11 +23,10 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                 LeftoversReadOnlyEntry(
                     id: UUID(),
                     displayName: "Unverified L1",
-                    path: "/Synthetic/Unverified",
+                    path: "/tmp/unverified",
                     targetKind: .caches,
                     decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
                     estimatedBytes: 4096,
-                    isExampleSample: false,
                     evidenceSummary: "unverified"
                 )
             ]
@@ -101,59 +39,12 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         XCTAssertEqual(viewModel.l1PreviewCandidateCount, 0)
         XCTAssertEqual(viewModel.l1BytesTotalState, .notApplicableForUnverifiedSource)
         XCTAssertNil(viewModel.l1KnownBytes)
+        XCTAssertFalse(viewModel.l1HasUnknownBytes)
 
-        // 2. 独立示例 L1 体积累加溢出：绝不崩溃，状态为 .overflowUnavailable 且 l1KnownBytes == nil
-        let overflowSnapshot = LeftoversReadOnlySnapshot(
-            sourceKind: .example,
-            sourceLabel: "overflow-sample",
-            entries: [
-                LeftoversReadOnlyEntry(
-                    id: UUID(),
-                    displayName: "Big A",
-                    path: "/Synthetic/BigA",
-                    targetKind: .caches,
-                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
-                    estimatedBytes: Int64.max - 10,
-                    isExampleSample: true,
-                    evidenceSummary: "big a"
-                ),
-                LeftoversReadOnlyEntry(
-                    id: UUID(),
-                    displayName: "Big B",
-                    path: "/Synthetic/BigB",
-                    targetKind: .caches,
-                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
-                    estimatedBytes: 100,
-                    isExampleSample: true,
-                    evidenceSummary: "big b"
-                )
-            ]
-        )
-        await viewModel.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: overflowSnapshot))
-        XCTAssertEqual(viewModel.l1BytesTotalState, .overflowUnavailable)
-        XCTAssertNil(viewModel.l1KnownBytes)
-
-        // 3. 仅有未知体积的独立示例 L1：绝不把未知显示为 0
-        let unknownOnlySnapshot = LeftoversReadOnlySnapshot(
-            sourceKind: .example,
-            sourceLabel: "unknown-sample",
-            entries: [
-                LeftoversReadOnlyEntry(
-                    id: UUID(),
-                    displayName: "Unknown L1",
-                    path: "/Synthetic/UnknownL1",
-                    targetKind: .caches,
-                    decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
-                    estimatedBytes: nil,
-                    isExampleSample: true,
-                    evidenceSummary: "unknown size"
-                )
-            ]
-        )
-        await viewModel.load(from: InjectedLeftoversReadOnlySnapshotProvider(snapshot: unknownOnlySnapshot))
-        XCTAssertEqual(viewModel.l1BytesTotalState, .unknownOnly)
-        XCTAssertNil(viewModel.l1KnownBytes)
-        XCTAssertTrue(viewModel.l1HasUnknownBytes)
+        viewModel.clearSelection()
+        XCTAssertEqual(viewModel.loadState, .unselected)
+        XCTAssertTrue(viewModel.filteredEntries.isEmpty)
+        XCTAssertEqual(viewModel.l1BytesTotalState, .noVerifiedSnapshot)
     }
 
     @MainActor
@@ -171,7 +62,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                     targetKind: .caches,
                     decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
                     estimatedBytes: 1024,
-                    isExampleSample: false,
                     evidenceSummary: "slow"
                 )
             ]
@@ -189,7 +79,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                         targetKind: .caches,
                         decision: LeftoverDecision(confidence: .l3, reason: .insufficientEvidence),
                         estimatedBytes: 2048,
-                        isExampleSample: false,
                         evidenceSummary: "fast"
                     )
                 ]
@@ -287,7 +176,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
 
     @MainActor
     func testBoundedLeftoversProviderAndGateCleanUpOnTimeoutCancelAndPreCompletedRegistration() async throws {
-        let sample = LeftoversReadOnlySnapshot(sourceKind: .example, sourceLabel: "timeout-sample", entries: [])
+        let sample = LeftoversReadOnlySnapshot(sourceKind: .injectedUnverified, sourceLabel: "timeout-sample", entries: [])
         let timedOutProvider = SuspendingLeftoversSnapshotProvider(
             sourceLabel: "timeout-sample",
             snapshot: sample,
@@ -332,7 +221,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                             targetKind: .caches,
                             decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
                             estimatedBytes: 100,
-                            isExampleSample: false,
                             evidenceSummary: "a"
                         ),
                         LeftoversReadOnlyEntry(
@@ -342,7 +230,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                             targetKind: .caches,
                             decision: LeftoverDecision(confidence: .l3, reason: .insufficientEvidence),
                             estimatedBytes: 200,
-                            isExampleSample: false,
                             evidenceSummary: "b"
                         )
                     ]
@@ -361,7 +248,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                             targetKind: .caches,
                             decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
                             estimatedBytes: -1,
-                            isExampleSample: false,
                             evidenceSummary: "neg"
                         )
                     ]
@@ -380,7 +266,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                             targetKind: .caches,
                             decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
                             estimatedBytes: 512,
-                            isExampleSample: false,
                             evidenceSummary: "gap"
                         )
                     ],
@@ -400,51 +285,12 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                             targetKind: .caches,
                             decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
                             estimatedBytes: 512,
-                            isExampleSample: false,
                             evidenceSummary: "overflow"
                         )
                     ],
                     hasHistoryOverflow: true
                 )
             ),
-            (
-                "mixed-example",
-                LeftoversReadOnlySnapshot(
-                    sourceKind: .example,
-                    sourceLabel: "mixed",
-                    entries: [
-                        LeftoversReadOnlyEntry(
-                            id: UUID(),
-                            displayName: "Non Example",
-                            path: "/Synthetic/Real",
-                            targetKind: .caches,
-                            decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
-                            estimatedBytes: 512,
-                            isExampleSample: false,
-                            evidenceSummary: "mixed"
-                        )
-                    ]
-                )
-            ),
-            (
-                "mixed-non-example-with-sample-flag",
-                LeftoversReadOnlySnapshot(
-                    sourceKind: .injectedUnverified,
-                    sourceLabel: "mixed-reverse",
-                    entries: [
-                        LeftoversReadOnlyEntry(
-                            id: UUID(),
-                            displayName: "Sample Flag In Injected",
-                            path: "/Synthetic/Flag",
-                            targetKind: .caches,
-                            decision: LeftoverDecision(confidence: .l2, reason: .nameOrPathOnly),
-                            estimatedBytes: 512,
-                            isExampleSample: true,
-                            evidenceSummary: "mixed-reverse"
-                        )
-                    ]
-                )
-            )
         ]
 
         let viewModel = LeftoversReadOnlyHostViewModel()
@@ -477,7 +323,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                 targetKind: .other,
                 decision: LeftoverDecision(confidence: .l3, reason: .insufficientEvidence),
                 estimatedBytes: nil,
-                isExampleSample: false,
                 evidenceSummary: "Supplier description for the first observation."
             ),
             LeftoversReadOnlyEntry(
@@ -487,7 +332,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
                 targetKind: .caches,
                 decision: LeftoverDecision(confidence: .l1, reason: .verifiedHistoricalOwner),
                 estimatedBytes: 4096,
-                isExampleSample: false,
                 evidenceSummary: "Supplier reports an association with an old installation."
             )
         ]
@@ -507,7 +351,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             XCTAssertEqual(page.visibleRows.map(\.displayName), observedEntries.map(\.displayName))
             XCTAssertEqual(page.visibleRows.map(\.path), observedEntries.map(\.path))
             XCTAssertEqual(page.visibleRows.map(\.reportedBytes), [nil, 4096])
-            XCTAssertTrue(page.visibleRows.allSatisfy { $0.exampleEvidence == nil })
             XCTAssertEqual(page.externalOwnershipDisclosure, language == .en
                 ? "File ownership not verified." : "文件归属未经核验。")
             assertMountsOffscreen(page)
@@ -523,18 +366,6 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             XCTAssertEqual(model.currentSnapshot?.hasGraphCoverageGap, true)
             assertMountsOffscreen(page)
 
-            await model.loadSamplePreview()
-            XCTAssertTrue(page.showsConfidenceFilters)
-            XCTAssertEqual(
-                Set(page.visibleRows.compactMap { $0.exampleEvidence?.decision.confidence }),
-                Set(LeftoverConfidence.allCases)
-            )
-            XCTAssertTrue(page.visibleRows.allSatisfy { $0.exampleEvidence?.summary.isEmpty == false })
-            model.confidenceFilter = .l1
-            let l1 = try XCTUnwrap(page.visibleRows.first?.exampleEvidence)
-            XCTAssertEqual(page.visibleRows.count, 1)
-            XCTAssertEqual(l1.decision.reason, .verifiedHistoricalOwner)
-            assertMountsOffscreen(page)
         }
     }
 
@@ -550,7 +381,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
     }
 
     @MainActor
-    func testRealCacheHostSourceSwitchRequiresSeparateConfirmationsAndClearsOnReturn() async throws {
+    func testRealCacheHostRequiresSeparateConfirmationsAndClearsOnLeave() async throws {
         _ = NSApplication.shared
         let settings = LocalizationController(
             store: InMemoryLanguagePreferenceStore(initial: .en), catalog: LocalizedCatalog.load()
@@ -563,21 +394,19 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
             await cacheProbe.record()
             return .empty
         }
-        let samples = LeftoversReadOnlyHostViewModel()
-        await samples.loadSamplePreview()
+        let hostVM = LeftoversReadOnlyHostViewModel()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 780),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
         let page = LeftoversReadOnlyHostPage(
             fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown)), localization: settings,
-            viewModel: samples, cachePreview: cache
+            viewModel: hostVM, cachePreview: cache
         )
         let host = NSHostingView(rootView: page.environment(\.locale, settings.locale))
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        try switchCacheSource(in: host, to: 1)
-        XCTAssertEqual(samples.loadState, .unselected)
+        XCTAssertEqual(hostVM.loadState, .unselected)
 
         let fixture = URL(fileURLWithPath: "/Fixture/App.app", isDirectory: true)
         let root = URL(fileURLWithPath: "/Fixture/Library/Caches", isDirectory: true)
@@ -603,7 +432,7 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         }
         let confirmed = await cacheProbe.count
         XCTAssertEqual(confirmed, 1)
-        XCTAssertEqual(samples.loadState, .unselected)
+        XCTAssertEqual(hostVM.loadState, .unselected)
 
         cache.clear()
         guard case .idle = cache.phase else { return XCTFail("清除后不能显示旧结果") }
@@ -611,9 +440,8 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
         let countAfterClear = await cacheProbe.count
         XCTAssertEqual(countAfterClear, 1, "清除结果不能再读一次")
 
-        try switchCacheSource(in: host, to: 0)
+        cache.leave()
         XCTAssertNil(app.appInfo)
-        try switchCacheSource(in: host, to: 1)
         guard case .idle = cache.phase else { return XCTFail("离开后不能显示旧结果") }
         cache.chooseDirectory(root, request: selection)
         guard case .idle = cache.phase else { return XCTFail("重新进入后应等待新目录选择") }
@@ -966,25 +794,10 @@ final class LeftoversReadOnlyHostPageTests: XCTestCase {
 
         XCTAssertTrue(fdaChecker.hasCoverageGap)
         let viewModel = LeftoversReadOnlyHostViewModel()
-        let offlinePage = LeftoversReadOnlyHostPage(
-            fdaChecker: fdaChecker,
-            localization: localization,
-            viewModel: viewModel
-        )
         XCTAssertEqual(viewModel.loadState, .unselected)
-        XCTAssertEqual(offlinePage.offlineScopeDisclosure,
-                       "此页面未扫描本机残留。查看离线示例无需开启「完全磁盘访问权限」。")
-        await viewModel.loadSamplePreview()
-        guard case let .verified(snapshot) = viewModel.loadState else {
-            return XCTFail("权限覆盖有缺口也应能查看离线示例")
-        }
-        XCTAssertEqual(snapshot.sourceKind, .example)
 
         for localePref in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(localePref)
-            XCTAssertEqual(offlinePage.offlineScopeDisclosure, localePref == .en
-                ? "This page has not scanned your Mac for leftovers. The offline sample does not require Full Disk Access."
-                : "此页面未扫描本机残留。查看离线示例无需开启「完全磁盘访问权限」。")
 
             let hostWindow = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),

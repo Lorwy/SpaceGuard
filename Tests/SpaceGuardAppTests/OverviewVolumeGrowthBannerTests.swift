@@ -135,6 +135,29 @@ final class OverviewVolumeGrowthBannerTests: XCTestCase {
             .lowercased()
     }
 
+    /// 渲染完整页面后裁切顶部固定横幅区域并执行严格 OCR，避免下方长列表导致 Vision 对整页垂直降采样误识。
+    private func renderTopBannerRegionText<V: View>(
+        _ view: V,
+        width: CGFloat = 960,
+        topHeight: CGFloat = 320,
+        english: Bool
+    ) throws -> String {
+        let scale: CGFloat = 3.0
+        let renderer = ImageRenderer(
+            content: view
+                .frame(width: width, alignment: .leading)
+                .environment(\.colorScheme, .light)
+                .background(Color.white)
+        )
+        renderer.scale = scale
+        let fullImage = try XCTUnwrap(renderer.cgImage)
+        let cropHeight = min(fullImage.height, Int(ceil(topHeight * scale)))
+        let cropped = try XCTUnwrap(
+            fullImage.cropping(to: CGRect(x: 0, y: 0, width: fullImage.width, height: cropHeight))
+        )
+        return try recognizeText(cropped, english: english)
+    }
+
     func testIdleVolumeGrowthHidesBannerAndDoesNotProbeFDA() throws {
         let probe = CountingProbe()
         let shell = makeShell(language: .zhHans, probe: probe, support: nil)
@@ -169,7 +192,18 @@ final class OverviewVolumeGrowthBannerTests: XCTestCase {
             let english = language == .en
             shell.localization.setPreference(language)
             let page = MainWindowView(shellState: shell).overviewPage
-            let bodyText = try renderImageText(page, width: 960, english: english)
+
+            XCTAssertEqual(
+                OverviewVolumeGrowthBannerView.titleText(english: english),
+                english ? "Live Disk Volume Monitor" : "实时磁盘卷守护"
+            )
+            XCTAssertEqual(
+                page.liveVolumeGrowthSummary?.failureMessage,
+                english ? "History unavailable or write limit reached. Retry later." : "历史库不可用或写入过快，请稍后重试。"
+            )
+
+            // 在完整 OverviewPage 上裁切顶部固定横幅区域执行严格 OCR，绝不放宽字符匹配
+            let bodyText = try renderTopBannerRegionText(page, width: 960, topHeight: 320, english: english)
             XCTAssertTrue(bodyText.contains(english ? "livediskvolumemonitor" : "实时磁盘卷守护"), bodyText)
             XCTAssertTrue(
                 bodyText.contains(english ? "historyunavailableorwritelimitreached" : "历史库不可用或写入过快"),

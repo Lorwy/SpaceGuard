@@ -1151,19 +1151,8 @@ final class CleanFlowTests: XCTestCase {
         )
         XCTAssertTrue(checker.hasCoverageGap)
         let state = AppShellState(selectedDestination: .clean, localization: localization, fdaChecker: checker)
-        let ruleSamples = CleanRuleRiskPreviewViewModel()
-        ruleSamples.loadSamplePreview()
-        guard case let .verified(samples) = ruleSamples.loadState else {
-            return XCTFail("离线规则演示不应依赖系统权限")
-        }
-        XCTAssertFalse(samples.isEmpty)
-        XCTAssertTrue(samples.allSatisfy(\.isExampleSample))
-
-        let devSamples = DevDiscoveryReadOnlyPreviewViewModel()
-        devSamples.loadSamplePreview()
-        let drill = TransactionPreviewDrillViewModel()
-        XCTAssertNil(drill.builtManifest)
-        XCTAssertNil(drill.issuedAuthorization)
+        let ruleVM = SelectedDirectoryRuleScanViewModel()
+        let devVM = SelectedDirectoryDevDiscoveryViewModel()
 
         for language in [AppLanguagePreference.zhHans, .en] {
             localization.setPreference(language)
@@ -1174,16 +1163,15 @@ final class CleanFlowTests: XCTestCase {
             XCTAssertNil(root.window)
 
             let disclosure = language == .en
-                ? "Full Disk Access is not required. Duplicate checking is limited to the local folder you choose and allow. Confirm separately before reading file contents; anything that cannot be checked remains unknown. The three demos use sample data, not files on your Mac."
-                : "无需开启「完全磁盘访问权限」。查重仅限你选择并允许读取的本机目录，读取文件内容前需另行确认。无法检查的范围仍是未知。另三个模式仅使用演示数据，不读取本机文件。"
+                ? "Full Disk Access is not required. Every mode reads only the local folder you explicitly choose and confirm; anything outside your selection remains unknown."
+                : "无需开启「完全磁盘访问权限」。所有模式均仅读取你显式选择并允许的本机目录；未选择或不可读的范围保持未知。"
             for section in CleanHostSection.allCases {
-                let page = CleanReadOnlyHostPage(
+                let page = CleanHostPage(
                     fdaChecker: checker,
                     localization: localization,
                     initialSection: section,
-                    rulePreviewViewModel: ruleSamples,
-                    devDiscoveryViewModel: devSamples,
-                    transactionPreviewViewModel: drill
+                    ruleScanViewModel: ruleVM,
+                    devDiscoveryViewModel: devVM
                 )
                 XCTAssertEqual(page.scopedAccessDisclosure, disclosure)
                 let host = NSHostingView(rootView: page)
@@ -1193,8 +1181,6 @@ final class CleanFlowTests: XCTestCase {
                 XCTAssertNil(host.window)
             }
         }
-        XCTAssertNil(drill.builtManifest)
-        XCTAssertNil(drill.issuedAuthorization)
     }
 
     // MARK: - 8. SwiftUI 视图 NSHostingView 挂载布局烟雾测试
@@ -3540,7 +3526,7 @@ final class CleanFlowTests: XCTestCase {
     // MARK: - 11. #176 主窗口 .operations 纯只读宿主与可注入离线快照
 
     @MainActor
-    func testOpsReadOnlyHostViewModelStateTransitionsStaleLoadIsolationAndSampleSnapshot() async throws {
+    func testOpsReadOnlyHostViewModelStateTransitionsStaleLoadIsolationAndLocalLedger() async throws {
         // 1. 默认未配置数据源 -> .unselected，不触碰任何磁盘 SQLite
         let hostVM = OpsReadOnlyHostViewModel()
         XCTAssertEqual(hostVM.state, .unselected)
@@ -3548,17 +3534,58 @@ final class CleanFlowTests: XCTestCase {
         await hostVM.reload()
         XCTAssertEqual(hostVM.state, .unselected)
 
-        // 2. 加载内置合成只读示例快照 -> 暴露未决对账与未知实测卷变化，且可清除恢复 .unselected
-        let sampleProvider = InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
-        await hostVM.load(provider: sampleProvider)
-        guard case let .verified(sampleSummaries) = hostVM.state else {
+        // 2. 加载真实只读快照 -> 暴露未决对账与未知实测卷变化，且可清除恢复 .unselected
+        let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let opID = UUID()
+        let itemID = UUID()
+        let item = OperationManifestItem(
+            id: itemID,
+            identity: FileIdentity(volumeID: 1, fileID: 1001),
+            canonicalPath: "/tmp/spaceguard-ops-check/cache.bin",
+            fileType: .regularFile,
+            logicalBytes: 4096,
+            modifiedAt: fixedDate,
+            riskLevel: .r1,
+            ruleID: "builtin.macos.user.caches"
+        )
+        let manifest = OperationManifest(
+            id: opID,
+            createdAt: fixedDate,
+            operationType: .cleanup,
+            items: [item],
+            estimatedReclaimableBytes: 4096
+        )
+        let outcome = OperationItemOutcome(itemID: itemID, status: .completed, trashPath: "/tmp/Trash/cache.bin", error: nil)
+        let pending = ReconciliationRecord(
+            operationID: opID,
+            itemID: itemID,
+            originalPath: item.canonicalPath,
+            trashPath: outcome.trashPath,
+            state: .unresolvedDestination,
+            errorReason: "未决对账记录",
+            updatedAt: fixedDate
+        )
+        let injectedEntry = OpsReadOnlyHistoryEntry(
+            manifest: manifest,
+            status: .partiallyCompleted,
+            outcomes: [outcome],
+            actualFreedBytes: nil,
+            observedVolumeDeltaBytes: nil,
+            pendingReconciliationRecords: [pending]
+        )
+        let snapshotProvider = InjectedOpsReadOnlyHistoryProvider(
+            sourceLabel: "测试注入只读事务快照",
+            summaries: [injectedEntry]
+        )
+        await hostVM.load(provider: snapshotProvider)
+        guard case let .verified(verifiedSummaries) = hostVM.state else {
             XCTFail("期望状态为 .verified，实际为 \(hostVM.state)")
             return
         }
-        XCTAssertEqual(sampleSummaries.count, 1)
-        XCTAssertEqual(sampleSummaries.first?.pendingReconciliationRecords.count, 1)
-        XCTAssertNil(sampleSummaries.first?.observedVolumeDeltaBytes)
-        XCTAssertEqual(hostVM.activeSourceLabel, sampleProvider.sourceLabel)
+        XCTAssertEqual(verifiedSummaries.count, 1)
+        XCTAssertEqual(verifiedSummaries.first?.pendingReconciliationRecords.count, 1)
+        XCTAssertNil(verifiedSummaries.first?.observedVolumeDeltaBytes)
+        XCTAssertEqual(hostVM.activeSourceLabel, snapshotProvider.sourceLabel)
 
         hostVM.clearProvider()
         XCTAssertEqual(hostVM.state, .unselected)
@@ -3613,7 +3640,7 @@ final class CleanFlowTests: XCTestCase {
 
         hostVM.clearProvider()
         XCTAssertEqual(hostVM.state, .unselected)
-        suspendingProvider.resume(with: sampleSummaries)
+        suspendingProvider.resume(with: verifiedSummaries)
         await staleTask.value
         XCTAssertEqual(hostVM.state, .unselected)
 
@@ -3641,7 +3668,10 @@ final class CleanFlowTests: XCTestCase {
         let page = OpsReadOnlyHostPage(
             fdaChecker: shellState.fdaChecker,
             localization: shellState.localization,
-            provider: InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider()
+            provider: LocalOperationsLedgerProvider(
+                databaseURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("nonexistent-\(UUID().uuidString).sqlite3")
+            )
         )
         let pageHost = NSHostingView(rootView: page)
         pageHost.frame = NSRect(x: 0, y: 0, width: 840, height: 560)

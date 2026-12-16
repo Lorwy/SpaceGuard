@@ -189,6 +189,7 @@ struct MenuBarVolumeGrowthSectionView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("volumeGrowth.failure")
             } else if summary.isInterruptedWithoutSummary {
                 Text(text(
                     "监测已中断，恢复后重新建立基线，不推断缺失期间的变化。",
@@ -254,6 +255,7 @@ struct MenuBarVolumeGrowthSectionView: View {
             HStack {
                 Button(text("打开空间守护", "Open space monitor"), action: onOpenMonitor)
                     .controlSize(.small)
+                    .accessibilityIdentifier("volumeGrowth.openMonitor")
                 if summary.canResume {
                     Button(text("继续守护", "Resume"), action: onResume)
                         .controlSize(.small)

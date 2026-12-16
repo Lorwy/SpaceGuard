@@ -5,7 +5,7 @@ import SpaceGuardDeletion
 import SpaceGuardStorage
 import SwiftUI
 
-/// 主窗口 `.operations` 只读历史展示条目（纯内存只读视图模型，可由 `OperationExecutionSummary` 或合成示例构造）。
+/// 主窗口 `.operations` 只读历史展示条目（纯内存只读视图模型，可由 `OperationExecutionSummary` 构造）。
 public struct OpsReadOnlyHistoryEntry: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let manifest: OperationManifest
@@ -49,14 +49,14 @@ public struct OpsReadOnlyHistoryEntry: Identifiable, Sendable, Equatable {
 
 /// 主窗口 `.operations` 只读历史数据源协议（仅接受显式注入或确定性内存离线快照，绝不打开任意磁盘 SQLite）。
 public protocol OpsReadOnlyHistoryProviding: Sendable {
-    /// 只读数据源描述标签（例如「离线示例快照」或注入来源标识）。
+    /// 只读数据源描述标签。
     var sourceLabel: String { get }
 
     /// 异步加载只读事务历史记录；无法核验或数据损坏时直接抛出错误。
     func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry]
 }
 
-/// 纯内存只读快照数据源（可用于显式离线快照注入或合成示例展示，零磁盘/SQLite 访问）。
+/// 纯内存只读快照数据源（可用于显式只读快照注入，零磁盘/SQLite 访问）。
 public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sendable {
     public let sourceLabel: String
     private let loader: @Sendable () async throws -> [OpsReadOnlyHistoryEntry]
@@ -80,56 +80,77 @@ public struct InjectedOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, S
     public func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
         try await loader()
     }
+}
 
-    /// 确定性内存合成示例只读事务（仅用于主窗口结构预览，明确标注非真实本机操作记录）。
-    public static func samplePreviewProvider() -> InjectedOpsReadOnlyHistoryProvider {
-        let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
-        let sampleOpID = UUID(uuidString: "00000000-0000-0000-0000-000000000176") ?? UUID()
-        let sampleItemID = UUID(uuidString: "00000000-0000-0000-0000-000000000177") ?? UUID()
-        let sampleItem = OperationManifestItem(
-            id: sampleItemID,
-            identity: FileIdentity(volumeID: 1, fileID: 1001),
-            canonicalPath: "~/Library/Caches/com.example.preview/sample.cache",
-            fileType: .regularFile,
-            logicalBytes: 4096,
-            modifiedAt: fixedDate,
-            riskLevel: .r1,
-            ruleID: "preview.cache"
-        )
-        let manifest = OperationManifest(
-            id: sampleOpID,
-            createdAt: fixedDate,
-            operationType: .cleanup,
-            items: [sampleItem],
-            estimatedReclaimableBytes: 4096
-        )
-        let outcome = OperationItemOutcome(
-            itemID: sampleItemID,
-            status: .completed,
-            trashPath: "~/.Trash/sample.cache",
-            error: nil
-        )
-        let pendingRecord = ReconciliationRecord(
-            operationID: sampleOpID,
-            itemID: sampleItemID,
-            originalPath: sampleItem.canonicalPath,
-            trashPath: outcome.trashPath,
-            state: .unresolvedDestination,
-            errorReason: "示例未决对账记录（只读展示，禁止撤销或重试）",
-            updatedAt: fixedDate
-        )
-        let entry = OpsReadOnlyHistoryEntry(
-            manifest: manifest,
-            status: .partiallyCompleted,
-            outcomes: [outcome],
-            actualFreedBytes: nil,
-            observedVolumeDeltaBytes: nil,
-            pendingReconciliationRecords: [pendingRecord]
-        )
-        return InjectedOpsReadOnlyHistoryProvider(
-            sourceLabel: "合成只读示例快照（非本机真实记录）",
-            summaries: [entry]
-        )
+/// 真实本机 `FeatureLedger` 只读历史提供器：
+/// - 默认指向 `~/Library/Application Support/SpaceGuard/operations.sqlite3`（可注入自定义路径供测试）；
+/// - 在纯只读账本查询接口就绪前，绝不调用 `FeatureLedger(databaseURL:)` 以读写/建库/迁移方式打开本地 SQLite；
+/// - 始终 fail-closed 抛出 `OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable`。
+struct LocalOperationsLedgerProvider: OpsReadOnlyHistoryProviding, Sendable {
+    let sourceLabel: String
+    let databaseURL: URL
+    private let operationLimit: Int
+
+    init(
+        databaseURL: URL = LocalOperationsLedgerProvider.defaultDatabaseURL(),
+        operationLimit: Int = 50
+    ) {
+        self.databaseURL = databaseURL
+        self.sourceLabel = databaseURL.path
+        self.operationLimit = operationLimit
+    }
+
+    static func defaultDatabaseURL() -> URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support
+            .appendingPathComponent("SpaceGuard", isDirectory: true)
+            .appendingPathComponent("operations.sqlite3", isDirectory: false)
+    }
+
+    func loadReadOnlyHistory() async throws -> [OpsReadOnlyHistoryEntry] {
+        try Task.checkCancellation()
+        guard (1...500).contains(operationLimit) else {
+            throw SpaceGuardError.storageError(reason: "只读事务历史加载上限超出安全范围 (1...500)")
+        }
+        throw OpsReadOnlyEvidenceMismatch.readOnlyLedgerInterfaceUnavailable
+    }
+}
+
+private enum OpsHistoryEntryValidator {
+    static func buildVerifiedEntries(
+        from operations: [StoredOperation],
+        pendingByOperationID: [UUID: [ReconciliationRecord]]
+    ) throws -> [OpsReadOnlyHistoryEntry] {
+        var seenOperationIDs = Set<UUID>()
+        var entries: [OpsReadOnlyHistoryEntry] = []
+        entries.reserveCapacity(operations.count)
+
+        for operation in operations {
+            try Task.checkCancellation()
+            let opID = operation.manifest.id
+            guard seenOperationIDs.insert(opID).inserted else {
+                throw SpaceGuardError.storageError(reason: "检测到重复事务标识 \(opID.uuidString)，已 fail-closed 中止展示")
+            }
+            if let actual = operation.actualFreedBytes, actual < 0 {
+                throw SpaceGuardError.storageError(reason: "检测到非法负实测释放字节数，已 fail-closed 中止展示")
+            }
+            if let estimated = operation.manifest.estimatedReclaimableBytes, estimated < 0 {
+                throw SpaceGuardError.storageError(reason: "检测到非法负估算可回收字节数，已 fail-closed 中止展示")
+            }
+
+            entries.append(
+                OpsReadOnlyHistoryEntry(
+                    manifest: operation.manifest,
+                    status: operation.status,
+                    outcomes: operation.outcomes,
+                    actualFreedBytes: operation.actualFreedBytes,
+                    observedVolumeDeltaBytes: nil,
+                    pendingReconciliationRecords: pendingByOperationID[opID] ?? []
+                )
+            )
+        }
+        return entries
     }
 }
 
@@ -218,42 +239,17 @@ struct FeatureLedgerOpsReadOnlyHistoryProvider: OpsReadOnlyHistoryProviding, Sen
             throw OpsReadOnlyEvidenceMismatch.emptyHistoryWithPendingReconciliation
         }
         let pendingByOperationID = Dictionary(grouping: pendingSnapshot, by: \.operationID)
-        var seenOperationIDs = Set<UUID>()
-        var entries: [OpsReadOnlyHistoryEntry] = []
-        entries.reserveCapacity(operations.count)
-
-        for operation in operations {
-            try Task.checkCancellation()
-            let opID = operation.manifest.id
-            guard seenOperationIDs.insert(opID).inserted else {
-                throw SpaceGuardError.storageError(reason: "检测到重复事务标识 \(opID.uuidString)，已 fail-closed 中止展示")
-            }
-            if let actual = operation.actualFreedBytes, actual < 0 {
-                throw SpaceGuardError.storageError(reason: "检测到非法负实测释放字节数，已 fail-closed 中止展示")
-            }
-            if let estimated = operation.manifest.estimatedReclaimableBytes, estimated < 0 {
-                throw SpaceGuardError.storageError(reason: "检测到非法负估算可回收字节数，已 fail-closed 中止展示")
-            }
-
-            entries.append(
-                OpsReadOnlyHistoryEntry(
-                    manifest: operation.manifest,
-                    status: operation.status,
-                    outcomes: operation.outcomes,
-                    actualFreedBytes: operation.actualFreedBytes,
-                    observedVolumeDeltaBytes: nil,
-                    pendingReconciliationRecords: pendingByOperationID[opID] ?? []
-                )
-            )
-        }
-
-        return entries
+        return try OpsHistoryEntryValidator.buildVerifiedEntries(
+            from: operations,
+            pendingByOperationID: pendingByOperationID
+        )
     }
 }
 
-/// 两个只读来源不一致时不给出空历史结论，也不输出条目的路径和标识。
+/// 两个只读来源不一致或只读接口未就绪时不给出空历史结论，也不输出条目的路径和标识。
 enum OpsReadOnlyEvidenceMismatch: LocalizedError {
     case emptyHistoryWithPendingReconciliation
+    case readOnlyLedgerInterfaceUnavailable
 
     var errorDescription: String? { message(isEnglish: false) }
 
@@ -263,6 +259,10 @@ enum OpsReadOnlyEvidenceMismatch: LocalizedError {
             return isEnglish
                 ? "Operation history is unavailable: the ledger returned no operations, but the reconciliation snapshot has pending records."
                 : "事务历史不可用：账本未返回事务，但对账快照仍有未决记录。"
+        case .readOnlyLedgerInterfaceUnavailable:
+            return isEnglish
+                ? "Operation history is unavailable: a pure read-only ledger interface is not yet connected, so opening or migrating local databases read-write is disabled."
+                : "事务历史暂不可用：纯只读账本查询接口尚未接入，已禁止以读写或迁移模式打开本机数据库。"
         }
     }
 }
@@ -387,12 +387,12 @@ struct OpsReadOnlyHostPage: View {
     var historySourceDisclosure: String {
         if hasSuppliedHistorySource {
             return isEnglish
-                ? "Only the supplied read-only snapshot is shown. It may not contain all operation records."
-                : "仅显示提供的只读快照，不代表全部事务记录。"
+                ? "Showing verified read-only operation records from the supplied source."
+                : "正在展示由显式只读数据源提供的核验事务记录。"
         }
         return isEnglish
-            ? "The local operation ledger is not connected. The offline sample does not require Full Disk Access."
-            : "当前未接入本机事务账本。离线示例无需开启「完全磁盘访问权限」。"
+            ? "Local operation ledger is unavailable: a pure read-only ledger interface is not yet connected, and this window never opens or migrates local databases read-write."
+            : "当前本机事务账本暂不可用：纯只读账本查询接口尚未接入，主窗口绝不以读写或迁移模式打开数据库。"
     }
 
     private var headerSection: some View {
@@ -413,18 +413,6 @@ struct OpsReadOnlyHostPage: View {
                 if viewModel.activeSourceLabel != nil {
                     Button(isEnglish ? "Reload" : "刷新核验") {
                         Task { await viewModel.reload() }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button(isEnglish ? "Clear" : "清除快照") {
-                        viewModel.clearProvider()
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button(isEnglish ? "Load Sample Snapshot" : "加载只读示例快照") {
-                        Task {
-                            await viewModel.load(provider: InjectedOpsReadOnlyHistoryProvider.samplePreviewProvider())
-                        }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -455,8 +443,8 @@ struct OpsReadOnlyHostPage: View {
         case .unselected:
             Text(
                 isEnglish
-                ? "No snapshot loaded. Load the offline sample to preview transaction history and pending reconciliation."
-                : "尚未加载快照。可加载离线示例，预览事务历史与未决对账。"
+                ? "Local operation history is currently unavailable: no pure read-only ledger interface is connected, and no database file will be opened, created, or migrated."
+                : "当前暂无法读取本机事务历史：纯只读账本查询接口尚未接入，主窗口不会打开、创建或迁移任何数据库文件。"
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)

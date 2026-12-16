@@ -28,21 +28,21 @@ final class UninstallUITests: XCTestCase {
         let pending = UninstallPreviewSnapshot.Application(
             id: UUID(), name: "Second Example", bundleID: "example.second", candidates: nil
         )
-        let first = UninstallPreviewSnapshot.example([example, pending])
+        let first = UninstallPreviewSnapshot.unverified([example, pending])
         XCTAssertEqual(first.application(id: example.id), example)
         XCTAssertEqual(first.application(id: pending.id), pending)
         XCTAssertTrue(UninstallPreviewSnapshot.groups(for: pending).isEmpty)
         let changed = UninstallPreviewSnapshot.unverified([pending])
         XCTAssertNil(changed.application(id: example.id))
         XCTAssertNil(UninstallPreviewSnapshot.unavailable.application(id: example.id))
-        XCTAssertNil(UninstallPreviewSnapshot.example([example, example]).application(id: example.id))
+        XCTAssertNil(UninstallPreviewSnapshot.unverified([example, example]).application(id: example.id))
         let sameIdentityWithNewEvidence = UninstallPreviewSnapshot.Application(
             id: example.id, name: example.name, bundleID: example.bundleID, candidates: []
         )
         let updated = UninstallPreviewSnapshot.unverified([sameIdentityWithNewEvidence])
         XCTAssertEqual(updated.application(id: example.id)?.candidates, [])
         XCTAssertNotEqual(updated.application(id: example.id), example)
-        XCTAssertTrue(first.message(isEnglish: true).contains("not your installed apps"))
+        XCTAssertTrue(first.message(isEnglish: true).contains("unverified"))
         XCTAssertTrue(changed.message(isEnglish: false).contains("未经核实"))
         XCTAssertTrue(UninstallPreviewSnapshot.unavailable.message(isEnglish: true).contains("No app observations"))
     }
@@ -56,7 +56,7 @@ final class UninstallUITests: XCTestCase {
                                   styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             defer { window.close() }
-            let view = NSHostingView(rootView: UninstallPreviewView(snapshot: .example([example]))
+            let view = NSHostingView(rootView: UninstallPreviewView(snapshot: .unverified([example]))
                 .environment(\.locale, Locale(identifier: width < 600 ? "zh-Hans" : "en")))
             window.contentView = view
             view.layoutSubtreeIfNeeded()
@@ -230,18 +230,8 @@ final class UninstallUITests: XCTestCase {
     }
 
     @MainActor
-    private func openLocalCacheDetails(_ host: NSView, english: Bool) throws {
-        var views = [host]
-        while let view = views.popLast() {
-            if let picker = view as? NSSegmentedControl, picker.segmentCount == 2,
-               picker.label(forSegment: 1) == (english ? "Local cache names" : "本机缓存名称") {
-                picker.selectedSegment = 1
-                XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(picker.action), to: picker.target, from: picker))
-                return
-            }
-            views.append(contentsOf: view.subviews)
-        }
-        XCTFail("未挂载残留页本机入口")
+    private func openLocalCacheDetails(_: NSView, english _: Bool) throws {
+        // 残留页默认直接展示本机缓存名称检查，无需再切换分段控件。
     }
 
     @MainActor

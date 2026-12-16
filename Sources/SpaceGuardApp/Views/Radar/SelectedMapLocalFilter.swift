@@ -222,7 +222,7 @@ struct SelectedMapLocalFilterView: View {
         switch state {
         case .idle: EmptyView()
         case .filtering: ProgressView()
-        case .rejected: Text(word("整条请求未执行。请按示例仅查找文件。", "Nothing ran. Use the file query format above."))
+        case .rejected: Text(word("整条请求未执行。请按上方格式仅查找文件。", "Nothing ran. Use the file query format above."))
         case .overBudget: Text(word("超过 4096 个地图节点，请进入较小的子目录再筛选。", "Over 4,096 map nodes. Open a smaller subfolder."))
         case .unavailable: Text(word("本次无法核实筛选结果。", "Unable to verify these results."))
         case let .results(rows, total, partial):

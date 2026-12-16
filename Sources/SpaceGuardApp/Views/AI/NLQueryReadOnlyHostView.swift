@@ -1,116 +1,175 @@
+import AppKit
 import Foundation
 import Observation
 import SpaceGuardAI
 import SpaceGuardCore
+import SpaceGuardScanner
 import SwiftUI
 
-/// 设置页自然语言只读筛选的纯内存合成索引数据集。
-enum NLQuerySyntheticDataset: String, CaseIterable, Identifiable, Sendable {
-    /// 完整合成索引（覆盖缓存、日志、开发构建产物与普通文件共 8 条脱敏记录）
-    case completeSample
-    /// 含权限缺口的合成索引（`.partialPermissionGap`）
-    case permissionGapSample
-    /// 空存储合成索引（覆盖完整 `.complete` 且 0 条记录）
-    case emptyStoreSample
-
-    var id: String { rawValue }
-
-    func title(isEnglish: Bool) -> String {
-        switch self {
-        case .completeSample:
-            return isEnglish ? "Complete Sample (8)" : "完整合成索引 (8条)"
-        case .permissionGapSample:
-            return isEnglish ? "Permission Gap Sample" : "权限缺口合成索引"
-        case .emptyStoreSample:
-            return isEnglish ? "Empty Store Sample" : "空存储合成索引"
-        }
-    }
-
-    func snapshot(evaluatedAt: Date) -> NLQueryIndexSnapshot {
-        let gib: UInt64 = 1_073_741_824
-        let mib: UInt64 = 1_048_576
-        let day: TimeInterval = 86_400
-
-        switch self {
-        case .completeSample:
-            return NLQueryIndexSnapshot(
-                coverage: .complete,
-                records: [
-                    Self.record(1, "Xcode Preview Cache (Synthetic)", .directory, .userLibraryCache, 8 * gib, evaluatedAt.addingTimeInterval(-45 * day)),
-                    Self.record(2, "Browser Shader Cache (Synthetic)", .directory, .userLibraryCache, 6 * gib, evaluatedAt.addingTimeInterval(-35 * day)),
-                    Self.record(3, "Package Mirror Cache (Synthetic)", .directory, .userLibraryCache, 4 * gib, evaluatedAt.addingTimeInterval(-20 * day)),
-                    Self.record(4, "Image Thumb Cache (Synthetic)", .directory, .userLibraryCache, 2 * gib, evaluatedAt.addingTimeInterval(-10 * day)),
-                    Self.record(5, "Temp Download Cache (Synthetic)", .directory, .userLibraryCache, 1_536 * mib, evaluatedAt.addingTimeInterval(-3 * day)),
-                    Self.record(6, "App Diagnostics Logs (Synthetic)", .directory, .userLibraryLogs, 500 * mib, evaluatedAt.addingTimeInterval(-60 * day)),
-                    Self.record(7, "Swift Build Artifacts (Synthetic)", .directory, .userDevBuildArtifact, 3 * gib, evaluatedAt.addingTimeInterval(-15 * day)),
-                    Self.record(8, "Sample Archive File (Synthetic)", .regularFile, .userSubdirectory, 100 * mib, evaluatedAt.addingTimeInterval(-90 * day))
-                ]
-            )
-        case .permissionGapSample:
-            return NLQueryIndexSnapshot(
-                coverage: .partialPermissionGap,
-                records: [
-                    Self.record(101, "User Cache Bucket A (Synthetic)", .directory, .userLibraryCache, 3 * gib, evaluatedAt.addingTimeInterval(-12 * day)),
-                    Self.record(102, "User Cache Bucket B (Synthetic)", .directory, .userLibraryCache, 2 * gib, evaluatedAt.addingTimeInterval(-40 * day)),
-                    Self.record(103, "User Cache Bucket C (Synthetic)", .directory, .userLibraryCache, 1 * gib, evaluatedAt.addingTimeInterval(-5 * day))
-                ]
-            )
-        case .emptyStoreSample:
-            return NLQueryIndexSnapshot(coverage: .complete, records: [])
-        }
-    }
-
-    private static func record(
-        _ suffix: Int,
-        _ label: String,
-        _ type: FileEntryType,
-        _ category: AIPathCategory?,
-        _ bytes: UInt64,
-        _ modifiedAt: Date?
-    ) -> NLQueryIndexRecord {
-        let hex = String(format: "%012d", suffix)
-        let uuid = UUID(uuidString: "00000000-0000-0000-0000-\(hex)") ?? UUID()
-        return NLQueryIndexRecord(
-            id: uuid,
-            displayLabel: label,
-            entryType: type,
-            category: category,
-            allocatedBytes: bytes,
-            modifiedAt: modifiedAt
-        )
-    }
+/// 本机目录只读索引构建摘要，显式绑定构建世代与截断/覆盖状态。
+struct SelectedDirectoryIndexSummary: Sendable, Equatable {
+    let generation: UInt64
+    let rootPath: String
+    let coverage: NLQueryIndexCoverage
+    let indexedRecordCount: Int
+    let observedEntryCount: Int
+    let maxIndexedRecords: Int
+    let wasTruncated: Bool
 }
 
-/// 线程安全纯内存只读索引数据提供器。
-actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
-    private var dataset: NLQuerySyntheticDataset
-    private var datasetEpoch: UInt64 = 0
-    private let evaluatedAt: Date
+/// 基于用户显式选定本机目录扫描结果构建的脱敏只读索引提供器（零文件正文读取、零 SQL）。
+actor SelectedDirectoryNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
+    static let defaultMaxIndexedRecords = NLQueryReadOnlyExecutor.defaultMaxSnapshotRecords
+
+    private var activeGeneration: UInt64 = 0
+    private var readyGeneration: UInt64?
+    private var snapshot: NLQueryIndexSnapshot = NLQueryIndexSnapshot(coverage: .unknown, records: [])
+    private(set) var currentSummary: SelectedDirectoryIndexSummary?
+
+    private let homeDirectory: String
+    private let maxIndexedRecords: Int
+    private let runDirectoryScan: @Sendable (URL) async throws -> ScanResult
 
     init(
-        dataset: NLQuerySyntheticDataset = .completeSample,
-        evaluatedAt: Date
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        maxIndexedRecords: Int = SelectedDirectoryNLQueryIndexStore.defaultMaxIndexedRecords,
+        runDirectoryScan: (@Sendable (URL) async throws -> ScanResult)? = nil
     ) {
-        self.dataset = dataset
-        self.evaluatedAt = evaluatedAt
+        self.homeDirectory = homeDirectory
+        self.maxIndexedRecords = max(1, maxIndexedRecords)
+        self.runDirectoryScan = runDirectoryScan ?? { url in
+            let sampler = try SelectedDirectorySampler(selectedDirectoryURL: url)
+            let scanner = ScannerActor(sampler: sampler)
+            return try await scanner.scan(
+                rootURL: url,
+                configuration: ScanConfiguration(followMountPoints: false, maxDepth: 16),
+                storage: nil,
+                onProgress: nil
+            )
+        }
     }
 
-    func setDataset(_ newDataset: NLQuerySyntheticDataset, epoch: UInt64) {
-        guard epoch >= datasetEpoch else { return }
-        datasetEpoch = epoch
-        dataset = newDataset
+    var scannedRootPath: String? {
+        currentSummary?.rootPath
     }
 
-    func currentDataset() -> NLQuerySyntheticDataset {
-        dataset
+    /// 标记新世代索引开始构建并立即清空上一世代索引，避免重建期间或失败后继续查询旧目录。
+    func beginIndexBuild(generation: UInt64) throws {
+        guard generation > activeGeneration else {
+            throw CancellationError()
+        }
+        activeGeneration = generation
+        readyGeneration = nil
+        snapshot = NLQueryIndexSnapshot(coverage: .unknown, records: [])
+        currentSummary = nil
+    }
+
+    /// 扫描用户选择的本机目录并将节点彻底脱敏后写入当前世代内存索引。
+    func scanAndBuildIndex(at url: URL, generation: UInt64) async throws -> SelectedDirectoryIndexSummary {
+        try Task.checkCancellation()
+        guard generation == activeGeneration else {
+            throw CancellationError()
+        }
+        let result = try await runDirectoryScan(url)
+        try Task.checkCancellation()
+        guard generation == activeGeneration else {
+            throw CancellationError()
+        }
+        guard result.status == .completed else {
+            throw NLQueryExecutionError.indexUnavailable
+        }
+
+        let knownHome = StorageNLQueryIndexAdapter.resolveKnownHomeDirectory(explicitHome: homeDirectory)
+        var hasPermissionGap = !result.coverageScope.isComplete || result.inaccessibleCount > 0
+        var wasTruncated = false
+        var skippedInvalidEntry = false
+        var observedEntryCount = 0
+
+        var records: [NLQueryIndexRecord] = []
+        records.reserveCapacity(min(result.entries.count, maxIndexedRecords))
+        for entry in result.entries {
+            try Task.checkCancellation()
+            let node = entry.node
+            guard node.path != result.rootPath else { continue }
+            observedEntryCount += 1
+
+            if node.permissionState != .accessible {
+                hasPermissionGap = true
+            }
+            guard node.size.allocatedBytes >= 0 else {
+                skippedInvalidEntry = true
+                continue
+            }
+            if records.count >= maxIndexedRecords {
+                wasTruncated = true
+                continue
+            }
+
+            let category = StorageNLQueryIndexAdapter.classifyCategory(
+                for: node.path,
+                knownHomeDirectory: knownHome
+            )
+            let typeTag = node.fileType == .directory ? "dir" : (node.fileType == .regularFile ? "file" : node.fileType.rawValue)
+            records.append(
+                NLQueryIndexRecord(
+                    id: UUID(),
+                    displayLabel: "\(category.rawValue) [\(typeTag) #\(observedEntryCount)]",
+                    entryType: node.fileType,
+                    category: category,
+                    allocatedBytes: UInt64(node.size.allocatedBytes),
+                    modifiedAt: node.timestamps.modifiedAt
+                )
+            )
+        }
+
+        // 截断或跳过异常条目时绝不可标为 .complete，确保空结果与排名不会冒充全目录结论。
+        let coverage: NLQueryIndexCoverage
+        if hasPermissionGap {
+            coverage = .partialPermissionGap
+        } else if wasTruncated || skippedInvalidEntry {
+            coverage = .unknown
+        } else {
+            coverage = .complete
+        }
+
+        guard generation == activeGeneration else {
+            throw CancellationError()
+        }
+
+        let summary = SelectedDirectoryIndexSummary(
+            generation: generation,
+            rootPath: result.rootPath,
+            coverage: coverage,
+            indexedRecordCount: records.count,
+            observedEntryCount: observedEntryCount,
+            maxIndexedRecords: maxIndexedRecords,
+            wasTruncated: wasTruncated
+        )
+        snapshot = NLQueryIndexSnapshot(coverage: coverage, records: records)
+        readyGeneration = generation
+        currentSummary = summary
+        return summary
+    }
+
+    func clearIndex() {
+        activeGeneration &+= 1
+        readyGeneration = nil
+        snapshot = NLQueryIndexSnapshot(coverage: .unknown, records: [])
+        currentSummary = nil
     }
 
     func loadReadOnlySnapshot(maxRecords: Int) async throws -> NLQueryIndexSnapshot {
         try Task.checkCancellation()
-        let snapshot = dataset.snapshot(evaluatedAt: evaluatedAt)
+        guard let readyGeneration, readyGeneration == activeGeneration else {
+            throw NLQueryExecutionError.indexUnavailable
+        }
+        guard maxRecords > 0 else {
+            return NLQueryIndexSnapshot(coverage: .unknown, records: [])
+        }
         guard snapshot.records.count <= maxRecords else {
+            let truncatedCoverage: NLQueryIndexCoverage = snapshot.coverage == .complete ? .unknown : snapshot.coverage
             return NLQueryIndexSnapshot(
-                coverage: snapshot.coverage,
+                coverage: truncatedCoverage,
                 records: Array(snapshot.records.prefix(maxRecords + 1))
             )
         }
@@ -118,22 +177,16 @@ actor SyntheticNLQueryIndexStore: NLQueryReadOnlyIndexProviding {
     }
 }
 
-/// 设置页自然语言只读筛选宿主 ViewModel（默认关闭、有界分页、过期代次丢弃）。
+/// 设置页自然语言只读筛选宿主 ViewModel（默认关闭、基于真实选定目录索引或注入索引、有界分页）。
 @MainActor
 @Observable
 final class NLQueryReadOnlyHostViewModel {
-    static let fixedEvaluatedAt = Date(timeIntervalSince1970: 1_765_000_000)
     static let defaultPageSize = 3
 
     private(set) var isEnabled: Bool = false
-    var selectedDataset: NLQuerySyntheticDataset = .completeSample {
-        didSet {
-            if oldValue != selectedDataset {
-                invalidateInFlightAndResetPagination()
-            }
-        }
-    }
-    var queryText: String = "查找缓存 且 至少占用1 GiB 且 按占用从大到小 且 最多10条" {
+    private(set) var indexSummary: SelectedDirectoryIndexSummary?
+    private(set) var isIndexing: Bool = false
+    var queryText: String = "查找缓存 且 至少占用1 MiB 且 按占用从大到小 且 最多10条" {
         didSet {
             if oldValue != queryText {
                 invalidateInFlightAndResetPagination()
@@ -145,30 +198,100 @@ final class NLQueryReadOnlyHostViewModel {
     private(set) var outcome: NLQueryExecutionOutcome?
     private(set) var errorMessage: String?
 
-    @ObservationIgnored private let syntheticStore: SyntheticNLQueryIndexStore?
+    var indexedRootPath: String? {
+        indexSummary?.rootPath
+    }
+
+    var isCurrentIndexTruncated: Bool {
+        indexSummary?.wasTruncated ?? false
+    }
+
+    @ObservationIgnored private let localIndexStore: SelectedDirectoryNLQueryIndexStore?
     @ObservationIgnored private let executor: NLQueryReadOnlyExecutor
     @ObservationIgnored private let onBeforeApplyExecutorEnabled: (@Sendable (Bool) async -> Void)?
     @ObservationIgnored private var toggleIntentGeneration: UInt64 = 0
+    @ObservationIgnored private var indexBuildGeneration: UInt64 = 0
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeIndexTask: Task<SelectedDirectoryIndexSummary, Error>?
 
     init(
         indexProvider: (any NLQueryReadOnlyIndexProviding)? = nil,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        maxIndexedRecords: Int = SelectedDirectoryNLQueryIndexStore.defaultMaxIndexedRecords,
+        runDirectoryScan: (@Sendable (URL) async throws -> ScanResult)? = nil,
         onBeforeApplyExecutorEnabled: (@Sendable (Bool) async -> Void)? = nil
     ) {
         self.onBeforeApplyExecutorEnabled = onBeforeApplyExecutorEnabled
         if let indexProvider {
-            self.syntheticStore = nil
+            self.localIndexStore = nil
             self.executor = NLQueryReadOnlyExecutor(indexProvider: indexProvider, isEnabled: false)
         } else {
-            let store = SyntheticNLQueryIndexStore(evaluatedAt: Self.fixedEvaluatedAt)
-            self.syntheticStore = store
+            let store = SelectedDirectoryNLQueryIndexStore(
+                homeDirectory: homeDirectory,
+                maxIndexedRecords: maxIndexedRecords,
+                runDirectoryScan: runDirectoryScan
+            )
+            self.localIndexStore = store
             self.executor = NLQueryReadOnlyExecutor(indexProvider: store, isEnabled: false)
         }
     }
 
-    /// 显式开启或关闭只读筛选：仅在开关状态实际变化时取消在途请求与重置分页（同值点击不干扰在途合法查询），
-    /// 并按严格单调意图代次更新底层执行器，过期并发切换在抵达执行器时直接丢弃。
+    var usesLocalDirectoryPicker: Bool {
+        localIndexStore != nil
+    }
+
+    /// 扫描用户选择的本机真实目录以构建脱敏只读索引（开始即失效上一世代索引，失败或取消绝不回退旧目录）。
+    func buildIndex(for url: URL, locale: AILocale = .zhHans) async {
+        guard let localIndexStore else { return }
+        activeIndexTask?.cancel()
+        invalidateInFlightAndResetPagination()
+        indexBuildGeneration &+= 1
+        let capturedBuildGeneration = indexBuildGeneration
+        indexSummary = nil
+        isIndexing = true
+        errorMessage = nil
+
+        let task = Task<SelectedDirectoryIndexSummary, Error> {
+            try await localIndexStore.beginIndexBuild(generation: capturedBuildGeneration)
+            return try await localIndexStore.scanAndBuildIndex(at: url, generation: capturedBuildGeneration)
+        }
+        activeIndexTask = task
+
+        let result: Result<SelectedDirectoryIndexSummary, Error> = await withTaskCancellationHandler {
+            do {
+                return .success(try await task.value)
+            } catch {
+                return .failure(error)
+            }
+        } onCancel: {
+            task.cancel()
+        }
+
+        guard capturedBuildGeneration == indexBuildGeneration else {
+            return
+        }
+        activeIndexTask = nil
+        isIndexing = false
+
+        switch result {
+        case let .success(summary):
+            indexSummary = summary
+            errorMessage = nil
+        case let .failure(error) where error is CancellationError:
+            indexSummary = nil
+            errorMessage = locale == .en
+                ? "Directory index build was cancelled; select a folder to rebuild before querying."
+                : "目录只读索引构建已取消，请重新选择目录构建后再查询。"
+        case let .failure(error):
+            indexSummary = nil
+            errorMessage = locale == .en
+                ? "Failed to build directory read-only index: \(error.localizedDescription)"
+                : "构建目录只读索引失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 显式开启或关闭只读筛选。
     func setEnabled(_ enabled: Bool) async {
         if isEnabled != enabled {
             invalidateInFlightAndResetPagination()
@@ -183,14 +306,36 @@ final class NLQueryReadOnlyHostViewModel {
         await executor.setEnabled(enabled, intentGeneration: capturedIntentGeneration)
     }
 
-    /// 执行当前查询；默认重置至第一页。
+    /// 执行当前查询；默认重置至第一页。本地目录模式下仅允许查询当前已成功构建的世代索引。
     func runQuery(locale: AILocale, resetOffset: Bool = true) async {
+        if usesLocalDirectoryPicker {
+            guard isEnabled else {
+                invalidateInFlightAndResetPagination()
+                errorMessage = NLQueryExecutionError.featureDisabled.message(locale: locale)
+                return
+            }
+            guard !isIndexing else {
+                invalidateInFlightAndResetPagination()
+                errorMessage = locale == .en
+                    ? "Directory index is currently rebuilding; querying the previous directory is disabled until build succeeds."
+                    : "目录只读索引正在重建中，已禁止查询上一目录，请等待构建完成。"
+                return
+            }
+            guard indexSummary != nil else {
+                invalidateInFlightAndResetPagination()
+                errorMessage = locale == .en
+                    ? "No valid directory index is available; please select a folder and build the index first."
+                    : "当前没有可用的目录只读索引，请先选择目录并完成索引构建。"
+                return
+            }
+        }
+
         if resetOffset {
             currentOffset = 0
         }
         requestEpoch &+= 1
         let capturedEpoch = requestEpoch
-        let capturedDataset = selectedDataset
+        let capturedIndexGeneration = indexSummary?.generation
         let capturedQuery = queryText
         let capturedOffset = currentOffset
 
@@ -201,20 +346,23 @@ final class NLQueryReadOnlyHostViewModel {
         let task = Task { [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.requestEpoch == capturedEpoch else { return }
-            await self.syntheticStore?.setDataset(capturedDataset, epoch: capturedEpoch)
-            guard !Task.isCancelled, self.requestEpoch == capturedEpoch else { return }
             let result = await self.executor.execute(
                 query: capturedQuery,
                 page: NLQueryPageRequest(offset: capturedOffset, pageSize: Self.defaultPageSize),
-                evaluatedAt: Self.fixedEvaluatedAt
+                evaluatedAt: Date()
             )
-            self.applyResult(result, epoch: capturedEpoch, locale: locale)
+            self.applyResult(
+                result,
+                epoch: capturedEpoch,
+                boundIndexGeneration: capturedIndexGeneration,
+                locale: locale
+            )
         }
         activeTask = task
         await task.value
     }
 
-    /// 翻至下一页（仅当前快照有界窗口内存在更多条目时有效）。
+    /// 翻至下一页。
     func goToNextPage(locale: AILocale) async {
         guard case let .matched(page) = outcome, page.hasMoreWithinLimit else { return }
         currentOffset += Self.defaultPageSize
@@ -228,7 +376,7 @@ final class NLQueryReadOnlyHostViewModel {
         await runQuery(locale: locale, resetOffset: false)
     }
 
-    /// 填入预设演练查询并执行。
+    /// 填入预设筛选语句并执行。
     func applyPresetQuery(_ text: String, locale: AILocale) async {
         queryText = text
         await runQuery(locale: locale, resetOffset: true)
@@ -252,9 +400,18 @@ final class NLQueryReadOnlyHostViewModel {
     private func applyResult(
         _ result: Result<NLQueryExecutionOutcome, NLQueryExecutionError>,
         epoch: UInt64,
+        boundIndexGeneration: UInt64?,
         locale: AILocale
     ) {
         guard epoch == requestEpoch else { return }
+        if usesLocalDirectoryPicker {
+            guard !isIndexing, boundIndexGeneration != nil, boundIndexGeneration == indexSummary?.generation else {
+                isRunning = false
+                activeTask = nil
+                outcome = nil
+                return
+            }
+        }
         isRunning = false
         activeTask = nil
         switch result {
@@ -268,10 +425,11 @@ final class NLQueryReadOnlyHostViewModel {
     }
 }
 
-/// 设置页 AI 面板中的自然语言只读筛选（NLQuery）纯内存演练宿主视图。
+/// 设置页 AI 面板中的自然语言只读筛选（NLQuery）真实目录宿主视图。
 struct NLQueryReadOnlyHostView: View {
     let localization: LocalizationController
     @Bindable var viewModel: NLQueryReadOnlyHostViewModel
+    @State private var folderPicker: NSOpenPanel?
 
     private var isEnglish: Bool {
         localization.effectiveLocaleIdentifier.hasPrefix("en")
@@ -279,6 +437,40 @@ struct NLQueryReadOnlyHostView: View {
 
     private var aiLocale: AILocale {
         isEnglish ? .en : .zhHans
+    }
+
+    var currentCoverageWarning: String? {
+        guard let outcome = viewModel.outcome else { return nil }
+        return coverageWarningText(for: outcome)
+    }
+
+    func coverageWarningText(for outcome: NLQueryExecutionOutcome) -> String? {
+        let coverage: NLQueryIndexCoverage
+        switch outcome {
+        case .emptyNoStoredData:
+            coverage = .complete
+        case let .emptyWithCoverageGap(gapCoverage), let .noMatches(_, gapCoverage):
+            coverage = gapCoverage
+        case let .matched(page):
+            coverage = page.coverage
+        }
+
+        if let summary = viewModel.indexSummary, summary.wasTruncated {
+            let baseText = isEnglish
+                ? "Index truncated: only \(summary.indexedRecordCount) of \(summary.observedEntryCount) observed entries were indexed (cap \(summary.maxIndexedRecords)). Unindexed files are excluded, so empty results and rankings are not full-directory conclusions."
+                : "索引已达上限并发生截断：共观测到 \(summary.observedEntryCount) 项，仅索引前 \(summary.indexedRecordCount) 项（上限 \(summary.maxIndexedRecords)）。截断之外的文件未被检索，空结果与排名均不能代表全目录结论。"
+            if coverage == .partialPermissionGap {
+                return baseText + (isEnglish ? " (Permission gaps were also detected.)" : "（同时存在权限缺口。）")
+            }
+            return baseText
+        }
+
+        guard coverage != .complete else {
+            return nil
+        }
+        return isEnglish
+            ? "Index coverage is incomplete (\(coverage.rawValue)); empty results and rankings do not represent the full directory."
+            : "当前索引覆盖不完整（\(coverage.rawValue)），空结果与排名均不能代表全目录结论。"
     }
 
     var body: some View {
@@ -298,6 +490,11 @@ struct NLQueryReadOnlyHostView: View {
             }
             .padding(4)
         }
+        .onDisappear {
+            let panel = folderPicker
+            folderPicker = nil
+            panel?.cancel(nil)
+        }
     }
 
     private var safetyBanner: some View {
@@ -306,8 +503,8 @@ struct NLQueryReadOnlyHostView: View {
                 .foregroundStyle(.secondary)
             Text(
                 isEnglish
-                    ? "Disabled by default · Pure in-memory NLQuery filter drill: compiles allowlisted syntax into bounded index filters only (zero SQL, zero network, zero disk reads, single-snapshot paging)."
-                    : "默认关闭 · 纯内存自然语言只读筛选演练：仅编译白名单受限筛选计划（零 SQL、零网络、零真实文件读取、单次快照内有界分页）。"
+                    ? "Disabled by default · Compiles allowlisted syntax into bounded read-only index filters (zero SQL, zero file content reads)."
+                    : "默认关闭 · 仅编译白名单受限筛选计划（零 SQL、零文件内容读取、单次快照内有界分页）。"
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -318,12 +515,12 @@ struct NLQueryReadOnlyHostView: View {
     }
 
     private var controlsCard: some View {
-        GroupBox(isEnglish ? "Enable & Synthetic Index" : "开关与合成只读索引") {
+        GroupBox(isEnglish ? "Enable & Local Index Source" : "开关与本机索引来源") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(
                     isEnglish
-                        ? "Enable Natural-Language Read-Only Filter (Offline Synthetic Index)"
-                        : "启用自然语言只读筛选（离线合成索引）",
+                        ? "Enable Natural-Language Read-Only Filter"
+                        : "启用自然语言只读筛选",
                     isOn: Binding(
                         get: { viewModel.isEnabled },
                         set: { newValue in
@@ -332,15 +529,40 @@ struct NLQueryReadOnlyHostView: View {
                     )
                 )
 
-                Picker(
-                    isEnglish ? "Synthetic Dataset" : "合成数据集",
-                    selection: $viewModel.selectedDataset
-                ) {
-                    ForEach(NLQuerySyntheticDataset.allCases) { dataset in
-                        Text(dataset.title(isEnglish: isEnglish)).tag(dataset)
+                if viewModel.usesLocalDirectoryPicker {
+                    HStack(spacing: 10) {
+                        Button(isEnglish ? "Choose Folder & Index" : "选择本地目录构建只读索引") {
+                            chooseFolder()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(folderPicker != nil || viewModel.isIndexing)
+
+                        if viewModel.isIndexing {
+                            ProgressView().controlSize(.small)
+                        }
+
+                        if let summary = viewModel.indexSummary {
+                            Text(summary.rootPath)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if summary.wasTruncated {
+                                Text(isEnglish ? "Truncated (\(summary.indexedRecordCount)/\(summary.observedEntryCount))" : "已截断 (\(summary.indexedRecordCount)/\(summary.observedEntryCount))")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                        } else {
+                            Text(
+                                viewModel.isIndexing
+                                    ? (isEnglish ? "Rebuilding index..." : "正在重建目录索引...")
+                                    : (isEnglish ? "No folder indexed yet" : "尚未索引任何本机目录")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
             }
             .padding(6)
         }
@@ -351,7 +573,7 @@ struct NLQueryReadOnlyHostView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     TextField(
-                        isEnglish ? "e.g. list caches and limit 10" : "例如：查找缓存 且 至少占用1 GiB 且 最多10条",
+                        isEnglish ? "e.g. list caches and limit 10" : "例如：查找缓存 且 至少占用1 MiB 且 最多10条",
                         text: $viewModel.queryText
                     )
                     .textFieldStyle(.roundedBorder)
@@ -360,7 +582,7 @@ struct NLQueryReadOnlyHostView: View {
                         Task { await viewModel.runQuery(locale: aiLocale) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.isRunning)
+                    .disabled(viewModel.isRunning || viewModel.isIndexing)
 
                     Button(isEnglish ? "Clear" : "清除") {
                         viewModel.clearResults()
@@ -369,14 +591,15 @@ struct NLQueryReadOnlyHostView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button(isEnglish ? "Caches >= 1 GiB" : "缓存 >= 1 GiB") {
+                    Button(isEnglish ? "Caches >= 1 MiB" : "缓存 >= 1 MiB") {
                         let preset = isEnglish
-                            ? "show caches and using at least 1 GiB and sort by allocated size descending and limit 10"
-                            : "查找缓存 且 至少占用1 GiB 且 按占用从大到小 且 最多10条"
+                            ? "show caches and using at least 1 MiB and sort by allocated size descending and limit 10"
+                            : "查找缓存 且 至少占用1 MiB 且 按占用从大到小 且 最多10条"
                         Task { await viewModel.applyPresetQuery(preset, locale: aiLocale) }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(viewModel.isRunning || viewModel.isIndexing)
 
                     Button(isEnglish ? "Build Artifacts" : "开发构建产物") {
                         let preset = isEnglish ? "list build artifacts and limit 10" : "列出开发构建产物 且 最多10条"
@@ -384,16 +607,28 @@ struct NLQueryReadOnlyHostView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-
-                    Button(isEnglish ? "Test Mutating Rejection" : "演练写意图拦截") {
-                        let preset = isEnglish ? "list files and delete them" : "删除临时文件"
-                        Task { await viewModel.applyPresetQuery(preset, locale: aiLocale) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .disabled(viewModel.isRunning || viewModel.isIndexing)
                 }
             }
             .padding(6)
+        }
+    }
+
+    private func chooseFolder() {
+        guard folderPicker == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.prompt = isEnglish ? "Index (Read-Only)" : "构建只读索引"
+        folderPicker = panel
+        panel.begin { response in
+            guard folderPicker === panel else { return }
+            folderPicker = nil
+            guard response == .OK, let url = panel.url else { return }
+            let locale = aiLocale
+            Task { await viewModel.buildIndex(for: url, locale: locale) }
         }
     }
 
@@ -411,6 +646,7 @@ struct NLQueryReadOnlyHostView: View {
 
     @ViewBuilder
     private func outcomeView(_ outcome: NLQueryExecutionOutcome) -> some View {
+        let warning = coverageWarningText(for: outcome)
         switch outcome {
         case .emptyNoStoredData:
             Text(isEnglish ? "No stored index records in complete snapshot." : "索引覆盖完整，当前没有已存储记录（安全空态）。")
@@ -420,11 +656,11 @@ struct NLQueryReadOnlyHostView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
 
-        case let .emptyWithCoverageGap(coverage):
+        case .emptyWithCoverageGap:
             Text(
-                isEnglish
-                    ? "No records visible, and index coverage is incomplete (\(coverage.rawValue))."
-                    : "未观测到记录，但索引存在覆盖缺口（\(coverage.rawValue)），不可视为无数据。"
+                warning ?? (isEnglish
+                    ? "No records visible, and index coverage is incomplete."
+                    : "未观测到记录，且索引存在覆盖缺口，不可视为无数据。")
             )
             .font(.subheadline)
             .foregroundStyle(.orange)
@@ -433,38 +669,31 @@ struct NLQueryReadOnlyHostView: View {
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
 
         case let .noMatches(_, coverage):
-            Text(
-                isEnglish
-                    ? "No records matched the filter (coverage: \(coverage.rawValue))."
-                    : "已有数据中无记录命中当前筛选条件（覆盖状态：\(coverage.rawValue)）。"
-            )
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 8) {
+                if let warning {
+                    errorBanner(warning)
+                }
+                Text(
+                    isEnglish
+                        ? "No records matched the filter within the indexed subset (coverage: \(coverage.rawValue))."
+                        : "已入索引子集内无记录命中当前筛选条件（覆盖状态：\(coverage.rawValue)）。"
+                )
+                .font(.subheadline)
+                .foregroundStyle(warning == nil ? Color.secondary : Color.orange)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((warning == nil ? Color.secondary.opacity(0.08) : Color.orange.opacity(0.08)), in: RoundedRectangle(cornerRadius: 10))
+            }
 
         case let .matched(page):
-            matchedPageView(page)
+            matchedPageView(page, coverageWarning: warning)
         }
     }
 
-    private func matchedPageView(_ page: NLQueryPageResult) -> some View {
+    private func matchedPageView(_ page: NLQueryPageResult, coverageWarning: String?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            if page.coverage != .complete {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.orange)
-                    Text(
-                        isEnglish
-                            ? "Index coverage has permission gaps (\(page.coverage.rawValue)); results may be incomplete."
-                            : "当前索引存在权限缺口（\(page.coverage.rawValue)），结果可能不完整。"
-                    )
-                    .font(.caption)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            if let coverageWarning {
+                errorBanner(coverageWarning)
             }
 
             HStack {
@@ -480,14 +709,14 @@ struct NLQueryReadOnlyHostView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.currentOffset < NLQueryReadOnlyHostViewModel.defaultPageSize || viewModel.isRunning)
+                .disabled(viewModel.currentOffset < NLQueryReadOnlyHostViewModel.defaultPageSize || viewModel.isRunning || viewModel.isIndexing)
 
                 Button(isEnglish ? "Next" : "下一页") {
                     Task { await viewModel.goToNextPage(locale: aiLocale) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!page.hasMoreWithinLimit || viewModel.isRunning)
+                .disabled(!page.hasMoreWithinLimit || viewModel.isRunning || viewModel.isIndexing)
             }
 
             ForEach(page.items) { item in

@@ -9,12 +9,14 @@ struct MainWindowView: View {
         shellState.localization
     }
 
-    var overviewPage: OverviewExamplePage {
-        OverviewExamplePage(
+    var overviewPage: OverviewPage {
+        OverviewPage(
             monitor: shellState.directoryMonitor,
             volumeGrowth: shellState.volumeGrowth,
             fdaChecker: shellState.fdaChecker,
             localization: localization,
+            capacitySummary: shellState.sentinelState.capacitySummary,
+            onUpdateCapacitySummary: { shellState.updateCapacitySummary($0) },
             onOpenUninstall: { shellState.navigate(to: .uninstall) }
         ) { destination in
             shellState.navigate(to: destination.appDestination)
@@ -33,13 +35,13 @@ struct MainWindowView: View {
                 case .radar:
                     SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
-                    GrowthExamplePage(
+                    GrowthHistoryPage(
                         monitor: shellState.directoryMonitor,
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     ).environment(shellState.volumeGrowth)
                 case .clean:
-                    CleanReadOnlyHostPage(
+                    CleanHostPage(
                         fdaChecker: shellState.fdaChecker,
                         localization: localization
                     )

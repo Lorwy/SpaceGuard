@@ -423,6 +423,17 @@ public final class RadarViewModel {
     }
 }
 
+/// 空间地图展示模式（仅保留真实全盘扫描与真实选定目录扫描）。
+enum RadarMapPresentation {
+    case scan, selectedDirectory
+
+    var allowsFileActions: Bool { self == .scan }
+
+    func showsSideInspector(at width: CGFloat) -> Bool {
+        self == .scan || (width.isFinite && width >= 730)
+    }
+}
+
 /// 全盘空间地图主视图：组合扫描入口、覆盖范围提示、面包屑、`Canvas` Treemap、`NSOutlineView` 四时间列与右侧证据检视器。
 public struct SpaceRadarMapView: View {
     @State private var ownedViewModel: RadarViewModel
@@ -520,9 +531,9 @@ public struct SpaceRadarMapView: View {
     private func splitMap(_ root: RadarTreeNode) -> some View {
         HSplitView {
             mapAndOutline(root)
-                .frame(minWidth: mode == .example ? 440 : 480)
+                .frame(minWidth: 480)
             evidenceInspector(for: viewModel.selectedNode)
-            .frame(minWidth: mode == .example ? 260 : 270, idealWidth: 300, maxWidth: 360)
+            .frame(minWidth: 270, idealWidth: 300, maxWidth: 360)
         }
     }
 
@@ -547,7 +558,7 @@ public struct SpaceRadarMapView: View {
                 onSelectNode: { viewModel.selectNode(id: $0) },
                 onDrillDown: { viewModel.drillDown(to: $0) }
             )
-            .frame(minHeight: mode == .example ? 190 : 220)
+            .frame(minHeight: 220)
 
             RadarOutlineViewRepresentable(
                 rootNode: root,
@@ -559,7 +570,7 @@ public struct SpaceRadarMapView: View {
                 allowsQuickLook: mode.allowsFileActions,
                 lastTimestamp: lastTimestamp
             )
-            .frame(minHeight: mode == .example ? 150 : 200)
+            .frame(minHeight: 200)
         }
     }
 
@@ -567,7 +578,7 @@ public struct SpaceRadarMapView: View {
         mode == .selectedDirectory ? .currentObservation : .firstSeen
     }
 
-    /// 仅真实选定目录的窄版可展开只读证据；示例仍保留原有名称提示。
+    /// 仅真实选定目录的窄版可展开只读证据。
     func compactEvidenceSelection(at width: CGFloat) -> RadarTreeNode? {
         guard mode == .selectedDirectory, !mode.showsSideInspector(at: width), width.isFinite, width > 0,
               let root = viewModel.currentRootNode, let selection = viewModel.selectedNodeID else { return nil }
@@ -665,22 +676,14 @@ public struct SpaceRadarMapView: View {
 
     private var emptyContent: some View {
         let selectedPresentation = selectedDirectoryEntryPresentation
-        let title = if mode == .example {
-            isEnglish ? "No Example Items" : "没有示例条目"
-        } else if mode == .selectedDirectory {
-            selectedPresentation.emptyTitle
-        } else {
-            isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果"
-        }
-        let description = if mode == .example {
-            isEnglish ? "No disk was scanned." : "没有执行磁盘扫描。"
-        } else if mode == .selectedDirectory {
-            selectedPresentation.emptyDescription
-        } else {
-            isEnglish
+        let title = mode == .selectedDirectory
+            ? selectedPresentation.emptyTitle
+            : (isEnglish ? "No Scan Loaded" : "尚未加载空间扫描结果")
+        let description = mode == .selectedDirectory
+            ? selectedPresentation.emptyDescription
+            : (isEnglish
                 ? "Choose a directory to run a read-only scan and inspect the Treemap, 4-timestamp outline tree, and Quick Look safety gate."
-                : "请点击上方“选择目录只读扫描”发起扫描，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。"
-        }
+                : "请点击上方“选择目录只读扫描”发起扫描，将在此展示交互式空间 Treemap、四时间目录树与安全证据检视器。")
         return ContentUnavailableView(title, systemImage: "square.grid.3x3.topleft.filled", description: Text(description))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

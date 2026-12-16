@@ -8,7 +8,6 @@ import SwiftUI
 /// 仅渲染调用方提供的归属证据。未接入应用发现，也不派发任何文件操作。
 enum UninstallPreviewSnapshot: Equatable {
     case unavailable
-    case example([Application])
     case unverified([Application])
 
     struct Application: Identifiable, Equatable {
@@ -39,7 +38,7 @@ enum UninstallPreviewSnapshot: Equatable {
         let provided: [Application]
         switch self {
         case .unavailable: return []
-        case let .example(apps), let .unverified(apps): provided = apps
+        case let .unverified(apps): provided = apps
         }
         // 同一个检视标记不能代表多个安装，拒绝冲突而不是随便选一份证据。
         let appearances = provided.reduce(into: [UUID: Int]()) { $0[$1.id, default: 0] += 1 }
@@ -55,8 +54,6 @@ enum UninstallPreviewSnapshot: Equatable {
         switch self {
         case .unavailable:
             isEnglish ? "No app observations are available." : "没有可用的应用观测。"
-        case .example:
-            isEnglish ? "Example only. These are not your installed apps." : "仅供演示，不是这台电脑已安装的应用。"
         case .unverified:
             isEnglish ? "Provided observations are unverified and may be incomplete." : "所提供的观测未经核实，可能不完整。"
         }

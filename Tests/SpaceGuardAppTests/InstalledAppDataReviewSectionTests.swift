@@ -119,15 +119,6 @@ final class InstalledAppDataReviewSectionTests: XCTestCase {
         defer { window.close() }
         window.contentView = host
         host.layoutSubtreeIfNeeded()
-        func picker(_ node: NSView) -> NSSegmentedControl? {
-            if let segments = node as? NSSegmentedControl, segments.segmentCount == 2,
-               segments.label(forSegment: 1) == "Local cache names" { return segments }
-            return node.subviews.lazy.compactMap { picker($0) }.first
-        }
-        let control = try XCTUnwrap(picker(host))
-        control.selectedSegment = 1
-        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(control.action), to: control.target, from: control))
-        try await Task.sleep(for: .milliseconds(60))
         let root = home.appendingPathComponent("Library/Caches", isDirectory: true)
         for _ in 0..<2 {
             preview.app.choose(app)
