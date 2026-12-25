@@ -481,6 +481,7 @@ struct InstalledAppsUninstallPage: View {
     @State private var catalogController: InstalledAppsListController
     @State private var detailController: SelectedLocalAppPreviewController
     @State private var uninstall: SingleAppUninstallController
+    @State private var completeSession: AppCompleteUninstallSession
     @State private var panel: NSOpenPanel?
     @State private var recovery = UninstallAccessRecovery()
     private let ruleCacheReader: SelectedAppRuleCacheDetails.Reader?
@@ -489,11 +490,13 @@ struct InstalledAppsUninstallPage: View {
         catalogController: InstalledAppsListController = InstalledAppsListController(),
         detailController: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
         uninstall: SingleAppUninstallController = SingleAppUninstallController(),
+        completeSession: AppCompleteUninstallSession = AppCompleteUninstallSession(),
         ruleCacheReader: SelectedAppRuleCacheDetails.Reader? = nil
     ) {
         _catalogController = State(initialValue: catalogController)
         _detailController = State(initialValue: detailController)
         _uninstall = State(initialValue: uninstall)
+        _completeSession = State(initialValue: completeSession)
         self.ruleCacheReader = ruleCacheReader
     }
 
@@ -539,6 +542,12 @@ struct InstalledAppsUninstallPage: View {
         .task {
             await catalogController.loadIfNeeded()?.value
         }
+        .onChange(of: completeSession.phase) { _, phase in
+            if phase == .finished, let report = completeSession.report, report.appBundleMoved {
+                catalogController.removeItem(atPath: report.appPath)
+                catalogController.selectedCatalogItem = nil
+            }
+        }
         .onChange(of: uninstall.outcome) { _, outcome in
             if outcome == .movedToSystemTrash, let item = catalogController.selectedCatalogItem {
                 catalogController.removeItem(atPath: item.entry.path)
@@ -554,6 +563,7 @@ struct InstalledAppsUninstallPage: View {
             recovery.cancel()
             catalogController.cancelLoading()
             uninstall.invalidate()
+            completeSession.reset()
             let active = panel
             panel = nil
             active?.cancel(nil)
@@ -578,8 +588,8 @@ struct InstalledAppsUninstallPage: View {
                         ProgressView().controlSize(.small)
                     }
                 }
-                Text(word("自动扫描 /Applications 与 ~/Applications 直属应用；点击任意应用查看详情、缓存线索与卸载选项。",
-                          "Automatically lists apps in /Applications and ~/Applications. Select an app to view details, cache clues, and uninstall options."))
+                Text(word("自动扫描 /Applications 与 ~/Applications（含一级子目录）应用；选中后自动发现全部关联缓存与配置，一键彻底卸载。",
+                          "Automatically lists apps in /Applications and ~/Applications (including top-level subfolders). Select any app to inspect all caches & data and uninstall cleanly."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -587,13 +597,14 @@ struct InstalledAppsUninstallPage: View {
             Button(word("刷新列表", "Refresh")) {
                 recovery.cancel()
                 if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
+                completeSession.reset()
                 catalogController.cacheSelection = ManualCacheSelection()
                 catalogController.reload()
             }
-            .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
+            .disabled(catalogController.phase == .loading || uninstall.isSubmitting || completeSession.isBusy)
 
             Button(word("选择其他位置…", "Choose Other Location…"), action: pickCustomApp)
-                .disabled(panel != nil || uninstall.isSubmitting)
+                .disabled(panel != nil || uninstall.isSubmitting || completeSession.isBusy)
         }
     }
 
@@ -832,8 +843,12 @@ struct InstalledAppsUninstallPage: View {
 
     private var detailPanel: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if case .reading = detailController.phase {
+            VStack(alignment: .leading, spacing: 12) {
+                if completeSession.phase == .finished, let report = completeSession.report {
+                    completeUninstallReportView(report)
+                } else if let selectedItem = catalogController.selectedCatalogItem {
+                    completeUninstallDetailView(for: selectedItem)
+                } else if case .reading = detailController.phase {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(word("正在读取应用详情与关联线索…", "Loading app details…"))
@@ -844,22 +859,19 @@ struct InstalledAppsUninstallPage: View {
                         }
                     }
                 } else if case .unavailable = detailController.phase {
-                    Text(catalogController.selectedCatalogItem != nil
-                         ? word("所选路径的应用副本已变化或无法核实，已禁用卸载。请点击「刷新列表」后重新选择。",
-                                "The app copy at this path has changed or could not be verified. Uninstall is disabled. Refresh the list and select it again.")
-                         : word("无法核实该应用包的本地范围或读取必要信息。",
-                                "Could not verify the local bundle or read its required info."))
-                        .foregroundStyle(catalogController.selectedCatalogItem != nil ? .orange : .secondary)
+                    Text(word("无法核实该应用包的本地范围或读取必要信息。",
+                              "Could not verify the local bundle or read its required info."))
+                        .foregroundStyle(.secondary)
                 } else if let info = detailController.appInfo {
                     detailContent(info)
                 } else if uninstall.outcome == .movedToSystemTrash {
                     removalReport
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(word("选择左侧应用查看详情", "Select an app from the list"))
+                        Text(word("选择左侧应用查看全部关联缓存并卸载", "Select an app to inspect all caches and uninstall"))
                             .font(.headline)
-                        Text(word("应用列表已自动加载，无需手动弹窗挑选。点击任意应用可查看版本、上次打开记录、同名缓存线索及卸载按钮。",
-                                  "Your apps are loaded automatically. Click any app to inspect its version, last recorded open, matching cache clue, and uninstall button."))
+                        Text(word("应用列表已自动加载。点击任意应用将自动扫描缓存、日志、偏好设置、Application Support 与容器，默认勾选所有可安全清理项，一键移入系统废纸篓。",
+                                  "Your apps are loaded automatically. Select any app to scan caches, logs, preferences, Application Support, and containers, then move them to Trash."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -867,6 +879,385 @@ struct InstalledAppsUninstallPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder
+    private func completeUninstallDetailView(for item: InstalledAppListItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 应用顶部概览卡片
+            HStack(alignment: .center, spacing: 12) {
+                InstalledAppRowIcon(entry: item.entry)
+                    .id(item.entry.installation)
+                    .scaleEffect(1.25)
+                    .frame(width: 44, height: 44)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(verbatim: item.entry.info.name)
+                            .font(.title3.bold())
+                        if let version = item.entry.info.version {
+                            Text(verbatim: version)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        statusBadges(for: item)
+                    }
+                    Text(verbatim: item.entry.info.bundleID)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Text(verbatim: item.entry.path)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                Button(word("在访达中显示", "Reveal in Finder")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.entry.path)])
+                }
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 16) {
+                Text(verbatim: item.lastUseRow.label(isEnglish: isEnglish))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let appBytes = completeSession.scanResult?.appAllocatedBytes {
+                    Text(word("本体占用：\(formatBytes(appBytes))", "App bundle: \(formatBytes(appBytes))"))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(word("检测到同 Bundle ID 的其他副本，为避免误伤，关联共享数据已自动锁定保留。",
+                              "Another copy with this Bundle ID exists. Shared data is automatically locked to prevent data loss."))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button(word("只看这些副本", "Show Copies")) {
+                        catalogController.duplicateFocusBundleID = item.entry.info.bundleID
+                    }
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let quitError = completeSession.quitFailedMessage {
+                Text(verbatim: quitError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            switch completeSession.phase {
+            case .scanning:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(word("正在深度扫描关联缓存、日志、偏好设置与容器…",
+                              "Scanning associated caches, logs, preferences, and containers…"))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+
+            case .quittingApp:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(word("正在优雅退出运行中的应用…", "Quitting running app…"))
+                }
+                .padding(.vertical, 8)
+
+            case .uninstalling:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(word("正在将应用本体及所选关联缓存移入系统废纸篓…",
+                              "Moving app bundle and selected caches/data to Trash…"))
+                }
+                .padding(.vertical, 8)
+
+            case .ready, .confirming:
+                if let result = completeSession.scanResult {
+                    completeArtifactsSection(result: result, item: item)
+                    completeUninstallActionSection(result: result, item: item)
+                }
+
+            case let .failed(message):
+                Text(verbatim: message)
+                    .foregroundStyle(.red)
+
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func completeArtifactsSection(result: AppUninstallScanResult, item: InstalledAppListItem) -> some View {
+        let grouped = AppUninstallArtifactCategory.allCases.compactMap { category -> (AppUninstallArtifactCategory, [AppUninstallArtifact])? in
+            let list = result.artifacts.filter { $0.category == category }
+            return list.isEmpty ? nil : (category, list)
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(word("关联缓存与数据（共发现 \(result.artifacts.count) 项）",
+                          "Associated Caches & Data (\(result.artifacts.count) found)"))
+                    .font(.headline)
+                Spacer()
+                if completeSession.selectableArtifactsCount > 0, completeSession.phase == .ready {
+                    Button(word("全选可清理项", "Select All")) {
+                        completeSession.setAllSelectable(true)
+                    }
+                    .controlSize(.small)
+                    Button(word("全不选", "Deselect All")) {
+                        completeSession.setAllSelectable(false)
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if grouped.isEmpty {
+                Text(word("未在 ~/Library 标准目录发现额外缓存或配置文件；卸载将仅移除应用本体。",
+                          "No additional caches or configuration files were found in ~/Library; uninstall will remove the app bundle only."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                ForEach(grouped, id: \.0) { category, list in
+                    artifactGroupBox(category: category, items: list)
+                }
+            }
+        }
+    }
+
+    private func artifactGroupBox(category: AppUninstallArtifactCategory, items: [AppUninstallArtifact]) -> some View {
+        let selectable = items.filter(\.isSelectable)
+        let allSelected = !selectable.isEmpty && selectable.allSatisfy { completeSession.selectedArtifactIDs.contains($0.id) }
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(items) { artifact in
+                    HStack(alignment: .top, spacing: 8) {
+                        if artifact.isSelectable {
+                            Toggle(isOn: Binding(
+                                get: { completeSession.selectedArtifactIDs.contains(artifact.id) },
+                                set: { completeSession.setSelected(artifact.id, isSelected: $0) }
+                            )) {
+                                EmptyView()
+                            }
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+                            .disabled(completeSession.phase != .ready)
+                        } else {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.orange)
+                                .frame(width: 16)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(verbatim: artifact.displayName)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(verbatim: artifact.allocatedBytes.map(formatBytes) ?? word("大小未知", "Unknown"))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(verbatim: artifact.path)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(artifact.path)
+                            switch artifact.protection {
+                            case .none:
+                                Text(verbatim: artifact.reason)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            case let .denylistProtected(reason):
+                                Text(word("红线保护已锁定：\(reason)", "Protected: \(reason)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            case let .sharedConflict(reason):
+                                Text(word("共享冲突已锁定：\(reason)", "Shared conflict: \(reason)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            case .permissionDenied:
+                                Text(word("权限不足已锁定", "Permission denied"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    if artifact.id != items.last?.id {
+                        Divider()
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack {
+                Text(verbatim: category.title(isEnglish: isEnglish))
+                    .font(.subheadline.weight(.semibold))
+                Text("(\(items.count))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !selectable.isEmpty, completeSession.phase == .ready {
+                    Button(allSelected ? word("取消本组", "Uncheck Group") : word("全选本组", "Check Group")) {
+                        completeSession.setCategorySelected(category, isSelected: !allSelected)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func completeUninstallActionSection(result: AppUninstallScanResult, item: InstalledAppListItem) -> some View {
+        let totalCount = 1 + completeSession.selectedArtifactsCount
+        let totalBytes = completeSession.estimatedTotalSelectedBytes
+
+        Divider()
+        if item.isCurrentApp {
+            Text(word("这是当前正在运行的 SpaceGuard 应用，受保护不可卸载。",
+                      "This is the currently running SpaceGuard app and cannot be uninstalled here."))
+                .foregroundStyle(.secondary)
+        } else if item.isSystemProtected {
+            Text(word("这是系统内置应用（com.apple.*），受保护不可卸载。",
+                      "This is a system app (com.apple.*) and is protected from uninstall."))
+                .foregroundStyle(.secondary)
+        } else if completeSession.phase == .confirming {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(word("确认彻底卸载「\(result.appName)」？", "Confirm uninstalling \"\(result.appName)\"?"))
+                    .font(.headline)
+                Text(word("共 \(totalCount) 项（应用本体 + \(completeSession.selectedArtifactsCount) 项关联缓存与配置），预计清理 \(formatBytes(totalBytes))。将直接移入系统废纸篓，不提供应用内撤销。",
+                          "\(totalCount) item(s) total (app bundle + \(completeSession.selectedArtifactsCount) associated caches/data), estimated \(formatBytes(totalBytes)). Items will be moved to macOS Trash with no in-app undo."))
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                if item.isRunning {
+                    Text(word("该应用当前正在运行，确认后将先自动退出该应用再执行卸载。",
+                              "This app is currently running and will be quit gracefully before uninstalling."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Button(word("取消", "Cancel")) {
+                        completeSession.cancelConfirmation()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    Button(word("确认移入废纸篓", "Confirm Move to Trash"), role: .destructive) {
+                        completeSession.confirmAndUninstall(isRunning: item.isRunning)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                }
+            }
+            .padding(12)
+            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        } else {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(word("已选 \(totalCount) 项（本体 + \(completeSession.selectedArtifactsCount) 项关联缓存与数据）",
+                              "Selected \(totalCount) item(s) (app + \(completeSession.selectedArtifactsCount) associated item(s))"))
+                        .font(.callout.weight(.medium))
+                    Text(word("预计清理体积：\(formatBytes(totalBytes)) · 直接移入系统废纸篓",
+                              "Estimated size: \(formatBytes(totalBytes)) · Moves directly to Trash"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(
+                    item.isRunning
+                        ? word("退出并彻底卸载…", "Quit & Uninstall…")
+                        : word("一键彻底卸载…", "Uninstall Completely…"),
+                    role: .destructive
+                ) {
+                    completeSession.requestConfirmation()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+        }
+    }
+
+    private func completeUninstallReportView(_ report: AppUninstallExecutionReport) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: report.failedOrSkippedResults.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(report.failedOrSkippedResults.isEmpty ? .green : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(word("「\(report.appName)」卸载完成", "Finished uninstalling \"\(report.appName)\""))
+                        .font(.headline)
+                    Text(word("已移入废纸篓 \(report.movedCount)/\(report.itemResults.count) 项 · 清理约 \(formatBytes(report.estimatedCleanedBytes))",
+                              "Moved \(report.movedCount)/\(report.itemResults.count) item(s) to Trash · ~\(formatBytes(report.estimatedCleanedBytes))"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(word("刷新列表", "Refresh List")) {
+                    completeSession.reset()
+                    catalogController.reload()
+                }
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+
+            ForEach(report.itemResults) { item in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: item.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(item.succeeded ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.displayName)
+                            .font(.callout.weight(.medium))
+                        Text(verbatim: item.path)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        switch item.outcome {
+                        case .movedToTrash:
+                            Text(word("已移入系统废纸篓", "Moved to Trash"))
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        case let .skipped(reason):
+                            Text(word("已跳过：\(reason)", "Skipped: \(reason)"))
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        case let .failed(reason):
+                            Text(word("失败：\(reason)", "Failed: \(reason)"))
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    Spacer()
+                    if !item.succeeded {
+                        Button(word("在访达中显示", "Reveal")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                Divider()
+            }
+        }
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 
     private func detailContent(_ info: SelectedLocalAppInfo) -> some View {
@@ -1071,14 +1462,16 @@ struct InstalledAppsUninstallPage: View {
     }
 
     private func selectApp(_ item: InstalledAppListItem) {
-        guard !uninstall.isSubmitting else { return }
+        guard !uninstall.isSubmitting, !completeSession.isBusy else { return }
         recovery.cancel()
         catalogController.open(item, detail: detailController, uninstall: uninstall)
+        completeSession.inspect(item: item, allItems: catalogController.items)
     }
 
     private func pickCustomApp() {
-        guard panel == nil, !uninstall.isSubmitting else { return }
+        guard panel == nil, !uninstall.isSubmitting, !completeSession.isBusy else { return }
         uninstall.invalidate()
+        completeSession.reset()
         catalogController.cacheSelection = ManualCacheSelection()
         recovery.cancel()
         let picker = NSOpenPanel()

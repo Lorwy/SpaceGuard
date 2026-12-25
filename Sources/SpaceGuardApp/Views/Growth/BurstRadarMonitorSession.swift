@@ -1,0 +1,627 @@
+import AppKit
+import Combine
+import Foundation
+import Observation
+import SpaceGuardCore
+import SpaceGuardScanner
+
+/// 单个 ≤maxDepth 层目录的暴增/增长监测条目（不含下钻，仅展示与快速定位）。
+struct BurstDirectoryItem: Identifiable, Sendable, Equatable {
+    let id: String
+    let relativePath: String
+    let displayPath: String
+    let depth: Int
+    let deltaBytes: Int64
+    let currentBytes: Int64
+    let isNewDirectory: Bool
+    let isBurstAlert: Bool
+    let isDirectory: Bool
+}
+
+/// 暴增雷达告警历史条目（超过用户设置的暴增阈值时自动记录）。
+struct BurstAlertRecord: Identifiable, Sendable, Equatable {
+    let id: UUID
+    let detectedAt: Date
+    let relativePath: String
+    let displayPath: String
+    let depth: Int
+    let deltaBytes: Int64
+    let isNewDirectory: Bool
+
+    init(
+        id: UUID = UUID(),
+        detectedAt: Date = Date(),
+        relativePath: String,
+        displayPath: String,
+        depth: Int,
+        deltaBytes: Int64,
+        isNewDirectory: Bool
+    ) {
+        self.id = id
+        self.detectedAt = detectedAt
+        self.relativePath = relativePath
+        self.displayPath = displayPath
+        self.depth = depth
+        self.deltaBytes = deltaBytes
+        self.isNewDirectory = isNewDirectory
+    }
+}
+
+/// 实时 `FSEvents` 捕获到的活跃写入目录（已归并至 ≤maxDepth 层）。
+struct HotWriteDirectory: Identifiable, Sendable, Equatable {
+    let id: String
+    let relativePath: String
+    let displayPath: String
+    let eventCount: Int
+    let lastSeenAt: Date
+}
+
+/// 当前快照中的 ≤maxDepth 层大目录占用排行项。
+struct TopDirectoryUsage: Identifiable, Sendable, Equatable {
+    let id: String
+    let relativePath: String
+    let displayPath: String
+    let depth: Int
+    let observedBytes: Int64
+    let isDirectory: Bool
+}
+
+/// 一次快照对比结果摘要（供主窗口、总览页与菜单栏共享投影）。
+struct BurstRadarComparisonSummary: Sendable, Equatable {
+    let baselineAt: Date
+    let latestAt: Date
+    let rootNetBytes: Int64
+    let items: [BurstDirectoryItem]
+    let topUsage: [TopDirectoryUsage]
+    let scannedDepth: Int
+
+    /// 超过暴增阈值的条目。
+    var burstAlerts: [BurstDirectoryItem] {
+        items.filter(\.isBurstAlert)
+    }
+
+    /// 菜单栏与总览卡片使用的前 3 名暴增/增长目录。
+    var topThreeGrowing: [BurstDirectoryItem] {
+        Array(items.prefix(3))
+    }
+}
+
+/// SpaceGuard 1.0 暴增目录雷达监控会话：
+/// - 深度默认 5 层（可在设置页修改 1–8 层），超出层级的增长自动归并到最末层；
+/// - 暴增告警阈值默认 100 MB（可在设置页修改）；
+/// - 结合 `FSEvents` 实时路径热点 + 快速增量快照对比，实时发现暴增目录（不含下钻）。
+@MainActor
+@Observable
+final class BurstRadarMonitorSession {
+    enum Phase: Equatable {
+        case idle
+        case buildingBaseline
+        case monitoring
+        case scanningDelta
+        case paused
+        case failed(String)
+    }
+
+    typealias ScanCapture = @Sendable (VolumeScanTarget, Int, @escaping @Sendable (Int) -> Void) throws -> VolumeScanReport
+
+    let preferences: RadarPreferences
+    private(set) var target: VolumeScanTarget?
+    private(set) var phase: Phase = .idle
+    private(set) var activeDepth: Int
+    private(set) var visitedEntries: Int = 0
+    private(set) var baselineReport: VolumeScanReport?
+    private(set) var latestReport: VolumeScanReport?
+    private(set) var summary: BurstRadarComparisonSummary?
+    private(set) var alertTimeline: [BurstAlertRecord] = []
+    private(set) var hotDirectories: [HotWriteDirectory] = []
+    private(set) var pendingChangeDetected: Bool = false
+    private(set) var eventGapOccurred: Bool = false
+
+    @ObservationIgnored private let supportURL: URL?
+    @ObservationIgnored private let captureScan: ScanCapture
+    @ObservationIgnored private let debounceSeconds: Duration
+    @ObservationIgnored private let minAutoIntervalSeconds: Duration
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var signals: VolumeRootSignals?
+    @ObservationIgnored private var ticker: Task<Void, Never>?
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeSubscriptions = Set<AnyCancellable>()
+    @ObservationIgnored private var firstDirtyAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastDirtyAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastScanFinishedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastScanDuration: Duration = .zero
+    @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
+
+    init(
+        preferences: RadarPreferences = RadarPreferences(),
+        supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        debounceSeconds: Duration = .seconds(10),
+        minAutoIntervalSeconds: Duration = .seconds(30),
+        captureScan: @escaping ScanCapture = { target, depth, progress in
+            try VolumeScan.capture(target, depth: depth, progress: progress)
+        }
+    ) {
+        self.preferences = preferences
+        self.activeDepth = preferences.maxDepth
+        self.supportURL = supportURL
+        self.debounceSeconds = debounceSeconds
+        self.minAutoIntervalSeconds = minAutoIntervalSeconds
+        self.captureScan = captureScan
+    }
+
+    var isRunning: Bool {
+        switch phase {
+        case .buildingBaseline, .monitoring, .scanningDelta, .paused:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+
+    var isBusyScanning: Bool {
+        phase == .buildingBaseline || phase == .scanningDelta
+    }
+
+    /// 设置页中的层级与当前监控基线层级不一致时提示用户可一键按新层级重建基线。
+    var hasPendingDepthChange: Bool {
+        isRunning && activeDepth != preferences.maxDepth
+    }
+
+    /// 供界面展示的友好卷路径（`/System/Volumes/Data` 显示为 `启动盘 (/)`）。
+    var targetDisplayLabel: String {
+        guard let target else { return "未选择卷" }
+        if target.rootPath == VolumeScanTarget.startupData {
+            return "启动盘 · 数据卷 (/)"
+        }
+        return target.rootPath
+    }
+
+    /// 自动选择默认启动盘数据卷（若尚未选定目标卷）。
+    func ensureDefaultVolumeSelected() {
+        guard target == nil else { return }
+        chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+    }
+
+    /// 切换监控目标卷根（若正在监控则先停止）。
+    func chooseVolume(_ url: URL) {
+        if isRunning { stop() }
+        do {
+            target = try VolumeScanTarget.select(url)
+            baselineReport = nil
+            latestReport = nil
+            summary = nil
+            alertTimeline.removeAll()
+            hotDirectories.removeAll()
+            lastAlertDeltaByPath.removeAll()
+            eventGapOccurred = false
+            phase = .idle
+        } catch {
+            target = nil
+            phase = .failed("无法选择该卷：\(error.localizedDescription)")
+        }
+    }
+
+    /// 开始暴增雷达监控（使用设置页当前配置的 `maxDepth`，默认 5 层）。
+    func start() {
+        ensureDefaultVolumeSelected()
+        guard let target else {
+            phase = .failed("未找到可用的本地卷")
+            return
+        }
+        stopInternal(resetData: true)
+        activeDepth = preferences.maxDepth
+        eventGapOccurred = false
+        observeSleepAndTermination()
+        attachSignals(for: target, depth: activeDepth)
+        triggerScan(isBaseline: true)
+    }
+
+    /// 立即执行一次增量复扫（不受自动冷却间隔限制）。
+    func rescanNow() {
+        guard isRunning, !isBusyScanning, phase != .paused else { return }
+        if baselineReport == nil {
+            triggerScan(isBaseline: true)
+        } else {
+            triggerScan(isBaseline: false)
+        }
+    }
+
+    /// 应用设置页最新修改的下沉层级并重建基线。
+    func restartWithUpdatedDepth() {
+        guard target != nil else { return }
+        start()
+    }
+
+    /// 响应设置页暴增阈值调整，实时重新标注当前暴增榜单。
+    func refreshThresholdClassification() {
+        guard let current = latestReport, let baseline = baselineReport, let target else { return }
+        summary = Self.evaluateChanges(
+            current: current,
+            baseline: baseline,
+            thresholdBytes: preferences.burstThresholdBytes,
+            rootPath: target.rootPath
+        )
+    }
+
+    func pause() {
+        guard isRunning, phase != .paused else { return }
+        detachSignals()
+        scanTask?.cancel()
+        scanTask = nil
+        pendingChangeDetected = false
+        firstDirtyAt = nil
+        lastDirtyAt = nil
+        phase = .paused
+    }
+
+    func resume() {
+        guard phase == .paused, let target else { return }
+        attachSignals(for: target, depth: activeDepth)
+        phase = .monitoring
+        if baselineReport == nil {
+            triggerScan(isBaseline: true)
+        }
+    }
+
+    func stop() {
+        stopInternal(resetData: false)
+        phase = .idle
+    }
+
+    func clearAlertTimeline() {
+        alertTimeline.removeAll()
+        lastAlertDeltaByPath.removeAll()
+    }
+
+    // MARK: - 纯确定性对比引擎（供单测直接调用）
+
+    /// 将 `/System/Volumes/Data` 相对路径格式化为用户直观的 macOS 展示路径。
+    static func formatDisplayPath(relativePath: String, rootPath: String) -> String {
+        if relativePath.isEmpty {
+            return rootPath == VolumeScanTarget.startupData ? "/" : rootPath
+        }
+        if rootPath == VolumeScanTarget.startupData {
+            return "/" + relativePath
+        }
+        if rootPath == "/" {
+            return "/" + relativePath
+        }
+        return rootPath + "/" + relativePath
+    }
+
+    /// 对比同一卷同一深度下的当前快照与基线快照，输出暴增目录排行榜与当前大目录排行（全部 ≤ scannedDepth 层）。
+    static func evaluateChanges(
+        current: VolumeScanReport,
+        baseline: VolumeScanReport,
+        thresholdBytes: Int64,
+        rootPath: String
+    ) -> BurstRadarComparisonSummary {
+        var baselineByPath: [String: VolumeScanRow] = [:]
+        baselineByPath.reserveCapacity(baseline.rows.count)
+        for row in baseline.rows {
+            baselineByPath[row.relativePath] = row
+        }
+
+        let currentRootBytes = current.rows.first?.observedBytes ?? 0
+        let baselineRootBytes = baseline.rows.first?.observedBytes ?? 0
+        let rootNetBytes = currentRootBytes - baselineRootBytes
+
+        var changedItems: [BurstDirectoryItem] = []
+        var usageItems: [TopDirectoryUsage] = []
+        usageItems.reserveCapacity(min(current.rows.count, 512))
+
+        for row in current.rows where !row.relativePath.isEmpty {
+            let depth = 1 + row.relativePath.utf8.count(where: { $0 == 47 })
+            guard depth <= current.depth else { continue }
+            let displayPath = formatDisplayPath(relativePath: row.relativePath, rootPath: rootPath)
+
+            if row.observedBytes > 0 {
+                usageItems.append(
+                    TopDirectoryUsage(
+                        id: row.relativePath,
+                        relativePath: row.relativePath,
+                        displayPath: displayPath,
+                        depth: depth,
+                        observedBytes: row.observedBytes,
+                        isDirectory: row.kind == .directory
+                    )
+                )
+            }
+
+            if let prior = baselineByPath[row.relativePath] {
+                let delta = row.observedBytes - prior.observedBytes
+                guard delta > 0 else { continue }
+                changedItems.append(
+                    BurstDirectoryItem(
+                        id: row.relativePath,
+                        relativePath: row.relativePath,
+                        displayPath: displayPath,
+                        depth: depth,
+                        deltaBytes: delta,
+                        currentBytes: row.observedBytes,
+                        isNewDirectory: false,
+                        isBurstAlert: delta >= thresholdBytes,
+                        isDirectory: row.kind == .directory
+                    )
+                )
+            } else if row.observedBytes > 0 {
+                changedItems.append(
+                    BurstDirectoryItem(
+                        id: row.relativePath,
+                        relativePath: row.relativePath,
+                        displayPath: displayPath,
+                        depth: depth,
+                        deltaBytes: row.observedBytes,
+                        currentBytes: row.observedBytes,
+                        isNewDirectory: true,
+                        isBurstAlert: row.observedBytes >= thresholdBytes,
+                        isDirectory: row.kind == .directory
+                    )
+                )
+            }
+        }
+
+        changedItems.sort { lhs, rhs in
+            if lhs.isBurstAlert != rhs.isBurstAlert {
+                return lhs.isBurstAlert
+            }
+            if lhs.deltaBytes != rhs.deltaBytes {
+                return lhs.deltaBytes > rhs.deltaBytes
+            }
+            if lhs.depth != rhs.depth {
+                return lhs.depth > rhs.depth
+            }
+            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        }
+
+        usageItems.sort { lhs, rhs in
+            if lhs.observedBytes != rhs.observedBytes {
+                return lhs.observedBytes > rhs.observedBytes
+            }
+            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        }
+
+        return BurstRadarComparisonSummary(
+            baselineAt: baseline.finishedAt,
+            latestAt: current.finishedAt,
+            rootNetBytes: rootNetBytes,
+            items: changedItems,
+            topUsage: Array(usageItems.prefix(120)),
+            scannedDepth: current.depth
+        )
+    }
+
+    // MARK: - 内部生命周期与调度
+
+    private func stopInternal(resetData: Bool) {
+        generation = UUID()
+        detachSignals()
+        wakeSubscriptions.removeAll()
+        scanTask?.cancel()
+        scanTask = nil
+        pendingChangeDetected = false
+        firstDirtyAt = nil
+        lastDirtyAt = nil
+        visitedEntries = 0
+        if resetData {
+            baselineReport = nil
+            latestReport = nil
+            summary = nil
+            hotDirectories.removeAll()
+            alertTimeline.removeAll()
+            lastAlertDeltaByPath.removeAll()
+        }
+    }
+
+    private func observeSleepAndTermination() {
+        wakeSubscriptions.removeAll()
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.pause() }
+            }
+            .store(in: &wakeSubscriptions)
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.resume() }
+            }
+            .store(in: &wakeSubscriptions)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.stop() }
+            }
+            .store(in: &wakeSubscriptions)
+    }
+
+    private func attachSignals(for target: VolumeScanTarget, depth: Int) {
+        detachSignals()
+        guard let supportURL else { return }
+        signals = try? VolumeRootSignals(target: target, support: supportURL, maxDepth: depth)
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.tick()
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func detachSignals() {
+        ticker?.cancel()
+        ticker = nil
+        signals?.stop()
+        signals = nil
+    }
+
+    private func tick() {
+        guard isRunning, phase != .paused, let target else { return }
+        if let signals {
+            let pulse = signals.take()
+            let hotMap = signals.takeHotPaths()
+            if !hotMap.isEmpty {
+                mergeHotPaths(hotMap, rootPath: target.rootPath)
+            }
+            let now = ContinuousClock.now
+            switch pulse {
+            case .clean:
+                break
+            case .dirty:
+                pendingChangeDetected = true
+                if firstDirtyAt == nil { firstDirtyAt = now }
+                lastDirtyAt = now
+            case .gap:
+                eventGapOccurred = true
+                pendingChangeDetected = true
+                if firstDirtyAt == nil { firstDirtyAt = now }
+                lastDirtyAt = now
+            }
+        }
+
+        guard phase == .monitoring,
+              baselineReport != nil,
+              pendingChangeDetected,
+              let first = firstDirtyAt,
+              let last = lastDirtyAt else {
+            return
+        }
+
+        let now = ContinuousClock.now
+        let settled = (now - last) >= debounceSeconds || (now - first) >= .seconds(45)
+        guard settled else { return }
+
+        let dynamicCooldown = max(minAutoIntervalSeconds, lastScanDuration)
+        if let finished = lastScanFinishedAt, (now - finished) < dynamicCooldown {
+            return
+        }
+
+        pendingChangeDetected = false
+        firstDirtyAt = nil
+        lastDirtyAt = nil
+        triggerScan(isBaseline: false)
+    }
+
+    private func mergeHotPaths(_ counts: [String: Int], rootPath: String) {
+        let now = Date()
+        var byPath = Dictionary(uniqueKeysWithValues: hotDirectories.map { ($0.relativePath, $0) })
+        for (relative, added) in counts {
+            if let existing = byPath[relative] {
+                byPath[relative] = HotWriteDirectory(
+                    id: relative,
+                    relativePath: relative,
+                    displayPath: existing.displayPath,
+                    eventCount: existing.eventCount + added,
+                    lastSeenAt: now
+                )
+            } else {
+                byPath[relative] = HotWriteDirectory(
+                    id: relative,
+                    relativePath: relative,
+                    displayPath: Self.formatDisplayPath(relativePath: relative, rootPath: rootPath),
+                    eventCount: added,
+                    lastSeenAt: now
+                )
+            }
+        }
+        // 只保留最近活跃的前 12 个 ≤maxDepth 层热点目录
+        hotDirectories = byPath.values
+            .sorted { lhs, rhs in
+                if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+                return lhs.eventCount > rhs.eventCount
+            }
+            .prefix(12)
+            .map { $0 }
+    }
+
+    private func triggerScan(isBaseline: Bool) {
+        guard let target else { return }
+        let token = UUID()
+        generation = token
+        let depth = activeDepth
+        visitedEntries = 0
+        phase = isBaseline ? .buildingBaseline : .scanningDelta
+        let started = ContinuousClock.now
+        let capture = captureScan
+
+        scanTask?.cancel()
+        scanTask = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) { [weak self] in
+                try capture(target, depth) { [weak self] count in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == token, self.isBusyScanning else { return }
+                        self.visitedEntries = count
+                    }
+                }
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.scanTask = nil
+            self.lastScanFinishedAt = ContinuousClock.now
+            self.lastScanDuration = ContinuousClock.now - started
+
+            switch result {
+            case let .success(report):
+                self.visitedEntries = report.visited
+                self.latestReport = report
+                if isBaseline || self.baselineReport == nil {
+                    self.baselineReport = report
+                    self.summary = Self.evaluateChanges(
+                        current: report,
+                        baseline: report,
+                        thresholdBytes: self.preferences.burstThresholdBytes,
+                        rootPath: target.rootPath
+                    )
+                } else if let baseline = self.baselineReport {
+                    let evaluated = Self.evaluateChanges(
+                        current: report,
+                        baseline: baseline,
+                        thresholdBytes: self.preferences.burstThresholdBytes,
+                        rootPath: target.rootPath
+                    )
+                    self.summary = evaluated
+                    self.recordNewBurstAlerts(from: evaluated)
+                }
+                self.phase = .monitoring
+
+            case let .failure(error):
+                if case SpaceGuardError.cancelled = error {
+                    self.phase = self.isRunning ? .monitoring : .idle
+                } else {
+                    self.detachSignals()
+                    self.phase = .failed("扫描失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func recordNewBurstAlerts(from evaluated: BurstRadarComparisonSummary) {
+        let stepBytes = max(Int64(10_000_000), preferences.burstThresholdBytes / 4)
+        for item in evaluated.burstAlerts {
+            let previousDelta = lastAlertDeltaByPath[item.relativePath] ?? 0
+            // 首次突破阈值，或较上次告警又新增 ≥ 1/4 阈值时追加一条新告警，避免重复刷屏
+            if previousDelta == 0 || item.deltaBytes >= previousDelta + stepBytes {
+                lastAlertDeltaByPath[item.relativePath] = item.deltaBytes
+                alertTimeline.insert(
+                    BurstAlertRecord(
+                        detectedAt: evaluated.latestAt,
+                        relativePath: item.relativePath,
+                        displayPath: item.displayPath,
+                        depth: item.depth,
+                        deltaBytes: item.deltaBytes,
+                        isNewDirectory: item.isNewDirectory
+                    ),
+                    at: 0
+                )
+            }
+        }
+        if alertTimeline.count > 100 {
+            alertTimeline.removeLast(alertTimeline.count - 100)
+        }
+    }
+}

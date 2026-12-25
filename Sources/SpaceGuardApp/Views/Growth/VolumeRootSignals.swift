@@ -12,14 +12,33 @@ final class VolumeRootSignals {
     private final class Inbox: @unchecked Sendable {
         private let lock = NSLock()
         private var pending = Pulse.clean
+        private var hotCounts: [String: Int] = [:]
         private var stopped = false
         let privateRoots: [PrivateRoot]
+        let rootPath: String
+        let maxDepth: Int
 
-        init(_ roots: [PrivateRoot]) { privateRoots = roots }
+        init(_ roots: [PrivateRoot], rootPath: String, maxDepth: Int) {
+            self.privateRoots = roots
+            self.rootPath = rootPath
+            self.maxDepth = max(1, maxDepth)
+        }
 
         func offer(_ value: Pulse) {
             lock.withLock {
                 if !stopped, pending != .gap { pending = value }
+            }
+        }
+
+        func recordHotPaths(_ paths: [String]) {
+            guard !paths.isEmpty else { return }
+            lock.withLock {
+                guard !stopped else { return }
+                for path in paths {
+                    if hotCounts[path] != nil || hotCounts.count < 256 {
+                        hotCounts[path, default: 0] += 1
+                    }
+                }
             }
         }
 
@@ -30,7 +49,20 @@ final class VolumeRootSignals {
             }
         }
 
-        func close() { lock.withLock { stopped = true; pending = .clean } }
+        func takeHotPaths() -> [String: Int] {
+            lock.withLock {
+                defer { hotCounts.removeAll(keepingCapacity: true) }
+                return hotCounts
+            }
+        }
+
+        func close() {
+            lock.withLock {
+                stopped = true
+                pending = .clean
+                hotCounts.removeAll()
+            }
+        }
     }
 
     /// 同一个私有目录的后代才排除；同名兄弟、根自身变更与身份不明一律触发复核。
@@ -88,7 +120,7 @@ final class VolumeRootSignals {
         return UUID(uuidString: value as String)
     }
 
-    init(target: VolumeScanTarget, support: URL) throws {
+    init(target: VolumeScanTarget, support: URL, maxDepth: Int = 5) throws {
         let error = SpaceGuardError.invalidPath(path: "", reason: "Cannot start volume monitor")
         guard let id = UInt32(exactly: target.rootIdentity.volumeID), target.volumeUUID != nil, id != 0 else { throw error }
         self.target = target
@@ -96,7 +128,7 @@ final class VolumeRootSignals {
         let roots = [DiskDepthHistory.directoryName, "SpaceGuard-GrowthHistory"].compactMap {
             PrivateRoot(support.appendingPathComponent($0, isDirectory: true), target: target)
         }
-        inbox = Inbox(roots)
+        inbox = Inbox(roots, rootPath: target.rootPath, maxDepth: maxDepth)
         guard (try? VolumeScanTarget.select(URL(fileURLWithPath: target.rootPath, isDirectory: true))) == target else { throw error }
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(inbox).toOpaque(),
             retain: { pointer in
@@ -128,6 +160,45 @@ final class VolumeRootSignals {
 
     func take() -> Pulse { inbox.take() }
 
+    /// 取出并清空本轮 `FSEvents` 捕获并归并至 `maxDepth` 层内的活跃写入目录计数。
+    func takeHotPaths() -> [String: Int] { inbox.takeHotPaths() }
+
+    /// 将原始事件相对/绝对路径按卷根截断归并至最多 `maxDepth` 层（例如 5 层以下归入第 5 层目录）。
+    static func rollUpPath(_ rawPath: String, rootPath: String, maxDepth: Int) -> String? {
+        guard maxDepth >= 1 else { return nil }
+        var normalized = rawPath
+        let dataPrefix = VolumeScanTarget.startupData + "/"
+        if rootPath == VolumeScanTarget.startupData {
+            if normalized.hasPrefix(dataPrefix) {
+                normalized = String(normalized.dropFirst(dataPrefix.count))
+            } else if normalized == VolumeScanTarget.startupData {
+                return nil
+            }
+        } else {
+            let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
+            if normalized.hasPrefix(rootPrefix) {
+                normalized = String(normalized.dropFirst(rootPrefix.count))
+            } else if normalized == rootPath {
+                return nil
+            }
+        }
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { $0 != "." && $0 != ".." }
+        guard !segments.isEmpty else { return nil }
+        // 若事件路径看起来指向具体文件（且不是单段顶层项），向上归并到其父目录后再截断至 maxDepth 层。
+        let dirSegments: [String]
+        if segments.count > maxDepth {
+            dirSegments = Array(segments.prefix(maxDepth))
+        } else if segments.count >= 2 {
+            dirSegments = Array(segments.dropLast())
+        } else {
+            dirSegments = segments
+        }
+        guard !dirSegments.isEmpty else { return nil }
+        return dirSegments.joined(separator: "/")
+    }
+
     func stop() {
         inbox.close()
         guard let value = stream else { return }
@@ -149,17 +220,26 @@ final class VolumeRootSignals {
             kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged |
             kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)
         var dirty = false
+        var rolledPaths: [String] = []
         var left = 128 * 1_024
         for i in 0..<count {
             guard flags[i] & lost == 0 else { inbox.offer(.gap); return }
-            if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 || dirty { continue }
+            if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
             guard let pointer = paths[i] else { inbox.offer(.gap); return }
             let length = strnlen(pointer, 4_097)
             guard length <= 4_096, length <= left else { inbox.offer(.gap); return }
             left -= length
             let bytes = UnsafeRawBufferPointer(start: pointer, count: length)
-            if !inbox.privateRoots.contains(where: { $0.excludes(bytes) }) { dirty = true }
+            if !inbox.privateRoots.contains(where: { $0.excludes(bytes) }) {
+                dirty = true
+                if rolledPaths.count < 128,
+                   let pathText = String(bytes: bytes, encoding: .utf8),
+                   let rolled = VolumeRootSignals.rollUpPath(pathText, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth) {
+                    rolledPaths.append(rolled)
+                }
+            }
         }
+        if !rolledPaths.isEmpty { inbox.recordHotPaths(rolledPaths) }
         if dirty { inbox.offer(.dirty) }
     }
 }

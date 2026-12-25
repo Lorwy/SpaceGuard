@@ -1,7 +1,7 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// SpaceGuard 主窗口：NavigationSplitView 7 视图骨架 + 只读详情占位与 FDA 引导。
+/// SpaceGuard 1.0 主窗口：精简为总览、暴增雷达（≤5 层，可在设置页调整）与软件彻底卸载。
 struct MainWindowView: View {
     @Bindable var shellState: AppShellState
 
@@ -13,6 +13,7 @@ struct MainWindowView: View {
         OverviewPage(
             monitor: shellState.directoryMonitor,
             volumeGrowth: shellState.volumeGrowth,
+            burstRadar: shellState.burstRadar,
             fdaChecker: shellState.fdaChecker,
             localization: localization,
             capacitySummary: shellState.sentinelState.capacitySummary,
@@ -26,7 +27,7 @@ struct MainWindowView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(shellState: shellState)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 290)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 260)
         } detail: {
             Group {
                 switch shellState.selectedDestination {
@@ -35,11 +36,12 @@ struct MainWindowView: View {
                 case .radar:
                     SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
-                    GrowthHistoryPage(
-                        monitor: shellState.directoryMonitor,
+                    BurstRadarView(
+                        session: shellState.burstRadar,
                         fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    ).environment(shellState.volumeGrowth)
+                        localization: localization,
+                        onOpenSettings: { shellState.isShowingSettings = true }
+                    )
                 case .clean:
                     CleanHostPage(
                         fdaChecker: shellState.fdaChecker,

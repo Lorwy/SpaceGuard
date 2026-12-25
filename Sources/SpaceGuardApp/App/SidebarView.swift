@@ -10,8 +10,9 @@ struct SidebarView: View {
     }
 
     var body: some View {
+        let isEnglish = localization.effectiveLocaleIdentifier.hasPrefix("en")
         VStack(spacing: 0) {
-            List(AppDestination.allCases, selection: Binding(
+            List(AppDestination.v1SidebarDestinations, selection: Binding(
                 get: { shellState.selectedDestination },
                 set: { destination in
                     if let destination {
@@ -19,7 +20,7 @@ struct SidebarView: View {
                     }
                 }
             )) { destination in
-                Label(localization.text(destination.titleKey), systemImage: destination.symbolName)
+                Label(destination.v1DisplayTitle(isEnglish: isEnglish), systemImage: destination.symbolName)
                     .tag(destination)
             }
             .listStyle(.sidebar)

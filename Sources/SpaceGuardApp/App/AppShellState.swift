@@ -14,6 +14,27 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
 
     var id: String { rawValue }
 
+    /// SpaceGuard 1.0 主窗口精简侧边栏入口（聚焦总览、暴增雷达与软件彻底卸载）。
+    static let v1SidebarDestinations: [AppDestination] = [
+        .overview,
+        .growth,
+        .uninstall
+    ]
+
+    /// 1.0 侧边栏展示标题。
+    func v1DisplayTitle(isEnglish: Bool) -> String {
+        switch self {
+        case .overview:
+            return isEnglish ? "Overview" : "总览"
+        case .growth:
+            return isEnglish ? "Burst Radar" : "暴增雷达"
+        case .uninstall:
+            return isEnglish ? "App Uninstaller" : "软件卸载"
+        default:
+            return rawValue
+        }
+    }
+
     /// 导航标题多语言 Key。
     var titleKey: String { "nav.\(rawValue).title" }
 
@@ -132,6 +153,8 @@ struct MenuBarSentinelState: Sendable, Hashable {
 @MainActor
 @Observable
 final class AppShellState {
+    let radarPreferences: RadarPreferences
+    let burstRadar: BurstRadarMonitorSession
     let volumeGrowth: VolumeGrowthSession
     let directoryMonitor: SelectedDirectoryMonitor
     var selectedDestination: AppDestination
@@ -142,6 +165,8 @@ final class AppShellState {
     private var didTriggerLaunchResume = false
 
     init(
+        radarPreferences: RadarPreferences = RadarPreferences(),
+        burstRadar: BurstRadarMonitorSession? = nil,
         directoryMonitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         volumeGrowth: VolumeGrowthSession = VolumeGrowthSession(),
         selectedDestination: AppDestination = .overview,
@@ -150,6 +175,8 @@ final class AppShellState {
         localization: LocalizationController = LocalizationController(),
         fdaChecker: FDAChecker = FDAChecker()
     ) {
+        self.radarPreferences = radarPreferences
+        self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
         self.directoryMonitor = directoryMonitor
         self.volumeGrowth = volumeGrowth
         self.selectedDestination = selectedDestination

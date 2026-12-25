@@ -64,7 +64,66 @@ struct SettingsView: View {
             switch selectedTab {
             case .general:
                 Form {
-                    Section {
+                    Section(isEnglish ? "Burst Radar Monitoring" : "暴增雷达监控") {
+                        Stepper(
+                            value: Binding(
+                                get: { shellState.radarPreferences.maxDepth },
+                                set: { shellState.radarPreferences.maxDepth = $0 }
+                            ),
+                            in: RadarPreferences.allowedDepthRange
+                        ) {
+                            HStack {
+                                Text(isEnglish ? "Max scan depth from root" : "根目录最大下沉层级")
+                                Spacer()
+                                Text(isEnglish
+                                     ? "\(shellState.radarPreferences.maxDepth) levels"
+                                     : "最多 \(shellState.radarPreferences.maxDepth) 层")
+                                    .font(.body.monospacedDigit().weight(.medium))
+                            }
+                        }
+
+                        Text(isEnglish
+                             ? "Default is 5 levels. Growth deeper than this limit rolls up automatically into the deepest tracked folder."
+                             : "默认 5 层；超过该深度的所有增量会自动归并到最末层目录，无需手动下钻。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Stepper(
+                            value: Binding(
+                                get: { shellState.radarPreferences.burstThresholdMB },
+                                set: { newValue in
+                                    shellState.radarPreferences.burstThresholdMB = newValue
+                                    shellState.burstRadar.refreshThresholdClassification()
+                                }
+                            ),
+                            in: RadarPreferences.allowedBurstThresholdMBRange,
+                            step: 50
+                        ) {
+                            HStack {
+                                Text(isEnglish ? "Burst alert threshold" : "暴增告警阈值")
+                                Spacer()
+                                Text("\(shellState.radarPreferences.burstThresholdMB) MB")
+                                    .font(.body.monospacedDigit().weight(.medium))
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(isEnglish ? "Quick presets:" : "常用阈值：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(RadarPreferences.presetThresholdMBs, id: \.self) { mb in
+                                Button(mb >= 1024 ? "1 GB" : "\(mb) MB") {
+                                    shellState.radarPreferences.burstThresholdMB = mb
+                                    shellState.burstRadar.refreshThresholdClassification()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(shellState.radarPreferences.burstThresholdMB == mb ? .accentColor : nil)
+                            }
+                        }
+                    }
+
+                    Section(isEnglish ? "Language" : "界面语言") {
                         Picker(
                             localization.text("settings.language.label"),
                             selection: Binding(

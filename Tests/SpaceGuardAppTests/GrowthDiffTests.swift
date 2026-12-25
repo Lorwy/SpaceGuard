@@ -979,7 +979,7 @@ final class GrowthDiffTests: XCTestCase {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
 
-        let modes = ["Monitor", "Local snapshots"]
+        let modes = ["Growing & Burst", "Burst Alerts (0)", "Top Usage (≤5 levels)"]
         XCTAssertEqual(selectedSegmentIndex(in: host, groupLabels: modes), 0)
 
         state.navigate(to: .radar)

@@ -189,58 +189,81 @@ package struct LocalInstalledAppCatalog: Sendable {
                     if name == "." || name == ".." || name.hasPrefix(".") {
                         continue
                     }
-                    guard name.count > 4, name.lowercased().hasSuffix(".app") else {
-                        continue
-                    }
-                    if visitedInRoot >= maxEntriesPerRoot {
-                        wasTruncated = true
-                        rootIssues.append(RootIssue(rootPath: normalizedRoot, reason: .truncated))
-                        break
-                    }
-                    visitedInRoot += 1
-
-                    var initial = stat()
-                    guard fstatat(rootFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
-                        skippedCount += 1
-                        continue
-                    }
-                    guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
-                        skippedCount += 1
-                        if let reference = Self.verifiedReference(parentFD: rootFD, parent: rootIdentity,
-                                                                 root: normalizedRoot, name: name, initial: initial) {
-                            skippedReferences.insert(reference)
+                    if name.count > 4, name.lowercased().hasSuffix(".app") {
+                        if visitedInRoot >= maxEntriesPerRoot {
+                            wasTruncated = true
+                            rootIssues.append(RootIssue(rootPath: normalizedRoot, reason: .truncated))
+                            break
                         }
-                        continue
-                    }
-
-                    let appPath = normalizedRoot + "/" + name
-                    let pathKey = Data(appPath.utf8)
-                    guard !seenPaths.contains(pathKey) else {
-                        continue
-                    }
-
-                    let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
-                    guard let observed = try? PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL) else {
-                        skippedCount += 1
-                        continue
-                    }
-                    // 核对 fstatat 观察到的目录身份与句柄绑定读取结果完全一致，防替换竞态。
-                    guard observed.installation.isValid,
-                          observed.installation.volumeID == entryIdentity.volumeID,
-                          observed.installation.fileID == entryIdentity.fileID else {
-                        skippedCount += 1
-                        continue
-                    }
-
-                    seenPaths.insert(pathKey)
-                    entries.append(
-                        Entry(
-                            path: appPath,
+                        visitedInRoot += 1
+                        Self.inspectAppCandidate(
+                            name: name,
+                            parentFD: rootFD,
+                            parentIdentity: rootIdentity,
+                            parentPath: normalizedRoot,
                             rootPath: normalizedRoot,
-                            info: observed.info,
-                            installation: observed.installation
+                            seenPaths: &seenPaths,
+                            entries: &entries,
+                            skippedCount: &skippedCount,
+                            skippedReferences: &skippedReferences
                         )
-                    )
+                        continue
+                    }
+
+                    // 支持扫描应用根目录下一级普通子目录（例如 /Applications/Setapp 或厂商文件夹），
+                    // 严格不跟随符号链接、不进入 .app 内部，也不继续更深递归。
+                    var subStat = stat()
+                    guard fstatat(rootFD, name, &subStat, AT_SYMLINK_NOFOLLOW) == 0,
+                          let subIdentity = Self.directDirectoryIdentity(subStat),
+                          subIdentity.volumeID == rootIdentity.volumeID else {
+                        continue
+                    }
+                    let subPath = normalizedRoot + "/" + name
+                    let subFD = Darwin.openat(rootFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    guard subFD >= 0 else { continue }
+                    defer { _ = Darwin.close(subFD) }
+                    var subVerified = stat()
+                    guard Darwin.fstat(subFD, &subVerified) == 0,
+                          Self.directDirectoryIdentity(subVerified) == subIdentity else {
+                        continue
+                    }
+                    let subDupFD = Darwin.dup(subFD)
+                    guard subDupFD >= 0 else { continue }
+                    guard let subStream = Darwin.fdopendir(subDupFD) else {
+                        _ = Darwin.close(subDupFD)
+                        continue
+                    }
+                    defer { _ = Darwin.closedir(subStream) }
+
+                    while true {
+                        if Task.isCancelled { break }
+                        errno = 0
+                        guard let subDirentPtr = Darwin.readdir(subStream) else { break }
+                        let subName = withUnsafePointer(to: &subDirentPtr.pointee.d_name) { ptr -> String in
+                            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                                String(cString: $0)
+                            }
+                        }
+                        if subName == "." || subName == ".." || subName.hasPrefix(".") { continue }
+                        guard subName.count > 4, subName.lowercased().hasSuffix(".app") else { continue }
+                        if visitedInRoot >= maxEntriesPerRoot {
+                            wasTruncated = true
+                            rootIssues.append(RootIssue(rootPath: normalizedRoot, reason: .truncated))
+                            break
+                        }
+                        visitedInRoot += 1
+                        Self.inspectAppCandidate(
+                            name: subName,
+                            parentFD: subFD,
+                            parentIdentity: subIdentity,
+                            parentPath: subPath,
+                            rootPath: normalizedRoot,
+                            seenPaths: &seenPaths,
+                            entries: &entries,
+                            skippedCount: &skippedCount,
+                            skippedReferences: &skippedReferences
+                        )
+                    }
                 }
 
                 if rootReadError {
@@ -350,6 +373,62 @@ package struct LocalInstalledAppCatalog: Sendable {
             fileID: UInt64(info.st_ino)
         )
         return .opened(fd: currentFD, identity: identity)
+    }
+
+    private static func inspectAppCandidate(
+        name: String,
+        parentFD: Int32,
+        parentIdentity: FileIdentity,
+        parentPath: String,
+        rootPath: String,
+        seenPaths: inout Set<Data>,
+        entries: inout [Entry],
+        skippedCount: inout Int,
+        skippedReferences: inout Set<SkippedReference>
+    ) {
+        var initial = stat()
+        guard fstatat(parentFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
+            skippedCount += 1
+            return
+        }
+        guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
+            skippedCount += 1
+            if parentPath == rootPath,
+               let reference = Self.verifiedReference(parentFD: parentFD, parent: parentIdentity,
+                                                      root: rootPath, name: name, initial: initial) {
+                skippedReferences.insert(reference)
+            }
+            return
+        }
+
+        let appPath = parentPath + "/" + name
+        let pathKey = Data(appPath.utf8)
+        guard !seenPaths.contains(pathKey) else {
+            return
+        }
+
+        let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
+        guard let observed = try? PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL) else {
+            skippedCount += 1
+            return
+        }
+        // 核对 fstatat 观察到的目录身份与句柄绑定读取结果完全一致，防替换竞态。
+        guard observed.installation.isValid,
+              observed.installation.volumeID == entryIdentity.volumeID,
+              observed.installation.fileID == entryIdentity.fileID else {
+            skippedCount += 1
+            return
+        }
+
+        seenPaths.insert(pathKey)
+        entries.append(
+            Entry(
+                path: appPath,
+                rootPath: rootPath,
+                info: observed.info,
+                installation: observed.installation
+            )
+        )
     }
 
     private static func directDirectoryIdentity(_ info: stat) -> FileIdentity? {

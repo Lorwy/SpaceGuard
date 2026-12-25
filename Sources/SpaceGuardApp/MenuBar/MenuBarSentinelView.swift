@@ -31,7 +31,7 @@ struct MenuBarSentinelView: View {
             Divider()
             distributionSection
             Divider()
-            burstDirectoriesSection
+            burstRadarSection
             Divider()
             if let volumeSummary = volumeGrowthSummary {
                 let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
@@ -45,9 +45,10 @@ struct MenuBarSentinelView: View {
                 )
                 Divider()
             }
-            directoryMonitorSection
-            if !shellState.directoryMonitor.active { radarSection }
-            Divider()
+            if shellState.directoryMonitor.phase != .idle {
+                directoryMonitorSection
+                Divider()
+            }
             footerActions
         }
         .padding(14)
@@ -90,6 +91,96 @@ struct MenuBarSentinelView: View {
                 Text(localization.text("menubar.distribution.empty"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var burstRadarSection: some View {
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        let radar = shellState.burstRadar
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(english ? "Burst Radar (≤\(radar.preferences.maxDepth) levels)" : "暴增雷达（≤\(radar.preferences.maxDepth) 层）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(english ? "Alert ≥\(radar.preferences.burstThresholdMB) MB" : "阈值 \(radar.preferences.burstThresholdMB) MB")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if radar.isRunning, let summary = radar.summary {
+                HStack {
+                    Text(english ? "Volume net delta" : "卷根净变化")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))
+                        .font(.caption.bold().monospacedDigit())
+                }
+                if summary.topThreeGrowing.isEmpty {
+                    Text(english ? "Monitoring · no growing folders yet." : "监控中 · 暂未检测到目录增长。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(summary.topThreeGrowing) { item in
+                        HStack(spacing: 6) {
+                            Image(systemName: item.isBurstAlert ? "flame.fill" : "folder")
+                                .font(.caption2)
+                                .foregroundStyle(item.isBurstAlert ? .red : .secondary)
+                            Text(verbatim: item.displayPath)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
+                                .font(.caption.monospacedDigit().bold())
+                                .foregroundStyle(item.isBurstAlert ? .red : .primary)
+                        }
+                    }
+                }
+            } else if radar.isBusyScanning {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(english ? "Building baseline (\(radar.visitedEntries))…" : "建立基线中（\(radar.visitedEntries)）…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(english ? "Radar idle. Start to watch growing folders." : "雷达未启动，点击下方即可开始监控暴增目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                if !radar.isRunning {
+                    Button(english ? "Start Radar" : "开始监控") {
+                        radar.start()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                } else if radar.phase == .paused {
+                    Button(english ? "Resume" : "继续") {
+                        radar.resume()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button(english ? "Pause" : "暂停") {
+                        radar.pause()
+                    }
+                    .controlSize(.small)
+                }
+                Button(english ? "Open Radar" : "打开雷达") {
+                    openSpaceMonitor()
+                }
+                .controlSize(.small)
+                Button(english ? "Uninstall" : "软件卸载") {
+                    shellState.navigate(to: .uninstall)
+                    openWindow(id: SpaceGuardApp.mainWindowID)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                .controlSize(.small)
             }
         }
     }

@@ -4,6 +4,7 @@ import SwiftUI
 struct OverviewPage: View {
     let monitor: SelectedDirectoryMonitor
     let volumeGrowth: VolumeGrowthSession?
+    let burstRadar: BurstRadarMonitorSession?
     let fdaChecker: FDAChecker
     let localization: LocalizationController
     let capacitySummary: DiskCapacitySummary?
@@ -16,6 +17,7 @@ struct OverviewPage: View {
     init(
         monitor: SelectedDirectoryMonitor = SelectedDirectoryMonitor(),
         volumeGrowth: VolumeGrowthSession? = nil,
+        burstRadar: BurstRadarMonitorSession? = nil,
         fdaChecker: FDAChecker,
         localization: LocalizationController,
         capacitySummary: DiskCapacitySummary? = nil,
@@ -26,6 +28,7 @@ struct OverviewPage: View {
     ) {
         self.monitor = monitor
         self.volumeGrowth = volumeGrowth
+        self.burstRadar = burstRadar
         self.fdaChecker = fdaChecker
         self.localization = localization
         self.capacitySummary = capacitySummary
@@ -149,10 +152,10 @@ struct OverviewPage: View {
                 VStack(alignment: .leading, spacing: 18) {
                     headerSection
                     volumeCapacityCard
+                    if let burstRadar {
+                        burstRadarOverviewCard(burstRadar)
+                    }
                     FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
-                    quickNavigationSection
-                    Divider()
-                    SelectedDirectoryOverviewView(isEnglish: isEnglish)
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -168,18 +171,100 @@ struct OverviewPage: View {
     private var headerSection: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(localization.text(AppDestination.overview.titleKey))
+                Text(isEnglish ? "SpaceGuard 1.0 Overview" : "SpaceGuard 1.0 总览")
                     .font(.title2.bold())
-                Text(localization.text(AppDestination.overview.subtitleKey))
+                Text(isEnglish
+                     ? "Real-time disk capacity, 5-level burst directory radar, and complete app uninstaller."
+                     : "本机实时磁盘容量、根目录 ≤5 层暴增目录雷达与软件彻底卸载。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Label(localization.text("app.readonly.badge"), systemImage: "lock.shield")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.12), in: Capsule())
+        }
+    }
+
+    private func burstRadarOverviewCard(_ radar: BurstRadarMonitorSession) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(
+                        isEnglish ? "Burst Directory Radar" : "暴增目录雷达监控",
+                        systemImage: "waveform.path.ecg"
+                    )
+                    .font(.headline)
+                    Spacer()
+                    Text(isEnglish
+                         ? "Depth ≤\(radar.preferences.maxDepth) · Alert ≥\(radar.preferences.burstThresholdMB) MB"
+                         : "最多 \(radar.preferences.maxDepth) 层 · 阈值 \(radar.preferences.burstThresholdMB) MB")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if radar.isRunning, let summary = radar.summary {
+                    HStack(spacing: 16) {
+                        Text(isEnglish
+                             ? "Volume net delta: \(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))"
+                             : "卷根净变化：\(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))")
+                            .font(.callout.bold().monospacedDigit())
+                        if !summary.burstAlerts.isEmpty {
+                            Text(isEnglish ? "\(summary.burstAlerts.count) burst alert(s)" : "\(summary.burstAlerts.count) 个暴增告警")
+                                .font(.caption.bold())
+                                .foregroundStyle(.red)
+                        }
+                    }
+
+                    if !summary.topThreeGrowing.isEmpty {
+                        ForEach(summary.topThreeGrowing) { item in
+                            HStack {
+                                Image(systemName: item.isBurstAlert ? "flame.fill" : "folder")
+                                    .foregroundStyle(item.isBurstAlert ? .red : .secondary)
+                                Text(verbatim: item.displayPath)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
+                                    .font(.caption.monospacedDigit().bold())
+                                    .foregroundStyle(item.isBurstAlert ? .red : .primary)
+                            }
+                        }
+                    }
+                } else {
+                    Text(isEnglish
+                         ? "Radar is idle. Start monitoring to detect rapidly growing folders up to \(radar.preferences.maxDepth) levels deep."
+                         : "雷达尚未启动。开启监控后将实时追踪根目录下沉最多 \(radar.preferences.maxDepth) 层的暴增目录。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    if !radar.isRunning {
+                        Button(isEnglish ? "Start Radar" : "开始雷达监控") {
+                            radar.start()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else if radar.phase == .paused {
+                        Button(isEnglish ? "Resume" : "继续监控") {
+                            radar.resume()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button(isEnglish ? "Pause" : "暂停") {
+                            radar.pause()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button(isEnglish ? "Open Burst Radar" : "打开暴增雷达") {
+                        onGuideNavigate(.growth)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(6)
         }
     }
 

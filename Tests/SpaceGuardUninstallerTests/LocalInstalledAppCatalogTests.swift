@@ -17,19 +17,24 @@ final class LocalInstalledAppCatalogTests: XCTestCase {
         try makeApp(in: systemApps, folderName: "Alpha.app", name: "Alpha", bundleID: "com.example.alpha", version: "2.1")
         try makeApp(in: userApps, folderName: "AlphaCopy.app", name: "Alpha", bundleID: "com.example.alpha", version: "2.2")
 
-        // 非直属嵌套目录里的 .app 不应被递归扫描。
+        // 支持扫描应用根目录下一级普通子目录（例如 /Applications/Setapp），但不继续向下递归到二级子目录。
         let nested = systemApps.appendingPathComponent("Subfolder", isDirectory: true)
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try makeApp(in: nested, folderName: "Nested.app", name: "Nested", bundleID: "com.example.nested", version: "1.0")
 
+        let deepNested = nested.appendingPathComponent("Deep", isDirectory: true)
+        try FileManager.default.createDirectory(at: deepNested, withIntermediateDirectories: true)
+        try makeApp(in: deepNested, folderName: "TooDeep.app", name: "TooDeep", bundleID: "com.example.toodeep", version: "1.0")
+
         let catalog = LocalInstalledAppCatalog(roots: [systemApps, userApps])
         let snapshot = catalog.scan()
 
-        XCTAssertEqual(snapshot.apps.count, 3)
-        XCTAssertEqual(snapshot.apps.map(\.info.name), ["Alpha", "Alpha", "Zeta"])
+        XCTAssertEqual(snapshot.apps.count, 4)
+        XCTAssertEqual(snapshot.apps.map(\.info.name), ["Alpha", "Alpha", "Nested", "Zeta"])
         XCTAssertEqual(snapshot.apps.map(\.path), [
             systemApps.appendingPathComponent("Alpha.app").path,
             userApps.appendingPathComponent("AlphaCopy.app").path,
+            nested.appendingPathComponent("Nested.app").path,
             systemApps.appendingPathComponent("Zeta.app").path
         ])
         XCTAssertEqual(snapshot.skippedCount, 0)

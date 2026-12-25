@@ -39,26 +39,24 @@ final class GrowthRouteVisibilityTests: XCTestCase {
                 .environment(\.colorScheme, .light).background(Color.white))
             host.frame = minimum
             window.contentView = host
-            let routes = AppDestination.allCases
+            let routes = AppDestination.v1SidebarDestinations
             for size in [minimum.size, NSSize(width: 1100, height: 780)] {
                 window.setContentSize(size)
                 try await settle(host, window) { shell.selectedDestination == .overview && self.sidebar(host) != nil }
                 let table = try XCTUnwrap(sidebar(host))
                 table.selectRowIndexes(IndexSet(integer: try XCTUnwrap(routes.firstIndex(of: .growth))), byExtendingSelection: false)
-                let titles = language == .en ? ["Monitor", "Disk usage"] : ["空间守护", "磁盘占用"]
+                let titles = language == .en ? ["Growing & Burst"] : ["暴增与增长榜单"]
                 try await settle(host, window) {
                     shell.selectedDestination == .growth && titles.allSatisfy { self.visible($0, in: host) }
                 }
                 XCTAssertEqual(shell.selectedDestination, .growth)
                 for title in titles { XCTAssertTrue(visible(title, in: host), title) }
                 let text = try rendered(host, english: language == .en)
-                XCTAssertTrue(text.contains(language == .en ? "Choosevolumeroot" : "选择其他卷根"), text)
-                XCTAssertTrue(text.contains(language == .en ? "Startmonitoring" : "开始守护"), text)
+                XCTAssertTrue(text.contains(language == .en ? "StartRadar" : "开始雷达监控"), text)
                 XCTAssertFalse(window.isVisible || window.isKeyWindow)
                 table.selectRowIndexes(IndexSet(integer: try XCTUnwrap(routes.firstIndex(of: .overview))), byExtendingSelection: false)
             }
-            XCTAssertNil(shell.volumeGrowth.model.target)
-            XCTAssertFalse(shell.volumeGrowth.running || shell.volumeGrowth.model.busy)
+            XCTAssertFalse(shell.burstRadar.isRunning || shell.burstRadar.isBusyScanning)
             XCTAssertEqual(probe.count, before)
         }
     }
@@ -79,7 +77,7 @@ final class GrowthRouteVisibilityTests: XCTestCase {
     }
 
     private func sidebar(_ host: NSView) -> NSTableView? {
-        views(host).compactMap { $0 as? NSTableView }.first { $0.numberOfRows == AppDestination.allCases.count }
+        views(host).compactMap { $0 as? NSTableView }.first { $0.numberOfRows == AppDestination.v1SidebarDestinations.count }
     }
 
     private func visible(_ title: String, in host: NSView) -> Bool {
