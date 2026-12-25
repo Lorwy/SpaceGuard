@@ -4,9 +4,10 @@ import AppKit
 @MainActor
 final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
     let shellState: AppShellState
+    private var activationObserver: NSObjectProtocol?
 
     override convenience init() {
-        self.init(shellState: AppShellState())
+        self.init(shellState: AppShellState(fdaChecker: FDAChecker(probe: LiveSystemFDAProbe())))
     }
 
     init(shellState: AppShellState) {
@@ -16,7 +17,40 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
 
     private let coordinator = VolumeTerminationCoordinator()
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        shellState.fdaChecker.refresh()
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.shellState.fdaChecker.refresh()
+            }
+        }
+
+        // 仅在真实 .app 启动且尚未获得完全磁盘访问权限时自动浮出置顶引导窗，避免影响无头测试。
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              shellState.fdaChecker.status != .granted else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard let self, self.shellState.fdaChecker.status != .granted else { return }
+            self.shellState.presentFDAGuide(openSettingsImmediately: false)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
+        shellState.fdaGuideController.close()
         let session = shellState.volumeGrowth
         return coordinator.begin(stop: session.stop, close: session.closeHistory) { _ in
             // 这里的 true 仅允许终止，不承诺数据完整；下次冷读仍独立验证磁盘状态。

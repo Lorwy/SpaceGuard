@@ -162,6 +162,7 @@ final class AppShellState {
     var sentinelState: MenuBarSentinelState
     let localization: LocalizationController
     let fdaChecker: FDAChecker
+    let fdaGuideController: FDAFloatingGuideWindowController
     private var didTriggerLaunchResume = false
 
     init(
@@ -173,7 +174,8 @@ final class AppShellState {
         isShowingSettings: Bool = false,
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
         localization: LocalizationController = LocalizationController(),
-        fdaChecker: FDAChecker = FDAChecker()
+        fdaChecker: FDAChecker = FDAChecker(),
+        fdaGuideController: FDAFloatingGuideWindowController = FDAFloatingGuideWindowController()
     ) {
         self.radarPreferences = radarPreferences
         self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
@@ -184,6 +186,16 @@ final class AppShellState {
         self.sentinelState = sentinelState
         self.localization = localization
         self.fdaChecker = fdaChecker
+        self.fdaGuideController = fdaGuideController
+    }
+
+    /// 弹出置顶悬浮的完全磁盘访问权限引导窗（支持直接把 SpaceGuard 图标拖入系统设置）。
+    func presentFDAGuide(openSettingsImmediately: Bool = false) {
+        fdaGuideController.show(
+            fdaChecker: fdaChecker,
+            localization: localization,
+            openSettingsImmediately: openSettingsImmediately
+        )
     }
 
     /// App 启动时最多执行一次单目录续跑复核；未勾选记忆时保持空闲且零遍历。

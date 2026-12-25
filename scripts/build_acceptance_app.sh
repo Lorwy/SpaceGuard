@@ -101,7 +101,7 @@ with (contents / "Info.plist").open("wb") as handle:
         "CFBundleDisplayName": "SpaceGuard",
         "CFBundleExecutable": "SpaceGuard",
         "CFBundleVersion": "1",
-        "CFBundleShortVersionString": "0.1",
+        "CFBundleShortVersionString": "1.0",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundlePackageType": "APPL",
         "LSMinimumSystemVersion": "14.0",

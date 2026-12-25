@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import SpaceGuardCore
@@ -46,12 +47,60 @@ protocol FDAProbe: Sendable {
     func probeOutcome() -> FDAProbeOutcome
 }
 
-/// 默认保守探针：启动及刷新时绝不主动打开敏感文件，始终保守返回 `.unknown`。
+/// 默认保守探针：用于单元测试隔离，启动及刷新时绝不触碰本机路径，始终返回 `.unknown`。
 struct ConservativeDefaultFDAProbe: FDAProbe {
     init() {}
 
     func probeOutcome() -> FDAProbeOutcome {
         .unknown
+    }
+}
+
+/// 真实 macOS 系统 Full Disk Access (TCC `kTCCServiceSystemPolicyAllFiles`) 只读探针：
+/// - 仅使用 `open(..., O_RDONLY | O_NONBLOCK | O_CLOEXEC)` 检测是否被内核 TCC 放行并立即 `close`；
+/// - 绝不读取任何文件内容、绝不触发云端占位下载、绝不写入磁盘；
+/// - 优先探测每个 macOS 均存在且严格受 FDA 门禁保护的 TCC 数据库与 Time Machine 配置文件。
+struct LiveSystemFDAProbe: FDAProbe {
+    typealias FileOpener = @Sendable (String) -> (fd: Int32, errnoCode: Int32)
+
+    let probePaths: [String]
+    private let openFile: FileOpener
+
+    init(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        probePaths: [String]? = nil,
+        openFile: @escaping FileOpener = LiveSystemFDAProbe.defaultOpenReadOnly
+    ) {
+        self.probePaths = probePaths ?? [
+            homeDirectory + "/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Preferences/com.apple.TimeMachine.plist",
+            homeDirectory + "/Library/Safari/Bookmarks.plist"
+        ]
+        self.openFile = openFile
+    }
+
+    static func defaultOpenReadOnly(_ path: String) -> (fd: Int32, errnoCode: Int32) {
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        if fd >= 0 {
+            _ = Darwin.close(fd)
+            return (fd, 0)
+        }
+        return (-1, errno)
+    }
+
+    func probeOutcome() -> FDAProbeOutcome {
+        var sawPermissionDenied = false
+        for path in probePaths {
+            let result = openFile(path)
+            if result.fd >= 0 {
+                return .explicitlyConfirmedGranted
+            }
+            if result.errnoCode == EPERM || result.errnoCode == EACCES {
+                sawPermissionDenied = true
+            }
+        }
+        return sawPermissionDenied ? .denied : .unknown
     }
 }
 

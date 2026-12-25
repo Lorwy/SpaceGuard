@@ -18,7 +18,8 @@ struct MainWindowView: View {
             localization: localization,
             capacitySummary: shellState.sentinelState.capacitySummary,
             onUpdateCapacitySummary: { shellState.updateCapacitySummary($0) },
-            onOpenUninstall: { shellState.navigate(to: .uninstall) }
+            onOpenUninstall: { shellState.navigate(to: .uninstall) },
+            onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: false) }
         ) { destination in
             shellState.navigate(to: destination.appDestination)
         }
@@ -40,7 +41,8 @@ struct MainWindowView: View {
                         session: shellState.burstRadar,
                         fdaChecker: shellState.fdaChecker,
                         localization: localization,
-                        onOpenSettings: { shellState.isShowingSettings = true }
+                        onOpenSettings: { shellState.isShowingSettings = true },
+                        onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) }
                     )
                 case .clean:
                     CleanHostPage(

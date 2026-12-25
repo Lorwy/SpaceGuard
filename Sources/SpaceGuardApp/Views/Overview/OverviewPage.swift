@@ -10,6 +10,7 @@ struct OverviewPage: View {
     let capacitySummary: DiskCapacitySummary?
     let onUpdateCapacitySummary: (DiskCapacitySummary?) -> Void
     let onOpenUninstall: (() -> Void)?
+    let onPresentFDAGuide: (() -> Void)?
     let onGuideNavigate: (OverviewGuideDestination) -> Void
 
     private let readVolumeCapacity: @Sendable () -> DiskCapacitySummary?
@@ -24,6 +25,7 @@ struct OverviewPage: View {
         onUpdateCapacitySummary: @escaping (DiskCapacitySummary?) -> Void = { _ in },
         readVolumeCapacity: @escaping @Sendable () -> DiskCapacitySummary? = { LocalVolumeCapacityReader.readCapacity() },
         onOpenUninstall: (() -> Void)? = nil,
+        onPresentFDAGuide: (() -> Void)? = nil,
         onGuideNavigate: @escaping (OverviewGuideDestination) -> Void
     ) {
         self.monitor = monitor
@@ -35,6 +37,7 @@ struct OverviewPage: View {
         self.onUpdateCapacitySummary = onUpdateCapacitySummary
         self.readVolumeCapacity = readVolumeCapacity
         self.onOpenUninstall = onOpenUninstall
+        self.onPresentFDAGuide = onPresentFDAGuide
         self.onGuideNavigate = onGuideNavigate
     }
 
@@ -155,7 +158,11 @@ struct OverviewPage: View {
                     if let burstRadar {
                         burstRadarOverviewCard(burstRadar)
                     }
-                    FDAGuideCard(fdaChecker: fdaChecker, localization: localization)
+                    FDAGuideCard(
+                        fdaChecker: fdaChecker,
+                        localization: localization,
+                        onPresentFloatingGuide: onPresentFDAGuide
+                    )
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .topLeading)

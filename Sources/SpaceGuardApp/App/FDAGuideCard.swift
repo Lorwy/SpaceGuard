@@ -1,21 +1,26 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// Full Disk Access 透明引导卡片：严格分离展示「授权状态」与「实际扫描覆盖证据」。
+/// Full Disk Access 透明引导卡片：支持实时状态检测、一键呼出置顶可拖拽浮窗及直达系统设置。
 struct FDAGuideCard: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
+    var onPresentFloatingGuide: (() -> Void)? = nil
 
     private var isAuthorizationGranted: Bool {
         fdaChecker.status == .granted
     }
 
+    private var isEnglish: Bool {
+        localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: fdaChecker.hasCoverageGap ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                Image(systemName: isAuthorizationGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                     .font(.title3)
-                    .foregroundStyle(fdaChecker.hasCoverageGap ? Color.orange : Color.green)
+                    .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(localization.text("fda.guide.title"))
@@ -29,15 +34,6 @@ struct FDAGuideCard: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
                     }
-
-                    HStack(spacing: 6) {
-                        Text("\(localization.text("fda.scope.label")):")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(localization.text(fdaChecker.observableScope.titleKey))
-                            .font(.caption)
-                            .foregroundStyle(fdaChecker.isFullCoverageConfirmed ? Color.green : Color.secondary)
-                    }
                 }
 
                 Spacer()
@@ -48,44 +44,40 @@ struct FDAGuideCard: View {
                 .buttonStyle(.bordered)
             }
 
-            Text(localization.text(fdaChecker.coverageBannerKey))
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            if isAuthorizationGranted {
+                Text(isEnglish
+                     ? "Full Disk Access is active. SpaceGuard can scan protected system/user directories for burst radar and deep cache cleanup."
+                     : "已获得系统完全磁盘访问权限。暴增雷达与软件彻底卸载均可完整扫描受保护目录与缓存。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(isEnglish
+                     ? "Without Full Disk Access, macOS hides protected app caches and system folders. Open the floating guide to drag SpaceGuard directly into System Settings."
+                     : "未开启完全磁盘访问权限时，macOS 会拦截部分应用缓存与目录扫描。点击下方弹出置顶引导窗，直接把 SpaceGuard 图标拖进系统设置即可。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
 
-            if fdaChecker.hasCoverageGap {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(fdaChecker.coverageGaps) { gap in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "lock.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                                .padding(.top, 3)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(localization.text(gap.titleKey))
-                                    .font(.subheadline.weight(.medium))
-                                Text(localization.text(gap.descriptionKey))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                HStack(spacing: 10) {
+                    if let onPresentFloatingGuide {
+                        Button(action: onPresentFloatingGuide) {
+                            Label(
+                                isEnglish ? "Open Floating Guide (Drag Icon)…" : "弹出悬浮引导（支持拖图标）…",
+                                systemImage: "hand.draw.fill"
+                            )
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            }
 
-            if !isAuthorizationGranted {
-                Button {
-                    fdaChecker.openSystemSettings()
-                } label: {
-                    Label(
-                        localization.text("fda.action.open_settings"),
-                        systemImage: "gearshape.fill"
-                    )
+                    Button {
+                        fdaChecker.openSystemSettings()
+                    } label: {
+                        Label(
+                            localization.text("fda.action.open_settings"),
+                            systemImage: "gearshape.fill"
+                        )
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(16)
@@ -93,7 +85,7 @@ struct FDAGuideCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(
-                    fdaChecker.hasCoverageGap ? Color.orange.opacity(0.45) : Color.green.opacity(0.35),
+                    isAuthorizationGranted ? Color.green.opacity(0.4) : Color.orange.opacity(0.45),
                     lineWidth: 1
                 )
         )

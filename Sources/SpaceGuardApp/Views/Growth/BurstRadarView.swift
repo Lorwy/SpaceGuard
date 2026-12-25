@@ -16,6 +16,7 @@ struct BurstRadarView: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
     let onOpenSettings: () -> Void
+    var onPresentFDAGuide: (() -> Void)? = nil
 
     @State private var selectedSection: ListSection = .growth
     @State private var openPanel: NSOpenPanel?
@@ -166,9 +167,13 @@ struct BurstRadarView: View {
 
             Spacer()
 
-            if fdaChecker.hasCoverageGap {
-                Button(word("完全磁盘访问权限…", "Full Disk Access…")) {
-                    fdaChecker.openSystemSettings()
+            if fdaChecker.status != .granted {
+                Button(word("开启完全磁盘访问权限…", "Enable Full Disk Access…")) {
+                    if let onPresentFDAGuide {
+                        onPresentFDAGuide()
+                    } else {
+                        fdaChecker.openSystemSettings()
+                    }
                 }
                 .controlSize(.small)
             }

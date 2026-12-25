@@ -62,7 +62,12 @@ struct SidebarView: View {
 
     private var fdaStatusFooter: some View {
         Button {
-            shellState.fdaChecker.openSystemSettings()
+            shellState.fdaChecker.refresh()
+            if shellState.fdaChecker.status != .granted {
+                shellState.presentFDAGuide(openSettingsImmediately: true)
+            } else {
+                shellState.fdaChecker.openSystemSettings()
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(
@@ -77,11 +82,7 @@ struct SidebarView: View {
                         .font(.caption.weight(.medium))
                     Text(localization.text(shellState.fdaChecker.statusTitleKey))
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(localization.text(shellState.fdaChecker.observableScope.titleKey))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                        .foregroundStyle(shellState.fdaChecker.status == .granted ? Color.green : Color.orange)
                 }
 
                 Spacer()
