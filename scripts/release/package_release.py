@@ -91,6 +91,49 @@ def extract_changelog_section(changelog_text: str, version: ReleaseVersion) -> s
     return body or None
 
 
+SENSITIVE_FLAGS = frozenset({"--password", "-P", "-p", "--token"})
+
+
+def sanitize_command(args: list[str], secret_values: tuple[str, ...] = ()) -> str:
+    """将命令参数中的敏感标志值与显式凭据全部替换为脱敏占位符。"""
+    sanitized: list[str] = []
+    mask_next = False
+    for token in args:
+        if mask_next:
+            sanitized.append("***")
+            mask_next = False
+            continue
+        if token in SENSITIVE_FLAGS:
+            sanitized.append(token)
+            mask_next = True
+            continue
+        matched_flag = next(
+            (flag for flag in SENSITIVE_FLAGS if token.startswith(f"{flag}=")),
+            None,
+        )
+        if matched_flag is not None:
+            sanitized.append(f"{matched_flag}=***")
+            continue
+        sanitized.append(redact_secrets(token, secret_values))
+    return " ".join(sanitized)
+
+
+def redact_secrets(text: str, secret_values: tuple[str, ...] = ()) -> str:
+    """从日志文本或异常消息中彻底擦除任何已知凭据字面值。"""
+    redacted = text
+    for secret in secret_values:
+        if secret:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def release_title_for(version: ReleaseVersion, *, signing_mode: str, notarized: bool) -> str:
+    """根据签名与公证状态生成清晰区分渠道的 Release 标题。"""
+    if signing_mode == "developer-id" and notarized:
+        return f"SpaceGuard {version.tag}"
+    return f"SpaceGuard {version.tag} (Ad-hoc / Unnotarized)"
+
+
 def render_release_notes(
     *,
     version: ReleaseVersion,
@@ -101,12 +144,26 @@ def render_release_notes(
     checksums: list[tuple[str, str]],
     changelog_section: str | None,
 ) -> str:
-    """组装中英双语 GitHub Release Notes。"""
+    """组装中英双语 GitHub Release Notes，明确区分正式公证版与未公证试用版。"""
     short_sha = commit[:7]
+    is_official_notarized = signing_mode == "developer-id" and notarized
     lines: list[str] = [
-        f"# SpaceGuard {version.tag}",
+        f"# {release_title_for(version, signing_mode=signing_mode, notarized=notarized)}",
         "",
     ]
+    if is_official_notarized:
+        lines.extend([
+            "> **Distribution Channel / 发行状态**: Signed with Apple Developer ID & Notarized by Apple（已通过 Apple Developer ID 正式签名与公证）。",
+            "",
+        ])
+    else:
+        lines.extend([
+            "> [!WARNING]",
+            "> **Unnotarized / Ad-hoc Preview Build · 未公证自签版本**  ",
+            "> This release is signed ad-hoc without Apple Developer ID notarization (for personal evaluation / open-source testing). Follow the first-launch steps below if Gatekeeper prompts.  ",
+            "> 本版本为开源自签（`ad-hoc`）构建，尚未经 Apple Developer ID 签名与公证，不等同于正式公证发行版；首次打开若遇系统拦截请按下方步骤放行。",
+            "",
+        ])
     if changelog_section:
         lines.extend([changelog_section, ""])
     else:
@@ -146,9 +203,9 @@ def render_release_notes(
         f"- **Build Metadata / 构建信息**: Version `{version.display}` (Build `{build_number}`), Commit `{short_sha}`, Signing: `{signing_mode}`, Notarized: `{'yes' if notarized else 'no'}`.",
     ])
 
-    if not notarized:
+    if not is_official_notarized:
         lines.extend([
-            "- **First Launch on macOS (Unsigned / Ad-hoc Build) / 首次打开提示（未公证签名版本）**:",
+            "- **First Launch on macOS (Unnotarized / Ad-hoc Build) / 首次打开提示（未公证自签版本）**:",
             "  - Move `SpaceGuard.app` into `/Applications`.",
             "  - If macOS Gatekeeper blocks the first launch, either go to **System Settings → Privacy & Security → Open Anyway**, or run:",
             "  - 将 `SpaceGuard.app` 拖入 `/Applications` 后，若系统提示无法验证开发者，请在 **系统设置 → 隐私与安全性 → 仍要打开** 放行，或执行：",
@@ -178,25 +235,33 @@ def run_cmd(
     env: dict[str, str] | None = None,
     log_file: Path | None = None,
     capture: bool = False,
+    redact_values: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """统一执行子进程命令并在失败时给出清晰诊断。"""
+    """统一执行子进程命令；对命令行、日志内容与异常消息全程执行凭据脱敏。"""
+    safe_cmd = sanitize_command(args, redact_values)
     if log_file is not None:
+        result = subprocess.run(
+            args,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        safe_output = redact_secrets(result.stdout or "", redact_values)
         with log_file.open("a", encoding="utf-8") as log_handle:
-            log_handle.write(f"\n$ {' '.join(args)}\n")
+            log_handle.write(f"\n$ {safe_cmd}\n")
+            if safe_output:
+                log_handle.write(safe_output)
+                if not safe_output.endswith("\n"):
+                    log_handle.write("\n")
             log_handle.flush()
-            result = subprocess.run(
-                args,
-                cwd=cwd,
-                env=env,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                text=True,
-                check=False,
-            )
         if result.returncode != 0:
             tail_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
-            sys.stderr.write("\n".join(tail_lines) + "\n")
-            raise RuntimeError(f"命令执行失败（退出码 {result.returncode}）：{' '.join(args)}")
+            safe_tail = redact_secrets("\n".join(tail_lines), redact_values)
+            sys.stderr.write(safe_tail + "\n")
+            raise RuntimeError(f"命令执行失败（退出码 {result.returncode}）：{safe_cmd}")
         return result
 
     result = subprocess.run(
@@ -209,9 +274,9 @@ def run_cmd(
         check=False,
     )
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
+        detail = redact_secrets((result.stderr or result.stdout or "").strip(), redact_values)
         raise RuntimeError(
-            f"命令执行失败（退出码 {result.returncode}）：{' '.join(args)}\n{detail}"
+            f"命令执行失败（退出码 {result.returncode}）：{safe_cmd}\n{detail}"
         )
     return result
 
@@ -390,41 +455,62 @@ def verify_app_bundle(bundle: Path, expected_commit: str, expected_short_version
     run_cmd(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], log_file=log_file)
 
 
-def notarize_artifact(target: Path, log_file: Path) -> bool:
-    """按环境变量自动执行 Apple Notary Service 公证；未配置凭据则返回 False。"""
-    profile = os.environ.get("APPLE_NOTARY_KEYCHAIN_PROFILE", "").strip()
-    apple_id = os.environ.get("APPLE_ID", "").strip()
-    app_password = os.environ.get("APPLE_APP_SPECIFIC_PASSWORD", "").strip()
-    team_id = os.environ.get("APPLE_TEAM_ID", "").strip()
+def build_notary_command(
+    target: Path,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[list[str], tuple[str, ...]] | None:
+    """构建 Apple Notary Service 公证命令与需要脱敏的凭据列表。
+
+    优先使用已存入系统钥匙串的 `APPLE_NOTARY_KEYCHAIN_PROFILE`（命令行不携带密码），
+    其次支持 Apple ID + App 专用密码，并返回需全程脱敏的敏感字面值。
+    """
+    source_env = os.environ if env is None else env
+    profile = source_env.get("APPLE_NOTARY_KEYCHAIN_PROFILE", "").strip()
+    apple_id = source_env.get("APPLE_ID", "").strip()
+    app_password = source_env.get("APPLE_APP_SPECIFIC_PASSWORD", "").strip()
+    team_id = source_env.get("APPLE_TEAM_ID", "").strip()
 
     if profile:
-        cmd = [
-            "/usr/bin/xcrun",
-            "notarytool",
-            "submit",
-            str(target),
-            "--keychain-profile",
-            profile,
-            "--wait",
-        ]
-    elif apple_id and app_password and team_id:
-        cmd = [
-            "/usr/bin/xcrun",
-            "notarytool",
-            "submit",
-            str(target),
-            "--apple-id",
-            apple_id,
-            "--password",
-            app_password,
-            "--team-id",
-            team_id,
-            "--wait",
-        ]
-    else:
-        return False
+        return (
+            [
+                "/usr/bin/xcrun",
+                "notarytool",
+                "submit",
+                str(target),
+                "--keychain-profile",
+                profile,
+                "--wait",
+            ],
+            (),
+        )
+    if apple_id and app_password and team_id:
+        return (
+            [
+                "/usr/bin/xcrun",
+                "notarytool",
+                "submit",
+                str(target),
+                "--apple-id",
+                apple_id,
+                "--password",
+                app_password,
+                "--team-id",
+                team_id,
+                "--wait",
+            ],
+            (app_password,),
+        )
+    return None
 
-    run_cmd(cmd, log_file=log_file)
+
+def notarize_artifact(target: Path, log_file: Path, *, env: dict[str, str] | None = None) -> bool:
+    """按环境变量自动执行 Apple Notary Service 公证；未配置凭据则返回 False。"""
+    built = build_notary_command(target, env=env)
+    if built is None:
+        return False
+    cmd, secret_values = built
+    run_cmd(cmd, log_file=log_file, redact_values=secret_values)
     return True
 
 
@@ -716,6 +802,7 @@ def build_release(args: argparse.Namespace) -> int:
         "".join(f"{digest}  {name}\n" for name, digest in checksums),
         encoding="utf-8",
     )
+    release_title = release_title_for(version, signing_mode=signing_mode, notarized=notarized)
     (out_dir / "build-info.txt").write_text(
         "\n".join([
             f"VERSION={version.display}",
@@ -727,6 +814,8 @@ def build_release(args: argparse.Namespace) -> int:
             f"MACOS_MIN={MIN_MACOS_MAJOR}.0",
             f"SIGNING={signing_mode}",
             f"NOTARIZED={'yes' if notarized else 'no'}",
+            f"CHANNEL={'official-notarized' if (signing_mode == 'developer-id' and notarized) else 'adhoc-unnotarized'}",
+            f"RELEASE_TITLE={release_title}",
             "",
         ]),
         encoding="utf-8",

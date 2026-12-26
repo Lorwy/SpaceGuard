@@ -20,18 +20,26 @@ on:
         required: false
         default: false
         type: boolean
+      require_notarized:
+        description: "要求必须为 Apple Developer ID 签名并公证的正式版（未配置凭据时直接阻断）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && (startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version)) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build-and-release:
     name: 构建 Apple Silicon 发行包并发布 GitHub Release
     runs-on: macos-15
+    env:
+      SIGNING_KEYCHAIN_PATH: ${{ runner.temp }}/spaceguard-signing.keychain-db
+      SIGNING_CERT_PATH: ${{ runner.temp }}/developer-id.p12
 
     steps:
       - name: 检出完整仓库历史
@@ -39,87 +47,84 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 校验并解析发版版本号
+      - name: 通过环境变量安全校验并解析发版参数
         id: version
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_REQUIRE_NOTARIZED: ${{ inputs.require_notarized }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 scripts/release/release_guard.py resolve-inputs
+
+      - name: 校验目标标签提交与当前构建 SHA 一致
+        shell: bash
+        env:
+          TARGET_TAG: ${{ steps.version.outputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 scripts/release/release_guard.py verify-tag \
+            --tag "${TARGET_TAG}" \
+            --commit "${BUILD_SHA}" \
+            --repo "."
+
+      - name: 显示 Swift 工具链版本
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            RAW_VERSION="${{ inputs.version }}"
-            IS_DRAFT="${{ inputs.draft }}"
-            FORCE_PRERELEASE="${{ inputs.prerelease }}"
-          else
-            RAW_VERSION="${GITHUB_REF_NAME}"
-            IS_DRAFT="false"
-            FORCE_PRERELEASE="false"
-          fi
-
-          CLEAN_VERSION="${RAW_VERSION#v}"
-          if [[ ! "${CLEAN_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "无效版本号：${RAW_VERSION}（必须符合 SemVer，如 v1.0.0）" >&2
-            exit 1
-          fi
-
-          TAG="v${CLEAN_VERSION}"
-          IS_PRERELEASE="${FORCE_PRERELEASE}"
-          if [[ "${CLEAN_VERSION}" == *-* ]]; then
-            IS_PRERELEASE="true"
-          fi
-
-          echo "version=${CLEAN_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
-          echo "draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
-          echo "目标版本：${TAG} (prerelease=${IS_PRERELEASE}, draft=${IS_DRAFT})"
-
-      - name: 显示 Swift 工具链版本
-        run: |
           swift --version
           xcodebuild -version || true
 
       - name: 运行 Swift 6 严格编译与全量单元测试门禁
+        shell: bash
         run: |
+          set -euo pipefail
           swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
           swift test
-          python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
       - name: 可选导入 Apple Developer ID 签名证书
-        id: signing
         if: ${{ env.HAS_CERT == 'true' }}
+        shell: bash
         env:
           HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           set -euo pipefail
-          KEYCHAIN_PATH="${RUNNER_TEMP}/spaceguard-signing.keychain-db"
+          umask 077
+          trap 'rm -f "${SIGNING_CERT_PATH}"' EXIT
           KEYCHAIN_PASSWORD="$(uuidgen)"
-          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
 
-          printf '%s' "${MACOS_CERTIFICATE_P12}" | base64 --decode > "${CERT_PATH}"
-          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security import "${CERT_PATH}" -P "${MACOS_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
-          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
-          rm -f "${CERT_PATH}"
-          echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          printf '%s' "${MACOS_CERTIFICATE_P12}" | base64 --decode > "${SIGNING_CERT_PATH}"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${SIGNING_KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN_PATH}"
+          security import "${SIGNING_CERT_PATH}" -P "${MACOS_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${SIGNING_KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${SIGNING_KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
 
       - name: 构建正式发行包（DMG + ZIP + SHA256SUMS + Release Notes）
+        shell: bash
         env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_OUT_DIR: ${{ runner.temp }}/SpaceGuard-Release-${{ steps.version.outputs.version }}
           APPLE_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          OUT_DIR="${RUNNER_TEMP}/SpaceGuard-Release-${{ steps.version.outputs.version }}"
           ./scripts/build_release.sh \
-            --version "${{ steps.version.outputs.version }}" \
-            --output-dir "${OUT_DIR}"
-          ls -lh "${OUT_DIR}"
-          cat "${OUT_DIR}/build-info.txt"
+            --version "${RELEASE_VERSION}" \
+            --output-dir "${RELEASE_OUT_DIR}"
+          ls -lh "${RELEASE_OUT_DIR}"
+          cat "${RELEASE_OUT_DIR}/build-info.txt"
 
       - name: 上传构建产物为 Workflow Artifact（留档备查）
         uses: actions/upload-artifact@v4
@@ -133,38 +138,34 @@ jobs:
             ${{ runner.temp }}/SpaceGuard-Release-${{ steps.version.outputs.version }}/build-info.txt
           retention-days: 30
 
-      - name: 发布或更新 GitHub Release
+      - name: 按不可变制品契约发布 GitHub Release（禁止覆写不同制品）
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.version.outputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
+          RELEASE_OUT_DIR: ${{ runner.temp }}/SpaceGuard-Release-${{ steps.version.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          IS_DRAFT: ${{ steps.version.outputs.draft }}
+          REQUIRE_NOTARIZED: ${{ steps.version.outputs.require_notarized }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.version.outputs.tag }}"
-          VER="${{ steps.version.outputs.version }}"
-          OUT_DIR="${RUNNER_TEMP}/SpaceGuard-Release-${VER}"
-          DMG="${OUT_DIR}/SpaceGuard-${VER}-arm64.dmg"
-          ZIP="${OUT_DIR}/SpaceGuard-${VER}-arm64.zip"
-          SUMS="${OUT_DIR}/SHA256SUMS.txt"
-          NOTES="${OUT_DIR}/RELEASE_NOTES.md"
+          /usr/bin/python3 scripts/release/release_guard.py publish \
+            --tag "${TARGET_TAG}" \
+            --commit "${BUILD_SHA}" \
+            --release-dir "${RELEASE_OUT_DIR}" \
+            --repo "." \
+            --prerelease "${IS_PRERELEASE}" \
+            --draft "${IS_DRAFT}" \
+            --require-notarized "${REQUIRE_NOTARIZED}"
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" --clobber
-            gh release edit "${TAG}" --title "SpaceGuard ${TAG}" --notes-file "${NOTES}"
-          else
-            EXTRA_ARGS=()
-            if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
-              EXTRA_ARGS+=(--prerelease)
-            fi
-            if [[ "${{ steps.version.outputs.draft }}" == "true" ]]; then
-              EXTRA_ARGS+=(--draft)
-            fi
-            gh release create "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" \
-              --target "${GITHUB_SHA}" \
-              --title "SpaceGuard ${TAG}" \
-              --notes-file "${NOTES}" \
-              "${EXTRA_ARGS[@]}"
-          fi
-
-      - name: 清理临时签名钥匙串
-        if: always() && steps.signing.outputs.keychain_path != ''
+      - name: 无条件清理临时证书文件与签名钥匙串
+        if: always()
+        shell: bash
         run: |
-          security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
+          set -euo pipefail
+          rm -f "${SIGNING_CERT_PATH}" || true
+          if [[ -f "${SIGNING_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN_PATH}" || true
+            rm -f "${SIGNING_KEYCHAIN_PATH}" || true
+          fi
