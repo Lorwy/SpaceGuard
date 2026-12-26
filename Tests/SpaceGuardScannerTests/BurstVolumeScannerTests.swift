@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SpaceGuardCore
 @testable import SpaceGuardScanner
 import XCTest
 
@@ -9,6 +10,15 @@ final class BurstVolumeScannerTests: XCTestCase {
             .appendingPathComponent("SG10-BulkSize-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    private func dirIdentity(at path: String) throws -> FileIdentity {
+        var st = stat()
+        XCTAssertEqual(Darwin.lstat(path, &st), 0)
+        return FileIdentity(
+            volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
+            fileID: UInt64(st.st_ino)
+        )
     }
 
     func testFastAllocatedBytesDeduplicatesHardlinksAndIgnoresSymlinks() throws {
@@ -40,5 +50,87 @@ final class BurstVolumeScannerTests: XCTestCase {
 
         let calculated = try XCTUnwrap(BurstVolumeScanner.fastAllocatedBytes(atPath: targetDir.path))
         XCTAssertEqual(calculated, singleFileBlocksBytes)
+    }
+
+    func testPruneNestedBranchesEliminatesDescendantsAndClipsToMaxDepth() {
+        let raw: Set<String> = [
+            "Users/lorwy/Library/Caches/AppA/Sub1/Sub2",
+            "Users/lorwy/Library/Caches",
+            "Users/lorwy/Downloads/BigISO",
+            "opt/homebrew/Cellar/rust/1.80/lib/extra"
+        ]
+        let pruned = BurstVolumeScanner.pruneNestedBranches(raw, maxDepth: 5)
+        XCTAssertEqual(pruned, [
+            "Users/lorwy/Downloads/BigISO",
+            "Users/lorwy/Library/Caches",
+            "opt/homebrew/Cellar/rust/1.80"
+        ])
+    }
+
+    func testCaptureIncrementalUpdatesGrowingNewAndDeletedBranchesWithExactAncestorPropagation() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let alphaSub = root.appendingPathComponent("Alpha/Sub", isDirectory: true)
+        let betaSub = root.appendingPathComponent("Beta/Keep", isDirectory: true)
+        try FileManager.default.createDirectory(at: alphaSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: betaSub, withIntermediateDirectories: true)
+
+        let alphaFile = alphaSub.appendingPathComponent("a.bin")
+        let betaFile = betaSub.appendingPathComponent("b.bin")
+        try Data(repeating: 0x11, count: 8_192).write(to: alphaFile)
+        try Data(repeating: 0x22, count: 16_384).write(to: betaFile)
+
+        let target = VolumeScanTarget(
+            rootPath: root.path,
+            rootIdentity: try dirIdentity(at: root.path),
+            volumeUUID: UUID()
+        )
+
+        // 1. 建立初始完整 5 层快照
+        let baseline = try await BurstVolumeScanner.capture(target, depth: 5)
+        let initialAlpha = try XCTUnwrap(baseline.directoryBytes["Alpha/Sub"])
+        let initialBeta = try XCTUnwrap(baseline.directoryBytes["Beta/Keep"])
+        XCTAssertEqual(baseline.directoryBytes["Alpha"], initialAlpha)
+        XCTAssertEqual(baseline.rootObservedBytes, initialAlpha + initialBeta)
+
+        // 2. 在 Alpha/Sub 下追加写入新大文件，并新建子目录 Alpha/Sub/Deep
+        let extraFile = alphaSub.appendingPathComponent("burst.bin")
+        try Data(repeating: 0x77, count: 131_072).write(to: extraFile)
+        var extraStat = stat()
+        XCTAssertEqual(Darwin.lstat(extraFile.path, &extraStat), 0)
+        let addedBytes = Int64(extraStat.st_blocks) * 512
+
+        // 只增量复扫 Alpha/Sub，不触碰 Beta
+        let growOutcome = try await BurstVolumeScanner.captureIncremental(
+            target,
+            previous: baseline,
+            dirtyBranches: ["Alpha/Sub"]
+        )
+        guard case let .updated(afterGrow, branchCount) = growOutcome else {
+            XCTFail("期望局部增量复扫成功")
+            return
+        }
+        XCTAssertEqual(branchCount, 1)
+        XCTAssertEqual(afterGrow.directoryBytes["Alpha/Sub"], initialAlpha + addedBytes)
+        XCTAssertEqual(afterGrow.directoryBytes["Alpha"], initialAlpha + addedBytes)
+        XCTAssertEqual(afterGrow.directoryBytes["Beta/Keep"], initialBeta)
+        XCTAssertEqual(afterGrow.rootObservedBytes, initialAlpha + initialBeta + addedBytes)
+
+        // 3. 删除 Alpha/Sub，增量复扫应移除该目录并精确回扣祖先与根总量
+        try FileManager.default.removeItem(at: alphaSub)
+        let deleteOutcome = try await BurstVolumeScanner.captureIncremental(
+            target,
+            previous: afterGrow,
+            dirtyBranches: ["Alpha/Sub"]
+        )
+        guard case let .updated(afterDelete, _) = deleteOutcome else {
+            XCTFail("期望删除分支后局部增量复扫成功")
+            return
+        }
+        XCTAssertNil(afterDelete.directoryBytes["Alpha/Sub"])
+        XCTAssertEqual(afterDelete.directoryBytes["Alpha"], 0)
+        XCTAssertEqual(afterDelete.directoryBytes["Beta/Keep"], initialBeta)
+        XCTAssertEqual(afterDelete.rootObservedBytes, initialBeta)
     }
 }

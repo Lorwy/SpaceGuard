@@ -270,6 +270,15 @@ struct BurstRadarView: View {
                                  "Latest \(summary.latestAt.formatted(date: .omitted, time: .standard))"),
                             systemImage: "arrow.triangle.2.circlepath"
                         )
+                        if let mode = session.lastScanMode, let ms = session.lastScanElapsedMilliseconds {
+                            FreshPillBadge(
+                                title: scanModeLabel(mode: mode, milliseconds: ms),
+                                color: {
+                                    if case .incremental = mode { return SpaceGuardTheme.healthyGreen }
+                                    return SpaceGuardTheme.brandTeal
+                                }()
+                            )
+                        }
                         Spacer()
                         if session.pendingChangeDetected {
                             FreshPillBadge(
@@ -590,6 +599,20 @@ struct BurstRadarView: View {
     private func formatDelta(_ bytes: Int64) -> String {
         let prefix = bytes > 0 ? "+" : ""
         return prefix + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func scanModeLabel(mode: BurstRadarMonitorSession.ScanMode, milliseconds: Int) -> String {
+        let durationText = milliseconds >= 1_000
+            ? String(format: "%.1fs", Double(milliseconds) / 1_000.0)
+            : "\(milliseconds)ms"
+        switch mode {
+        case .fullBaseline:
+            return word("整卷基线 · \(durationText)", "Baseline · \(durationText)")
+        case .fullRescan:
+            return word("整卷复扫 · \(durationText)", "Full scan · \(durationText)")
+        case let .incremental(branchCount):
+            return word("局部增量 (\(branchCount) 分支) · \(durationText)", "Incremental (\(branchCount)) · \(durationText)")
+        }
     }
 
     private func word(_ zh: String, _ en: String) -> String {

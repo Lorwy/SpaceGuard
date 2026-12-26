@@ -39,6 +39,14 @@ public struct CompactVolumeSnapshot: Sendable, Equatable {
     }
 }
 
+/// 局部增量复扫的结果状态。
+public enum IncrementalVolumeScanOutcome: Sendable, Equatable {
+    /// 局部增量复扫成功，返回已同步祖先净变化的全新紧凑快照以及本次重扫的分支数。
+    case updated(snapshot: CompactVolumeSnapshot, rescannedBranchCount: Int)
+    /// 无法安全增量更新（例如卷身份变化、非目录根文件变更或热分支过多），需调用方回退整卷重扫。
+    case requiresFullRescan
+}
+
 /// 基于 Darwin `getattrlistbulk` + 有界多核并发的高速目录体积扫描器：
 /// - 单次系统调用批量获取目录内全部条目的类型、inode、flags、硬链接数与物理分配大小，消除逐文件 `fstatat` 开销；
 /// - 超过 `maxDepth` 层后不分配任何路径字符串，仅在栈上累加字节并归并至第 `maxDepth` 层祖先目录；
@@ -246,27 +254,31 @@ public enum BurstVolumeScanner {
             while let result = try await group.next() {
                 enqueueNext()
                 guard let result else { continue }
-                rootTotalBytes = saturatingAdd(rootTotalBytes, result.branchTotalBytes)
-                for (path, bytes) in result.directoryBytes {
-                    allDirectoryBytes[path] = saturatingAdd(allDirectoryBytes[path] ?? 0, bytes)
-                }
+                var branchNetBytes = result.branchTotalBytes
                 for (inode, bytes) in result.hardlinks {
-                    if mergedHardlinks[inode] == nil {
+                    if mergedHardlinks[inode] != nil {
+                        // 跨分支重复硬链接：仅扣减重复计入，避免卷根双计
+                        branchNetBytes = max(0, branchNetBytes - bytes)
+                    } else {
                         mergedHardlinks[inode] = bytes
                     }
+                }
+                rootTotalBytes = saturatingAdd(rootTotalBytes, branchNetBytes)
+                for (path, bytes) in result.directoryBytes {
+                    allDirectoryBytes[path] = saturatingAdd(allDirectoryBytes[path] ?? 0, bytes)
                 }
                 // 如果是展开自一级目录的二级分支，把二级分支体积向上汇入一级目录
                 if let slashIndex = result.rootRelativePath.firstIndex(of: "/") {
                     let topName = String(result.rootRelativePath[..<slashIndex])
                     if allDirectoryBytes[topName] != nil {
-                        allDirectoryBytes[topName] = saturatingAdd(allDirectoryBytes[topName] ?? 0, result.branchTotalBytes)
+                        allDirectoryBytes[topName] = saturatingAdd(allDirectoryBytes[topName] ?? 0, branchNetBytes)
                     }
                 }
             }
         }
 
-        // 将去重后的跨文件硬链接字节计入卷根总量
-        for (_, bytes) in mergedHardlinks {
+        // 仅补记卷根直属文件中首次出现的硬链接（分支内硬链接已在对应分支累加）
+        for (_, bytes) in topPhase.rootHardlinks {
             rootTotalBytes = saturatingAdd(rootTotalBytes, bytes)
         }
 
@@ -284,6 +296,259 @@ public enum BurstVolumeScanner {
             directoryBytes: allDirectoryBytes,
             visitedEntries: finalVisited
         )
+    }
+
+    /// 去除嵌套冗余分支（若祖先已在脏分支集合中，则无需再单独扫描其子目录，防止重复计入）。
+    public static func pruneNestedBranches(_ rawBranches: Set<String>, maxDepth: Int) -> [String] {
+        let normalized: [String] = rawBranches.compactMap { raw in
+            let parts = raw.split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+                .filter { $0 != "." && $0 != ".." }
+            guard !parts.isEmpty else { return nil }
+            let clipped = parts.count > maxDepth ? Array(parts.prefix(maxDepth)) : parts
+            return clipped.joined(separator: "/")
+        }
+        let sorted = Set(normalized).sorted { lhs, rhs in
+            let lDepth = lhs.utf8.count(where: { $0 == 47 })
+            let rDepth = rhs.utf8.count(where: { $0 == 47 })
+            if lDepth != rDepth { return lDepth < rDepth }
+            return lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+        }
+        var kept: [String] = []
+        kept.reserveCapacity(sorted.count)
+        for candidate in sorted {
+            let isDescendant = kept.contains { ancestor in
+                candidate == ancestor || candidate.hasPrefix(ancestor + "/")
+            }
+            if !isDescendant {
+                kept.append(candidate)
+            }
+        }
+        return kept
+    }
+
+    /// 对 `FSEvents` 捕获的脏目录分支执行**毫秒级局部增量复扫**：
+    /// - 仅使用 `getattrlistbulk` 并发重扫发生改动的 ≤depth 层分支，绝不重扫未改动的磁盘区域；
+    /// - 自动把每个分支的新旧差值（`delta`）精确传播到全部祖先目录与卷根总量；
+    /// - 若遇到卷身份漂移、脏分支过多（>48）或顶层普通文件变更，自动返回 `.requiresFullRescan` 安全回退整卷扫盘。
+    public static func captureIncremental(
+        _ target: VolumeScanTarget,
+        previous: CompactVolumeSnapshot,
+        dirtyBranches: Set<String>,
+        maxConcurrency: Int = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)),
+        progress: @escaping @Sendable (Int) -> Void = { _ in }
+    ) async throws -> IncrementalVolumeScanOutcome {
+        let depth = previous.depth
+        guard VolumeScan.depths.contains(depth),
+              previous.rootIdentity == target.rootIdentity,
+              previous.rootPath == target.rootPath else {
+            return .requiresFullRescan
+        }
+
+        // 若某脏分支的父目录尚未出现在旧快照中，向上提升至最近已存在祖先（或一级目录），确保新建父链完整入账
+        var promoted = Set<String>()
+        for raw in dirtyBranches {
+            let parts = raw.split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+                .filter { $0 != "." && $0 != ".." }
+            guard !parts.isEmpty else { continue }
+            var clipped = parts.count > depth ? Array(parts.prefix(depth)) : parts
+            while clipped.count > 1 {
+                let parentPath = clipped.dropLast().joined(separator: "/")
+                if previous.directoryBytes[parentPath] != nil {
+                    break
+                }
+                clipped.removeLast()
+            }
+            promoted.insert(clipped.joined(separator: "/"))
+        }
+
+        let pruned = pruneNestedBranches(promoted, maxDepth: depth)
+        guard !pruned.isEmpty, pruned.count <= 48 else {
+            return .requiresFullRescan
+        }
+
+        let startedAt = Date()
+        let rootDevice = dev_t(bitPattern: UInt32(truncatingIfNeeded: target.rootIdentity.volumeID))
+        let exclusions = collectPrivateExclusions(for: target)
+
+        // 先核验卷根身份未变
+        let rootValid: Bool = (try? DatalessPolicyGuard.withMaterializationDisabled {
+            let rootFD = Darwin.open(target.rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard rootFD >= 0 else { return false }
+            defer { _ = Darwin.close(rootFD) }
+            var st = stat()
+            return Darwin.fstat(rootFD, &st) == 0 && VolumeScanTarget.identity(st) == target.rootIdentity
+        }) ?? false
+        guard rootValid else {
+            return .requiresFullRescan
+        }
+
+        enum SingleBranchOutcome: Sendable {
+            case rescanned(branchPath: String, totalBytes: Int64, subdirs: [String: Int64])
+            case vanished(branchPath: String)
+            case needsFullRescan
+        }
+
+        let totalVisited = OSAllocatedUnfairLock(initialState: 0)
+        var outcomes: [SingleBranchOutcome] = []
+        outcomes.reserveCapacity(pruned.count)
+
+        let workerLimit = max(1, min(maxConcurrency, pruned.count))
+        try await withThrowingTaskGroup(of: SingleBranchOutcome.self) { group in
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard nextIndex < pruned.count else { return }
+                let branchPath = pruned[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    return try DatalessPolicyGuard.withMaterializationDisabled {
+                        let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
+                        var st = stat()
+                        guard Darwin.lstat(fullPath, &st) == 0 else {
+                            if errno == ENOENT {
+                                return .vanished(branchPath: branchPath)
+                            }
+                            return .needsFullRescan
+                        }
+                        let kind = st.st_mode & S_IFMT
+                        if kind == S_IFLNK {
+                            return .vanished(branchPath: branchPath)
+                        }
+                        guard kind == S_IFDIR else {
+                            // 顶层普通文件发生变更时回退整卷以确保根文件体积精确
+                            return .needsFullRescan
+                        }
+                        guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                            return .vanished(branchPath: branchPath)
+                        }
+                        let fd = Darwin.open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        guard fd >= 0 else {
+                            if errno == ENOENT { return .vanished(branchPath: branchPath) }
+                            return .needsFullRescan
+                        }
+                        defer { _ = Darwin.close(fd) }
+
+                        let level = 1 + branchPath.utf8.count(where: { $0 == 47 })
+                        let walker = BulkBranchWalker(
+                            rootDevice: rootDevice,
+                            rootVolumeID: target.rootIdentity.volumeID,
+                            maxDepth: depth,
+                            exclusions: exclusions,
+                            progressCounter: totalVisited,
+                            progressCallback: progress
+                        )
+                        let branchBytes = try walker.walkDirectory(fd: fd, relativePath: branchPath, level: level)
+                        var updatedSubdirs = walker.directoryBytes
+                        updatedSubdirs[branchPath] = branchBytes
+                        return .rescanned(branchPath: branchPath, totalBytes: branchBytes, subdirs: updatedSubdirs)
+                    }
+                }
+            }
+
+            for _ in 0..<workerLimit {
+                enqueueNext()
+            }
+
+            while let result = try await group.next() {
+                enqueueNext()
+                outcomes.append(result)
+            }
+        }
+
+        if outcomes.contains(where: { if case .needsFullRescan = $0 { return true }; return false }) {
+            return .requiresFullRescan
+        }
+
+        var updatedDirectories = previous.directoryBytes
+        var updatedRootBytes = previous.rootObservedBytes
+
+        for outcome in outcomes {
+            switch outcome {
+            case let .rescanned(branchPath, newTotal, subdirs):
+                let oldTotal = updatedDirectories[branchPath] ?? 0
+                let delta = newTotal - oldTotal
+                // 清除该分支旧的子目录条目并替换为本次新扫结果
+                let prefix = branchPath + "/"
+                let staleKeys = updatedDirectories.keys.filter { $0 == branchPath || $0.hasPrefix(prefix) }
+                for key in staleKeys {
+                    updatedDirectories.removeValue(forKey: key)
+                }
+                for (path, bytes) in subdirs {
+                    updatedDirectories[path] = bytes
+                }
+                propagateDeltaToAncestors(
+                    branchPath: branchPath,
+                    delta: delta,
+                    directoryBytes: &updatedDirectories,
+                    rootBytes: &updatedRootBytes
+                )
+
+            case let .vanished(branchPath):
+                let oldTotal = updatedDirectories[branchPath] ?? 0
+                let delta = -oldTotal
+                let prefix = branchPath + "/"
+                let staleKeys = updatedDirectories.keys.filter { $0 == branchPath || $0.hasPrefix(prefix) }
+                for key in staleKeys {
+                    updatedDirectories.removeValue(forKey: key)
+                }
+                if delta != 0 {
+                    propagateDeltaToAncestors(
+                        branchPath: branchPath,
+                        delta: delta,
+                        directoryBytes: &updatedDirectories,
+                        rootBytes: &updatedRootBytes
+                    )
+                }
+
+            case .needsFullRescan:
+                return .requiresFullRescan
+            }
+        }
+
+        let finalVisited = totalVisited.withLock { $0 }
+        progress(finalVisited)
+
+        let updatedSnapshot = CompactVolumeSnapshot(
+            volumeUUID: previous.volumeUUID,
+            rootIdentity: previous.rootIdentity,
+            rootPath: previous.rootPath,
+            depth: depth,
+            startedAt: startedAt,
+            finishedAt: Date(),
+            rootObservedBytes: max(0, updatedRootBytes),
+            directoryBytes: updatedDirectories,
+            visitedEntries: finalVisited
+        )
+        return .updated(snapshot: updatedSnapshot, rescannedBranchCount: pruned.count)
+    }
+
+    private static func propagateDeltaToAncestors(
+        branchPath: String,
+        delta: Int64,
+        directoryBytes: inout [String: Int64],
+        rootBytes: inout Int64
+    ) {
+        guard delta != 0 else { return }
+        rootBytes = max(0, clampedAdd(rootBytes, delta))
+        var current = branchPath
+        while let slash = current.lastIndex(of: "/") {
+            let parent = String(current[..<slash])
+            if let existing = directoryBytes[parent] {
+                directoryBytes[parent] = max(0, clampedAdd(existing, delta))
+            }
+            current = parent
+        }
+    }
+
+    private static func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return rhs > 0 ? Int64.max : 0
+        }
+        return sum
     }
 
     /// 使用复用缓冲 `getattrlistbulk` 高速计算单个目录或文件的物理占用（`st_blocks * 512` / `ATTR_FILE_ALLOCSIZE`）。
@@ -642,6 +907,7 @@ public enum BurstVolumeScanner {
                     if entry.linkCount > 1 {
                         if hardlinks[entry.fileID] == nil {
                             hardlinks[entry.fileID] = entry.allocSize
+                            directBytes = BurstVolumeScanner.saturatingAdd(directBytes, entry.allocSize)
                         }
                     } else {
                         directBytes = BurstVolumeScanner.saturatingAdd(directBytes, entry.allocSize)

@@ -105,7 +105,14 @@ final class BurstRadarMonitorSession {
         case failed(String)
     }
 
+    enum ScanMode: Equatable, Sendable {
+        case fullBaseline
+        case fullRescan
+        case incremental(branchCount: Int)
+    }
+
     typealias CompactScanCapture = @Sendable (VolumeScanTarget, Int, @escaping @Sendable (Int) -> Void) async throws -> CompactVolumeSnapshot
+    typealias IncrementalScanCapture = @Sendable (VolumeScanTarget, CompactVolumeSnapshot, Set<String>, @escaping @Sendable (Int) -> Void) async throws -> IncrementalVolumeScanOutcome
 
     let preferences: RadarPreferences
     private(set) var target: VolumeScanTarget?
@@ -120,11 +127,15 @@ final class BurstRadarMonitorSession {
     private(set) var hotDirectories: [HotWriteDirectory] = []
     private(set) var pendingChangeDetected: Bool = false
     private(set) var eventGapOccurred: Bool = false
+    private(set) var lastScanMode: ScanMode?
+    private(set) var lastScanElapsedMilliseconds: Int?
 
     @ObservationIgnored private let supportURL: URL?
     @ObservationIgnored private let captureScan: CompactScanCapture
+    @ObservationIgnored private let captureIncrementalScan: IncrementalScanCapture
     @ObservationIgnored private let debounceSeconds: Duration
-    @ObservationIgnored private let minAutoIntervalSeconds: Duration
+    @ObservationIgnored private let minIncrementalCooldownSeconds: Duration
+    @ObservationIgnored private let minFullRescanCooldownSeconds: Duration
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var signals: VolumeRootSignals?
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -134,23 +145,30 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var lastDirtyAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanFinishedAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanDuration: Duration = .zero
+    @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
 
     init(
         preferences: RadarPreferences = RadarPreferences(),
         supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-        debounceSeconds: Duration = .seconds(10),
-        minAutoIntervalSeconds: Duration = .seconds(30),
+        debounceSeconds: Duration = .seconds(4),
+        minIncrementalCooldownSeconds: Duration = .seconds(5),
+        minFullRescanCooldownSeconds: Duration = .seconds(30),
         captureScan: @escaping CompactScanCapture = { target, depth, progress in
             try await BurstVolumeScanner.capture(target, depth: depth, progress: progress)
+        },
+        captureIncrementalScan: @escaping IncrementalScanCapture = { target, previous, branches, progress in
+            try await BurstVolumeScanner.captureIncremental(target, previous: previous, dirtyBranches: branches, progress: progress)
         }
     ) {
         self.preferences = preferences
         self.activeDepth = preferences.maxDepth
         self.supportURL = supportURL
         self.debounceSeconds = debounceSeconds
-        self.minAutoIntervalSeconds = minAutoIntervalSeconds
+        self.minIncrementalCooldownSeconds = minIncrementalCooldownSeconds
+        self.minFullRescanCooldownSeconds = minFullRescanCooldownSeconds
         self.captureScan = captureScan
+        self.captureIncrementalScan = captureIncrementalScan
     }
 
     var isRunning: Bool {
@@ -217,16 +235,28 @@ final class BurstRadarMonitorSession {
         eventGapOccurred = false
         observeSleepAndTermination()
         attachSignals(for: target, depth: activeDepth)
-        triggerScan(isBaseline: true)
+        triggerFullScan(isBaseline: true)
     }
 
-    /// 立即执行一次增量复扫（不受自动冷却间隔限制）。
+    /// 立即执行一次复扫（若已有脏分支且无事件丢失则优先毫秒级局部增量复扫，否则执行整卷复扫）。
     func rescanNow() {
         guard isRunning, !isBusyScanning, phase != .paused else { return }
         if baselineSnapshot == nil {
-            triggerScan(isBaseline: true)
+            triggerFullScan(isBaseline: true)
+        } else if !eventGapOccurred, !pendingDirtyBranches.isEmpty, let previous = latestSnapshot {
+            let branches = pendingDirtyBranches
+            pendingDirtyBranches.removeAll(keepingCapacity: true)
+            pendingChangeDetected = false
+            firstDirtyAt = nil
+            lastDirtyAt = nil
+            triggerIncrementalScan(previous: previous, dirtyBranches: branches)
         } else {
-            triggerScan(isBaseline: false)
+            pendingDirtyBranches.removeAll(keepingCapacity: true)
+            pendingChangeDetected = false
+            firstDirtyAt = nil
+            lastDirtyAt = nil
+            eventGapOccurred = false
+            triggerFullScan(isBaseline: false)
         }
     }
 
@@ -263,7 +293,7 @@ final class BurstRadarMonitorSession {
         attachSignals(for: target, depth: activeDepth)
         phase = .monitoring
         if baselineSnapshot == nil {
-            triggerScan(isBaseline: true)
+            triggerFullScan(isBaseline: true)
         }
     }
 
@@ -439,11 +469,14 @@ final class BurstRadarMonitorSession {
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
+        pendingDirtyBranches.removeAll(keepingCapacity: true)
         visitedEntries = 0
         if resetData {
             baselineSnapshot = nil
             latestSnapshot = nil
             summary = nil
+            lastScanMode = nil
+            lastScanElapsedMilliseconds = nil
             hotDirectories.removeAll()
             alertTimeline.removeAll()
             lastAlertDeltaByPath.removeAll()
@@ -501,6 +534,18 @@ final class BurstRadarMonitorSession {
             let hotMap = signals.takeHotPaths()
             if !hotMap.isEmpty {
                 mergeHotPaths(hotMap, rootPath: target.rootPath)
+                if !eventGapOccurred {
+                    for relativePath in hotMap.keys {
+                        if pendingDirtyBranches.count < 64 {
+                            pendingDirtyBranches.insert(relativePath)
+                        } else {
+                            // 脏分支数量超过上限时标记走整卷安全复扫
+                            eventGapOccurred = true
+                            pendingDirtyBranches.removeAll(keepingCapacity: true)
+                            break
+                        }
+                    }
+                }
             }
             let now = ContinuousClock.now
             switch pulse {
@@ -512,6 +557,7 @@ final class BurstRadarMonitorSession {
                 lastDirtyAt = now
             case .gap:
                 eventGapOccurred = true
+                pendingDirtyBranches.removeAll(keepingCapacity: true)
                 pendingChangeDetected = true
                 if firstDirtyAt == nil { firstDirtyAt = now }
                 lastDirtyAt = now
@@ -527,10 +573,13 @@ final class BurstRadarMonitorSession {
         }
 
         let now = ContinuousClock.now
-        let settled = (now - last) >= debounceSeconds || (now - first) >= .seconds(45)
+        let canRunIncremental = !eventGapOccurred && !pendingDirtyBranches.isEmpty && latestSnapshot != nil
+        let maxWait: Duration = canRunIncremental ? .seconds(15) : .seconds(45)
+        let settled = (now - last) >= debounceSeconds || (now - first) >= maxWait
         guard settled else { return }
 
-        let dynamicCooldown = max(minAutoIntervalSeconds, lastScanDuration)
+        let baseCooldown = canRunIncremental ? minIncrementalCooldownSeconds : minFullRescanCooldownSeconds
+        let dynamicCooldown = max(baseCooldown, lastScanDuration)
         if let finished = lastScanFinishedAt, (now - finished) < dynamicCooldown {
             return
         }
@@ -538,7 +587,16 @@ final class BurstRadarMonitorSession {
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
-        triggerScan(isBaseline: false)
+
+        if canRunIncremental, let previous = latestSnapshot {
+            let branches = pendingDirtyBranches
+            pendingDirtyBranches.removeAll(keepingCapacity: true)
+            triggerIncrementalScan(previous: previous, dirtyBranches: branches)
+        } else {
+            pendingDirtyBranches.removeAll(keepingCapacity: true)
+            eventGapOccurred = false
+            triggerFullScan(isBaseline: false)
+        }
     }
 
     private func mergeHotPaths(_ counts: [String: Int], rootPath: String) {
@@ -573,7 +631,60 @@ final class BurstRadarMonitorSession {
             .map { $0 }
     }
 
-    private func triggerScan(isBaseline: Bool) {
+    /// 毫秒级局部增量复扫：仅重扫 `FSEvents` 捕获的脏目录分支；若条件不满足则无缝回退整卷复扫。
+    private func triggerIncrementalScan(previous: CompactVolumeSnapshot, dirtyBranches: Set<String>) {
+        guard let target else { return }
+        let token = UUID()
+        generation = token
+        visitedEntries = 0
+        phase = .scanningDelta
+        let started = ContinuousClock.now
+        let runIncremental = captureIncrementalScan
+
+        scanTask?.cancel()
+        scanTask = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) { [weak self] in
+                try await runIncremental(target, previous, dirtyBranches) { [weak self] count in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == token, self.isBusyScanning else { return }
+                        self.visitedEntries = count
+                    }
+                }
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, self.generation == token, !Task.isCancelled else { return }
+            self.scanTask = nil
+            let elapsed = ContinuousClock.now - started
+            self.lastScanFinishedAt = ContinuousClock.now
+            self.lastScanDuration = elapsed
+
+            switch result {
+            case let .success(.updated(snapshot, branchCount)):
+                self.visitedEntries = snapshot.visitedEntries
+                self.lastScanMode = .incremental(branchCount: branchCount)
+                self.lastScanElapsedMilliseconds = Self.milliseconds(from: elapsed)
+                self.applyScannedSnapshot(snapshot, isBaseline: false, rootPath: target.rootPath)
+                self.phase = .monitoring
+
+            case .success(.requiresFullRescan):
+                self.triggerFullScan(isBaseline: false)
+
+            case let .failure(error):
+                if case SpaceGuardError.cancelled = error {
+                    self.phase = self.isRunning ? .monitoring : .idle
+                } else {
+                    self.detachSignals()
+                    self.phase = .failed("局部复扫失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func triggerFullScan(isBaseline: Bool) {
         guard let target else { return }
         let token = UUID()
         generation = token
@@ -600,31 +711,16 @@ final class BurstRadarMonitorSession {
             }
             guard let self, self.generation == token, !Task.isCancelled else { return }
             self.scanTask = nil
+            let elapsed = ContinuousClock.now - started
             self.lastScanFinishedAt = ContinuousClock.now
-            self.lastScanDuration = ContinuousClock.now - started
+            self.lastScanDuration = elapsed
 
             switch result {
             case let .success(snapshot):
                 self.visitedEntries = snapshot.visitedEntries
-                self.latestSnapshot = snapshot
-                if isBaseline || self.baselineSnapshot == nil {
-                    self.baselineSnapshot = snapshot
-                    self.summary = Self.evaluateCompactChanges(
-                        current: snapshot,
-                        baseline: snapshot,
-                        thresholdBytes: self.preferences.burstThresholdBytes,
-                        rootPath: target.rootPath
-                    )
-                } else if let baseline = self.baselineSnapshot {
-                    let evaluated = Self.evaluateCompactChanges(
-                        current: snapshot,
-                        baseline: baseline,
-                        thresholdBytes: self.preferences.burstThresholdBytes,
-                        rootPath: target.rootPath
-                    )
-                    self.summary = evaluated
-                    self.recordNewBurstAlerts(from: evaluated)
-                }
+                self.lastScanMode = isBaseline ? .fullBaseline : .fullRescan
+                self.lastScanElapsedMilliseconds = Self.milliseconds(from: elapsed)
+                self.applyScannedSnapshot(snapshot, isBaseline: isBaseline, rootPath: target.rootPath)
                 self.phase = .monitoring
 
             case let .failure(error):
@@ -636,6 +732,34 @@ final class BurstRadarMonitorSession {
                 }
             }
         }
+    }
+
+    private func applyScannedSnapshot(_ snapshot: CompactVolumeSnapshot, isBaseline: Bool, rootPath: String) {
+        latestSnapshot = snapshot
+        if isBaseline || baselineSnapshot == nil {
+            baselineSnapshot = snapshot
+            summary = Self.evaluateCompactChanges(
+                current: snapshot,
+                baseline: snapshot,
+                thresholdBytes: preferences.burstThresholdBytes,
+                rootPath: rootPath
+            )
+        } else if let baseline = baselineSnapshot {
+            let evaluated = Self.evaluateCompactChanges(
+                current: snapshot,
+                baseline: baseline,
+                thresholdBytes: preferences.burstThresholdBytes,
+                rootPath: rootPath
+            )
+            summary = evaluated
+            recordNewBurstAlerts(from: evaluated)
+        }
+    }
+
+    private static func milliseconds(from duration: Duration) -> Int {
+        let components = duration.components
+        let ms = components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000
+        return Int(max(1, min(Int64(Int.max), ms)))
     }
 
     private func recordNewBurstAlerts(from evaluated: BurstRadarComparisonSummary) {
