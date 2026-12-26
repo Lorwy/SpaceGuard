@@ -171,7 +171,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         try writeBytes(4_096, to: sshKey)
         let deniedCandidate = ReclaimCandidateItem(
             id: sshDir.path,
-            category: .appAndTempCache,
+            category: .appCaches,
             safety: .reviewRequired,
             displayName: ".ssh",
             path: sshDir.path,
@@ -392,7 +392,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
 
         let reclaimDir = ReclaimCandidateItem(
             id: cacheDir.path,
-            category: .appAndTempCache,
+            category: .appCaches,
             safety: .safeRecommended,
             displayName: "HeavyCache",
             path: cacheDir.path,

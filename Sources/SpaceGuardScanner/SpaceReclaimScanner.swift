@@ -6,10 +6,14 @@ import SpaceGuardCore
 public enum ReclaimCategory: String, CaseIterable, Sendable, Hashable, Identifiable {
     /// Xcode 派生数据、模拟器缓存、包管理器与开发构建缓存
     case buildAndDevCache
-    /// 第三方应用缓存与系统临时目录
-    case appAndTempCache
-    /// 应用日志与系统崩溃诊断报告
-    case logsAndDiagnostics
+    /// 第三方应用缓存（`~/Library/Caches`）
+    case appCaches
+    /// 用户级临时目录与暂存文件（`/private/tmp`）
+    case systemTemp
+    /// 应用运行日志（`~/Library/Logs`）
+    case appLogs
+    /// 系统与应用崩溃诊断报告（`DiagnosticReports`）
+    case crashReports
     /// 下载目录中残留的安装包与磁盘镜像（.dmg / .pkg / .iso 等）
     case downloadsInstallers
 
@@ -683,7 +687,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: childName,
                         displayNameMessage: .literal(childName),
-                        category: .appAndTempCache,
+                        category: .appCaches,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(key: "reclaim.reason.app_cache", fallback: fallbackReason),
@@ -710,7 +714,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: childName,
                         displayNameMessage: .literal(childName),
-                        category: .appAndTempCache,
+                        category: .systemTemp,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(
@@ -742,7 +746,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: fallbackTitle,
                         displayNameMessage: titleMessage,
-                        category: .logsAndDiagnostics,
+                        category: isDiag ? .crashReports : .appLogs,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(key: reasonKey, fallback: fallbackReason),

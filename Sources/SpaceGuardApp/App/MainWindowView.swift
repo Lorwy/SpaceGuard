@@ -79,7 +79,10 @@ struct MainWindowView: View {
                         onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) }
                     )
                 case .reclaim:
-                    SpaceReclaimPage(localization: localization)
+                    SpaceReclaimPage(
+                        controller: shellState.spaceReclaim,
+                        localization: localization
+                    )
                 case .uninstall:
                     InstalledAppsUninstallPage()
                 case .leftovers:

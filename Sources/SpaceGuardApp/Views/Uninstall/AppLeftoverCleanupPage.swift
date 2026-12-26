@@ -147,6 +147,7 @@ final class AppLeftoverCleanupController {
     private(set) var isCalculatingSizes = false
     private(set) var report: LeftoverRemovalReport?
     var selectedItemIDs: Set<String> = []
+    var collapsedGroupIDs: Set<String> = []
     var filter: ConfidenceFilter = .all
     var searchText: String = ""
 
@@ -278,6 +279,22 @@ final class AppLeftoverCleanupController {
         let ids = group.items.map(\.id)
         if isSelected { selectedItemIDs.formUnion(ids) }
         else { selectedItemIDs.subtract(ids) }
+    }
+
+    func toggleGroupCollapsed(_ groupID: String) {
+        if collapsedGroupIDs.contains(groupID) {
+            collapsedGroupIDs.remove(groupID)
+        } else {
+            collapsedGroupIDs.insert(groupID)
+        }
+    }
+
+    func setAllGroupsCollapsed(_ collapsed: Bool, visibleGroupIDs: [String]) {
+        if collapsed {
+            collapsedGroupIDs.formUnion(visibleGroupIDs)
+        } else {
+            collapsedGroupIDs.subtract(visibleGroupIDs)
+        }
     }
 
     func selectHighConfidenceOnly() {
@@ -491,7 +508,11 @@ struct AppLeftoverCleanupPage: View {
     }
 
     private var controlsBar: some View {
-        FreshCard(padding: 10, cornerRadius: 12) {
+        let visibleGroupIDs = controller.filteredGroups.map(\.id)
+        let allCollapsed = !visibleGroupIDs.isEmpty && visibleGroupIDs.allSatisfy { controller.collapsedGroupIDs.contains($0) }
+        let isSearching = !controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return FreshCard(padding: 10, cornerRadius: 12) {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -511,7 +532,7 @@ struct AppLeftoverCleanupPage: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .frame(minWidth: 200, maxWidth: 320)
+                .frame(minWidth: 180, maxWidth: 280)
 
                 Picker("", selection: $controller.filter) {
                     Text(localization.text("leftovers.filter.all")).tag(AppLeftoverCleanupController.ConfidenceFilter.all)
@@ -521,9 +542,24 @@ struct AppLeftoverCleanupPage: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 420)
+                .frame(maxWidth: 380)
 
                 Spacer()
+
+                if !visibleGroupIDs.isEmpty && !isSearching {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            controller.setAllGroupsCollapsed(!allCollapsed, visibleGroupIDs: visibleGroupIDs)
+                        }
+                    } label: {
+                        Label(
+                            localization.text(allCollapsed ? "common.expand_all" : "common.collapse_all"),
+                            systemImage: allCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                        )
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
 
                 if controller.phase == .ready {
                     Button(localization.text("leftovers.action.high_only")) {
@@ -608,38 +644,63 @@ struct AppLeftoverCleanupPage: View {
     }
 
     private func leftoverGroupCard(_ group: LocalLeftoverGroup) -> some View {
-        let allSelected = !group.items.isEmpty && group.items.allSatisfy { controller.selectedItemIDs.contains($0.id) }
+        let selectedCount = group.items.filter { controller.selectedItemIDs.contains($0.id) }.count
+        let allSelected = !group.items.isEmpty && selectedCount == group.items.count
+        let isSearching = !controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isExpanded = isSearching || !controller.collapsedGroupIDs.contains(group.id)
+
         return FreshCard(
             padding: 14,
             cornerRadius: 13,
             tint: group.foundMatchingAppInTrash ? SpaceGuardTheme.alertCoral : (group.confidence == .high ? SpaceGuardTheme.brandTeal : nil)
         ) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: isExpanded ? 10 : 0) {
                 HStack(spacing: 8) {
-                    FreshIconBadge(
-                        systemName: group.foundMatchingAppInTrash ? "trash.circle.fill" : (group.confidence == .high ? "sparkles" : "questionmark.folder.fill"),
-                        color: group.foundMatchingAppInTrash ? SpaceGuardTheme.alertCoral : (group.confidence == .high ? SpaceGuardTheme.brandTeal : SpaceGuardTheme.warmAmber),
-                        size: 30,
-                        iconSize: 14
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: group.displayName)
-                                .font(.callout.bold().monospaced())
-                                .lineLimit(1)
-                            if group.foundMatchingAppInTrash {
-                                FreshPillBadge(title: localization.text("leftovers.badge.in_trash"), color: SpaceGuardTheme.alertCoral)
-                            }
-                            FreshPillBadge(
-                                title: localization.text(group.confidence.labelKey),
-                                color: group.confidence == .high ? SpaceGuardTheme.brandTeal : SpaceGuardTheme.warmAmber
-                            )
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            controller.toggleGroupCollapsed(group.id)
                         }
-                        Text(localization.text("leftovers.group.summary", "\(group.items.count)", formatBytes(group.totalKnownBytes)))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 14)
+                            FreshIconBadge(
+                                systemName: group.foundMatchingAppInTrash ? "trash.circle.fill" : (group.confidence == .high ? "sparkles" : "questionmark.folder.fill"),
+                                color: group.foundMatchingAppInTrash ? SpaceGuardTheme.alertCoral : (group.confidence == .high ? SpaceGuardTheme.brandTeal : SpaceGuardTheme.warmAmber),
+                                size: 30,
+                                iconSize: 14
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: group.displayName)
+                                        .font(.callout.bold().monospaced())
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if group.foundMatchingAppInTrash {
+                                        FreshPillBadge(title: localization.text("leftovers.badge.in_trash"), color: SpaceGuardTheme.alertCoral)
+                                    }
+                                    FreshPillBadge(
+                                        title: localization.text(group.confidence.labelKey),
+                                        color: group.confidence == .high ? SpaceGuardTheme.brandTeal : SpaceGuardTheme.warmAmber
+                                    )
+                                    if selectedCount > 0 {
+                                        FreshPillBadge(
+                                            title: localization.text("common.selected_ratio", "\(selectedCount)", "\(group.items.count)"),
+                                            color: SpaceGuardTheme.brandTeal
+                                        )
+                                    }
+                                }
+                                Text(localization.text("leftovers.group.summary", "\(group.items.count)", formatBytes(group.totalKnownBytes)))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
+                    .buttonStyle(.plain)
 
                     if controller.phase == .ready {
                         Button(allSelected ? localization.text("uninstall.action.uncheck_group") : localization.text("uninstall.action.check_group")) {
@@ -657,67 +718,69 @@ struct AppLeftoverCleanupPage: View {
                     }
                 }
 
-                Divider().opacity(0.5)
+                if isExpanded {
+                    Divider().opacity(0.5)
 
-                ForEach(group.items) { item in
-                    HStack(alignment: .top, spacing: 9) {
-                        Toggle(isOn: Binding(
-                            get: { controller.selectedItemIDs.contains(item.id) },
-                            set: { controller.setItemSelected(item.id, isSelected: $0) }
-                        )) {
-                            EmptyView()
-                        }
-                        .toggleStyle(.checkbox)
-                        .labelsHidden()
-                        .disabled(controller.phase != .ready)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(verbatim: item.displayName)
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                Text(verbatim: localization.resolve(item.locationMessage))
-                                    .font(.caption2)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(verbatim: item.allocatedBytes.map(formatBytes)
-                                     ?? (controller.isCalculatingSizes ? localization.text("common.sizing") : localization.text("common.unknown")))
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(.secondary)
+                    ForEach(group.items) { item in
+                        HStack(alignment: .top, spacing: 9) {
+                            Toggle(isOn: Binding(
+                                get: { controller.selectedItemIDs.contains(item.id) },
+                                set: { controller.setItemSelected(item.id, isSelected: $0) }
+                            )) {
+                                EmptyView()
                             }
-                            Text(verbatim: item.path)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(item.path)
-                            HStack(spacing: 8) {
-                                Text(verbatim: localization.resolve(item.reasonMessage))
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                                if let mod = item.modifiedAt {
-                                    Text(localization.text("common.modified_at", mod.formatted(date: .abbreviated, time: .omitted)))
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+                            .disabled(controller.phase != .ready)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: item.displayName)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(verbatim: localization.resolve(item.locationMessage))
+                                        .font(.caption2)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(verbatim: item.allocatedBytes.map(formatBytes)
+                                         ?? (controller.isCalculatingSizes ? localization.text("common.sizing") : localization.text("common.unknown")))
+                                        .font(.caption.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(verbatim: item.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.path)
+                                HStack(spacing: 8) {
+                                    Text(verbatim: localization.resolve(item.reasonMessage))
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
+                                    if let mod = item.modifiedAt {
+                                        Text(localization.text("common.modified_at", mod.formatted(date: .abbreviated, time: .omitted)))
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
                             }
-                        }
 
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.caption)
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help(localization.text("common.reveal_in_finder"))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help(localization.text("common.reveal_in_finder"))
-                    }
-                    if item.id != group.items.last?.id {
-                        Divider().opacity(0.3)
+                        if item.id != group.items.last?.id {
+                            Divider().opacity(0.3)
+                        }
                     }
                 }
             }

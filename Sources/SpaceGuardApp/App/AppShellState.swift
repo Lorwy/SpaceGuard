@@ -105,6 +105,7 @@ struct MenuBarSentinelState: Sendable, Hashable {
 final class AppShellState {
     let radarPreferences: RadarPreferences
     let burstRadar: BurstRadarMonitorSession
+    let spaceReclaim: SpaceReclaimController
     var selectedDestination: AppDestination
     var isShowingSettings: Bool
     var sentinelState: MenuBarSentinelState
@@ -117,6 +118,7 @@ final class AppShellState {
     init(
         radarPreferences: RadarPreferences = RadarPreferences(),
         burstRadar: BurstRadarMonitorSession? = nil,
+        spaceReclaim: SpaceReclaimController? = nil,
         selectedDestination: AppDestination = .overview,
         isShowingSettings: Bool = false,
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
@@ -127,6 +129,7 @@ final class AppShellState {
     ) {
         self.radarPreferences = radarPreferences
         self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
+        self.spaceReclaim = spaceReclaim ?? SpaceReclaimController()
         self.selectedDestination = selectedDestination
         self.isShowingSettings = isShowingSettings
         self.sentinelState = sentinelState
