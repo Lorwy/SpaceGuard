@@ -8,6 +8,7 @@
 
 原生轻量 · 零第三方依赖 · 暴增目录实时雷达 · 存量空间释放 · 彻底卸载与开发环境管家
 
+[![Release](https://img.shields.io/github/v/release/Lorwy/SpaceGuard?color=0F998F)](https://github.com/Lorwy/SpaceGuard/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14.0%2B%20(Apple%20Silicon)-0F998F?logo=apple&logoColor=white)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-6.0%20Strict%20Concurrency-F05138?logo=swift&logoColor=white)](https://swift.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-2E9E6E)](#安全架构与护栏)
@@ -16,7 +17,7 @@
 
 [English](README.md) | **简体中文**
 
-[为什么需要 SpaceGuard](#为什么-ai-时代你迫切需要-spaceguard) · [界面预览](#界面预览) · [核心能力](#核心能力) · [安全护栏](#安全架构与护栏) · [构建与运行](#本地构建与打包)
+[为什么需要 SpaceGuard](#为什么-ai-时代你迫切需要-spaceguard) · [界面预览](#界面预览) · [核心能力](#核心能力) · [安全护栏](#安全架构与护栏) · [下载安装](#下载与安装) · [构建与运行](#本地构建与打包)
 
 </div>
 
@@ -136,6 +137,18 @@
 
 ---
 
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/Lorwy/SpaceGuard/releases/latest) 下载最新的 Apple Silicon `.dmg` 安装镜像或 `.zip` 压缩包，双击 `.dmg` 将 **SpaceGuard.app** 拖入 `/Applications` 即可使用。
+
+> **首次打开提示（未公证签名版本）**：若 macOS 提示“无法验证开发者”，请前往 **系统设置 → 隐私与安全性 → 仍要打开** 放行，或执行：
+> ```bash
+> xattr -cr /Applications/SpaceGuard.app
+> open /Applications/SpaceGuard.app
+> ```
+
+---
+
 ## 本地构建与打包
 
 ### 环境要求
@@ -155,13 +168,13 @@ swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
 swift test
 ```
 
-### 打包独立 Release `.app`
+### 打包正式发行版（`.dmg` + `.zip` + `SHA256SUMS.txt`）
 ```bash
-./scripts/build_acceptance_app.sh --output-dir "/private/tmp/SpaceGuard-Release"
-open /private/tmp/SpaceGuard-Release/SpaceGuard.app
+./scripts/build_release.sh --version 1.0.0 --output-dir "/private/tmp/SpaceGuard-Release-1.0.0"
+open /private/tmp/SpaceGuard-Release-1.0.0/SpaceGuard.app
 ```
 
-> **提示**：本地脚本会生成带 ad-hoc 签名的 `arm64` Release 版 `SpaceGuard.app` 供个人使用与验收。如需公开分发给其他 Mac，请使用自己的 Apple Developer ID 进行签名与公证。
+> **提示**：`./scripts/build_release.sh` 开箱即用，自动生成 `arm64` Release `SpaceGuard.app`、拖拽安装 `.dmg`、`.zip` 与 `SHA256SUMS.txt`；本地配置 `APPLE_SIGN_IDENTITY`（及公证凭据）或推送 `v*.*.*` 标签触发 GitHub Actions 时，若存在开发者证书 Secrets 则自动完成签名与 Apple 公证。
 
 ---
 
