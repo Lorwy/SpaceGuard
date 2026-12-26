@@ -312,13 +312,12 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertTrue(session.summary?.burstAlerts.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) == true)
         XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
 
-        // 3. 将 BigApp 标为「已知」：BigApp 立即从榜单与告警记录消失；祖先 Caches 仅保留 Sibling 贡献的 +30 MB（不再误报暴增）
+        // 3. 将 BigApp 标为「已知」：BigApp 立即从榜单与告警记录消失；且祖先链不重复刷屏，仅保留同级未确认的 Sibling (+30 MB)
         session.acknowledgeDirectory(relativePath: "Users/lorwy/Caches/BigApp", kind: .known)
         XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
         XCTAssertFalse(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
-        let cachesAfterAck = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches" })
-        XCTAssertEqual(cachesAfterAck?.deltaBytes, 30_000_000)
-        XCTAssertEqual(cachesAfterAck?.isBurstAlert, false)
+        XCTAssertEqual(session.summary?.items.map(\.relativePath), ["Users/lorwy/Caches/Sibling"])
+        XCTAssertEqual(session.summary?.items.first?.deltaBytes, 30_000_000)
         XCTAssertEqual(session.summary?.burstAlerts.count, 0)
 
         // 4. 随后 BigApp 再次暴增 +120 MB（达到 370 MB）-> 必须重新出现在榜单并再次写入告警记录！
@@ -377,5 +376,100 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(session.acknowledgedDirectoryCount, 0)
         let restored = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
         XCTAssertEqual(restored?.deltaBytes, 60_000_000)
+    }
+
+    func testEvaluateCompactChangesDeduplicatesRedundantAncestorChainAndPreservesDirectParentGrowth() {
+        let volUUID = UUID()
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t1 = Date(timeIntervalSince1970: 1_765_000_000)
+        let t2 = t1.addingTimeInterval(30)
+
+        let baseline = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t1,
+            finishedAt: t1,
+            rootObservedBytes: 1_000_000_000,
+            directoryBytes: [
+                "Users": 1_000_000_000,
+                "Users/lorwy": 1_000_000_000,
+                "Users/lorwy/Code": 800_000_000,
+                "Users/lorwy/Code/github_projects": 800_000_000,
+                "Users/lorwy/Code/github_projects/other": 100_000_000,
+                "Users/lorwy/Downloads": 200_000_000
+            ],
+            visitedEntries: 100
+        )
+
+        // 场景 A：第 5 层 other 暴增 +500 MB，所有上层祖先同步 +500 MB；
+        // 同时 Downloads (L3) 直接写入了一个 +150 MB 文件（无 L4 子目录变化）。
+        let current = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t2,
+            finishedAt: t2,
+            rootObservedBytes: 1_650_000_000,
+            directoryBytes: [
+                "Users": 1_650_000_000,
+                "Users/lorwy": 1_650_000_000,
+                "Users/lorwy/Code": 1_300_000_000,
+                "Users/lorwy/Code/github_projects": 1_300_000_000,
+                "Users/lorwy/Code/github_projects/other": 600_000_000,
+                "Users/lorwy/Downloads": 350_000_000
+            ],
+            visitedEntries: 150
+        )
+
+        let summary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: current,
+            baseline: baseline,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+
+        // 应当只展示最深层的两个真实根因目录，彻底消除 /Users、/Users/lorwy、/Users/lorwy/Code、/Users/lorwy/Code/github_projects 重复项
+        XCTAssertEqual(summary.items.map(\.relativePath), [
+            "Users/lorwy/Code/github_projects/other",
+            "Users/lorwy/Downloads"
+        ])
+        XCTAssertEqual(summary.items[0].deltaBytes, 500_000_000)
+        XCTAssertEqual(summary.items[1].deltaBytes, 150_000_000)
+        XCTAssertEqual(summary.burstAlerts.count, 2)
+
+        // 场景 B：若父目录自身有独立直属增长（+200 MB）且子目录也增长（+300 MB），两者均保留且父目录只计未解释的直属增量 (+200 MB)
+        let mixedCurrent = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t2,
+            finishedAt: t2,
+            rootObservedBytes: 1_500_000_000,
+            directoryBytes: [
+                "Users": 1_500_000_000,
+                "Users/lorwy": 1_500_000_000,
+                "Users/lorwy/Code": 1_300_000_000,
+                "Users/lorwy/Code/github_projects": 1_300_000_000,
+                "Users/lorwy/Code/github_projects/other": 400_000_000,
+                "Users/lorwy/Downloads": 200_000_000
+            ],
+            visitedEntries: 150
+        )
+        let mixedSummary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: mixedCurrent,
+            baseline: baseline,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+        XCTAssertEqual(mixedSummary.items.map(\.relativePath), [
+            "Users/lorwy/Code/github_projects/other",
+            "Users/lorwy/Code/github_projects"
+        ])
+        XCTAssertEqual(mixedSummary.items[0].deltaBytes, 300_000_000)
+        XCTAssertEqual(mixedSummary.items[1].deltaBytes, 200_000_000)
     }
 }

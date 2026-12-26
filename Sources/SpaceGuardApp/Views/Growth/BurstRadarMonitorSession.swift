@@ -514,7 +514,15 @@ final class BurstRadarMonitorSession {
         let rootNetBytes = current.rootObservedBytes - baseline.rootObservedBytes
         let topUsageLimit = 120
 
-        var changedItems: [BurstDirectoryItem] = []
+        struct RawGrowthEntry {
+            let relativePath: String
+            let depth: Int
+            let deltaBytes: Int64
+            let currentBytes: Int64
+            let isNewDirectory: Bool
+        }
+
+        var rawGrowthByPath: [String: RawGrowthEntry] = [:]
         var usageItems: [TopDirectoryUsage] = []
         usageItems.reserveCapacity(topUsageLimit * 2 + 1)
         var minTopUsageBytes: Int64 = 0
@@ -527,20 +535,13 @@ final class BurstRadarMonitorSession {
         for (relativePath, observedBytes) in current.directoryBytes where !relativePath.isEmpty {
             let depth = 1 + relativePath.utf8.count(where: { $0 == 47 })
             guard depth <= current.depth else { continue }
-            var cachedDisplayPath: String?
-            func resolveDisplayPath() -> String {
-                if let cachedDisplayPath { return cachedDisplayPath }
-                let formatted = formatDisplayPath(relativePath: relativePath, rootPath: rootPath)
-                cachedDisplayPath = formatted
-                return formatted
-            }
 
             if observedBytes > 0 && (usageItems.count < topUsageLimit || observedBytes >= minTopUsageBytes) {
                 usageItems.append(
                     TopDirectoryUsage(
                         id: relativePath,
                         relativePath: relativePath,
-                        displayPath: resolveDisplayPath(),
+                        displayPath: formatDisplayPath(relativePath: relativePath, rootPath: rootPath),
                         depth: depth,
                         observedBytes: observedBytes,
                         isDirectory: true
@@ -559,34 +560,67 @@ final class BurstRadarMonitorSession {
                 let delta = observedBytes - priorBytes
                 guard delta > 0 else { continue }
                 let isNew = (baselineBytes == nil && priorBytes == 0)
-                changedItems.append(
-                    BurstDirectoryItem(
-                        id: relativePath,
-                        relativePath: relativePath,
-                        displayPath: resolveDisplayPath(),
-                        depth: depth,
-                        deltaBytes: delta,
-                        currentBytes: observedBytes,
-                        isNewDirectory: isNew,
-                        isBurstAlert: delta >= thresholdBytes,
-                        isDirectory: true
-                    )
+                rawGrowthByPath[relativePath] = RawGrowthEntry(
+                    relativePath: relativePath,
+                    depth: depth,
+                    deltaBytes: delta,
+                    currentBytes: observedBytes,
+                    isNewDirectory: isNew
                 )
             } else if observedBytes > 0 {
-                changedItems.append(
-                    BurstDirectoryItem(
-                        id: relativePath,
-                        relativePath: relativePath,
-                        displayPath: resolveDisplayPath(),
-                        depth: depth,
-                        deltaBytes: observedBytes,
-                        currentBytes: observedBytes,
-                        isNewDirectory: true,
-                        isBurstAlert: observedBytes >= thresholdBytes,
-                        isDirectory: true
-                    )
+                rawGrowthByPath[relativePath] = RawGrowthEntry(
+                    relativePath: relativePath,
+                    depth: depth,
+                    deltaBytes: observedBytes,
+                    currentBytes: observedBytes,
+                    isNewDirectory: true
                 )
             }
+        }
+
+        // 根因归属去重（消除祖先链重复刷屏）：
+        // 每个增长目录仅将自身增长量归功给最近的增长祖先；若祖先目录的增长已基本被子目录解释，
+        // 则不再重复列出祖先目录（如 /Users、/Users/xxx），仅展示最深层的真实根因目录。
+        var explainedChildGrowth: [String: Int64] = [:]
+        explainedChildGrowth.reserveCapacity(rawGrowthByPath.count)
+        for (path, entry) in rawGrowthByPath {
+            var cursor = path
+            while let slash = cursor.lastIndex(of: "/") {
+                cursor = String(cursor[..<slash])
+                if rawGrowthByPath[cursor] != nil {
+                    explainedChildGrowth[cursor] = clampedAdd(explainedChildGrowth[cursor] ?? 0, entry.deltaBytes)
+                    break
+                }
+            }
+        }
+
+        var changedItems: [BurstDirectoryItem] = []
+        changedItems.reserveCapacity(rawGrowthByPath.count)
+        for (path, entry) in rawGrowthByPath {
+            let explained = explainedChildGrowth[path] ?? 0
+            let effectiveDelta: Int64
+            if explained > 0 {
+                let residual = entry.deltaBytes - explained
+                let minResidual = max(Int64(65_536), entry.deltaBytes / 20)
+                guard residual >= minResidual else { continue }
+                effectiveDelta = residual
+            } else {
+                effectiveDelta = entry.deltaBytes
+            }
+
+            changedItems.append(
+                BurstDirectoryItem(
+                    id: path,
+                    relativePath: path,
+                    displayPath: formatDisplayPath(relativePath: path, rootPath: rootPath),
+                    depth: entry.depth,
+                    deltaBytes: effectiveDelta,
+                    currentBytes: entry.currentBytes,
+                    isNewDirectory: entry.isNewDirectory,
+                    isBurstAlert: effectiveDelta >= thresholdBytes,
+                    isDirectory: true
+                )
+            )
         }
 
         changedItems.sort { lhs, rhs in
