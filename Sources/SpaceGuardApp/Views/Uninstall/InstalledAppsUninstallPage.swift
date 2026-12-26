@@ -1,0 +1,1105 @@
+import AppKit
+import Darwin
+import Foundation
+import Observation
+import SpaceGuardUninstaller
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// 应用列表中的单个已核实本机应用条目（包含运行态、保护态与同标识多副本标记）。
+struct InstalledAppListItem: Sendable, Equatable, Identifiable {
+    let entry: LocalInstalledAppCatalog.Entry
+    let lastUseRow: AppLastUseRow
+    let isRunning: Bool
+    let isSystemProtected: Bool
+    let isCurrentApp: Bool
+    var hasExactDuplicateBundleID: Bool
+    var hasCaseOnlyDuplicateBundleID: Bool
+
+    var id: String { entry.path }
+
+    var url: URL {
+        URL(fileURLWithPath: entry.path, isDirectory: true)
+    }
+
+    var isUninstallEligible: Bool {
+        !isSystemProtected && !isCurrentApp && !isRunning
+    }
+
+    var asLastUseInstallation: AppLastUseInstallation {
+        AppLastUseInstallation(
+            installation: entry.installation,
+            displayName: entry.info.name,
+            path: entry.path
+        )
+    }
+}
+
+/// 仅为已出现的列表行按安装副本读取系统图标，不参与卸载判断。
+@MainActor
+struct InstalledAppRowIcon: View {
+    let entry: LocalInstalledAppCatalog.Entry
+    @State private var icon: NSImage?
+
+    var body: some View {
+        Group {
+            if let icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: "app")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 32, height: 32)
+        .accessibilityHidden(true)
+        .task {
+            if icon == nil, !Task.isCancelled {
+                icon = Self.loadIcon(for: entry)
+            }
+        }
+    }
+
+    static func loadIcon(
+        for entry: LocalInstalledAppCatalog.Entry,
+        workspaceIcon: (String) -> NSImage = { NSWorkspace.shared.icon(forFile: $0) }
+    ) -> NSImage? {
+        var info = stat()
+        // 列表可能过期：不要向系统请求已消失、已替换或已变成符号链接的应用。
+        guard lstat(entry.path, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              info.st_flags & UInt32(SF_DATALESS) == 0,
+              UInt64(UInt32(bitPattern: info.st_dev)) == entry.installation.volumeID,
+              UInt64(info.st_ino) == entry.installation.fileID else { return nil }
+
+        return workspaceIcon(entry.path)
+    }
+}
+
+/// 自动读取本机 `/Applications` 与 `~/Applications` 的列表状态机。
+@MainActor
+@Observable
+final class InstalledAppsListController {
+    enum Phase: Equatable {
+        case idle
+        case loading
+        case loaded
+        case failed(String)
+    }
+
+    enum SortMode: String, CaseIterable, Identifiable {
+        case nameAscending
+        case leastRecentlyOpened
+        case removableFirst
+
+        var id: String { rawValue }
+    }
+
+    enum FilterMode: String, CaseIterable, Identifiable {
+        case all
+        case removable
+        case running
+        case lastRecordedOpen90DaysAgo
+
+        var id: String { rawValue }
+    }
+
+    var selectedCatalogItem: InstalledAppListItem?
+    var cacheSelection = ManualCacheSelection()
+    var cacheGeneration: UUID? { cacheSelection.generation }
+    private(set) var phase: Phase = .idle
+    private(set) var items: [InstalledAppListItem] = []
+    private(set) var rootIssues: [LocalInstalledAppCatalog.RootIssue] = []
+    private(set) var skippedCount = 0
+    private(set) var skippedReferences = Set<LocalInstalledAppCatalog.SkippedReference>()
+    private(set) var hasUnverifiedSkips = false
+    private(set) var scannedRoots: [String] = []
+    private(set) var wasTruncated = false
+
+    var searchText = ""
+    var sortMode: SortMode = .nameAscending
+    var filterMode: FilterMode = .all
+    var duplicateFocusBundleID: String?
+
+    @ObservationIgnored private var loadGeneration = UUID()
+    @ObservationIgnored private var worker: Task<Void, Never>?
+
+    let catalog: LocalInstalledAppCatalog
+    private let spotlightReader: SelectedAppSpotlightReader
+    private let runningBundleIDsProvider: @Sendable () -> Set<String>
+    private let currentBundleID: String?
+    private let currentBundlePath: String?
+    private let referenceDate: @Sendable () -> (Date, Calendar)
+
+    init(
+        catalog: LocalInstalledAppCatalog = LocalInstalledAppCatalog(),
+        spotlightReader: SelectedAppSpotlightReader = SelectedAppSpotlightReader(),
+        runningBundleIDsProvider: @escaping @Sendable () -> Set<String> = InstalledAppsListController.defaultRunningBundleIDs,
+        currentBundleID: String? = Bundle.main.bundleIdentifier,
+        currentBundlePath: String? = Bundle.main.bundleURL.path,
+        referenceDate: @escaping @Sendable () -> (Date, Calendar) = { (.now, .current) }
+    ) {
+        self.catalog = catalog
+        self.spotlightReader = spotlightReader
+        self.runningBundleIDsProvider = runningBundleIDsProvider
+        self.currentBundleID = currentBundleID
+        self.currentBundlePath = currentBundlePath
+        self.referenceDate = referenceDate
+    }
+
+    private nonisolated static func defaultRunningBundleIDs() -> Set<String> {
+        Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    }
+
+    /// 首次进入页面时自动触发读取；若已加载或正在加载则直接返回。
+    @discardableResult
+    func loadIfNeeded() -> Task<Void, Never>? {
+        guard phase == .idle else { return nil }
+        return reload()
+    }
+
+    /// 立即重新扫描本机应用列表，并以代次令牌丢弃过期异步结果。
+    @discardableResult
+    func reload() -> Task<Void, Never> {
+        cacheSelection = ManualCacheSelection()
+        let captured = UUID()
+        loadGeneration = captured
+        worker?.cancel()
+        phase = .loading
+
+        let catalog = self.catalog
+        let spotlightReader = self.spotlightReader
+        let runningProvider = self.runningBundleIDsProvider
+        let currentBundleID = self.currentBundleID
+        let currentBundlePath = self.currentBundlePath
+        let referenceDate = self.referenceDate
+
+        let operation = Task { [weak self] in
+            let background = Task.detached(priority: .userInitiated) {
+                let snapshot = catalog.scan()
+                if Task.isCancelled { return (snapshot, [InstalledAppListItem]()) }
+
+                let runningIDs = runningProvider()
+                var installations: [AppLastUseInstallation] = []
+                var evidences: [AppLastUseEvidence] = []
+                installations.reserveCapacity(snapshot.apps.count)
+                evidences.reserveCapacity(snapshot.apps.count)
+
+                for entry in snapshot.apps {
+                    if Task.isCancelled { break }
+                    let appURL = URL(fileURLWithPath: entry.path, isDirectory: true)
+                    let isRunning = runningIDs.contains(entry.info.bundleID)
+                    installations.append(
+                        AppLastUseInstallation(
+                            installation: entry.installation,
+                            displayName: entry.info.name,
+                            path: entry.path
+                        )
+                    )
+                    if isRunning {
+                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
+                    } else if let result = spotlightReader.read(appURL),
+                              result.installation.installation == entry.installation,
+                              result.installation.installation.bundleID.utf8.elementsEqual(entry.installation.bundleID.utf8),
+                              result.installation.path.utf8.elementsEqual(entry.path.utf8),
+                              result.installation.displayName.utf8.elementsEqual(entry.info.name.utf8),
+                              result.version.map({ Data($0.utf8) }) == entry.info.version.map({ Data($0.utf8) }),
+                              let date = result.date {
+                        evidences.append(
+                            AppLastUseEvidence(
+                                installation: entry.installation,
+                                kind: .lastOpened(date)
+                            )
+                        )
+                    } else {
+                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .unavailable))
+                    }
+                }
+
+                let (now, calendar) = referenceDate()
+                let directory = AppLastUsePresenter.build(
+                    installations: installations,
+                    evidences: evidences,
+                    now: now,
+                    calendar: calendar
+                )
+                let rowsByKey = Dictionary(
+                    (directory.recordedOldestFirst + directory.running + directory.unknown).map { ($0.installation, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+
+                var built: [InstalledAppListItem] = []
+                built.reserveCapacity(snapshot.apps.count)
+                for entry in snapshot.apps {
+                    let isRunning = runningIDs.contains(entry.info.bundleID)
+                    let fallbackRow = AppLastUseRow(
+                        installation: entry.installation,
+                        displayName: entry.info.name,
+                        path: entry.path,
+                        state: isRunning ? .running : .unknown(.noRecord),
+                        elapsedDays: nil,
+                        formattedDate: nil
+                    )
+                    let row = rowsByKey[entry.installation] ?? fallbackRow
+                    let isSystem = entry.info.bundleID.lowercased().hasPrefix("com.apple.")
+                    let isCurrentByID = currentBundleID.map {
+                        entry.info.bundleID.utf8.elementsEqual($0.utf8)
+                    } ?? false
+                    let isCurrentByPath = currentBundlePath.map {
+                        entry.path.utf8.elementsEqual($0.utf8)
+                    } ?? false
+                    built.append(
+                        InstalledAppListItem(
+                            entry: entry,
+                            lastUseRow: row,
+                            isRunning: isRunning,
+                            isSystemProtected: isSystem,
+                            isCurrentApp: isCurrentByID || isCurrentByPath,
+                            hasExactDuplicateBundleID: false,
+                            hasCaseOnlyDuplicateBundleID: false
+                        )
+                    )
+                }
+
+                Self.recomputeDuplicateFlags(&built)
+                return (snapshot, built)
+            }
+
+            let (snapshot, builtItems) = await withTaskCancellationHandler {
+                await background.value
+            } onCancel: {
+                background.cancel()
+            }
+
+            guard let self, self.loadGeneration == captured, !Task.isCancelled else { return }
+            self.items = builtItems
+            self.rootIssues = snapshot.rootIssues
+            self.skippedCount = snapshot.skippedCount
+            self.skippedReferences = snapshot.skippedReferences
+            self.hasUnverifiedSkips = snapshot.hasUnverifiedSkips
+            self.scannedRoots = snapshot.scannedRoots
+            self.wasTruncated = snapshot.wasTruncated
+            self.phase = .loaded
+            if let focused = self.duplicateFocusBundleID,
+               !self.items.contains(where: { $0.entry.info.bundleID == focused && ($0.hasExactDuplicateBundleID || $0.hasCaseOnlyDuplicateBundleID) }) {
+                self.duplicateFocusBundleID = nil
+            }
+            self.worker = nil
+        }
+
+        worker = operation
+        return operation
+    }
+
+    /// 取消当前正在进行的扫描任务，不影响已展示的历史快照。
+    func cancelLoading() {
+        loadGeneration = UUID()
+        worker?.cancel()
+        worker = nil
+        if phase == .loading {
+            phase = items.isEmpty ? .idle : .loaded
+        }
+    }
+
+    /// 切换安装副本时丢弃旧的缓存选择与待确认项。
+    @discardableResult
+    func open(_ item: InstalledAppListItem, detail: SelectedLocalAppPreviewController,
+              uninstall: SingleAppUninstallController) -> Task<Void, Never>? {
+        guard !uninstall.isSubmitting, phase == .loaded, items.contains(item) else { return nil }
+        uninstall.invalidate()
+        cacheSelection = ManualCacheSelection()
+        selectedCatalogItem = item
+        return detail.selectFromCatalog(item.asLastUseInstallation)
+    }
+
+    /// 筛选隐藏了所选安装副本时，清空缓存选择及未确认的卸载目标。
+    func applyFilter(_ mode: FilterMode, detail: SelectedLocalAppPreviewController,
+                     uninstall: SingleAppUninstallController) {
+        guard mode != filterMode, !uninstall.isSubmitting else { return }
+        filterMode = mode
+        guard let selectedCatalogItem, !filteredItems.contains(selectedCatalogItem) else { return }
+        self.selectedCatalogItem = nil
+        cacheSelection = ManualCacheSelection()
+        uninstall.invalidate()
+        detail.cancel()
+    }
+
+    func requestRemoval(_ detail: SelectedLocalAppPreviewController, uninstall: SingleAppUninstallController) {
+        uninstall.request(detail, selectedCache: cacheGeneration == nil ? nil : self)
+        cacheSelection = ManualCacheSelection()
+    }
+
+    /// 卸载确认成功后，立即从列表中移除精确匹配的副本并重算多副本冲突提示。
+    func removeItem(atPath path: String) {
+        let before = items.count
+        items.removeAll { $0.entry.path.utf8.elementsEqual(path.utf8) }
+        guard items.count != before else { return }
+        Self.recomputeDuplicateFlags(&items)
+        if let focused = duplicateFocusBundleID,
+           !items.contains(where: { $0.entry.info.bundleID == focused && ($0.hasExactDuplicateBundleID || $0.hasCaseOnlyDuplicateBundleID) }) {
+            duplicateFocusBundleID = nil
+        }
+    }
+
+    /// 按当前筛选、搜索关键词与排序规则返回要渲染的应用列表。
+    var filteredItems: [InstalledAppListItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = items.filter { item in
+            switch filterMode {
+            case .all:
+                break
+            case .removable:
+                guard item.isUninstallEligible else { return false }
+            case .running:
+                guard item.isRunning else { return false }
+            case .lastRecordedOpen90DaysAgo:
+                guard !item.isRunning, case .recordedLastOpened = item.lastUseRow.state,
+                      let days = item.lastUseRow.elapsedDays, days >= 90 else { return false }
+            }
+            if let duplicateFocusBundleID {
+                let targetFolded = Self.asciiLowercasedBundleID(duplicateFocusBundleID)
+                let itemFolded = Self.asciiLowercasedBundleID(item.entry.info.bundleID)
+                let matchesExact = item.entry.info.bundleID.utf8.elementsEqual(duplicateFocusBundleID.utf8)
+                let matchesCase = targetFolded != nil && targetFolded == itemFolded
+                guard matchesExact || matchesCase else { return false }
+            }
+            if !query.isEmpty {
+                let matchesName = item.entry.info.name.lowercased().contains(query)
+                let matchesBundle = item.entry.info.bundleID.lowercased().contains(query)
+                let matchesPath = item.entry.path.lowercased().contains(query)
+                guard matchesName || matchesBundle || matchesPath else { return false }
+            }
+            return true
+        }
+
+        return filtered.sorted(by: { lhs, rhs in
+            switch sortMode {
+            case .nameAscending:
+                return Self.compareByNameAndPath(lhs, rhs)
+            case .leastRecentlyOpened:
+                let lhsTier = Self.lastOpenedTier(lhs.lastUseRow.state)
+                let rhsTier = Self.lastOpenedTier(rhs.lastUseRow.state)
+                if lhsTier != rhsTier { return lhsTier < rhsTier }
+                if case let (.recordedLastOpened(lDate), .recordedLastOpened(rDate)) = (lhs.lastUseRow.state, rhs.lastUseRow.state),
+                   lDate != rDate {
+                    return lDate < rDate
+                }
+                return Self.compareByNameAndPath(lhs, rhs)
+            case .removableFirst:
+                let lhsTier = Self.removableTier(lhs)
+                let rhsTier = Self.removableTier(rhs)
+                if lhsTier != rhsTier { return lhsTier < rhsTier }
+                return Self.compareByNameAndPath(lhs, rhs)
+            }
+        })
+    }
+
+    private static func lastOpenedTier(_ state: AppLastUseState) -> Int {
+        switch state {
+        case .recordedLastOpened: return 0
+        case .running: return 1
+        case .unknown: return 2
+        }
+    }
+
+    private static func removableTier(_ item: InstalledAppListItem) -> Int {
+        if item.isUninstallEligible { return 0 }
+        if item.isRunning { return 1 }
+        return 2
+    }
+
+    private static func compareByNameAndPath(_ lhs: InstalledAppListItem, _ rhs: InstalledAppListItem) -> Bool {
+        let comparison = lhs.entry.info.name.localizedStandardCompare(rhs.entry.info.name)
+        if comparison != .orderedSame {
+            return comparison == .orderedAscending
+        }
+        return lhs.entry.path.utf8.lexicographicallyPrecedes(rhs.entry.path.utf8)
+    }
+
+    /// 仅基于不同物理对象计算同标识多副本及仅 ASCII 大小写不同的副本提示，不合并条目。
+    private nonisolated static func recomputeDuplicateFlags(_ list: inout [InstalledAppListItem]) {
+        for index in list.indices {
+            let current = list[index]
+            let currentKey = current.entry.installation
+            let currentID = currentKey.bundleID
+            let currentFolded = asciiLowercasedBundleID(currentID)
+            var hasExact = false
+            var hasCaseDiff = false
+
+            for otherIndex in list.indices where otherIndex != index {
+                let otherKey = list[otherIndex].entry.installation
+                guard currentKey.volumeID != otherKey.volumeID || currentKey.fileID != otherKey.fileID else {
+                    continue
+                }
+                if currentID.utf8.elementsEqual(otherKey.bundleID.utf8) {
+                    hasExact = true
+                } else if let currentFolded,
+                          let otherFolded = asciiLowercasedBundleID(otherKey.bundleID),
+                          currentFolded == otherFolded {
+                    hasCaseDiff = true
+                }
+            }
+
+            list[index].hasExactDuplicateBundleID = hasExact
+            list[index].hasCaseOnlyDuplicateBundleID = hasCaseDiff
+        }
+    }
+
+    /// 仅接受符合 Apple CFBundleIdentifier 规范的 ASCII 标识用于大小写冲突比对。
+    private nonisolated static func asciiLowercasedBundleID(_ bundleID: String) -> [UInt8]? {
+        let bytes = Array(bundleID.utf8)
+        guard (1...255).contains(bytes.count), bytes.first != 46, bytes.last != 46 else {
+            return nil
+        }
+        var folded: [UInt8] = []
+        folded.reserveCapacity(bytes.count)
+        var previousWasDot = false
+        for byte in bytes {
+            if byte == 46 {
+                if previousWasDot { return nil }
+                previousWasDot = true
+                folded.append(byte)
+            } else if (65...90).contains(byte) {
+                previousWasDot = false
+                folded.append(byte + 32)
+            } else if (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 {
+                previousWasDot = false
+                folded.append(byte)
+            } else {
+                return nil
+            }
+        }
+        return folded
+    }
+}
+
+/// 主窗口「软件卸载」页：打开即自动读取并展示全部本机应用列表，点击任意应用即可查看详情并执行两步确认卸载。
+struct InstalledAppsUninstallPage: View {
+    @Environment(\.locale) private var locale
+    @State private var catalogController: InstalledAppsListController
+    @State private var detailController: SelectedLocalAppPreviewController
+    @State private var uninstall: SingleAppUninstallController
+    @State private var panel: NSOpenPanel?
+    @State private var recovery = UninstallAccessRecovery()
+    private let ruleCacheReader: SelectedAppRuleCacheDetails.Reader?
+
+    init(
+        catalogController: InstalledAppsListController = InstalledAppsListController(),
+        detailController: SelectedLocalAppPreviewController = SelectedLocalAppPreviewController(),
+        uninstall: SingleAppUninstallController = SingleAppUninstallController(),
+        ruleCacheReader: SelectedAppRuleCacheDetails.Reader? = nil
+    ) {
+        _catalogController = State(initialValue: catalogController)
+        _detailController = State(initialValue: detailController)
+        _uninstall = State(initialValue: uninstall)
+        self.ruleCacheReader = ruleCacheReader
+    }
+
+    private var isEnglish: Bool {
+        locale.language.languageCode?.identifier == "en"
+    }
+
+    /// 仅当详情页已完成核验且安装键与原始路径字节均与点击时锁定的列表条目完全一致，才允许复用列表衍生提示。
+    private var verifiedSelectedCatalogItem: InstalledAppListItem? {
+        guard let item = catalogController.selectedCatalogItem,
+              let snapshot = detailController.snapshot,
+              let confirmedPath = detailController.confirmedLocation,
+              snapshot.installation == item.entry.installation,
+              confirmedPath.utf8.elementsEqual(item.entry.path.utf8),
+              snapshot.installation.bundleID.utf8.elementsEqual(item.entry.installation.bundleID.utf8) else {
+            return nil
+        }
+        return item
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerBar
+            controlsBar
+            if catalogController.filterMode == .lastRecordedOpen90DaysAgo {
+                Text(word("只显示系统上次记录打开已满 90 天的应用；不包含运行中或没有记录的应用。",
+                          "Only apps last recorded opened at least 90 days ago. Running apps and missing records are excluded."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if recovery.failedToOpen {
+                Text(word("未能打开系统设置。请手动前往「隐私与安全性」，然后刷新列表并重新选择应用。",
+                          "Could not open System Settings. Check Privacy & Security, refresh the list and reselect the app."))
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if hasDiscoveryNotice {
+                discoveryNoticeBanner
+            }
+            Divider()
+            contentArea
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task {
+            await catalogController.loadIfNeeded()?.value
+        }
+        .onChange(of: uninstall.outcome) { _, outcome in
+            if outcome == .movedToSystemTrash, let item = catalogController.selectedCatalogItem {
+                catalogController.removeItem(atPath: item.entry.path)
+                catalogController.selectedCatalogItem = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            recovery.recheck(catalog: catalogController, preview: detailController, uninstall: uninstall)
+        }
+        .onDisappear {
+            catalogController.cacheSelection = ManualCacheSelection()
+            catalogController.selectedCatalogItem = nil
+            recovery.cancel()
+            catalogController.cancelLoading()
+            uninstall.invalidate()
+            let active = panel
+            panel = nil
+            active?.cancel(nil)
+            detailController.cancel()
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(word("已安装应用", "Installed Apps"))
+                        .font(.title2.bold())
+                    if catalogController.phase == .loaded {
+                        Text("\(catalogController.items.count)")
+                            .font(.caption.bold().monospacedDigit())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    if catalogController.phase == .loading {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                Text(word("自动扫描 /Applications 与 ~/Applications 直属应用；点击任意应用查看详情、缓存线索与卸载选项。",
+                          "Automatically lists apps in /Applications and ~/Applications. Select an app to view details, cache clues, and uninstall options."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(word("刷新列表", "Refresh")) {
+                recovery.cancel()
+                if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
+                catalogController.cacheSelection = ManualCacheSelection()
+                catalogController.reload()
+            }
+            .disabled(catalogController.phase == .loading || uninstall.isSubmitting)
+
+            Button(word("选择其他位置…", "Choose Other Location…"), action: pickCustomApp)
+                .disabled(panel != nil || uninstall.isSubmitting)
+        }
+    }
+
+    private var controlsBar: some View {
+        HStack(spacing: 10) {
+            TextField(word("搜索应用名称、Bundle ID 或路径", "Search name, Bundle ID, or path"), text: $catalogController.searchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 200, maxWidth: 320)
+
+            Picker(word("筛选", "Filter"), selection: Binding(
+                get: { catalogController.filterMode },
+                set: { catalogController.applyFilter($0, detail: detailController, uninstall: uninstall) }
+            )) {
+                Text(word("全部", "All")).tag(InstalledAppsListController.FilterMode.all)
+                Text(word("可卸载", "Removable")).tag(InstalledAppsListController.FilterMode.removable)
+                Text(word("上次记录打开 ≥90 天", "Last recorded open ≥90 days"))
+                    .tag(InstalledAppsListController.FilterMode.lastRecordedOpen90DaysAgo)
+                Text(word("运行中", "Running")).tag(InstalledAppsListController.FilterMode.running)
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(maxWidth: 220)
+            .disabled(uninstall.isSubmitting)
+
+            Spacer()
+
+            Picker(word("排序", "Sort"), selection: $catalogController.sortMode) {
+                Text(word("按名称", "Name")).tag(InstalledAppsListController.SortMode.nameAscending)
+                Text(word("最久未打开", "Least Recently Opened")).tag(InstalledAppsListController.SortMode.leastRecentlyOpened)
+                Text(word("可卸载优先", "Removable First")).tag(InstalledAppsListController.SortMode.removableFirst)
+            }
+            .frame(width: 190)
+
+            if catalogController.duplicateFocusBundleID != nil {
+                Button(word("清除副本筛选", "Clear Copy Filter")) {
+                    catalogController.duplicateFocusBundleID = nil
+                }
+            }
+        }
+    }
+
+    private var hasDiscoveryNotice: Bool {
+        catalogController.wasTruncated || catalogController.skippedCount > 0 || !catalogController.rootIssues.isEmpty
+    }
+
+    private var discoveryNoticeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .foregroundStyle(.secondary)
+            if catalogController.rootIssues.contains(where: { $0.reason == .permissionDenied }) {
+                diagnosisGuidance(.readDenied(.applications))
+            }
+            Text(discoveryNoticeText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var discoveryNoticeText: String {
+        var parts: [String] = []
+        let references = catalogController.skippedReferences.count
+        if references > 0 {
+            parts.append(word("已跳过 \(references) 个系统链接或应用替身，未访问目标",
+                              "Skipped \(references) system links or app aliases without opening their targets"))
+        }
+        let unknown = catalogController.skippedCount - references
+        if unknown > 0 {
+            parts.append(word("另有 \(unknown) 项无法核实，卸载时将保留缓存",
+                              "\(unknown) unverified entries. Caches will be kept during uninstall."))
+        }
+        if catalogController.wasTruncated {
+            parts.append(word("达到单目录扫描上限，列表可能未包含全部应用",
+                              "Reached per-folder scan limit; list may be incomplete"))
+        }
+        if !catalogController.rootIssues.isEmpty {
+            parts.append(word("有 \(catalogController.rootIssues.count) 个应用目录受限或不可读",
+                              "\(catalogController.rootIssues.count) application folder(s) were restricted or unreadable"))
+        }
+        return parts.joined(separator: isEnglish ? " · " : " · ")
+    }
+
+    private var contentArea: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                appListPanel
+                    .frame(minWidth: 320, idealWidth: 390, maxWidth: 460, maxHeight: .infinity, alignment: .topLeading)
+                Divider()
+                detailPanel
+                    .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                appListPanel
+                    .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 320, alignment: .topLeading)
+                Divider()
+                detailPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var appListPanel: some View {
+        let rows = catalogController.filteredItems
+        switch catalogController.phase {
+        case .idle where catalogController.items.isEmpty,
+             .loading where catalogController.items.isEmpty:
+            VStack(alignment: .leading, spacing: 8) {
+                ProgressView(word("正在自动读取本机应用列表…", "Reading installed apps…"))
+                Text(word("仅读取 /Applications 与 ~/Applications 直属应用的元数据，不会扫描用户文档或自动删除任何文件。",
+                          "Reads metadata only for apps directly inside /Applications and ~/Applications."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+        case let .failed(message):
+            Text(verbatim: message)
+                .foregroundStyle(.red)
+                .padding(8)
+        default:
+            if rows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(word("没有匹配的应用", "No matching apps"))
+                        .font(.headline)
+                    Text(word("可调整搜索词、筛选条件或点击右上角“刷新列表”。",
+                              "Try adjusting your search or filter, or click Refresh."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(rows) { item in
+                            appRowButton(item)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                }
+            }
+        }
+    }
+
+    private func appRowButton(_ item: InstalledAppListItem) -> some View {
+        let isSelected = catalogController.selectedCatalogItem?.entry.path.utf8.elementsEqual(item.entry.path.utf8) == true
+        return Button {
+            selectApp(item)
+        } label: {
+            HStack(spacing: 10) {
+                InstalledAppRowIcon(entry: item.entry)
+                    .id(item.entry.installation)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: item.entry.info.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if let version = item.entry.info.version {
+                            Text(verbatim: version)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        statusBadges(for: item)
+                    }
+                    Text(verbatim: item.entry.info.bundleID)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(verbatim: compactRootLabel(item.entry.rootPath))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.secondary)
+                        Text(verbatim: item.lastUseRow.label(isEnglish: isEnglish))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isSelected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(uninstall.isSubmitting)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func statusBadges(for item: InstalledAppListItem) -> some View {
+        HStack(spacing: 4) {
+            if item.isCurrentApp {
+                badge(word("当前应用", "Current"), color: .blue)
+            } else if item.isSystemProtected {
+                badge(word("系统内置", "System"), color: .secondary)
+            } else if item.isRunning {
+                badge(word("运行中", "Running"), color: .green)
+            }
+            if item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID {
+                badge(word("多副本", "Copies"), color: .orange)
+            }
+        }
+    }
+
+    private func badge(_ title: String, color: Color) -> some View {
+        Text(verbatim: title)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.16), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func compactRootLabel(_ rootPath: String) -> String {
+        if rootPath == "/Applications" {
+            return "/Applications"
+        }
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        if rootPath == homeApps {
+            return "~/Applications"
+        }
+        return URL(fileURLWithPath: rootPath).lastPathComponent
+    }
+
+    private var detailPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if case .reading = detailController.phase {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(word("正在读取应用详情与关联线索…", "Loading app details…"))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(word("取消读取", "Cancel")) {
+                            detailController.cancel()
+                        }
+                    }
+                } else if case .unavailable = detailController.phase {
+                    Text(catalogController.selectedCatalogItem != nil
+                         ? word("所选路径的应用副本已变化或无法核实，已禁用卸载。请点击「刷新列表」后重新选择。",
+                                "The app copy at this path has changed or could not be verified. Uninstall is disabled. Refresh the list and select it again.")
+                         : word("无法核实该应用包的本地范围或读取必要信息。",
+                                "Could not verify the local bundle or read its required info."))
+                        .foregroundStyle(catalogController.selectedCatalogItem != nil ? .orange : .secondary)
+                } else if let info = detailController.appInfo {
+                    detailContent(info)
+                } else if uninstall.outcome == .movedToSystemTrash {
+                    removalReport
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(word("选择左侧应用查看详情", "Select an app from the list"))
+                            .font(.headline)
+                        Text(word("应用列表已自动加载，无需手动弹窗挑选。点击任意应用可查看版本、上次打开记录、同名缓存线索及卸载按钮。",
+                                  "Your apps are loaded automatically. Click any app to inspect its version, last recorded open, matching cache clue, and uninstall button."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func detailContent(_ info: SelectedLocalAppInfo) -> some View {
+        let report = SelectedLocalAppPreviewReport(info: info, isEnglish: isEnglish)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: report.title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            LabeledContent(report.nameLabel) { Text(verbatim: report.info.name).textSelection(.enabled) }
+            LabeledContent("Bundle ID") { Text(verbatim: report.info.bundleID).textSelection(.enabled) }
+            LabeledContent(report.versionLabel) { Text(verbatim: report.version).textSelection(.enabled) }
+            if let path = detailController.confirmedLocation {
+                Text(word("已确认位置（上次读取）", "Confirmed location (last read)")).font(.caption.bold())
+                Text(verbatim: path)
+                    .font(.callout.monospaced())
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } else {
+                Text(word("位置未知", "Location unknown")).foregroundStyle(.secondary)
+            }
+            Text(verbatim: report.signatureStatus).foregroundStyle(.secondary)
+
+            if let item = verifiedSelectedCatalogItem, (item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID) {
+                HStack(spacing: 8) {
+                    Text(item.hasExactDuplicateBundleID
+                         ? word("检测到同 Bundle ID 的其他副本，共享数据归属未核实。",
+                                "Another copy with this Bundle ID exists. Shared data ownership is unverified.")
+                         : word("检测到仅大小写不同的 Bundle ID 副本，相关数据归属未核实。",
+                                "Another copy has a Bundle ID differing only in case. Related data ownership is unverified."))
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                    Button(word("只看这些副本", "Show Copies")) {
+                        catalogController.duplicateFocusBundleID = item.entry.info.bundleID
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if let automatic = detailController.automatic {
+                SelectedAppAutomaticDetails(preview: automatic, isEnglish: isEnglish, manual: true)
+                if let reader = ruleCacheReader, let snapshot = detailController.snapshot,
+                   verifiedSelectedCatalogItem != nil {
+                    SelectedAppRuleCacheDetails(snapshot: snapshot, cache: automatic.cache, reader: reader,
+                                                isEnglish: isEnglish)
+                        .id(snapshot.generation)
+                }
+                if case .unverified = automatic.cache, uninstall.prompt == nil,
+                   !uninstall.isSubmitting, uninstall.outcome == nil {
+                    if let item = verifiedSelectedCatalogItem, let snapshot = detailController.snapshot,
+                       let proof = automatic.manualCache, ManualCacheRemoval.eligible(snapshot, list: catalogController),
+                       item.isUninstallEligible {
+                        let row = ManualCacheSelection.Row(proof)
+                        let scope = ManualCacheSelection.Scope(snapshot)
+                        Toggle(word("同时移入这个缓存目录及其中所有项目（默认保留）",
+                                    "Also move this cache folder and everything inside to Trash (off by default)"),
+                               isOn: Binding(get: { catalogController.cacheSelection.contains(row, in: scope) }, set: { checked in
+                                   guard detailController.snapshot == snapshot, uninstall.prompt == nil else { return }
+                                   catalogController.cacheSelection.set(row, checked: checked, in: scope)
+                               }))
+                        Text(verbatim: ManualCacheRemoval.usageText(proof.allocatedBytes, isEnglish: isEnglish))
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(word("归属未核实，可能影响其他应用。不能确定时请保留。", "Ownership is uncertain. Other apps may be affected. Keep it if unsure."))
+                            .font(.caption).foregroundStyle(.orange)
+                    } else {
+                        Text(word("保留此目录：无法完整排除副本冲突、受保护项目或未识别数据。",
+                                  "Kept: copies, protected items or unrecognized data cannot be ruled out."))
+                    }
+                }
+                if automatic.cache == .readDenied, uninstall.outcome == nil {
+                    settingsButton(.readDenied(.cache))
+                }
+            } else {
+                Text(verbatim: report.ownershipStatus).foregroundStyle(.secondary)
+            }
+
+            uninstallSection
+        }
+    }
+
+    @ViewBuilder
+    private var removalReport: some View {
+        Text(word("应用已移入系统废纸篓。", "App moved to Trash."))
+        switch uninstall.cacheOutcome {
+        case .movedToSystemTrash:
+            Text(word("已勾选的缓存目录已移入废纸篓。", "Selected cache folder moved to Trash."))
+        case .notExecuted:
+            Text(word("勾选的缓存未移动：复核未通过。", "Selected cache not moved: verification failed."))
+        case .unknown:
+            Text(word("缓存结果未知，请检查原位置和废纸篓，不要重试。", "Cache result unknown. Check its location and Trash. Do not retry."))
+        case nil:
+            Text(word("保留缓存、设置和用户数据。", "Caches, preferences and user data were kept."))
+        }
+    }
+
+    @ViewBuilder
+    private var uninstallSection: some View {
+        Divider()
+        if uninstall.isSubmitting {
+            ProgressView(word("正在卸载…", "Uninstalling…"))
+        } else if let result = uninstall.outcome {
+            switch result {
+            case .movedToSystemTrash:
+                removalReport
+            case .notExecuted:
+                Text(word("未卸载。应用和关联数据均保留。", "Not uninstalled. The app and related data were kept."))
+                if uninstall.cacheRequest != nil || uninstall.cacheOutcome != nil {
+                    Text(word("已选缓存未执行。请刷新并重新核对应用和目录。", "Selected cache not moved. Refresh and check the app and folder again."))
+                }
+                diagnosisGuidance(uninstall.diagnosis ?? .preflightUnverified)
+            case .unknown:
+                Text(word("卸载结果未确认。缓存、设置和用户数据均保留。",
+                          "Uninstall unconfirmed. Caches, preferences and user data were kept."))
+                    .foregroundStyle(.orange)
+                if let diagnosis = uninstall.diagnosis, diagnosis != .trashUnconfirmed {
+                    diagnosisGuidance(diagnosis)
+                }
+                if uninstall.diagnosis != .trashAccessDenied {
+                    diagnosisGuidance(.trashUnconfirmed)
+                }
+            }
+        } else if let prompt = uninstall.prompt {
+            Text(word("确认卸载这 1 个应用？", "Uninstall this one app?")).font(.headline)
+            Text(verbatim: prompt.path).font(.body.monospaced()).textSelection(.enabled)
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: prompt.bundleID).textSelection(.enabled)
+            if let cache = uninstall.cacheRequest {
+                Text(word("本体卸载成功后，同时将以下目录及全部内容移入废纸篓。归属不确定，可能影响其他应用。无应用内撤销，60 秒内确认。",
+                          "After the app, move this folder and all contents to Trash. Ownership uncertain; other apps may be affected. No in-app undo. Confirm within 60 seconds."))
+                    .foregroundStyle(.orange)
+                Text(verbatim: cache.path).font(.body.monospaced()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: cache.usageText(isEnglish: isEnglish)).foregroundStyle(.secondary)
+            } else {
+                Text(verbatim: prompt.warning(isEnglish: isEnglish))
+                Text(word("保留缓存、设置和用户数据。确认在 60 秒内有效。",
+                          "Caches, preferences and user data are kept. Confirm within 60 seconds."))
+            }
+            HStack {
+                Button(word("取消", "Cancel")) { uninstall.cancel(prompt) }.keyboardShortcut(.cancelAction)
+                Button(word("确认移入废纸篓", "Confirm Move to Trash"), role: .destructive) {
+                    uninstall.confirm(prompt)
+                }
+            }
+        } else if isConfirmedCurrentApp {
+            Text(word("这是当前正在运行的 SpaceGuard 应用，受保护不可卸载。",
+                      "This is the currently running SpaceGuard app and cannot be uninstalled here."))
+                .foregroundStyle(.secondary)
+        } else if isConfirmedSystemApp {
+            Text(word("这是系统内置应用（com.apple.*），受保护不可卸载。",
+                      "This is a system app (com.apple.*) and is protected from uninstall."))
+                .foregroundStyle(.secondary)
+        } else if let item = verifiedSelectedCatalogItem, item.isRunning {
+            HStack(spacing: 8) {
+                Text(word("该应用当前正在运行，请先退出后再点击“刷新列表”卸载。",
+                          "This app is currently running. Quit it and refresh the list before uninstalling."))
+                    .foregroundStyle(.orange)
+            }
+        } else {
+            Button(word("卸载这个应用…", "Uninstall This App…"), role: .destructive) {
+                catalogController.requestRemoval(detailController, uninstall: uninstall)
+            }
+            .disabled(detailController.confirmedLocation == nil)
+        }
+    }
+
+    private var isConfirmedCurrentApp: Bool {
+        if let item = verifiedSelectedCatalogItem {
+            return item.isCurrentApp
+        }
+        guard let snapshot = detailController.snapshot else { return false }
+        let byID = Bundle.main.bundleIdentifier.map {
+            snapshot.installation.bundleID.utf8.elementsEqual($0.utf8)
+        } ?? false
+        let byPath = snapshot.path.utf8.elementsEqual(Bundle.main.bundleURL.path.utf8)
+        return byID || byPath
+    }
+
+    private var isConfirmedSystemApp: Bool {
+        if let item = verifiedSelectedCatalogItem {
+            return item.isSystemProtected
+        }
+        guard let snapshot = detailController.snapshot else { return false }
+        return snapshot.installation.bundleID.lowercased().hasPrefix("com.apple.")
+    }
+
+    private func diagnosisGuidance(_ diagnosis: UninstallAccessDiagnosis) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: diagnosis.message(isEnglish: isEnglish))
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            if diagnosis.settings != nil { settingsButton(diagnosis) }
+        }
+    }
+
+    private func settingsButton(_ diagnosis: UninstallAccessDiagnosis) -> some View {
+        Button(word("打开系统设置…", "Open System Settings…")) {
+            if let prompt = uninstall.prompt { uninstall.cancel(prompt) }
+            recovery.open(diagnosis)
+        }
+        .disabled(uninstall.isSubmitting || panel != nil)
+    }
+
+    private func selectApp(_ item: InstalledAppListItem) {
+        guard !uninstall.isSubmitting else { return }
+        recovery.cancel()
+        catalogController.open(item, detail: detailController, uninstall: uninstall)
+    }
+
+    private func pickCustomApp() {
+        guard panel == nil, !uninstall.isSubmitting else { return }
+        uninstall.invalidate()
+        catalogController.cacheSelection = ManualCacheSelection()
+        recovery.cancel()
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = false
+        picker.treatsFilePackagesAsDirectories = false
+        picker.resolvesAliases = false
+        picker.allowsMultipleSelection = false
+        picker.allowedContentTypes = [.applicationBundle]
+        picker.prompt = word("选择", "Select")
+        panel = picker
+        picker.begin { response in
+            guard panel === picker else { return }
+            panel = nil
+            guard response == .OK, let url = picker.url else { return }
+            catalogController.selectedCatalogItem = nil
+            detailController.pickerCompleted(url, embedded: false)
+        }
+    }
+
+    private func word(_ chinese: String, _ english: String) -> String {
+        isEnglish ? english : chinese
+    }
+}

@@ -1,0 +1,1686 @@
+{
+  "sourceLanguage": "zh-Hans",
+  "strings": {
+    "app.name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SpaceGuard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SpaceGuard"
+          }
+        }
+      }
+    },
+    "app.readonly.badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only Shell"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读洞察外壳"
+          }
+        }
+      }
+    },
+    "app.readonly.notice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-only observation mode: no one-click clean or direct deletion actions are enabled in the shell."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为只读观测骨架：主窗口与菜单栏绝不提供无脑“一键清理”或直接删除操作。"
+          }
+        }
+      }
+    },
+    "fda.action.open_settings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open System Settings → Privacy & Security → Full Disk Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开系统设置 → 隐私与安全性 → 完全磁盘访问权限"
+          }
+        }
+      }
+    },
+    "fda.action.recheck": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-check Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新检测"
+          }
+        }
+      }
+    },
+    "fda.coverage.full": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan evidence confirms complete coverage for the selected scope (SIP system areas remain separately classified)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描证据已确认选定范围完整覆盖（系统 SIP 保护区仍按规范单独归类）。"
+          }
+        }
+      }
+    },
+    "fda.coverage.unverified_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Actual scan coverage is unknown: no scan evidence has been verified yet, even if authorization is granted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实际扫描覆盖未知：尚未产生可核验的扫描证据（即使已获授权也不假定完整覆盖）。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.scan_pending.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan Coverage Not Yet Verified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未完成扫描核验"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.scan_pending.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization status alone does not prove disk coverage. Actual coverage must be reported by the scanner."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅凭授权状态无法证明全盘覆盖，实际覆盖范围须由后续扫描引擎实测证据确认。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.partial_scope.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial Scan Scope Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前仅覆盖部分目录范围"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.partial_scope.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current scan evidence covers only a subset of directories or still includes skipped/restricted paths."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前扫描证据仅涵盖部分可读目录或仍存在跳过/受限路径，不能宣称全盘完整覆盖。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.containers.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some sandboxed app containers, Time Machine local metadata, and other users' directories cannot be read and will not be faked as 0 B."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分沙盒应用容器、系统受保护目录及其他用户目录无法读取，系统将如实标注受限而绝不伪装为 0 B。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.containers.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected Containers & System Paths"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保护容器与系统受限目录"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.external.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restricted directories on mounted external volumes and APFS snapshot metadata remain inaccessible without Full Disk Access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授权状态下，外接卷受限目录与部分 APFS 快照元数据不可读取。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.external.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restricted External Volume Paths"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外接卷受限目录与快照元数据"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.userdata.desc": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mail, Messages, Safari databases, and TCC-protected user data are inaccessible until Full Disk Access is granted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮件（Mail）、信息（Messages）、Safari 数据等受 TCC 保护的用户目录当前不可读。"
+          }
+        }
+      }
+    },
+    "fda.coverage.gap.userdata.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User Mail, Messages & Safari Data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户邮件 / 信息 / Safari 受保护数据"
+          }
+        }
+      }
+    },
+    "fda.coverage.limited_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coverage is unknown or limited: without explicit full-disk authorization confirmation, SpaceGuard never infers 100% coverage from a single readable path."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖状态未知或受限：未获明确全盘授权确认前，SpaceGuard 绝不凭单点可读推断 100% 全盘覆盖。"
+          }
+        }
+      }
+    },
+    "fda.scope.label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Observable Scan Scope"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可观测扫描范围"
+          }
+        }
+      }
+    },
+    "fda.scope.unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unverified (awaiting scanner capability report)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待核验（等待扫描引擎报告实际可读范围）"
+          }
+        }
+      }
+    },
+    "fda.scope.user_readable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "User-readable directories only (Home & Applications)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅用户可读目录（Home 与 Applications，受限目录单独归类）"
+          }
+        }
+      }
+    },
+    "fda.scope.expanded_partial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded scan with remaining restricted/skipped paths"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已扩展扫描（仍存在受限或跳过目录，覆盖有限）"
+          }
+        }
+      }
+    },
+    "fda.scope.verified_complete": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified complete coverage by scan evidence"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已由扫描证据确认完整覆盖"
+          }
+        }
+      }
+    },
+    "fda.status.label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization Status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权状态"
+          }
+        }
+      }
+    },
+    "fda.guide.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Disk Access Required for Complete Insight"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要完全磁盘访问权限以获取完整洞察"
+          }
+        }
+      }
+    },
+    "fda.status.denied": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not Granted (Limited)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授权（覆盖受限）"
+          }
+        }
+      }
+    },
+    "fda.status.granted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Granted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已授权"
+          }
+        }
+      }
+    },
+    "fda.status.not_determined": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not Determined (Limited)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待确认（覆盖受限）"
+          }
+        }
+      }
+    },
+    "menubar.action.open_main": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Main Window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开主窗口"
+          }
+        }
+      }
+    },
+    "menubar.action.quit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit SpaceGuard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 SpaceGuard"
+          }
+        }
+      }
+    },
+    "menubar.action.recheck_fda": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-check FDA"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新检测权限"
+          }
+        }
+      }
+    },
+    "menubar.burst.empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No burst growth directories recorded yet (read-only empty state)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无今日或近 1 小时暴涨 Top 目录数据（只读空态）。"
+          }
+        }
+      }
+    },
+    "menubar.burst.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top Burst Growth (Today / 1h)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日 / 近 1 小时暴涨 Top 目录"
+          }
+        }
+      }
+    },
+    "menubar.distribution.empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for volume scan. No capacity breakdown available yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待全盘扫描，暂未生成卷空间分布数据。"
+          }
+        }
+      }
+    },
+    "menubar.distribution.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Storage Distribution"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空间分布微缩概览"
+          }
+        }
+      }
+    },
+    "menubar.label.empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "--"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "--"
+          }
+        }
+      }
+    },
+    "menubar.radar.not_enabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Write Radar: Not enabled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台写入雷达：未启用"
+          }
+        }
+      }
+    },
+    "menubar.radar.paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Write Radar: Paused (Read-Only Placeholder)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台写入雷达：已暂停（只读占位状态）"
+          }
+        }
+      }
+    },
+    "menubar.radar.running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Write Radar: Standby (Read-Only Placeholder)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台写入雷达：待命监听（只读占位状态）"
+          }
+        }
+      }
+    },
+    "menubar.radar.toggle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause Radar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停后台雷达"
+          }
+        }
+      }
+    },
+    "menubar.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SpaceGuard Sentinel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SpaceGuard 只读哨兵"
+          }
+        }
+      }
+    },
+    "menubar.warning.low_space": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available space is below the warning threshold."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前可用空间低于预警阈值，请注意排查暴涨目录。"
+          }
+        }
+      }
+    },
+    "nav.clean.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 1/2 integration pending: whitelist rule engine, regeneration cost notes, and Git worktree protection."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 1/2 接入：显式白名单规则引擎、再生代价说明与 Git Worktree 活跃保护。"
+          }
+        }
+      }
+    },
+    "nav.clean.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System logs, AI worktrees, Rust/Xcode/JS/Python caches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统日志、AI Agent 与 Worktree、构建缓存与开发黑洞"
+          }
+        }
+      }
+    },
+    "nav.clean.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Caches & Dev"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存与 AI/开发专项"
+          }
+        }
+      }
+    },
+    "growth.history.baseline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Baseline captured"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "基线采集时间"
+          }
+        }
+      }
+    },
+    "growth.history.cancel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消"
+          }
+        }
+      }
+    },
+    "growth.history.cancelled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canceled. This capture was not saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消，未保存此次采集。"
+          }
+        }
+      }
+    },
+    "growth.history.cancelling": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canceling capture…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在结束取消的采集…"
+          }
+        }
+      }
+    },
+    "growth.history.captured": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest capture"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前采集时间"
+          }
+        }
+      }
+    },
+    "growth.history.capturing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capturing read-only observations. Nothing has been saved yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在只读采集，尚未写入。"
+          }
+        }
+      }
+    },
+    "growth.history.delta": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Root size change"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根目录净增长"
+          }
+        }
+      }
+    },
+    "growth.history.failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This attempt did not save a comparable snapshot."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次没有保存可比较的快照。"
+          }
+        }
+      }
+    },
+    "growth.history.firstBaseline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No eligible snapshot is old enough for this window. Capture again after the window has elapsed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚无早于所选窗口的有效快照。经过该窗口后再采集一次。"
+          }
+        }
+      }
+    },
+    "growth.history.viewSaved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Saved History"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看已有历史"
+          }
+        }
+      }
+    },
+    "growth.history.readingSaved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading saved history on this Mac…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在只读查看本机历史…"
+          }
+        }
+      }
+    },
+    "growth.history.historyLoaded": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved snapshots only. No new scan was run."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅展示已保存的快照，未执行新采集。"
+          }
+        }
+      }
+    },
+    "growth.history.historyNoRecords": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saved history for this folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此目录暂无已保存的快照。"
+          }
+        }
+      }
+    },
+    "growth.history.historyUnavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved history cannot be verified. If a writer is still open, close SpaceGuard and reopen it before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核验已有历史。如果写入连接仍打开，请退出再打开 SpaceGuard 后重试。"
+          }
+        }
+      }
+    },
+    "growth.history.historyPermissionDenied": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No permission to read saved history."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有读取已有历史的权限。"
+          }
+        }
+      }
+    },
+    "growth.history.idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a folder to get started."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还未选择目录。"
+          }
+        }
+      }
+    },
+    "growth.history.opening": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the selected folder…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在确认所选目录…"
+          }
+        }
+      }
+    },
+    "growth.history.privacy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After choosing a folder, select Capture & Save to scan. Only the directory details and sizes needed for comparisons are stored on this Mac. File entries and contents are not saved. A failed capture of a verified folder keeps only the folder path and attempt time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择目录后，点「采集并保存」才会扫描。仅在本机保存必要的目录信息与大小，不保存普通文件条目或内容。若已核实的采集未成功，只记录所选路径与尝试时间。"
+          }
+        }
+      }
+    },
+    "growth.history.reading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading saved snapshots…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在读取已保存快照…"
+          }
+        }
+      }
+    },
+    "growth.history.rootBytes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allocated size under the root"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根目录已分配块量"
+          }
+        }
+      }
+    },
+    "growth.history.save": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Capture & Save"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "采集并保存"
+          }
+        }
+      }
+    },
+    "growth.history.saved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Snapshot saved on this Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机快照已保存。"
+          }
+        }
+      }
+    },
+    "growth.history.saving": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving. This step can no longer be canceled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存，不再接受取消。"
+          }
+        }
+      }
+    },
+    "growth.history.select": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择目录"
+          }
+        }
+      }
+    },
+    "growth.history.selected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected. Nothing has been scanned or saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选目录，尚未扫描或保存。"
+          }
+        }
+      }
+    },
+    "growth.history.span": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Actual span"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实际跨度"
+          }
+        }
+      }
+    },
+    "growth.history.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local snapshots"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机快照"
+          }
+        }
+      }
+    },
+    "growth.history.unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify the selected folder and its local volume. Nothing was saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认所选目录及其本地卷，未保存。"
+          }
+        }
+      }
+    },
+    "growth.history.unknownBaseline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Historical data is incomplete, not comparable, or exceeds the read limit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史数据不完整、不可比较或超过读取上限。"
+          }
+        }
+      }
+    },
+    "growth.history.unknownCurrent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The latest snapshot could not be verified. An older one was not substituted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认当前快照，未使用旧快照替代。"
+          }
+        }
+      }
+    },
+    "growth.history.window": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparison Window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对比窗口"
+          }
+        }
+      }
+    },
+    "nav.growth.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 1 integration pending: snapshot diff, recently added files, and FSEvents + libproc burst radar."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 1 接入：历史快照 Diff、近期新增分栏与 FSEvents + libproc 突发写入雷达。"
+          }
+        }
+      }
+    },
+    "nav.growth.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Snapshot diff, recent additions & background burst radar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快照增长对比、近期新增文件与后台突发写入事件流"
+          }
+        }
+      }
+    },
+    "nav.growth.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Growth & Radar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暴涨与新增"
+          }
+        }
+      }
+    },
+    "nav.leftovers.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 3 integration pending: trash post-delete orphans and high/medium-confidence residual directories."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 3 接入：废纸篓删后残留巡检、高/中置信度孤儿目录与白名单屏蔽管理。"
+          }
+        }
+      }
+    },
+    "nav.leftovers.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Orphaned directories, post-trash leftovers & ignore rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删后残留探测、孤儿目录分级与白名单屏蔽管理"
+          }
+        }
+      }
+    },
+    "nav.leftovers.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leftovers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "软件残留扫描"
+          }
+        }
+      }
+    },
+    "nav.operations.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 2/4 integration pending: exact duplicates, transactional operation manifests, undo history, and AI settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 2/4 接入：精确重复文件流水线、事务操作清单、撤销历史与脱敏 AI 配置。"
+          }
+        }
+      }
+    },
+    "nav.operations.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exact duplicates, transactional undo & AI/rule settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精确重复组、事务撤销历史与规则/AI 设置"
+          }
+        }
+      }
+    },
+    "nav.operations.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicates & Ops"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重复与操作中心"
+          }
+        }
+      }
+    },
+    "nav.overview.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 0/1 integration pending: volume capacity metrics, coverage breakdown, and top growth previews."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 0/1 接入：卷容量四口径拆解、覆盖率核验、近期暴涨 Top 目录与低风险预览建议。"
+          }
+        }
+      }
+    },
+    "nav.overview.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Volume capacity breakdown, coverage gaps & safe previews"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卷容量口径拆解、覆盖率与权限缺口、只读预览建议"
+          }
+        }
+      }
+    },
+    "nav.overview.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "总览仪表盘"
+          }
+        }
+      }
+    },
+    "nav.radar.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 0/1 integration pending: Treemap visualization, virtualized NSOutlineView tree, and Quick Look."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 0/1 接入：Treemap 面积图、NSOutlineView 虚拟化目录树与 Quick Look 空格预览。"
+          }
+        }
+      }
+    },
+    "nav.radar.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Treemap, virtualized directory tree & Quick Look"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全盘面积图、高性能目录树与 Quick Look 预览"
+          }
+        }
+      }
+    },
+    "nav.radar.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Space Map"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全盘空间地图"
+          }
+        }
+      }
+    },
+    "nav.uninstall.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phase 3 integration pending: multi-signal app ownership graph and shared component conflict guard."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待 Phase 3 接入：多信号应用归属关系图、关联文件预览与共享组件冲突阻断。"
+          }
+        }
+      }
+    },
+    "nav.uninstall.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App ownership graph, shared conflicts & background items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已装软件清单、关联文件分组与共享冲突提示"
+          }
+        }
+      }
+    },
+    "nav.uninstall.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Uninstaller"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "软件完整卸载"
+          }
+        }
+      }
+    },
+    "settings.action.close": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成"
+          }
+        }
+      }
+    },
+    "settings.button.open": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置"
+          }
+        }
+      }
+    },
+    "settings.language.en": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English"
+          }
+        }
+      }
+    },
+    "settings.language.label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface Language"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面语言"
+          }
+        }
+      }
+    },
+    "settings.language.locale_preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Effective Locale Identifier"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前有效 Locale 标识"
+          }
+        }
+      }
+    },
+    "settings.language.system": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow System"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随系统"
+          }
+        }
+      }
+    },
+    "settings.language.zh_hans": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "简体中文"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "简体中文"
+          }
+        }
+      }
+    },
+    "settings.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shell Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用设置"
+          }
+        }
+      }
+    },
+    "sidebar.footer.fda_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Disk Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完全磁盘访问权限"
+          }
+        }
+      }
+    },
+    "sidebar.footer.space_empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending Scan (Read-Only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待扫描（只读空态）"
+          }
+        }
+      }
+    },
+    "sidebar.footer.space_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disk Status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全盘空间状态"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

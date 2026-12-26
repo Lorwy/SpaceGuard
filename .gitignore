@@ -1,0 +1,22 @@
+# Swift / Xcode & Agent Worktrees
+/.build/
+/.worktrees/
+DerivedData/
+*.xcworkspace/xcuserdata/
+xcuserdata/
+.swiftpm/xcode/xcuserdata/
+*.xcuserdatad
+
+# Rust / Test Fixtures
+/target/
+/Tests/Fixtures/generated/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python
+__pycache__/
+*.py[cod]
