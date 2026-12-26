@@ -785,8 +785,8 @@ struct InstalledAppsUninstallPage: View {
                         ProgressView().controlSize(.small)
                     }
                 }
-                Text(word("自动区分应用程序目录（/Applications、~/Applications）与非应用目录的独立/便携应用（含当前运行的 SpaceGuard 本身）。",
-                          "Groups apps into Applications folders vs. external/portable locations (including the running SpaceGuard app itself)."))
+                Text(word("连同关联缓存与配置，干干净净移除应用",
+                          "Remove apps along with their caches and support files."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -71,7 +71,7 @@ struct SidebarView: View {
                         .background(SpaceGuardTheme.brandTeal.opacity(0.14), in: Capsule())
                         .foregroundStyle(SpaceGuardTheme.brandTeal)
                 }
-                Text(isEnglish ? "macOS Disk Insight" : "磁盘雷达与彻底卸载")
+                Text(isEnglish ? "macOS Space Guard" : "空间守卫")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

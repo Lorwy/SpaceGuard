@@ -7,6 +7,9 @@ struct SpaceGuardLaunchSceneView: View {
 
     var body: some View {
         MainWindowView(shellState: shellState)
+            .onAppear {
+                shellState.applyCurrentAppearanceToApplication()
+            }
             .task {
                 await shellState.performLaunchResumeIfNeeded()
             }
@@ -58,6 +61,7 @@ struct SpaceGuardApp: App {
 
         MenuBarExtra {
             MenuBarSentinelView(shellState: shellState)
+                .preferredColorScheme(shellState.appearancePreference.colorScheme)
                 .task {
                     await shellState.performLaunchResumeIfNeeded()
                 }

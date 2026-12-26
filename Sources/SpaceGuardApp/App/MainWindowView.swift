@@ -4,6 +4,7 @@ import SpaceGuardCore
 /// SpaceGuard 1.0 主窗口：精简为总览、暴增雷达（≤5 层，可在设置页调整）与软件彻底卸载。
 struct MainWindowView: View {
     @Bindable var shellState: AppShellState
+    @Environment(\.colorScheme) private var colorScheme
 
     private var localization: LocalizationController {
         shellState.localization
@@ -64,6 +65,24 @@ struct MainWindowView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    shellState.toggleLightDarkAppearance(currentColorScheme: colorScheme)
+                } label: {
+                    let effectiveDark = shellState.appearancePreference == .dark
+                        || (shellState.appearancePreference == .system && colorScheme == .dark)
+                    Label(
+                        localization.effectiveLocaleIdentifier.hasPrefix("en")
+                            ? (effectiveDark ? "Switch to Light Mode" : "Switch to Dark Mode")
+                            : (effectiveDark ? "切换为浅色模式" : "切换为深色模式"),
+                        systemImage: effectiveDark ? "sun.max.fill" : "moon.stars.fill"
+                    )
+                }
+                .help(
+                    localization.effectiveLocaleIdentifier.hasPrefix("en")
+                        ? "Toggle Light / Dark Mode"
+                        : "切换浅色 / 深色外观"
+                )
+
+                Button {
                     shellState.isShowingSettings = true
                 } label: {
                     Label(localization.text("settings.button.open"), systemImage: "slider.horizontal.3")
@@ -72,7 +91,9 @@ struct MainWindowView: View {
         }
         .sheet(isPresented: $shellState.isShowingSettings) {
             SettingsView(shellState: shellState)
+                .preferredColorScheme(shellState.appearancePreference.colorScheme)
         }
+        .preferredColorScheme(shellState.appearancePreference.colorScheme)
         .environment(\.locale, localization.locale)
         .frame(minWidth: 840, minHeight: 560)
     }

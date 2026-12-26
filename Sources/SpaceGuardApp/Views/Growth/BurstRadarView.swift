@@ -76,8 +76,8 @@ struct BurstRadarView: View {
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     statusBadge
                 }
-                Text(word("持续监控本地卷根目录下沉最多 \(session.preferences.maxDepth) 层的空间暴增目录（更深层变化自动归并至第 \(session.preferences.maxDepth) 层）。",
-                          "Continuously tracks rapidly growing folders up to \(session.preferences.maxDepth) levels deep from the volume root."))
+                Text(word("实时捕捉异常膨胀的目录，第一时间定位空间去向",
+                          "Catch fast-growing folders in real time."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)

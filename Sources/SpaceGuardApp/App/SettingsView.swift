@@ -72,6 +72,22 @@ struct SettingsView: View {
             switch selectedTab {
             case .general:
                 Form {
+                    Section(isEnglish ? "Appearance" : "外观模式") {
+                        Picker(
+                            isEnglish ? "Theme" : "显示模式",
+                            selection: Binding(
+                                get: { shellState.appearancePreference },
+                                set: { shellState.setAppearancePreference($0) }
+                            )
+                        ) {
+                            ForEach(AppAppearancePreference.allCases) { mode in
+                                Label(mode.displayTitle(isEnglish: isEnglish), systemImage: mode.symbolName)
+                                    .tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
                     Section(isEnglish ? "Burst Radar Monitoring" : "暴增雷达监控") {
                         Stepper(
                             value: Binding(

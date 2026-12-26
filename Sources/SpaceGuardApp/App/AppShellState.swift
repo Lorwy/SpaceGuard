@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import Observation
 import SpaceGuardCore
+import SwiftUI
 
 /// 主窗口左侧固定 7 个导航视图（对应立项方案 §3.1）。
 enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
@@ -181,6 +183,8 @@ final class AppShellState {
     let localization: LocalizationController
     let fdaChecker: FDAChecker
     let fdaGuideController: FDAFloatingGuideWindowController
+    private(set) var appearancePreference: AppAppearancePreference
+    private let appearanceStore: any AppearancePreferenceStore
     private var didTriggerLaunchResume = false
 
     init(
@@ -193,7 +197,8 @@ final class AppShellState {
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
         localization: LocalizationController = LocalizationController(),
         fdaChecker: FDAChecker = FDAChecker(),
-        fdaGuideController: FDAFloatingGuideWindowController = FDAFloatingGuideWindowController()
+        fdaGuideController: FDAFloatingGuideWindowController = FDAFloatingGuideWindowController(),
+        appearanceStore: any AppearancePreferenceStore = UserDefaultsAppearanceStore()
     ) {
         self.radarPreferences = radarPreferences
         self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
@@ -205,6 +210,38 @@ final class AppShellState {
         self.localization = localization
         self.fdaChecker = fdaChecker
         self.fdaGuideController = fdaGuideController
+        self.appearanceStore = appearanceStore
+        self.appearancePreference = appearanceStore.loadAppearance()
+    }
+
+    /// 切换应用外观模式（跟随系统 / 浅色 / 深色）并持久化，同时同步原生窗口标题栏与面板外观。
+    func setAppearancePreference(_ preference: AppAppearancePreference, applyToApplication: Bool = true) {
+        appearancePreference = preference
+        appearanceStore.saveAppearance(preference)
+        if applyToApplication {
+            applyCurrentAppearanceToApplication()
+        }
+    }
+
+    /// 工具栏快捷切换白天 ↔ 黑夜模式（跟随系统时根据当前实际外观切到相反色系）。
+    func toggleLightDarkAppearance(currentColorScheme: ColorScheme? = nil) {
+        switch appearancePreference {
+        case .light:
+            setAppearancePreference(.dark)
+        case .dark:
+            setAppearancePreference(.light)
+        case .system:
+            if currentColorScheme == .dark {
+                setAppearancePreference(.light)
+            } else {
+                setAppearancePreference(.dark)
+            }
+        }
+    }
+
+    /// 将当前已保存的外观偏好应用到 `NSApp`（使窗口标题栏、面板与菜单栏弹窗一致）。
+    func applyCurrentAppearanceToApplication() {
+        NSApp?.appearance = appearancePreference.nsAppearance
     }
 
     /// 弹出置顶悬浮的完全磁盘访问权限引导窗（支持直接把 SpaceGuard 图标拖入系统设置）。

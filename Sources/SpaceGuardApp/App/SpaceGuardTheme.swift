@@ -1,4 +1,68 @@
+import AppKit
 import SwiftUI
+
+/// 应用外观偏好（跟随系统 / 浅色白天 / 深色黑夜）。
+enum AppAppearancePreference: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.stars.fill"
+        }
+    }
+
+    func displayTitle(isEnglish: Bool) -> String {
+        switch self {
+        case .system: return isEnglish ? "System" : "跟随系统"
+        case .light: return isEnglish ? "Light" : "浅色"
+        case .dark: return isEnglish ? "Dark" : "深色"
+        }
+    }
+}
+
+/// 外观模式持久化接口（生产用 UserDefaults，单测可注入内存实现）。
+protocol AppearancePreferenceStore: Sendable {
+    func loadAppearance() -> AppAppearancePreference
+    func saveAppearance(_ preference: AppAppearancePreference)
+}
+
+struct UserDefaultsAppearanceStore: AppearancePreferenceStore {
+    private let key = "spaceguard.appearance.preference.v1"
+
+    func loadAppearance() -> AppAppearancePreference {
+        guard let raw = UserDefaults.standard.string(forKey: key),
+              let pref = AppAppearancePreference(rawValue: raw) else {
+            return .system
+        }
+        return pref
+    }
+
+    func saveAppearance(_ preference: AppAppearancePreference) {
+        UserDefaults.standard.set(preference.rawValue, forKey: key)
+    }
+}
 
 /// SpaceGuard 1.0 清新视觉设计系统（原生 macOS 清透质感，自适应浅色/深色模式）。
 enum SpaceGuardTheme {
@@ -27,21 +91,9 @@ enum SpaceGuardTheme {
         endPoint: .trailing
     )
 
-    /// 清新页面底色：浅色模式下带极淡的云雾薄荷天光，深色模式保持沉静干净。
+    /// 清新页面底色：浅色模式下带极淡的云雾薄荷天光，深色模式下呈现沉静深邃的石墨微光。
     static var canvasBackground: some View {
-        ZStack {
-            Color(nsColor: .windowBackgroundColor)
-            LinearGradient(
-                colors: [
-                    brandTeal.opacity(0.055),
-                    brandSky.opacity(0.03),
-                    Color.clear
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-        .ignoresSafeArea()
+        FreshCanvasBackground()
     }
 
     /// 卡片表面填充色
@@ -51,35 +103,64 @@ enum SpaceGuardTheme {
     static let hairlineBorder = Color.primary.opacity(0.08)
 }
 
-/// 清新圆角悬浮卡片容器（替代生硬的原生 GroupBox）。
+private struct FreshCanvasBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Color(nsColor: .windowBackgroundColor)
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [
+                        SpaceGuardTheme.brandTeal.opacity(0.09),
+                        SpaceGuardTheme.brandSky.opacity(0.05),
+                        Color.clear
+                    ]
+                    : [
+                        SpaceGuardTheme.brandTeal.opacity(0.055),
+                        SpaceGuardTheme.brandSky.opacity(0.03),
+                        Color.clear
+                    ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// 清新圆角悬浮卡片容器（自适应白天/黑夜模式的表面层次与描边）。
 struct FreshCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     var padding: CGFloat = 16
     var cornerRadius: CGFloat = 14
     var tint: Color? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        let isDark = colorScheme == .dark
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(SpaceGuardTheme.cardFill)
+                        .fill(isDark ? Color.white.opacity(0.055) : SpaceGuardTheme.cardFill)
                     if let tint {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(tint.opacity(0.055))
+                            .fill(tint.opacity(isDark ? 0.11 : 0.055))
                     }
                 }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(
-                        tint?.opacity(0.28) ?? SpaceGuardTheme.hairlineBorder,
+                        tint?.opacity(isDark ? 0.36 : 0.28)
+                            ?? (isDark ? Color.white.opacity(0.11) : SpaceGuardTheme.hairlineBorder),
                         lineWidth: 1
                     )
             )
-            .shadow(color: Color.black.opacity(0.035), radius: 8, x: 0, y: 2)
+            .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.035), radius: isDark ? 10 : 8, x: 0, y: 2)
     }
 }
 

@@ -366,6 +366,40 @@ final class ShellTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAppearancePreferencePersistenceAndLightDarkToggle() {
+        final class MemoryAppearanceStore: AppearancePreferenceStore, @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: AppAppearancePreference
+            init(initial: AppAppearancePreference = .system) { self.value = initial }
+            func loadAppearance() -> AppAppearancePreference {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+            func saveAppearance(_ preference: AppAppearancePreference) {
+                lock.lock(); defer { lock.unlock() }; value = preference
+            }
+        }
+
+        let store = MemoryAppearanceStore(initial: .system)
+        let shell = AppShellState(appearanceStore: store)
+        XCTAssertEqual(shell.appearancePreference, .system)
+        XCTAssertNil(shell.appearancePreference.colorScheme)
+
+        shell.setAppearancePreference(.dark, applyToApplication: false)
+        XCTAssertEqual(shell.appearancePreference, .dark)
+        XCTAssertEqual(shell.appearancePreference.colorScheme, .dark)
+        XCTAssertEqual(store.loadAppearance(), .dark)
+
+        // 重建实例应恢复上次持久化的黑夜模式
+        let reloaded = AppShellState(appearanceStore: store)
+        XCTAssertEqual(reloaded.appearancePreference, .dark)
+
+        // 切回浅色模式
+        reloaded.setAppearancePreference(.light, applyToApplication: false)
+        XCTAssertEqual(reloaded.appearancePreference.colorScheme, .light)
+        XCTAssertEqual(store.loadAppearance(), .light)
+    }
+
     private final class SpyShellFDAProbe: FDAProbe {
         private let outcome: FDAProbeOutcome
         private let counter = OSAllocatedUnfairLock(initialState: 0)

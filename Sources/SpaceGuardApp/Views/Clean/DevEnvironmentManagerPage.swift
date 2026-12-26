@@ -333,8 +333,8 @@ struct DevEnvironmentManagerPage: View {
                         ProgressView().controlSize(.mini)
                     }
                 }
-                Text(word("一览 Homebrew 软件包、独立/手动安装的命令行工具（如非 Brew 安装的 ffmpeg）以及 Rust / Node / Python / JDK / 模型环境。",
-                          "Inspect Homebrew packages, standalone CLI binaries (e.g. manually installed ffmpeg), and dev runtimes/SDKs."))
+                Text(word("管理 Homebrew、独立命令行工具与开发运行时",
+                          "Manage Homebrew packages, standalone CLI tools, and dev runtimes."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

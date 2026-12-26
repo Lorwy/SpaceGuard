@@ -485,8 +485,8 @@ struct AppLeftoverCleanupPage: View {
                         ProgressView().controlSize(.mini)
                     }
                 }
-                Text(word("专门扫描 ~/Library、~/.xxx 隐藏目录及 ~/.config / ~/.cache 中已卸载软件的孤儿残留（自动排除系统服务、密钥配置与 CLI 工具链）。",
-                          "Finds orphaned leftovers in ~/Library, ~/.xxx hidden folders, and ~/.config / ~/.cache (auto-excludes system, credentials, and CLI toolchains)."))
+                Text(word("找出已删应用留下的孤儿数据与隐藏目录",
+                          "Find orphaned data and hidden folders left by removed apps."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

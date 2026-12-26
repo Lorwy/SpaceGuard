@@ -178,8 +178,8 @@ struct OverviewPage: View {
                 Text(isEnglish ? "SpaceGuard Overview" : "SpaceGuard 总览")
                     .font(.system(.title2, design: .rounded, weight: .bold))
                 Text(isEnglish
-                     ? "Real-time disk capacity, 5-level burst radar, and complete app uninstaller."
-                     : "本机实时磁盘容量、根目录 ≤5 层暴增雷达与软件彻底卸载。")
+                     ? "Disk usage, live alerts, and storage health."
+                     : "磁盘占用、实时预警与空间概览")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
