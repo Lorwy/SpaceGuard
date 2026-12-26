@@ -369,6 +369,7 @@ final class ShellTests: XCTestCase {
         let hosting = NSHostingView(rootView: MainWindowView(shellState: shellState))
         window.contentView = hosting
         defer {
+            shellState.spaceReclaim.cancelTasks()
             window.orderOut(nil)
             window.contentView = nil
             window.close()

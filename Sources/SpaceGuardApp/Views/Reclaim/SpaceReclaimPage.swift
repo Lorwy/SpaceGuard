@@ -150,6 +150,8 @@ final class SpaceReclaimController {
             self.selectedHeavyDirIDs.removeAll()
             self.phase = .ready
             self.activeTask = nil
+            // 扫描完成后立即回收扫描过程产生的临时堆页，仅保留轻量结果快照
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -250,20 +252,13 @@ final class SpaceReclaimController {
             }
             self.phase = .finished
             self.activeTask = nil
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
     func dismissReport() {
         report = nil
         phase = .ready
-    }
-
-    func cancelOngoingScanIfNeeded() {
-        guard phase == .scanning else { return }
-        generation = UUID()
-        activeTask?.cancel()
-        activeTask = nil
-        phase = scanResult == nil ? .idle : .ready
     }
 
     func cancelTasks() {
@@ -388,12 +383,14 @@ struct SpaceReclaimPage: View {
             controller.loadIfNeeded()
         }
         .onDisappear {
-            // 离开页面时保留已完成扫描结果，不强制重置；仅取消未完成的扫描与打开中的选目录面板
-            controller.cancelOngoingScanIfNeeded()
+            // 离开页面时允许正在进行的扫描在后台自然跑完（切回来无需重扫），扫描结束后会自动回收扫描临时资源；
+            // 此处仅关闭未完成的选目录面板，并在非扫描/清理阶段顺手释放空闲堆页。
             let active = folderPanel
             folderPanel = nil
             active?.cancel(nil)
-            MemoryFootprintRelief.releaseUnusedHeapPages()
+            if controller.phase != .scanning && controller.phase != .cleaning {
+                MemoryFootprintRelief.releaseUnusedHeapPages()
+            }
         }
     }
 
