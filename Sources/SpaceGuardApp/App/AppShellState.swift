@@ -14,11 +14,13 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
 
     var id: String { rawValue }
 
-    /// SpaceGuard 1.0 主窗口精简侧边栏入口（聚焦总览、暴增雷达与软件彻底卸载）。
+    /// SpaceGuard 1.0 主窗口精简侧边栏入口（总览、暴增雷达、软件卸载、残留清理、开发环境）。
     static let v1SidebarDestinations: [AppDestination] = [
         .overview,
         .growth,
-        .uninstall
+        .uninstall,
+        .leftovers,
+        .clean
     ]
 
     /// 1.0 侧边栏展示标题。
@@ -30,8 +32,24 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
             return isEnglish ? "Burst Radar" : "暴增雷达"
         case .uninstall:
             return isEnglish ? "App Uninstaller" : "软件卸载"
+        case .leftovers:
+            return isEnglish ? "App Leftovers" : "残留清理"
+        case .clean:
+            return isEnglish ? "Dev Tools & CLI" : "开发环境"
         default:
             return rawValue
+        }
+    }
+
+    /// 1.0 侧边栏专用清晰图标。
+    var v1SymbolName: String {
+        switch self {
+        case .overview: return "gauge.with.dots.needle.33percent"
+        case .growth: return "waveform.path.ecg"
+        case .uninstall: return "trash.slash"
+        case .leftovers: return "sparkles.rectangle.stack"
+        case .clean: return "terminal"
+        default: return symbolName
         }
     }
 

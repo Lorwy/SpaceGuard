@@ -45,17 +45,11 @@ struct MainWindowView: View {
                         onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) }
                     )
                 case .clean:
-                    CleanHostPage(
-                        fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    )
+                    DevEnvironmentManagerPage(localization: localization)
                 case .uninstall:
                     InstalledAppsUninstallPage()
                 case .leftovers:
-                    LeftoversReadOnlyHostPage(
-                        fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    )
+                    AppLeftoverCleanupPage(localization: localization)
                 case .operations:
                     OpsReadOnlyHostPage(
                         fdaChecker: shellState.fdaChecker,

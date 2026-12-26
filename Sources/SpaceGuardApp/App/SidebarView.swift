@@ -26,7 +26,7 @@ struct SidebarView: View {
                 }
             )) { destination in
                 HStack(spacing: 9) {
-                    Image(systemName: destination.symbolName)
+                    Image(systemName: destination.v1SymbolName)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(
                             shellState.selectedDestination == destination

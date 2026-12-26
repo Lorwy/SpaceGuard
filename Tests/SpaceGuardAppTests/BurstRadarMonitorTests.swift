@@ -120,8 +120,11 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(summary50.burstAlerts.count, 2)
     }
 
-    func testV1SidebarDestinationsFocusedOnThreeCorePages() {
-        XCTAssertEqual(AppDestination.v1SidebarDestinations, [.overview, .growth, .uninstall])
+    func testV1SidebarDestinationsIncludeFiveCorePages() {
+        XCTAssertEqual(
+            AppDestination.v1SidebarDestinations,
+            [.overview, .growth, .uninstall, .leftovers, .clean]
+        )
     }
 
     func testEvaluateCompactChangesCapsDisplayedItemsWhilePreservingTotalCount() {

@@ -175,7 +175,7 @@ final class DeveloperCacheCleanupTests: XCTestCase {
             try VNImageRequestHandler(cgImage: XCTUnwrap(bits.cgImage)).perform([ocr])
             let text = (ocr.results ?? []).compactMap { $0.topCandidates(1).first?.string }
                 .joined().filter { !$0.isWhitespace }.lowercased()
-            XCTAssertTrue(text.contains(pref == .en ? "scanxcodecaches" : "扫描xcode缓存"), text)
+            XCTAssertTrue(text.contains(pref == .en ? "devenvironments" : "开发环境"), text)
         }
     }
 
