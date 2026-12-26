@@ -117,10 +117,20 @@ struct AppCompleteUninstallExecutor: Sendable {
         var results: [AppUninstallItemResult] = []
         let loweredID = scanResult.appBundleID.lowercased()
 
-        // 1. 强保护：绝不允许卸载系统应用或当前正在运行的 SpaceGuard 自身
-        if loweredID.hasPrefix("com.apple.")
-            || (currentBundleID != nil && currentBundleID == scanResult.appBundleID)
-            || (currentBundlePath != nil && currentBundlePath == scanResult.appPath) {
+        // 1. 强保护：绝不允许卸载系统应用或当前正在运行的 SpaceGuard 自身副本（允许清理其他路径上的旧版副本）
+        let isSameCurrentAppPath: Bool = {
+            guard let currentBundlePath, currentBundlePath.lowercased().hasSuffix(".app") else {
+                return currentBundleID != nil && currentBundleID == scanResult.appBundleID
+            }
+            if currentBundlePath == scanResult.appPath { return true }
+            if let curReal = Darwin.realpath(currentBundlePath, nil),
+               let targetReal = Darwin.realpath(scanResult.appPath, nil) {
+                defer { free(curReal); free(targetReal) }
+                return String(cString: curReal) == String(cString: targetReal)
+            }
+            return false
+        }()
+        if loweredID.hasPrefix("com.apple.") || isSameCurrentAppPath {
             results.append(
                 AppUninstallItemResult(
                     id: scanResult.appPath,

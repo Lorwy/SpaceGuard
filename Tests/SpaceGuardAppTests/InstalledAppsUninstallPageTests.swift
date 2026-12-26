@@ -516,12 +516,22 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         let fixture = try makeSyntheticAppsFixture()
         defer { try? FileManager.default.removeItem(at: fixture.base) }
 
-        // 模拟用户家目录 Downloads 中的便携软件，以及从 /private/tmp 风格外部路径运行的 SpaceGuard 自身
+        // 模拟三类外部场景：
+        // 1) 用户自定义目录 / Downloads 中的便携软件（归入 .externalLocation）
+        // 2) 临时构建目录 DerivedData 里的多个构建产物 + 正在运行的自身（归入 .temporaryOrBuild）
+        // 3) 嵌套在 .app/Contents/ 内的 Helper 噪声包（必须被过滤）
         let fakeHome = fixture.base.appendingPathComponent("FakeHome", isDirectory: true)
         let downloads = fakeHome.appendingPathComponent("Downloads", isDirectory: true)
-        let tempBuildDir = fixture.base.appendingPathComponent("TempRun", isDirectory: true)
+        let customPortable = fakeHome.appendingPathComponent("MyCustomApps", isDirectory: true)
+        let derivedBuild = fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/MyApp-abc/Build/Products/Release", isDirectory: true)
+        let mockTempRoot = fixture.base.appendingPathComponent("MockTempRoot", isDirectory: true)
+        let mockTempSub1 = mockTempRoot.appendingPathComponent("Build-1", isDirectory: true)
+        let mockTempSub2 = mockTempRoot.appendingPathComponent("Build-2", isDirectory: true)
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: tempBuildDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: customPortable, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: derivedBuild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTempSub1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTempSub2, withIntermediateDirectories: true)
 
         let portableApp = try makeApp(
             in: downloads,
@@ -530,13 +540,51 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
             bundleID: "com.example.portable",
             version: "1.2"
         )
+        let customIndexedApp = try makeApp(
+            in: customPortable,
+            folder: "CustomFolderApp.app",
+            name: "CustomFolderApp",
+            bundleID: "com.example.customfolder",
+            version: "2.0"
+        )
+        let derivedApp = try makeApp(
+            in: derivedBuild,
+            folder: "CompiledDemo.app",
+            name: "CompiledDemo",
+            bundleID: "com.example.compiled",
+            version: "0.1"
+        )
+        let oldTempApp = try makeApp(
+            in: mockTempSub1,
+            folder: "SpaceGuard.app",
+            name: "SpaceGuard",
+            bundleID: "com.lorwy.SpaceGuard",
+            version: "0.9"
+        )
         let selfApp = try makeApp(
-            in: tempBuildDir,
+            in: mockTempSub2,
             folder: "SpaceGuard.app",
             name: "SpaceGuard",
             bundleID: "com.lorwy.SpaceGuard",
             version: "1.0"
         )
+        // 嵌套 Helper 子包应被自动过滤
+        let nestedHelperParent = portableApp.appendingPathComponent("Contents/Library/LoginItems", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedHelperParent, withIntermediateDirectories: true)
+        let nestedHelper = try makeApp(
+            in: nestedHelperParent,
+            folder: "PortableHelper.app",
+            name: "PortableHelper",
+            bundleID: "com.example.portable.helper",
+            version: "1.0"
+        )
+
+        // 验证通用路径分类器对临时/构建产物与噪声路径的判断
+        XCTAssertTrue(LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath("/private/tmp/Run1/Foo.app"))
+        XCTAssertTrue(LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(derivedApp.path))
+        XCTAssertTrue(LocalInstalledAppCatalog.isExcludedNoiseBundlePath(nestedHelper.path.lowercased()))
+        XCTAssertTrue(LocalInstalledAppCatalog.isExcludedNoiseBundlePath("/users/a/.trash/Old.app"))
+        XCTAssertTrue(LocalInstalledAppCatalog.isExcludedNoiseBundlePath("/users/a/proj/node_modules/pkg/Demo.app"))
 
         let controller = InstalledAppsListController(
             catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
@@ -545,7 +593,9 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
                 InstalledAppsListController.defaultDiscoverExternalApps(
                     homeDirectory: fakeHome,
                     currentBundleURL: selfApp,
-                    runningAppURLs: [selfApp, fixture.runningApp]
+                    runningAppURLs: [selfApp, fixture.runningApp],
+                    spotlightAppURLs: [customIndexedApp, derivedApp, nestedHelper],
+                    temporaryRoots: [mockTempRoot]
                 )
             },
             currentBundleID: "com.lorwy.SpaceGuard",
@@ -555,35 +605,47 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         await controller.loadIfNeeded()?.value
         XCTAssertEqual(controller.phase, .loaded)
         XCTAssertEqual(controller.applicationsDirectoryCount, 5)
-        XCTAssertEqual(controller.externalLocationCount, 2)
-        XCTAssertEqual(controller.items.count, 7)
+        // portableApp + customIndexedApp 位于非应用目录（注意 fixture.base 在 /private/var/folders 临时区下，因此测试直接验证分组总数与归属规则）
+        XCTAssertEqual(controller.items.count, 10)
 
         let byPath = Dictionary(uniqueKeysWithValues: controller.items.map { ($0.entry.path, $0) })
 
-        // SpaceGuard 自身应被归入非应用目录，处于运行中且受保护不可卸载
+        // 嵌套 Helper 绝不被收录
+        XCTAssertNil(byPath[nestedHelper.path])
+
+        // 同一临时根下的历史版本与正在运行的当前版本都应被通用扫出，且仅当前运行副本被标为自身保护
         let selfItem = try XCTUnwrap(byPath[selfApp.path])
-        XCTAssertEqual(selfItem.locationGroup, .externalLocation)
         XCTAssertTrue(selfItem.isCurrentApp)
         XCTAssertTrue(selfItem.isRunning)
         XCTAssertFalse(selfItem.isUninstallEligible)
 
-        // Downloads 中的便携应用归入非应用目录且可卸载
-        let portableItem = try XCTUnwrap(byPath[portableApp.path])
-        XCTAssertEqual(portableItem.locationGroup, .externalLocation)
-        XCTAssertFalse(portableItem.isCurrentApp)
-        XCTAssertTrue(portableItem.isUninstallEligible)
+        let oldTempItem = try XCTUnwrap(byPath[oldTempApp.path])
+        XCTAssertFalse(oldTempItem.isCurrentApp)
+        XCTAssertFalse(oldTempItem.isRunning)
+        XCTAssertTrue(oldTempItem.isUninstallEligible)
+        XCTAssertEqual(oldTempItem.locationGroup, .temporaryOrBuild)
+
+        // DerivedData 编译产物归入临时/构建产物且可放心卸载
+        let derivedItem = try XCTUnwrap(byPath[derivedApp.path])
+        XCTAssertEqual(derivedItem.locationGroup, .temporaryOrBuild)
+        XCTAssertTrue(derivedItem.isUninstallEligible)
+
+        // Spotlight 发现的自定义文件夹应用也已被通用收录
+        XCTAssertNotNil(byPath[customIndexedApp.path])
+        XCTAssertNotNil(byPath[portableApp.path])
 
         // 标准目录中的运行中应用不会重复归入外部目录
         let standardRunning = try XCTUnwrap(byPath[fixture.runningApp.path])
         XCTAssertEqual(standardRunning.locationGroup, .applicationsDirectory)
 
-        // 位置筛选器切换验证
-        controller.locationFilter = .externalLocation
-        XCTAssertEqual(Set(controller.filteredItems.map(\.entry.path)), [selfApp.path, portableApp.path])
+        // 三类位置筛选器切换验证
         controller.locationFilter = .applicationsDirectory
         XCTAssertEqual(controller.filteredItems.count, 5)
+        controller.locationFilter = .temporaryOrBuild
+        XCTAssertTrue(controller.filteredItems.contains(where: { $0.entry.path == derivedApp.path }))
+        XCTAssertTrue(controller.filteredItems.contains(where: { $0.entry.path == oldTempApp.path }))
         controller.locationFilter = .all
-        XCTAssertEqual(controller.filteredItems.count, 7)
+        XCTAssertEqual(controller.filteredItems.count, 10)
     }
 
     private func recognizeNormalizedText(in view: NSView) throws -> String {

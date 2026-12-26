@@ -1,3 +1,4 @@
+import CoreServices
 import Darwin
 import Foundation
 import SpaceGuardCore
@@ -134,8 +135,8 @@ package struct LocalInstalledAppCatalog: Sendable {
         }
     }
 
-    /// 只读核实单个独立 `.app` 包（例如从 `/private/tmp` 或自定义目录运行的当前应用或便携软件）。
-    /// 跳过系统路径、嵌套在其他 `.app/Contents/` 内的 Helper，以及符号链接/云占位。
+    /// 只读核实单个独立 `.app` 包（例如从 `/private/tmp`、Spotlight 发现的自定义目录或运行中应用）。
+    /// 自动过滤系统区、废纸篓、内嵌 Helper/PlugIns、`node_modules`、`CoreSimulator` 以及符号链接/云占位。
     package static func inspectStandaloneApp(at appURL: URL, allowSystemBundle: Bool = false) -> Entry? {
         guard appURL.isFileURL else { return nil }
         let rawPath: String
@@ -148,11 +149,7 @@ package struct LocalInstalledAppCatalog: Sendable {
 
         let lowered = rawPath.lowercased()
         guard lowered.hasSuffix(".app") else { return nil }
-        // 排除嵌套在其他 .app/Contents/ 内的 Helper / XPC / Framework 应用
-        if lowered.contains(".app/contents/") || lowered.contains(".app/frameworks/") {
-            return nil
-        }
-        if !allowSystemBundle && (lowered.hasPrefix("/system/") || lowered.hasPrefix("/library/")) {
+        guard !isExcludedNoiseBundlePath(lowered, allowSystemBundle: allowSystemBundle) else {
             return nil
         }
 
@@ -175,6 +172,160 @@ package struct LocalInstalledAppCatalog: Sendable {
             info: observed.info,
             installation: observed.installation
         )
+    }
+
+    /// 通用判断是否为系统噪声/内嵌子包/废纸篓等绝不该出现在应用卸载列表的路径。
+    package static func isExcludedNoiseBundlePath(_ loweredPath: String, allowSystemBundle: Bool = false) -> Bool {
+        // 排除嵌套在其他 .app 内部的 Helper / XPC / Framework / PlugIns / SharedSupport
+        if loweredPath.contains(".app/contents/")
+            || loweredPath.contains(".app/frameworks/")
+            || loweredPath.contains(".app/plugins/")
+            || loweredPath.contains(".app/library/") {
+            return true
+        }
+        // 排除废纸篓、模拟器和依赖仓库噪声
+        if loweredPath.contains("/.trash/")
+            || loweredPath.contains("/node_modules/")
+            || loweredPath.contains("/.git/")
+            || loweredPath.contains("/coresimulator/")
+            || loweredPath.contains("/xcodetoolchain/")
+            || loweredPath.contains("/commandlinetools/") {
+            return true
+        }
+        if !allowSystemBundle {
+            if loweredPath.hasPrefix("/system/")
+                || loweredPath.hasPrefix("/library/apple/")
+                || loweredPath.hasPrefix("/library/coreservices/")
+                || loweredPath.hasPrefix("/library/printers/")
+                || loweredPath.hasPrefix("/library/application support/apple/")
+                || loweredPath.hasPrefix("/library/developer/coresimulator/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 通用判断是否为临时目录或开发编译构建产物（不针对任何特定软件名，方便单独归类放心清理）。
+    package static func isTemporaryOrBuildArtifactPath(_ path: String) -> Bool {
+        let lowered = path.lowercased()
+        if lowered.hasPrefix("/private/tmp/")
+            || lowered.hasPrefix("/tmp/")
+            || lowered.hasPrefix("/private/var/folders/")
+            || lowered.hasPrefix("/var/folders/") {
+            return true
+        }
+        let buildMarkers = [
+            "/library/developer/xcode/deriveddata/",
+            "/deriveddata/",
+            "/.build/",
+            "/build/debug/",
+            "/build/release/",
+            "/build/products/",
+            "/target/debug/",
+            "/target/release/",
+            "/caskroom/",
+            "/.cache/",
+            "/library/caches/"
+        ]
+        return buildMarkers.contains { lowered.contains($0) }
+    }
+
+    /// 通过 macOS 原生 Spotlight `MDQuery` 毫秒级全局检索所有已索引的 `.app` 路径（零扫盘、零子进程）。
+    package static func discoverSpotlightAppURLs(limit: Int = 1500) -> [URL] {
+        let queryString = "kMDItemContentType == 'com.apple.application-bundle'" as CFString
+        guard let query = MDQueryCreate(kCFAllocatorDefault, queryString, nil, nil) else {
+            return []
+        }
+        MDQuerySetMaxCount(query, CFIndex(max(1, limit)))
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
+            return []
+        }
+        let count = MDQueryGetResultCount(query)
+        var urls: [URL] = []
+        urls.reserveCapacity(min(count, limit))
+        for index in 0..<count {
+            if Task.isCancelled { break }
+            guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
+            let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
+            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
+            let lowered = path.lowercased()
+            guard lowered.hasSuffix(".app"), !isExcludedNoiseBundlePath(lowered) else { continue }
+            urls.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        return urls
+    }
+
+    /// 对 Spotlight 默认不索引的临时目录（默认 `/private/tmp`）做浅层无跟随补漏扫（最多 3 层，遇到 `.app` 即止不进内部）。
+    package static func discoverTemporaryApps(
+        roots: [URL] = [URL(fileURLWithPath: "/private/tmp", isDirectory: true)],
+        maxDepth: Int = 3,
+        maxVisitedDirectories: Int = 1024
+    ) -> [Entry] {
+        var found: [Entry] = []
+        var seenIDs = Set<AppInstallationKey>()
+        var visitedDirs = 0
+
+        func walk(dirURL: URL, currentDepth: Int) {
+            guard !Task.isCancelled, currentDepth <= maxDepth, visitedDirs < maxVisitedDirectories else { return }
+            visitedDirs += 1
+            let dirPath = dirURL.path
+            let fd = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return }
+            defer { _ = Darwin.close(fd) }
+            let dupFD = Darwin.dup(fd)
+            guard dupFD >= 0 else { return }
+            guard let stream = Darwin.fdopendir(dupFD) else {
+                _ = Darwin.close(dupFD)
+                return
+            }
+            defer { _ = Darwin.closedir(stream) }
+
+            var childDirs: [URL] = []
+            while !Task.isCancelled {
+                errno = 0
+                guard let entry = Darwin.readdir(stream) else { break }
+                let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if name == "." || name == ".." || name.hasPrefix(".") { continue }
+                let childURL = dirURL.appendingPathComponent(name, isDirectory: true)
+                if name.count > 4, name.lowercased().hasSuffix(".app") {
+                    // 遇到 .app 立即核实并收录，绝不继续钻入 .app 内部
+                    if let inspected = inspectStandaloneApp(at: childURL),
+                       seenIDs.insert(inspected.installation).inserted {
+                        found.append(inspected)
+                    }
+                } else if currentDepth < maxDepth {
+                    var st = stat()
+                    if Darwin.fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                       (st.st_mode & S_IFMT) == S_IFDIR,
+                       (st.st_flags & UInt32(SF_DATALESS)) == 0 {
+                        childDirs.append(childURL)
+                    }
+                }
+            }
+
+            for sub in childDirs {
+                if Task.isCancelled || visitedDirs >= maxVisitedDirectories { break }
+                walk(dirURL: sub, currentDepth: currentDepth + 1)
+            }
+        }
+
+        _ = try? PosixScopedSignalRoot.withMaterializationDisabled {
+            for root in roots {
+                let canonical: URL
+                if let ptr = Darwin.realpath(root.path, nil) {
+                    defer { free(ptr) }
+                    canonical = URL(fileURLWithPath: String(cString: ptr), isDirectory: true)
+                } else {
+                    canonical = root.standardizedFileURL
+                }
+                walk(dirURL: canonical, currentDepth: 1)
+            }
+        }
+        return found
     }
 
     /// 执行一次受限、无跟随的本机应用列表只读扫描。

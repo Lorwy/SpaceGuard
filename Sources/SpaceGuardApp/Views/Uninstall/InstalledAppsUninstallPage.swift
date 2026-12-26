@@ -6,12 +6,14 @@ import SpaceGuardUninstaller
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 应用所在位置的大类归属（区分标准应用程序目录与外部便携/独立运行的 `.app`）。
+/// 应用所在位置的三类归属（标准应用程序目录、便携/外部目录、以及可放心清理的临时/构建产物）。
 enum AppLocationGroup: String, CaseIterable, Sendable, Equatable, Hashable {
     /// 位于标准应用程序目录（`/Applications`、`~/Applications` 及其一级子目录）
     case applicationsDirectory
-    /// 位于非应用程序目录（如 `~/Downloads`、`~/Desktop`、`~/Documents` 或从临时/自定义目录运行的独立 `.app`）
+    /// 位于非应用程序目录的独立/便携软件（如用户自定义目录、`~/Downloads`、`~/Desktop`、外接盘等）
     case externalLocation
+    /// 临时目录或开发编译构建产物（如 `/private/tmp`、`DerivedData`、`.build`、`Caskroom` 等，通常可放心清理）
+    case temporaryOrBuild
 }
 
 /// 应用列表中的单个已核实本机应用条目（包含位置分类、运行态、保护态与同标识多副本标记）。
@@ -172,6 +174,7 @@ final class InstalledAppsListController {
         case all
         case applicationsDirectory
         case externalLocation
+        case temporaryOrBuild
 
         var id: String { rawValue }
     }
@@ -243,17 +246,25 @@ final class InstalledAppsListController {
         return ids
     }
 
-    /// 发现非应用程序目录的独立/便携 `.app`：
-    /// 1) 当前正在运行的本应用（SpaceGuard 自身，无论放在 `/private/tmp` 还是任意位置）；
+    /// 通用发现非应用程序目录的独立/便携 `.app` 与临时/构建产物：
+    /// 1) 当前正在运行的本应用（SpaceGuard 自身，无论处于何种路径）；
     /// 2) 当前正在运行的其他非系统顶层 `.app`；
-    /// 3) `~/Downloads`、`~/Desktop`、`~/Documents`、`~/Apps`、`~/Tools` 中的便携 `.app`。
+    /// 3) 原生 Spotlight `MDQuery` 全局索引（毫秒级，零扫盘，覆盖任意自定义目录与编译构建产物）；
+    /// 4) Spotlight 默认不索引的临时区（`/private/tmp` 限 3 层补漏）及常见用户目录（`Downloads` / `Desktop` 等）。
     nonisolated static func defaultDiscoverExternalApps(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         currentBundleURL: URL? = Bundle.main.bundleURL,
-        runningAppURLs: [URL]? = nil
+        runningAppURLs: [URL]? = nil,
+        spotlightAppURLs: [URL]? = nil,
+        temporaryRoots: [URL] = [URL(fileURLWithPath: "/private/tmp", isDirectory: true)]
     ) -> [LocalInstalledAppCatalog.Entry] {
         var discovered: [LocalInstalledAppCatalog.Entry] = []
         var seenIdentities = Set<AppInstallationKey>()
+        let homeAppsPath = homeDirectory.appendingPathComponent("Applications", isDirectory: true).path
+
+        func isInsideStandardApplications(_ path: String) -> Bool {
+            path.hasPrefix("/Applications/") || path.hasPrefix(homeAppsPath + "/")
+        }
 
         func appendIfNew(_ entry: LocalInstalledAppCatalog.Entry?) {
             guard let entry else { return }
@@ -261,19 +272,36 @@ final class InstalledAppsListController {
             discovered.append(entry)
         }
 
-        // 1. 优先把自身（如从临时目录/下载目录启动的 SpaceGuard.app）收录进来
+        // 1. 当前正在运行的自身应用（即使位于 /private/tmp 或任意目录）
         if let currentBundleURL {
             appendIfNew(LocalInstalledAppCatalog.inspectStandaloneApp(at: currentBundleURL))
         }
 
-        // 2. 扫描当前正在运行的非系统顶层 .app（纯内存读取，毫秒级）
+        // 2. 当前正在运行的非系统顶层 .app
         let activeURLs = runningAppURLs ?? NSWorkspace.shared.runningApplications.compactMap(\.bundleURL)
         for appURL in activeURLs {
             if Task.isCancelled { break }
             appendIfNew(LocalInstalledAppCatalog.inspectStandaloneApp(at: appURL))
         }
 
-        // 3. 浅层扫描常见独立软件存放目录（Downloads / Desktop / Documents / Apps / Tools）
+        // 3. 原生 Spotlight MDQuery 全局毫秒级检索（跳过标准 /Applications 与噪声路径）
+        let indexedURLs = spotlightAppURLs ?? LocalInstalledAppCatalog.discoverSpotlightAppURLs(limit: 1500)
+        for appURL in indexedURLs {
+            if Task.isCancelled { break }
+            if isInsideStandardApplications(appURL.path) { continue }
+            appendIfNew(LocalInstalledAppCatalog.inspectStandaloneApp(at: appURL))
+        }
+
+        // 4. Spotlight 天然盲区补漏：/private/tmp（最多 3 层，遇到 .app 即止）
+        if !temporaryRoots.isEmpty {
+            let tempEntries = LocalInstalledAppCatalog.discoverTemporaryApps(roots: temporaryRoots, maxDepth: 3)
+            for entry in tempEntries {
+                if Task.isCancelled { break }
+                appendIfNew(entry)
+            }
+        }
+
+        // 5. 常见用户便携目录浅层补漏（防刚解压尚未入 Spotlight 索引）
         let externalRoots = LocalInstalledAppCatalog.defaultExternalApplicationRoots(homeDirectory: homeDirectory)
         let externalSnapshot = LocalInstalledAppCatalog(roots: externalRoots, maxEntriesPerRoot: 256).scan()
         for entry in externalSnapshot.apps {
@@ -335,7 +363,10 @@ final class InstalledAppsListController {
                     if Task.isCancelled { break }
                     let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
                     if seenPhysicalIDs.insert(physKey).inserted {
-                        taggedEntries.append((entry, .externalLocation))
+                        let group: AppLocationGroup = LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(entry.path)
+                            ? .temporaryOrBuild
+                            : .externalLocation
+                        taggedEntries.append((entry, group))
                     }
                 }
 
@@ -353,7 +384,18 @@ final class InstalledAppsListController {
                         currentBundlePath: currentBundlePath,
                         canonicalCurrentPath: canonicalCurrentPath
                     )
-                    let isRunning = isCurrent || runningIDs.contains(entry.info.bundleID)
+                    let isRunning: Bool
+                    if isCurrent {
+                        isRunning = true
+                    } else if let currentBundleID, !currentBundleID.isEmpty,
+                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                        isRunning = false
+                    } else {
+                        isRunning = runningIDs.contains(entry.info.bundleID)
+                    }
                     installations.append(
                         AppLastUseInstallation(
                             installation: entry.installation,
@@ -396,7 +438,18 @@ final class InstalledAppsListController {
                         currentBundlePath: currentBundlePath,
                         canonicalCurrentPath: canonicalCurrentPath
                     )
-                    let isRunning = isCurrent || runningIDs.contains(entry.info.bundleID)
+                    let isRunning: Bool
+                    if isCurrent {
+                        isRunning = true
+                    } else if let currentBundleID, !currentBundleID.isEmpty,
+                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                        isRunning = false
+                    } else {
+                        isRunning = runningIDs.contains(entry.info.bundleID)
+                    }
                     let fallbackRow = AppLastUseRow(
                         installation: entry.installation,
                         displayName: entry.info.name,
@@ -504,20 +557,29 @@ final class InstalledAppsListController {
         items.filter { $0.locationGroup == .externalLocation }.count
     }
 
+    var temporaryOrBuildCount: Int {
+        items.filter { $0.locationGroup == .temporaryOrBuild }.count
+    }
+
     private nonisolated static func matchesCurrentApp(
         entry: LocalInstalledAppCatalog.Entry,
         currentBundleID: String?,
         currentBundlePath: String?,
         canonicalCurrentPath: String?
     ) -> Bool {
+        // 当存在明确的当前 .app 路径时，精确按路径识别当前运行副本，
+        // 让位于其他路径（如 /private/tmp 旧打包版本）的同 Bundle ID 副本可以被正常清理。
+        if let currentBundlePath, currentBundlePath.lowercased().hasSuffix(".app") {
+            if entry.path.utf8.elementsEqual(currentBundlePath.utf8) {
+                return true
+            }
+            if let canonicalCurrentPath, entry.path.utf8.elementsEqual(canonicalCurrentPath.utf8) {
+                return true
+            }
+            return false
+        }
         if let currentBundleID, !currentBundleID.isEmpty,
            entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8) {
-            return true
-        }
-        if let currentBundlePath, entry.path.utf8.elementsEqual(currentBundlePath.utf8) {
-            return true
-        }
-        if let canonicalCurrentPath, entry.path.utf8.elementsEqual(canonicalCurrentPath.utf8) {
             return true
         }
         return false
@@ -551,6 +613,8 @@ final class InstalledAppsListController {
                 guard item.locationGroup == .applicationsDirectory else { return false }
             case .externalLocation:
                 guard item.locationGroup == .externalLocation else { return false }
+            case .temporaryOrBuild:
+                guard item.locationGroup == .temporaryOrBuild else { return false }
             }
             switch filterMode {
             case .all:
@@ -726,6 +790,20 @@ struct InstalledAppsUninstallPage: View {
         VStack(alignment: .leading, spacing: 12) {
             headerBar
             controlsBar
+            if catalogController.locationFilter == .temporaryOrBuild {
+                FreshCard(padding: 9, cornerRadius: 10, tint: SpaceGuardTheme.warmAmber) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hammer.fill")
+                            .font(.caption)
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                        Text(word("此分类汇聚临时目录（/private/tmp）与编译构建产物（DerivedData、.build 等），除运行中的自身外通常均可放心清理。",
+                                  "Collects apps in temporary folders (/private/tmp) and build outputs (DerivedData, .build). Safe to remove except the running app itself."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+            }
             if catalogController.filterMode == .lastRecordedOpen90DaysAgo {
                 Text(word("只显示系统上次记录打开已满 90 天的应用；不包含运行中或没有记录的应用。",
                           "Only apps last recorded opened at least 90 days ago. Running apps and missing records are excluded."))
@@ -833,16 +911,19 @@ struct InstalledAppsUninstallPage: View {
                         Text(word("全部 (\(catalogController.items.count))",
                                   "All (\(catalogController.items.count))"))
                             .tag(InstalledAppsListController.LocationFilter.all)
-                        Text(word("应用程序目录 (\(catalogController.applicationsDirectoryCount))",
+                        Text(word("应用程序 (\(catalogController.applicationsDirectoryCount))",
                                   "Applications (\(catalogController.applicationsDirectoryCount))"))
                             .tag(InstalledAppsListController.LocationFilter.applicationsDirectory)
-                        Text(word("非应用目录 (\(catalogController.externalLocationCount))",
-                                  "Outside Applications (\(catalogController.externalLocationCount))"))
+                        Text(word("便携/其他 (\(catalogController.externalLocationCount))",
+                                  "Portable (\(catalogController.externalLocationCount))"))
                             .tag(InstalledAppsListController.LocationFilter.externalLocation)
+                        Text(word("临时/构建 (\(catalogController.temporaryOrBuildCount))",
+                                  "Temp & Build (\(catalogController.temporaryOrBuildCount))"))
+                            .tag(InstalledAppsListController.LocationFilter.temporaryOrBuild)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 460)
+                    .frame(maxWidth: 580)
                     .disabled(uninstall.isSubmitting)
 
                     Spacer()
@@ -1002,28 +1083,45 @@ struct InstalledAppsUninstallPage: View {
             } else {
                 let inApps = rows.filter { $0.locationGroup == .applicationsDirectory }
                 let externalApps = rows.filter { $0.locationGroup == .externalLocation }
+                let tempBuildApps = rows.filter { $0.locationGroup == .temporaryOrBuild }
+                let activeGroupCount = [inApps, externalApps, tempBuildApps].filter { !$0.isEmpty }.count
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        if catalogController.locationFilter == .all && !inApps.isEmpty && !externalApps.isEmpty {
-                            appSectionHeader(
-                                title: word("应用程序目录", "Applications Directory"),
-                                subtitle: "/Applications · ~/Applications",
-                                count: inApps.count,
-                                color: SpaceGuardTheme.brandTeal
-                            )
-                            ForEach(inApps) { item in
-                                appRowButton(item)
+                        if catalogController.locationFilter == .all && activeGroupCount > 1 {
+                            if !inApps.isEmpty {
+                                appSectionHeader(
+                                    title: word("应用程序目录", "Applications"),
+                                    subtitle: "/Applications · ~/Applications",
+                                    count: inApps.count,
+                                    color: SpaceGuardTheme.brandTeal
+                                )
+                                ForEach(inApps) { item in
+                                    appRowButton(item)
+                                }
                             }
-                            appSectionHeader(
-                                title: word("非应用程序目录（便携 / 外部运行）", "Outside Applications (Portable / Running)"),
-                                subtitle: word("含当前运行的 SpaceGuard 及下载/桌面/自定义路径应用",
-                                               "Includes running SpaceGuard & Downloads/Desktop/custom paths"),
-                                count: externalApps.count,
-                                color: SpaceGuardTheme.brandSky
-                            )
-                            .padding(.top, 8)
-                            ForEach(externalApps) { item in
-                                appRowButton(item)
+                            if !externalApps.isEmpty {
+                                appSectionHeader(
+                                    title: word("便携 / 其他位置", "Portable & Custom Folders"),
+                                    subtitle: word("非应用目录中的独立软件", "Standalone apps outside Applications"),
+                                    count: externalApps.count,
+                                    color: SpaceGuardTheme.brandSky
+                                )
+                                .padding(.top, inApps.isEmpty ? 0 : 8)
+                                ForEach(externalApps) { item in
+                                    appRowButton(item)
+                                }
+                            }
+                            if !tempBuildApps.isEmpty {
+                                appSectionHeader(
+                                    title: word("临时 / 构建产物", "Temp & Build Outputs"),
+                                    subtitle: word("临时目录与编译产物，通常可放心清理", "Temp & build artifacts, generally safe to clean"),
+                                    count: tempBuildApps.count,
+                                    color: SpaceGuardTheme.warmAmber
+                                )
+                                .padding(.top, (inApps.isEmpty && externalApps.isEmpty) ? 0 : 8)
+                                ForEach(tempBuildApps) { item in
+                                    appRowButton(item)
+                                }
                             }
                         } else {
                             ForEach(rows) { item in
@@ -1125,7 +1223,9 @@ struct InstalledAppsUninstallPage: View {
                 badge(word("运行中", "Running"), color: SpaceGuardTheme.healthyGreen)
             }
             if item.locationGroup == .externalLocation {
-                badge(word("非应用目录", "External"), color: .indigo)
+                badge(word("便携/其他", "Portable"), color: .indigo)
+            } else if item.locationGroup == .temporaryOrBuild {
+                badge(word("临时/构建", "Temp/Build"), color: SpaceGuardTheme.warmAmber)
             }
             if item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID {
                 badge(word("多副本", "Copies"), color: SpaceGuardTheme.warmAmber)
