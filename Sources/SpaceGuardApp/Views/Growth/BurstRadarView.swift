@@ -255,7 +255,7 @@ struct BurstRadarView: View {
                         )
                         FreshMetricTile(
                             title: word("增长 / 新增目录", "Growing / New"),
-                            value: "\(summary.items.count)",
+                            value: "\(summary.totalGrowingCount)",
                             accent: SpaceGuardTheme.brandSky
                         )
                     }

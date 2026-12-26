@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Security
 import SpaceGuardCore
 import SpaceGuardScanner
@@ -131,89 +132,77 @@ public struct AppUninstallScanResult: Sendable, Equatable {
         }
         return total
     }
+
+    /// 返回替换了已算出的本体与关联项体积的新快照（用于两阶段异步渐进更新 UI）。
+    public func updatingSizes(
+        appAllocatedBytes: Int64?,
+        artifactSizes: [String: Int64?]
+    ) -> AppUninstallScanResult {
+        let updatedArtifacts = artifacts.map { item -> AppUninstallArtifact in
+            guard let resolved = artifactSizes[item.id] else { return item }
+            return AppUninstallArtifact(
+                path: item.path,
+                displayName: item.displayName,
+                category: item.category,
+                isDirectory: item.isDirectory,
+                identity: item.identity,
+                allocatedBytes: resolved,
+                reason: item.reason,
+                protection: item.protection
+            )
+        }
+        return AppUninstallScanResult(
+            appPath: appPath,
+            appIdentity: appIdentity,
+            appBundleID: appBundleID,
+            appName: appName,
+            appAllocatedBytes: appAllocatedBytes ?? self.appAllocatedBytes,
+            artifacts: updatedArtifacts,
+            hasDuplicateAppCopy: hasDuplicateAppCopy
+        )
+    }
 }
 
-/// 只读计算单个本地路径的物理占用（`st_blocks * 512`，硬链接按 inode 去重，不跟随符号链接，防云占位实体化）。
+/// 只读计算单个本地路径的物理占用（基于 Darwin `getattrlistbulk`，硬链接按 inode 去重，不跟随符号链接，防云占位实体化）。
 public enum LocalPhysicalSizeCalculator {
     /// 计算本地普通文件或目录的物理占用字节数；若路径不存在、为符号链接或为云占位文件则返回 `nil`。
     public static func allocatedBytes(
         atPath path: String,
         maxDepth: Int = 24,
-        maxEntries: Int = 40_000
+        maxEntries: Int = 60_000
     ) -> Int64? {
-        try? DatalessPolicyGuard.withMaterializationDisabled {
-            var rootStat = stat()
-            guard Darwin.lstat(path, &rootStat) == 0 else { return nil }
-            guard (rootStat.st_flags & UInt32(SF_DATALESS)) == 0 else { return nil }
-            let kind = rootStat.st_mode & S_IFMT
-            if kind == S_IFREG {
-                let (bytes, overflow) = Int64(rootStat.st_blocks).multipliedReportingOverflow(by: 512)
-                return overflow || bytes < 0 ? nil : bytes
-            }
-            guard kind == S_IFDIR else { return nil }
+        BurstVolumeScanner.fastAllocatedBytes(atPath: path, maxDepth: maxDepth, maxEntries: maxEntries)
+    }
+}
 
-            let rootFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard rootFD >= 0 else { return nil }
-            defer { _ = Darwin.close(rootFD) }
+/// 按 `(path, FileIdentity)` 缓存离线代码签名中的 `application-groups`，避免每次点选应用重复校验上百个 `.app` 签名。
+private final class AppGroupEntitlementCache: @unchecked Sendable {
+    static let shared = AppGroupEntitlementCache()
 
-            var seenInodes = Set<UInt64>()
-            var visited = 0
-            var total: Int64 = 0
-            var overflowed = false
+    private struct Key: Hashable {
+        let path: String
+        let identity: FileIdentity
+    }
 
-            func addBlocks(_ info: stat) {
-                if info.st_nlink > 1 {
-                    guard seenInodes.insert(UInt64(info.st_ino)).inserted else { return }
-                }
-                let (bytes, mulOverflow) = Int64(info.st_blocks).multipliedReportingOverflow(by: 512)
-                guard !mulOverflow, bytes >= 0 else {
-                    overflowed = true
-                    return
-                }
-                let (next, addOverflow) = total.addingReportingOverflow(bytes)
-                if addOverflow {
-                    overflowed = true
-                } else {
-                    total = next
-                }
-            }
+    private let lock = OSAllocatedUnfairLock<[Key: Set<String>]>(initialState: [:])
 
-            func walk(fd: Int32, device: dev_t, depth: Int) {
-                guard !Task.isCancelled, !overflowed, depth <= maxDepth, visited < maxEntries else { return }
-                let dupFD = Darwin.dup(fd)
-                guard dupFD >= 0 else { return }
-                guard let stream = Darwin.fdopendir(dupFD) else {
-                    _ = Darwin.close(dupFD)
-                    return
-                }
-                defer { _ = Darwin.closedir(stream) }
-
-                while !Task.isCancelled && !overflowed && visited < maxEntries {
-                    errno = 0
-                    guard let entry = Darwin.readdir(stream) else { break }
-                    let name = withUnsafeBytes(of: entry.pointee.d_name) {
-                        String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
-                    }
-                    if name == "." || name == ".." { continue }
-                    visited += 1
-                    var childStat = stat()
-                    guard Darwin.fstatat(fd, name, &childStat, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-                    guard childStat.st_dev == device, (childStat.st_flags & UInt32(SF_DATALESS)) == 0 else { continue }
-                    let childType = childStat.st_mode & S_IFMT
-                    if childType == S_IFREG {
-                        addBlocks(childStat)
-                    } else if childType == S_IFDIR {
-                        let childFD = Darwin.openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                        guard childFD >= 0 else { continue }
-                        defer { _ = Darwin.close(childFD) }
-                        walk(fd: childFD, device: device, depth: depth + 1)
-                    }
-                }
-            }
-
-            walk(fd: rootFD, device: rootStat.st_dev, depth: 0)
-            return overflowed ? nil : total
+    func groups(
+        forPath path: String,
+        identity: FileIdentity,
+        loader: (String) -> Set<String>
+    ) -> Set<String> {
+        let key = Key(path: path, identity: identity)
+        if let cached = lock.withLock({ $0[key] }) {
+            return cached
         }
+        let loaded = loader(path)
+        lock.withLock { storage in
+            if storage.count >= 512 {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[key] = loaded
+        }
+        return loaded
     }
 }
 
@@ -226,6 +215,7 @@ public struct AppUninstallArtifactScanner: Sendable {
 
     /// 用于测试注入自定义应用签名 Group ID 读取逻辑；默认使用 macOS 离线 `Security` API。
     private let groupIDsReader: @Sendable (String) -> Set<String>
+    private let useCachedDefaultGroupReader: Bool
 
     private static let genericNameBlocklist: Set<String> = [
         "app", "application", "applications", "apple", "cache", "caches", "com", "core",
@@ -242,19 +232,22 @@ public struct AppUninstallArtifactScanner: Sendable {
     ) {
         self.homeDirectory = homeDirectory
         self.denylist = denylist ?? HardcodedDenylist(homeDirectory: homeDirectory.path)
+        self.useCachedDefaultGroupReader = (groupIDsReader == nil)
         self.groupIDsReader = groupIDsReader ?? Self.readOfflineApplicationGroups(atAppPath:)
     }
 
     /// 扫描指定已安装应用本体的全部关联缓存、日志、偏好设置、支持数据、容器与启动项。
+    /// - Parameter includeSizes: 传 `false` 可跳过同步递归体积统计以实现 <20ms 即时展示列表，再由上层并发渐进补齐体积。
     public func scan(
         appPath: String,
         appIdentity: FileIdentity,
         bundleID: String,
         appName: String,
         executableName: String? = nil,
-        otherInstalledApps: [(path: String, bundleID: String, identity: FileIdentity)] = []
+        otherInstalledApps: [(path: String, bundleID: String, identity: FileIdentity)] = [],
+        includeSizes: Bool = true
     ) -> AppUninstallScanResult {
-        let appBytes = LocalPhysicalSizeCalculator.allocatedBytes(atPath: appPath)
+        let appBytes = includeSizes ? LocalPhysicalSizeCalculator.allocatedBytes(atPath: appPath) : nil
         let normalizedBundleID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedBundleID.isEmpty,
               !normalizedBundleID.lowercased().hasPrefix("com.apple.") else {
@@ -274,20 +267,44 @@ public struct AppUninstallArtifactScanner: Sendable {
             other.identity != appIdentity && other.bundleID.lowercased() == loweredBundleID
         }
 
-        let targetGroups = groupIDsReader(appPath)
+        let libraryURL = homeDirectory.appendingPathComponent("Library", isDirectory: true)
+        let usesDefaultGroupReader = useCachedDefaultGroupReader
+        let readGroups: (String, FileIdentity) -> Set<String> = { path, id in
+            if usesDefaultGroupReader {
+                return AppGroupEntitlementCache.shared.groups(forPath: path, identity: id, loader: self.groupIDsReader)
+            }
+            return self.groupIDsReader(path)
+        }
+
+        let targetGroups = readGroups(appPath, appIdentity)
+        let loweredGroups = Set(targetGroups.map { $0.lowercased() })
+
+        // 短路优化：先检查 ~/Library/Group Containers 下是否实际存在匹配目录；无匹配时完全跳过对其他上百个 App 的签名读取！
+        var matchedGroupContainerEntries: [(name: String, fullPath: String, exactGroup: Bool)] = []
+        scanDirectory(at: libraryURL.appendingPathComponent("Group Containers", isDirectory: true)) { name, fullPath in
+            let lowered = name.lowercased()
+            let exact = loweredGroups.contains(lowered)
+            let bySuffix = lowered.hasSuffix("." + loweredBundleID) || lowered == loweredBundleID
+            if exact || bySuffix {
+                matchedGroupContainerEntries.append((name, fullPath, exact))
+            }
+        }
+
         var otherGroupOwners: [String: [String]] = [:]
-        if !targetGroups.isEmpty {
-            for other in otherInstalledApps where other.identity != appIdentity {
-                if Task.isCancelled { break }
-                let otherGroups = groupIDsReader(other.path)
-                for group in otherGroups where targetGroups.contains(group) {
-                    otherGroupOwners[group, default: []].append(other.bundleID)
+        if !matchedGroupContainerEntries.isEmpty, !loweredGroups.isEmpty {
+            let neededGroups = Set(matchedGroupContainerEntries.filter(\.exactGroup).map { $0.name.lowercased() })
+            if !neededGroups.isEmpty {
+                for other in otherInstalledApps where other.identity != appIdentity {
+                    if Task.isCancelled { break }
+                    let otherGroups = readGroups(other.path, other.identity)
+                    for group in otherGroups where neededGroups.contains(group.lowercased()) {
+                        otherGroupOwners[group.lowercased(), default: []].append(other.bundleID)
+                    }
                 }
             }
         }
 
         let nameTokens = Self.safeNameTokens(appName: appName, executableName: executableName, appPath: appPath)
-        let libraryURL = homeDirectory.appendingPathComponent("Library", isDirectory: true)
 
         var collected: [AppUninstallArtifact] = []
         var seenIdentities = Set<FileIdentity>()
@@ -320,7 +337,15 @@ public struct AppUninstallArtifactScanner: Sendable {
             seenPaths.insert(normalizedPath)
 
             let displayName = URL(fileURLWithPath: normalizedPath).lastPathComponent
-            let size = LocalPhysicalSizeCalculator.allocatedBytes(atPath: normalizedPath)
+            let size: Int64?
+            if includeSizes {
+                size = LocalPhysicalSizeCalculator.allocatedBytes(atPath: normalizedPath)
+            } else if !isDir {
+                let (bytes, overflow) = Int64(info.st_blocks).multipliedReportingOverflow(by: 512)
+                size = overflow || bytes < 0 ? nil : bytes
+            } else {
+                size = nil
+            }
 
             let protection: AppUninstallArtifactProtection
             if let denied = denylist.match(path: normalizedPath, isDirectory: isDir) {
@@ -442,7 +467,7 @@ public struct AppUninstallArtifactScanner: Sendable {
             }
         }
 
-        // 9. ~/Library/Containers（名称精确匹配或 MCMMetadataIdentifier 精确匹配）
+        // 9. ~/Library/Containers（名称精确匹配；仅对 UUID/非 BundleID 命名的容器回退读取 MCMMetadataIdentifier，避免每次点击解析数百个 plist）
         scanDirectory(at: libraryURL.appendingPathComponent("Containers", isDirectory: true)) { name, fullPath in
             if name.lowercased() == loweredBundleID {
                 appendCandidate(
@@ -451,7 +476,8 @@ public struct AppUninstallArtifactScanner: Sendable {
                     reason: "应用沙盒容器",
                     allowProtectedContainerCacheFallback: true
                 )
-            } else if let metaID = Self.readContainerMetadataIdentifier(containerPath: fullPath),
+            } else if !name.contains("."),
+                      let metaID = Self.readContainerMetadataIdentifier(containerPath: fullPath),
                       metaID.lowercased() == loweredBundleID {
                 appendCandidate(
                     path: fullPath,
@@ -476,28 +502,23 @@ public struct AppUninstallArtifactScanner: Sendable {
             }
         }
 
-        // 12. ~/Library/Group Containers（结合离线签名 entitlements + 反向共享冲突检查）
-        let loweredGroups = Set(targetGroups.map { $0.lowercased() })
-        scanDirectory(at: libraryURL.appendingPathComponent("Group Containers", isDirectory: true)) { name, fullPath in
-            let lowered = name.lowercased()
-            let matchedExactGroup = loweredGroups.contains(lowered)
-            let matchedBundleSuffix = lowered.hasSuffix("." + loweredBundleID) || lowered == loweredBundleID
-            guard matchedExactGroup || matchedBundleSuffix else { return }
-
-            let sharedOwners = otherGroupOwners.first { $0.key.lowercased() == lowered }?.value ?? []
+        // 12. ~/Library/Group Containers（复用前面短路预扫到的匹配项 + 反向共享冲突检查）
+        for entry in matchedGroupContainerEntries {
+            let lowered = entry.name.lowercased()
+            let sharedOwners = otherGroupOwners[lowered] ?? []
             let conflictReason: String?
             if !sharedOwners.isEmpty {
                 conflictReason = "与其他已安装应用共享组容器（\(sharedOwners.joined(separator: ", "))），已自动保留"
-            } else if !matchedExactGroup {
+            } else if !entry.exactGroup {
                 // 未从签名 entitlements 明确读到该 Group ID，但名称包含 bundleID：仍按保守共享冲突阻断
                 conflictReason = "未取得签名组归属确认，按共享容器保守保留"
             } else {
                 conflictReason = nil
             }
             appendCandidate(
-                path: fullPath,
+                path: entry.fullPath,
                 category: .groupContainers,
-                reason: "应用签名声明的组容器 (\(name))",
+                reason: "应用签名声明的组容器 (\(entry.name))",
                 sharedReason: conflictReason,
                 allowProtectedContainerCacheFallback: true
             )

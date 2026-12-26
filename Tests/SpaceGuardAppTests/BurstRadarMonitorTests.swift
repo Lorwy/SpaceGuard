@@ -124,6 +124,49 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(AppDestination.v1SidebarDestinations, [.overview, .growth, .uninstall])
     }
 
+    func testEvaluateCompactChangesCapsDisplayedItemsWhilePreservingTotalCount() {
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t1 = Date(timeIntervalSince1970: 1_765_000_000)
+        let t2 = t1.addingTimeInterval(20)
+        var currentDirs: [String: Int64] = [:]
+        for idx in 0..<400 {
+            currentDirs["Users/lorwy/Dir\(idx)"] = Int64(idx + 1) * 1_000_000
+        }
+        let baseline = CompactVolumeSnapshot(
+            volumeUUID: UUID(),
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t1,
+            finishedAt: t1,
+            rootObservedBytes: 0,
+            directoryBytes: [:],
+            visitedEntries: 10
+        )
+        let current = CompactVolumeSnapshot(
+            volumeUUID: baseline.volumeUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t2,
+            finishedAt: t2,
+            rootObservedBytes: 100_000_000_000,
+            directoryBytes: currentDirs,
+            visitedEntries: 400
+        )
+
+        let summary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: current,
+            baseline: baseline,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+        XCTAssertEqual(summary.totalGrowingCount, 400)
+        XCTAssertEqual(summary.items.count, BurstRadarComparisonSummary.maxDisplayedItems)
+        XCTAssertEqual(summary.items.first?.relativePath, "Users/lorwy/Dir399")
+        XCTAssertEqual(summary.items.first?.isBurstAlert, true)
+    }
+
     private func makeRow(_ relativePath: String, id: UInt64, bytes: Int64) -> VolumeScanRow {
         var row = VolumeScanRow(
             relativePath: relativePath,

@@ -320,12 +320,14 @@ final class AppCompleteUninstallSession {
 
     private(set) var phase: Phase = .idle
     private(set) var scanResult: AppUninstallScanResult?
+    private(set) var isCalculatingSizes: Bool = false
     var selectedArtifactIDs: Set<String> = []
     private(set) var report: AppUninstallExecutionReport?
     private(set) var quitFailedMessage: String?
 
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var sizingTask: Task<Void, Never>?
 
     let scanner: AppUninstallArtifactScanner
     let executor: AppCompleteUninstallExecutor
@@ -347,7 +349,9 @@ final class AppCompleteUninstallSession {
         }
     }
 
-    /// 针对选中的已安装应用启动全关联缓存/配置/容器深度扫描。
+    /// 两阶段深度扫描：
+    /// 1) 毫秒级快速枚举全部关联缓存/配置/容器路径并立即呈现勾选清单；
+    /// 2) 后台 4 路并发使用 `getattrlistbulk` 计算本体与各目录物理占用并平滑回填 UI。
     func inspect(
         item: InstalledAppListItem,
         allItems: [InstalledAppListItem]
@@ -355,7 +359,10 @@ final class AppCompleteUninstallSession {
         let token = UUID()
         generation = token
         activeTask?.cancel()
+        sizingTask?.cancel()
+        sizingTask = nil
         scanResult = nil
+        isCalculatingSizes = false
         selectedArtifactIDs = []
         report = nil
         quitFailedMessage = nil
@@ -381,26 +388,88 @@ final class AppCompleteUninstallSession {
         }
 
         activeTask = Task { [weak self] in
-            let worker = Task.detached(priority: .userInitiated) {
+            // 阶段 1：仅枚举路径（不阻塞在递归数万文件的体积统计上）
+            let fastWorker = Task.detached(priority: .userInitiated) {
                 scanner.scan(
                     appPath: appPath,
                     appIdentity: appIdentity,
                     bundleID: bundleID,
                     appName: appName,
                     executableName: nil,
-                    otherInstalledApps: others
+                    otherInstalledApps: others,
+                    includeSizes: false
                 )
             }
-            let result = await withTaskCancellationHandler {
-                await worker.value
+            let fastResult = await withTaskCancellationHandler {
+                await fastWorker.value
             } onCancel: {
-                worker.cancel()
+                fastWorker.cancel()
             }
             guard let self, self.generation == token, !Task.isCancelled else { return }
-            self.scanResult = result
-            self.selectedArtifactIDs = result.defaultSelectedArtifactIDs
+            self.scanResult = fastResult
+            self.selectedArtifactIDs = fastResult.defaultSelectedArtifactIDs
             self.phase = .ready
             self.activeTask = nil
+
+            // 阶段 2：并发使用 getattrlistbulk 计算本体及所有尚未计算体积的关联目录
+            let pendingArtifactPaths = fastResult.artifacts
+                .filter { $0.allocatedBytes == nil }
+                .map { (id: $0.id, path: $0.path) }
+            self.isCalculatingSizes = true
+
+            self.sizingTask = Task { [weak self] in
+                let sizeWorker = Task.detached(priority: .utility) { () -> (Int64?, [String: Int64?]) in
+                    await withTaskGroup(of: (String, Int64?).self) { group in
+                        let appKey = "__APP_BUNDLE__"
+                        var queue: [(String, String)] = [(appKey, appPath)]
+                        queue.append(contentsOf: pendingArtifactPaths)
+
+                        var nextIndex = 0
+                        let concurrency = min(4, queue.count)
+                        func enqueueNext() {
+                            guard nextIndex < queue.count, !Task.isCancelled else { return }
+                            let pair = queue[nextIndex]
+                            nextIndex += 1
+                            group.addTask {
+                                guard !Task.isCancelled else { return (pair.0, nil) }
+                                let bytes = LocalPhysicalSizeCalculator.allocatedBytes(atPath: pair.1)
+                                return (pair.0, bytes)
+                            }
+                        }
+
+                        for _ in 0..<concurrency {
+                            enqueueNext()
+                        }
+
+                        var appBytes: Int64?
+                        var map: [String: Int64?] = [:]
+                        map.reserveCapacity(pendingArtifactPaths.count)
+                        while let (key, bytes) = await group.next() {
+                            enqueueNext()
+                            if key == appKey {
+                                appBytes = bytes
+                            } else {
+                                map[key] = bytes
+                            }
+                        }
+                        return (appBytes, map)
+                    }
+                }
+                let (appBytes, artifactSizes) = await withTaskCancellationHandler {
+                    await sizeWorker.value
+                } onCancel: {
+                    sizeWorker.cancel()
+                }
+                guard let self, self.generation == token, !Task.isCancelled else { return }
+                if let current = self.scanResult {
+                    self.scanResult = current.updatingSizes(
+                        appAllocatedBytes: appBytes,
+                        artifactSizes: artifactSizes
+                    )
+                }
+                self.isCalculatingSizes = false
+                self.sizingTask = nil
+            }
         }
     }
 
@@ -494,7 +563,10 @@ final class AppCompleteUninstallSession {
         generation = UUID()
         activeTask?.cancel()
         activeTask = nil
+        sizingTask?.cancel()
+        sizingTask = nil
         scanResult = nil
+        isCalculatingSizes = false
         selectedArtifactIDs = []
         report = nil
         quitFailedMessage = nil

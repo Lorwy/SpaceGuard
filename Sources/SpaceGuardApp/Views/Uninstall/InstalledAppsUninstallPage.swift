@@ -35,6 +35,20 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
     }
 }
 
+/// 仅限主线程的有界应用图标缓存（避免 `LazyVStack` 滚动复用时反复触发 `NSWorkspace.shared.icon(forFile:)`）。
+@MainActor
+private enum InstalledAppIconCache {
+    static let storage: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func cacheKey(for entry: LocalInstalledAppCatalog.Entry) -> NSString {
+        "\(entry.installation.volumeID)-\(entry.installation.fileID)-\(entry.path)" as NSString
+    }
+}
+
 /// 仅为已出现的列表行按安装副本读取系统图标，不参与卸载判断。
 @MainActor
 struct InstalledAppRowIcon: View {
@@ -57,7 +71,13 @@ struct InstalledAppRowIcon: View {
         .accessibilityHidden(true)
         .task {
             if icon == nil, !Task.isCancelled {
-                icon = Self.loadIcon(for: entry)
+                let key = InstalledAppIconCache.cacheKey(for: entry)
+                if let cached = InstalledAppIconCache.storage.object(forKey: key) {
+                    icon = cached
+                } else if let loaded = Self.loadIcon(for: entry) {
+                    InstalledAppIconCache.storage.setObject(loaded, forKey: key)
+                    icon = loaded
+                }
             }
         }
     }
@@ -189,7 +209,6 @@ final class InstalledAppsListController {
 
                 for entry in snapshot.apps {
                     if Task.isCancelled { break }
-                    let appURL = URL(fileURLWithPath: entry.path, isDirectory: true)
                     let isRunning = runningIDs.contains(entry.info.bundleID)
                     installations.append(
                         AppLastUseInstallation(
@@ -200,13 +219,7 @@ final class InstalledAppsListController {
                     )
                     if isRunning {
                         evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
-                    } else if let result = spotlightReader.read(appURL),
-                              result.installation.installation == entry.installation,
-                              result.installation.installation.bundleID.utf8.elementsEqual(entry.installation.bundleID.utf8),
-                              result.installation.path.utf8.elementsEqual(entry.path.utf8),
-                              result.installation.displayName.utf8.elementsEqual(entry.info.name.utf8),
-                              result.version.map({ Data($0.utf8) }) == entry.info.version.map({ Data($0.utf8) }),
-                              let date = result.date {
+                    } else if let date = spotlightReader.readLastOpened(for: entry) {
                         evidences.append(
                             AppLastUseEvidence(
                                 installation: entry.installation,
@@ -985,11 +998,18 @@ struct InstalledAppsUninstallPage: View {
                                 title: word("应用本体", "App Bundle"),
                                 value: formatBytes(appBytes)
                             )
+                        } else if completeSession.isCalculatingSizes {
+                            FreshMetricTile(
+                                title: word("应用本体", "App Bundle"),
+                                value: word("计算中…", "Sizing…")
+                            )
                         }
                         if completeSession.phase == .ready || completeSession.phase == .confirming {
                             FreshMetricTile(
                                 title: word("预计共清理", "Total Selected"),
-                                value: formatBytes(completeSession.estimatedTotalSelectedBytes),
+                                value: completeSession.isCalculatingSizes && completeSession.estimatedTotalSelectedBytes == 0
+                                    ? word("计算中…", "Sizing…")
+                                    : formatBytes(completeSession.estimatedTotalSelectedBytes),
                                 accent: SpaceGuardTheme.brandTeal
                             )
                         }
@@ -1172,7 +1192,8 @@ struct InstalledAppsUninstallPage: View {
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                 Spacer()
-                                Text(verbatim: artifact.allocatedBytes.map(formatBytes) ?? word("大小未知", "Unknown"))
+                                Text(verbatim: artifact.allocatedBytes.map(formatBytes)
+                                     ?? (completeSession.isCalculatingSizes ? word("计算中…", "Sizing…") : word("大小未知", "Unknown")))
                                     .font(.caption.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
                             }
@@ -1580,7 +1601,10 @@ struct InstalledAppsUninstallPage: View {
     private func selectApp(_ item: InstalledAppListItem) {
         guard !uninstall.isSubmitting, !completeSession.isBusy else { return }
         recovery.cancel()
-        catalogController.open(item, detail: detailController, uninstall: uninstall)
+        uninstall.invalidate()
+        detailController.cancel()
+        catalogController.cacheSelection = ManualCacheSelection()
+        catalogController.selectedCatalogItem = item
         completeSession.inspect(item: item, allItems: catalogController.items)
     }
 
