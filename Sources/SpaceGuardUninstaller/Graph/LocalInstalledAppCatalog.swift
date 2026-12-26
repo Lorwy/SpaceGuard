@@ -232,27 +232,31 @@ package struct LocalInstalledAppCatalog: Sendable {
 
     /// 通过 macOS 原生 Spotlight `MDQuery` 毫秒级全局检索所有已索引的 `.app` 路径（零扫盘、零子进程）。
     package static func discoverSpotlightAppURLs(limit: Int = 1500) -> [URL] {
-        let queryString = "kMDItemContentType == 'com.apple.application-bundle'" as CFString
-        guard let query = MDQueryCreate(kCFAllocatorDefault, queryString, nil, nil) else {
-            return []
+        autoreleasepool {
+            let queryString = "kMDItemContentType == 'com.apple.application-bundle'" as CFString
+            guard let query = MDQueryCreate(kCFAllocatorDefault, queryString, nil, nil) else {
+                return []
+            }
+            MDQuerySetMaxCount(query, CFIndex(max(1, limit)))
+            guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
+                return []
+            }
+            let count = MDQueryGetResultCount(query)
+            var urls: [URL] = []
+            urls.reserveCapacity(min(count, limit))
+            for index in 0..<count {
+                if Task.isCancelled { break }
+                autoreleasepool {
+                    guard let raw = MDQueryGetResultAtIndex(query, index) else { return }
+                    let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
+                    guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { return }
+                    let lowered = path.lowercased()
+                    guard lowered.hasSuffix(".app"), !isExcludedNoiseBundlePath(lowered) else { return }
+                    urls.append(URL(fileURLWithPath: path, isDirectory: true))
+                }
+            }
+            return urls
         }
-        MDQuerySetMaxCount(query, CFIndex(max(1, limit)))
-        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
-            return []
-        }
-        let count = MDQueryGetResultCount(query)
-        var urls: [URL] = []
-        urls.reserveCapacity(min(count, limit))
-        for index in 0..<count {
-            if Task.isCancelled { break }
-            guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
-            let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
-            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
-            let lowered = path.lowercased()
-            guard lowered.hasSuffix(".app"), !isExcludedNoiseBundlePath(lowered) else { continue }
-            urls.append(URL(fileURLWithPath: path, isDirectory: true))
-        }
-        return urls
     }
 
     /// 对 Spotlight 默认不索引的临时目录（默认 `/private/tmp`）做浅层无跟随补漏扫（最多 3 层，遇到 `.app` 即止不进内部）。
@@ -293,9 +297,11 @@ package struct LocalInstalledAppCatalog: Sendable {
                 let childURL = dirURL.appendingPathComponent(name, isDirectory: true)
                 if name.count > 4, name.lowercased().hasSuffix(".app") {
                     // 遇到 .app 立即核实并收录，绝不继续钻入 .app 内部
-                    if let inspected = inspectStandaloneApp(at: childURL),
-                       seenIDs.insert(inspected.installation).inserted {
-                        found.append(inspected)
+                    autoreleasepool {
+                        if let inspected = inspectStandaloneApp(at: childURL),
+                           seenIDs.insert(inspected.installation).inserted {
+                            found.append(inspected)
+                        }
                     }
                 } else if currentDepth < maxDepth {
                     var st = stat()
@@ -406,17 +412,19 @@ package struct LocalInstalledAppCatalog: Sendable {
                             break
                         }
                         visitedInRoot += 1
-                        Self.inspectAppCandidate(
-                            name: name,
-                            parentFD: rootFD,
-                            parentIdentity: rootIdentity,
-                            parentPath: normalizedRoot,
-                            rootPath: normalizedRoot,
-                            seenPaths: &seenPaths,
-                            entries: &entries,
-                            skippedCount: &skippedCount,
-                            skippedReferences: &skippedReferences
-                        )
+                        autoreleasepool {
+                            Self.inspectAppCandidate(
+                                name: name,
+                                parentFD: rootFD,
+                                parentIdentity: rootIdentity,
+                                parentPath: normalizedRoot,
+                                rootPath: normalizedRoot,
+                                seenPaths: &seenPaths,
+                                entries: &entries,
+                                skippedCount: &skippedCount,
+                                skippedReferences: &skippedReferences
+                            )
+                        }
                         continue
                     }
 
@@ -462,17 +470,19 @@ package struct LocalInstalledAppCatalog: Sendable {
                             break
                         }
                         visitedInRoot += 1
-                        Self.inspectAppCandidate(
-                            name: subName,
-                            parentFD: subFD,
-                            parentIdentity: subIdentity,
-                            parentPath: subPath,
-                            rootPath: normalizedRoot,
-                            seenPaths: &seenPaths,
-                            entries: &entries,
-                            skippedCount: &skippedCount,
-                            skippedReferences: &skippedReferences
-                        )
+                        autoreleasepool {
+                            Self.inspectAppCandidate(
+                                name: subName,
+                                parentFD: subFD,
+                                parentIdentity: subIdentity,
+                                parentPath: subPath,
+                                rootPath: normalizedRoot,
+                                seenPaths: &seenPaths,
+                                entries: &entries,
+                                skippedCount: &skippedCount,
+                                skippedReferences: &skippedReferences
+                            )
+                        }
                     }
                 }
 

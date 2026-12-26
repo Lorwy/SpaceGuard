@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import SpaceGuardScanner
 import SpaceGuardUninstaller
 import SwiftUI
 import UniformTypeIdentifiers
@@ -66,13 +67,13 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
     }
 }
 
-/// 仅限主线程的有界应用图标缓存：统一将 1024px 系统大图标下采样为 64×64（32pt @2x），总内存封顶 4 MB。
+/// 仅限主线程的有界应用图标缓存：统一将 1024px 系统大图标通过 `CGContext` 下采样为 64×64（32pt @2x），总内存封顶 2 MB。
 @MainActor
 private enum InstalledAppIconCache {
     static let storage: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 128
-        cache.totalCostLimit = 4 * 1024 * 1024
+        cache.countLimit = 64
+        cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
 
@@ -80,15 +81,42 @@ private enum InstalledAppIconCache {
         "\(entry.installation.volumeID)-\(entry.installation.fileID)-\(entry.path)" as NSString
     }
 
-    /// 把系统返回的多分辨率巨型 `NSImage` 缩为紧凑 32pt 位图，单张内存从 ~1 MB 骤降至 ~16 KB。
+    static func clear() {
+        storage.removeAllObjects()
+    }
+
+    /// 使用纯 `CGContext` 把系统返回的多分辨率巨型 `NSImage` 光栅化为紧凑 64×64（32pt @2x）`CGImage`，
+    /// 彻底避免 `NSImage.lockFocus()` 产生的 AppKit 离屏缓存，单张占用 ~16 KB。
     static func downsample(_ image: NSImage, targetPointSize: CGFloat = 32) -> NSImage {
-        let target = NSSize(width: targetPointSize, height: targetPointSize)
-        let small = NSImage(size: target)
-        small.lockFocus()
-        defer { small.unlockFocus() }
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        return small
+        let pixelSide = max(16, Int((targetPointSize * 2).rounded()))
+        let targetRect = CGRect(x: 0, y: 0, width: pixelSide, height: pixelSide)
+        let rendered: CGImage? = autoreleasepool {
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(
+                      data: nil,
+                      width: pixelSide,
+                      height: pixelSide,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 0,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
+            context.interpolationQuality = .high
+            var proposed = targetRect
+            if let cgSource = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
+                context.draw(cgSource, in: targetRect)
+                return context.makeImage()
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            image.draw(in: targetRect, from: .zero, operation: .copy, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+            return context.makeImage()
+        }
+        guard let rendered else { return image }
+        return NSImage(cgImage: rendered, size: NSSize(width: targetPointSize, height: targetPointSize))
     }
 }
 
@@ -117,10 +145,15 @@ struct InstalledAppRowIcon: View {
                 let key = InstalledAppIconCache.cacheKey(for: entry)
                 if let cached = InstalledAppIconCache.storage.object(forKey: key) {
                     icon = cached
-                } else if let loaded = Self.loadIcon(for: entry) {
-                    let compact = InstalledAppIconCache.downsample(loaded)
-                    InstalledAppIconCache.storage.setObject(compact, forKey: key, cost: 16 * 1024)
-                    icon = compact
+                } else {
+                    let compact: NSImage? = autoreleasepool {
+                        guard let loaded = Self.loadIcon(for: entry) else { return nil }
+                        return InstalledAppIconCache.downsample(loaded)
+                    }
+                    if let compact {
+                        InstalledAppIconCache.storage.setObject(compact, forKey: key, cost: 16 * 1024)
+                        icon = compact
+                    }
                 }
             }
         }
@@ -341,138 +374,143 @@ final class InstalledAppsListController {
         let referenceDate = self.referenceDate
 
         let operation = Task { [weak self] in
-            let background = Task.detached(priority: .userInitiated) {
-                let snapshot = catalog.scan()
-                if Task.isCancelled { return (snapshot, [InstalledAppListItem]()) }
+            let background = Task.detached(priority: .userInitiated) { () -> (LocalInstalledAppCatalog.Snapshot, [InstalledAppListItem]) in
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    let snapshot = catalog.scan()
+                    if Task.isCancelled { return (snapshot, [InstalledAppListItem]()) }
 
-                // 合并标准应用目录与非应用目录应用（按物理身份 volumeID+fileID 去重，标准目录优先归类）
-                var taggedEntries: [(entry: LocalInstalledAppCatalog.Entry, group: AppLocationGroup)] = []
-                taggedEntries.reserveCapacity(snapshot.apps.count + 16)
-                var seenPhysicalIDs = Set<String>()
-                for entry in snapshot.apps {
-                    let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
-                    if seenPhysicalIDs.insert(physKey).inserted {
-                        taggedEntries.append((entry, .applicationsDirectory))
+                    // 合并标准应用目录与非应用目录应用（按物理身份 volumeID+fileID 去重，标准目录优先归类）
+                    var taggedEntries: [(entry: LocalInstalledAppCatalog.Entry, group: AppLocationGroup)] = []
+                    taggedEntries.reserveCapacity(snapshot.apps.count + 16)
+                    var seenPhysicalIDs = Set<String>()
+                    for entry in snapshot.apps {
+                        let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
+                        if seenPhysicalIDs.insert(physKey).inserted {
+                            taggedEntries.append((entry, .applicationsDirectory))
+                        }
                     }
-                }
-                let externalApps = externalProvider()
-                for entry in externalApps {
-                    if Task.isCancelled { break }
-                    let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
-                    if seenPhysicalIDs.insert(physKey).inserted {
-                        let group: AppLocationGroup = LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(entry.path)
-                            ? .temporaryOrBuild
-                            : .externalLocation
-                        taggedEntries.append((entry, group))
+                    let externalApps = autoreleasepool { externalProvider() }
+                    for entry in externalApps {
+                        if Task.isCancelled { break }
+                        let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
+                        if seenPhysicalIDs.insert(physKey).inserted {
+                            let group: AppLocationGroup = LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(entry.path)
+                                ? .temporaryOrBuild
+                                : .externalLocation
+                            taggedEntries.append((entry, group))
+                        }
                     }
-                }
 
-                let runningIDs = runningProvider()
-                var installations: [AppLastUseInstallation] = []
-                var evidences: [AppLastUseEvidence] = []
-                installations.reserveCapacity(taggedEntries.count)
-                evidences.reserveCapacity(taggedEntries.count)
+                    let runningIDs = autoreleasepool { runningProvider() }
+                    var installations: [AppLastUseInstallation] = []
+                    var evidences: [AppLastUseEvidence] = []
+                    installations.reserveCapacity(taggedEntries.count)
+                    evidences.reserveCapacity(taggedEntries.count)
 
-                for (entry, _) in taggedEntries {
-                    if Task.isCancelled { break }
-                    let isCurrent = Self.matchesCurrentApp(
-                        entry: entry,
-                        currentBundleID: currentBundleID,
-                        currentBundlePath: currentBundlePath,
-                        canonicalCurrentPath: canonicalCurrentPath
+                    for (entry, _) in taggedEntries {
+                        if Task.isCancelled { break }
+                        autoreleasepool {
+                            let isCurrent = Self.matchesCurrentApp(
+                                entry: entry,
+                                currentBundleID: currentBundleID,
+                                currentBundlePath: currentBundlePath,
+                                canonicalCurrentPath: canonicalCurrentPath
+                            )
+                            let isRunning: Bool
+                            if isCurrent {
+                                isRunning = true
+                            } else if let currentBundleID, !currentBundleID.isEmpty,
+                                      entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                                      let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                                // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                                // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                                isRunning = false
+                            } else {
+                                isRunning = runningIDs.contains(entry.info.bundleID)
+                            }
+                            installations.append(
+                                AppLastUseInstallation(
+                                    installation: entry.installation,
+                                    displayName: entry.info.name,
+                                    path: entry.path
+                                )
+                            )
+                            if isRunning {
+                                evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
+                            } else if let date = spotlightReader.readLastOpened(for: entry) {
+                                evidences.append(
+                                    AppLastUseEvidence(
+                                        installation: entry.installation,
+                                        kind: .lastOpened(date)
+                                    )
+                                )
+                            } else {
+                                evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .unavailable))
+                            }
+                        }
+                    }
+
+                    let (now, calendar) = referenceDate()
+                    let directory = AppLastUsePresenter.build(
+                        installations: installations,
+                        evidences: evidences,
+                        now: now,
+                        calendar: calendar
                     )
-                    let isRunning: Bool
-                    if isCurrent {
-                        isRunning = true
-                    } else if let currentBundleID, !currentBundleID.isEmpty,
-                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
-                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
-                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
-                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
-                        isRunning = false
-                    } else {
-                        isRunning = runningIDs.contains(entry.info.bundleID)
-                    }
-                    installations.append(
-                        AppLastUseInstallation(
+                    let rowsByKey = Dictionary(
+                        (directory.recordedOldestFirst + directory.running + directory.unknown).map { ($0.installation, $0) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+
+                    var built: [InstalledAppListItem] = []
+                    built.reserveCapacity(taggedEntries.count)
+                    for (entry, group) in taggedEntries {
+                        let isCurrent = Self.matchesCurrentApp(
+                            entry: entry,
+                            currentBundleID: currentBundleID,
+                            currentBundlePath: currentBundlePath,
+                            canonicalCurrentPath: canonicalCurrentPath
+                        )
+                        let isRunning: Bool
+                        if isCurrent {
+                            isRunning = true
+                        } else if let currentBundleID, !currentBundleID.isEmpty,
+                                  entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                                  let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                            // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                            // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                            isRunning = false
+                        } else {
+                            isRunning = runningIDs.contains(entry.info.bundleID)
+                        }
+                        let fallbackRow = AppLastUseRow(
                             installation: entry.installation,
                             displayName: entry.info.name,
-                            path: entry.path
+                            path: entry.path,
+                            state: isRunning ? .running : .unknown(.noRecord),
+                            elapsedDays: nil,
+                            formattedDate: nil
                         )
-                    )
-                    if isRunning {
-                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
-                    } else if let date = spotlightReader.readLastOpened(for: entry) {
-                        evidences.append(
-                            AppLastUseEvidence(
-                                installation: entry.installation,
-                                kind: .lastOpened(date)
+                        let row = rowsByKey[entry.installation] ?? fallbackRow
+                        let isSystem = entry.info.bundleID.lowercased().hasPrefix("com.apple.")
+                        built.append(
+                            InstalledAppListItem(
+                                entry: entry,
+                                lastUseRow: row,
+                                isRunning: isRunning,
+                                isSystemProtected: isSystem,
+                                isCurrentApp: isCurrent,
+                                hasExactDuplicateBundleID: false,
+                                hasCaseOnlyDuplicateBundleID: false,
+                                locationGroup: group
                             )
                         )
-                    } else {
-                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .unavailable))
                     }
+
+                    Self.recomputeDuplicateFlags(&built)
+                    return (snapshot, built)
                 }
-
-                let (now, calendar) = referenceDate()
-                let directory = AppLastUsePresenter.build(
-                    installations: installations,
-                    evidences: evidences,
-                    now: now,
-                    calendar: calendar
-                )
-                let rowsByKey = Dictionary(
-                    (directory.recordedOldestFirst + directory.running + directory.unknown).map { ($0.installation, $0) },
-                    uniquingKeysWith: { first, _ in first }
-                )
-
-                var built: [InstalledAppListItem] = []
-                built.reserveCapacity(taggedEntries.count)
-                for (entry, group) in taggedEntries {
-                    let isCurrent = Self.matchesCurrentApp(
-                        entry: entry,
-                        currentBundleID: currentBundleID,
-                        currentBundlePath: currentBundlePath,
-                        canonicalCurrentPath: canonicalCurrentPath
-                    )
-                    let isRunning: Bool
-                    if isCurrent {
-                        isRunning = true
-                    } else if let currentBundleID, !currentBundleID.isEmpty,
-                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
-                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
-                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
-                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
-                        isRunning = false
-                    } else {
-                        isRunning = runningIDs.contains(entry.info.bundleID)
-                    }
-                    let fallbackRow = AppLastUseRow(
-                        installation: entry.installation,
-                        displayName: entry.info.name,
-                        path: entry.path,
-                        state: isRunning ? .running : .unknown(.noRecord),
-                        elapsedDays: nil,
-                        formattedDate: nil
-                    )
-                    let row = rowsByKey[entry.installation] ?? fallbackRow
-                    let isSystem = entry.info.bundleID.lowercased().hasPrefix("com.apple.")
-                    built.append(
-                        InstalledAppListItem(
-                            entry: entry,
-                            lastUseRow: row,
-                            isRunning: isRunning,
-                            isSystemProtected: isSystem,
-                            isCurrentApp: isCurrent,
-                            hasExactDuplicateBundleID: false,
-                            hasCaseOnlyDuplicateBundleID: false,
-                            locationGroup: group
-                        )
-                    )
-                }
-
-                Self.recomputeDuplicateFlags(&built)
-                return (snapshot, built)
             }
 
             let (snapshot, builtItems) = await withTaskCancellationHandler {
@@ -785,6 +823,8 @@ struct InstalledAppsUninstallPage: View {
             let active = panel
             panel = nil
             active?.cancel(nil)
+            InstalledAppIconCache.clear()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 

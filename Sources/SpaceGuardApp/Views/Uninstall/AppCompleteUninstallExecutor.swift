@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import Observation
 import SpaceGuardCore
+import SpaceGuardScanner
 import SpaceGuardUninstaller
 
 /// 单条彻底卸载执行结果（移入系统废纸篓，不提供应用内撤销）。
@@ -400,15 +401,18 @@ final class AppCompleteUninstallSession {
         activeTask = Task { [weak self] in
             // 阶段 1：仅枚举路径（不阻塞在递归数万文件的体积统计上）
             let fastWorker = Task.detached(priority: .userInitiated) {
-                scanner.scan(
-                    appPath: appPath,
-                    appIdentity: appIdentity,
-                    bundleID: bundleID,
-                    appName: appName,
-                    executableName: nil,
-                    otherInstalledApps: others,
-                    includeSizes: false
-                )
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    scanner.scan(
+                        appPath: appPath,
+                        appIdentity: appIdentity,
+                        bundleID: bundleID,
+                        appName: appName,
+                        executableName: nil,
+                        otherInstalledApps: others,
+                        includeSizes: false
+                    )
+                }
             }
             let fastResult = await withTaskCancellationHandler {
                 await fastWorker.value
@@ -429,7 +433,8 @@ final class AppCompleteUninstallSession {
 
             self.sizingTask = Task { [weak self] in
                 let sizeWorker = Task.detached(priority: .background) { () -> (Int64?, [String: Int64?]) in
-                    await withTaskGroup(of: (String, Int64?).self) { group in
+                    defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                    return await withTaskGroup(of: (String, Int64?).self) { group in
                         let appKey = "__APP_BUNDLE__"
                         var queue: [(String, String)] = [(appKey, appPath)]
                         queue.append(contentsOf: pendingArtifactPaths)

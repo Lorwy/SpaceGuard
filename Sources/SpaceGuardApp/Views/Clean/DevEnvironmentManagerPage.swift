@@ -143,7 +143,10 @@ final class DevEnvironmentManagerController {
         let scanner = self.scanner
         activeTask = Task { [weak self] in
             let fastWorker = Task.detached(priority: .userInitiated) {
-                scanner.scan(includeSizes: false)
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    scanner.scan(includeSizes: false)
+                }
             }
             let fastResult = await withTaskCancellationHandler {
                 await fastWorker.value
@@ -163,7 +166,8 @@ final class DevEnvironmentManagerController {
             self.isCalculatingSizes = true
             self.sizingTask = Task { [weak self] in
                 let sizeWorker = Task.detached(priority: .background) { () -> [String: Int64?] in
-                    await withTaskGroup(of: (String, Int64?).self) { group in
+                    defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                    return await withTaskGroup(of: (String, Int64?).self) { group in
                         var nextIndex = 0
                         let concurrency = min(2, pendingDirs.count)
                         func enqueueNext() {
@@ -311,6 +315,7 @@ struct DevEnvironmentManagerPage: View {
         }
         .onDisappear {
             controller.cancelTasks()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 

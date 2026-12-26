@@ -158,3 +158,12 @@ public final class SystemLoadMonitor: SystemLoadSampling, Sendable {
         )
     }
 }
+
+/// 内存足迹主动回收工具：在大型扫盘、批量算体积或离开重页面后提示 macOS `libmalloc` 将空闲堆页归还内核，
+/// 防止常驻物理内存（Physical Footprint / RSS）在单次波峰后长期滞留不降。
+public enum MemoryFootprintRelief {
+    /// 请求默认堆分配器立即归还可回收的空闲页（零破坏性、线程安全）。
+    public static func releaseUnusedHeapPages() {
+        _ = Darwin.malloc_zone_pressure_relief(nil, 0)
+    }
+}

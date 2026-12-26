@@ -212,7 +212,10 @@ final class AppLeftoverCleanupController {
 
         scanTask = Task { [weak self] in
             let fastWorker = Task.detached(priority: .userInitiated) {
-                scanner.scan(runningBundleIDs: runningIDs, ignoredKeys: ignored, includeSizes: false)
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    scanner.scan(runningBundleIDs: runningIDs, ignoredKeys: ignored, includeSizes: false)
+                }
             }
             let fastResult = await withTaskCancellationHandler {
                 await fastWorker.value
@@ -233,7 +236,8 @@ final class AppLeftoverCleanupController {
             self.isCalculatingSizes = true
             self.sizingTask = Task { [weak self] in
                 let sizeWorker = Task.detached(priority: .background) { () -> [String: Int64?] in
-                    await withTaskGroup(of: (String, Int64?).self) { group in
+                    defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                    return await withTaskGroup(of: (String, Int64?).self) { group in
                         var nextIndex = 0
                         let concurrency = min(2, pendingPaths.count)
                         func enqueueNext() {
@@ -457,6 +461,7 @@ struct AppLeftoverCleanupPage: View {
         }
         .onDisappear {
             controller.cancelTasks()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
         .sheet(isPresented: $showIgnoreSheet) {
             ignoreListSheet

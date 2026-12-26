@@ -197,4 +197,64 @@ final class BurstRadarMonitorTests: XCTestCase {
             XCTAssertLessThanOrEqual(ratio, 1.0)
         }
     }
+
+    func testMergeAndPruneDirtyBranchesCollapsesNestedAndSiblingBurstsToAvoidFullRescan() {
+        // 同一父目录下突发 80 个第 5 层子目录变更时，自动收敛到第 4 层父目录而非回退整卷重扫
+        let siblingBurst = (0..<80).map { "Users/lorwy/Library/Caches/App\($0)" }
+        let collapsed = BurstRadarMonitorSession.mergeAndPruneDirtyBranches(
+            existing: ["Users/lorwy/Downloads/FileA"],
+            incoming: siblingBurst,
+            maxDepth: 5,
+            maxBranches: 48
+        )
+        XCTAssertEqual(collapsed, [
+            "Users/lorwy/Downloads/FileA",
+            "Users/lorwy/Library/Caches"
+        ])
+
+        // 若分布在超过上限（48）个互不相关的 2 层目录，则安全返回 nil 触发整卷重扫
+        let wideBurst = (0..<60).map { "Top\($0)/Sub\($0)/Leaf" }
+        let overflowed = BurstRadarMonitorSession.mergeAndPruneDirtyBranches(
+            existing: [],
+            incoming: wideBurst,
+            maxDepth: 5,
+            maxBranches: 48
+        )
+        XCTAssertNil(overflowed)
+    }
+
+    func testEvaluateCompactChangesBoundedTopUsageMatchesExactTop120Order() {
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t1 = Date(timeIntervalSince1970: 1_765_000_000)
+        var dirs: [String: Int64] = [:]
+        // 构造 500 个目录，包含同字节数并列项以验证字典序稳定性
+        for idx in 0..<500 {
+            dirs[String(format: "Users/lorwy/Dir%03d", idx)] = Int64((idx % 200) + 1) * 1_000_000
+        }
+        let snapshot = CompactVolumeSnapshot(
+            volumeUUID: UUID(),
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t1,
+            finishedAt: t1,
+            rootObservedBytes: 100_000_000_000,
+            directoryBytes: dirs,
+            visitedEntries: 500
+        )
+
+        let summary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: snapshot,
+            baseline: snapshot,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+        XCTAssertEqual(summary.topUsage.count, 120)
+
+        let expectedTop120 = dirs.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key.utf8.lexicographicallyPrecedes(rhs.key.utf8)
+        }.prefix(120).map(\.key)
+        XCTAssertEqual(summary.topUsage.map(\.relativePath), expectedTop120)
+    }
 }

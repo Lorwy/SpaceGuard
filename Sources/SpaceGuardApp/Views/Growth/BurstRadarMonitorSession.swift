@@ -155,19 +155,37 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
 
+    /// 雷达监控常驻快照追踪的深层（≥3 层）目录最小体积（32 KiB），裁掉海量微小空目录以降低常驻内存。
+    private static let defaultMinTrackedDirectoryBytes: Int64 = 32_768
+
     init(
         preferences: RadarPreferences = RadarPreferences(),
         supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-        debounceSeconds: Duration = .seconds(6),
-        minIncrementalCooldownSeconds: Duration = .seconds(10),
-        minFullRescanCooldownSeconds: Duration = .seconds(60),
+        debounceSeconds: Duration = .seconds(8),
+        minIncrementalCooldownSeconds: Duration = .seconds(15),
+        minFullRescanCooldownSeconds: Duration = .seconds(180),
         highLoadRetryInterval: Duration = .seconds(6),
         systemLoadMonitor: any SystemLoadSampling = SystemLoadMonitor.shared,
         captureScan: @escaping CompactScanCapture = { target, depth, progress in
-            try await BurstVolumeScanner.capture(target, depth: depth, maxConcurrency: 2, throttled: true, progress: progress)
+            try await BurstVolumeScanner.capture(
+                target,
+                depth: depth,
+                maxConcurrency: 2,
+                throttled: true,
+                minTrackedDirectoryBytes: BurstRadarMonitorSession.defaultMinTrackedDirectoryBytes,
+                progress: progress
+            )
         },
         captureIncrementalScan: @escaping IncrementalScanCapture = { target, previous, branches, progress in
-            try await BurstVolumeScanner.captureIncremental(target, previous: previous, dirtyBranches: branches, maxConcurrency: 2, throttled: true, progress: progress)
+            try await BurstVolumeScanner.captureIncremental(
+                target,
+                previous: previous,
+                dirtyBranches: branches,
+                maxConcurrency: 2,
+                throttled: true,
+                minTrackedDirectoryBytes: BurstRadarMonitorSession.defaultMinTrackedDirectoryBytes,
+                progress: progress
+            )
         }
     ) {
         self.preferences = preferences
@@ -336,7 +354,33 @@ final class BurstRadarMonitorSession {
         return rootPath + "/" + relativePath
     }
 
-    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、渲染条目有界封顶）。
+    /// 合并并去重待增量复扫的脏分支：
+    /// 1) 先在 `maxDepth` 层做祖先/后代嵌套去重；
+    /// 2) 若仍超过 `maxBranches`（默认 48），逐级向父目录归并（最低到第 2 层）再重新去重，
+    ///    将同父目录下的突发高频写入收敛为极少数局部增量分支，避免误触发整卷重扫导致内存波峰；
+    /// 3) 归并至第 2 层仍超过上限时返回 `nil`，由调用方回退整卷安全复扫。
+    static func mergeAndPruneDirtyBranches(
+        existing: Set<String>,
+        incoming: some Sequence<String>,
+        maxDepth: Int,
+        maxBranches: Int = 48
+    ) -> Set<String>? {
+        var combined = existing
+        for path in incoming {
+            combined.insert(path)
+        }
+        guard !combined.isEmpty else { return [] }
+        var currentDepth = max(1, maxDepth)
+        var pruned = BurstVolumeScanner.pruneNestedBranches(combined, maxDepth: currentDepth)
+        while pruned.count > maxBranches && currentDepth > 2 {
+            currentDepth -= 1
+            pruned = BurstVolumeScanner.pruneNestedBranches(Set(pruned), maxDepth: currentDepth)
+        }
+        guard pruned.count <= maxBranches else { return nil }
+        return Set(pruned)
+    }
+
+    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、Top-120 有界筛选、渲染条目有界封顶）。
     static func evaluateCompactChanges(
         current: CompactVolumeSnapshot,
         baseline: CompactVolumeSnapshot,
@@ -344,27 +388,45 @@ final class BurstRadarMonitorSession {
         rootPath: String
     ) -> BurstRadarComparisonSummary {
         let rootNetBytes = current.rootObservedBytes - baseline.rootObservedBytes
+        let topUsageLimit = 120
 
         var changedItems: [BurstDirectoryItem] = []
         var usageItems: [TopDirectoryUsage] = []
-        usageItems.reserveCapacity(min(current.directoryBytes.count, 512))
+        usageItems.reserveCapacity(topUsageLimit * 2 + 1)
+        var minTopUsageBytes: Int64 = 0
+
+        let sortUsage: (TopDirectoryUsage, TopDirectoryUsage) -> Bool = { lhs, rhs in
+            if lhs.observedBytes != rhs.observedBytes { return lhs.observedBytes > rhs.observedBytes }
+            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        }
 
         for (relativePath, observedBytes) in current.directoryBytes where !relativePath.isEmpty {
             let depth = 1 + relativePath.utf8.count(where: { $0 == 47 })
             guard depth <= current.depth else { continue }
-            let displayPath = formatDisplayPath(relativePath: relativePath, rootPath: rootPath)
+            var cachedDisplayPath: String?
+            func resolveDisplayPath() -> String {
+                if let cachedDisplayPath { return cachedDisplayPath }
+                let formatted = formatDisplayPath(relativePath: relativePath, rootPath: rootPath)
+                cachedDisplayPath = formatted
+                return formatted
+            }
 
-            if observedBytes > 0 {
+            if observedBytes > 0 && (usageItems.count < topUsageLimit || observedBytes >= minTopUsageBytes) {
                 usageItems.append(
                     TopDirectoryUsage(
                         id: relativePath,
                         relativePath: relativePath,
-                        displayPath: displayPath,
+                        displayPath: resolveDisplayPath(),
                         depth: depth,
                         observedBytes: observedBytes,
                         isDirectory: true
                     )
                 )
+                if usageItems.count >= topUsageLimit * 2 {
+                    usageItems.sort(by: sortUsage)
+                    usageItems.removeSubrange(topUsageLimit...)
+                    minTopUsageBytes = usageItems.last?.observedBytes ?? 0
+                }
             }
 
             if let priorBytes = baseline.directoryBytes[relativePath] {
@@ -374,7 +436,7 @@ final class BurstRadarMonitorSession {
                     BurstDirectoryItem(
                         id: relativePath,
                         relativePath: relativePath,
-                        displayPath: displayPath,
+                        displayPath: resolveDisplayPath(),
                         depth: depth,
                         deltaBytes: delta,
                         currentBytes: observedBytes,
@@ -388,7 +450,7 @@ final class BurstRadarMonitorSession {
                     BurstDirectoryItem(
                         id: relativePath,
                         relativePath: relativePath,
-                        displayPath: displayPath,
+                        displayPath: resolveDisplayPath(),
                         depth: depth,
                         deltaBytes: observedBytes,
                         currentBytes: observedBytes,
@@ -407,9 +469,9 @@ final class BurstRadarMonitorSession {
             return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
         }
 
-        usageItems.sort { lhs, rhs in
-            if lhs.observedBytes != rhs.observedBytes { return lhs.observedBytes > rhs.observedBytes }
-            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        usageItems.sort(by: sortUsage)
+        if usageItems.count > topUsageLimit {
+            usageItems.removeSubrange(topUsageLimit...)
         }
 
         let totalGrowing = changedItems.count
@@ -419,7 +481,7 @@ final class BurstRadarMonitorSession {
             rootNetBytes: rootNetBytes,
             items: Array(changedItems.prefix(BurstRadarComparisonSummary.maxDisplayedItems)),
             totalGrowingCount: totalGrowing,
-            topUsage: Array(usageItems.prefix(120)),
+            topUsage: usageItems,
             scannedDepth: current.depth
         )
     }
@@ -449,6 +511,7 @@ final class BurstRadarMonitorSession {
             hotDirectories.removeAll()
             alertTimeline.removeAll()
             lastAlertDeltaByPath.removeAll()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -506,15 +569,17 @@ final class BurstRadarMonitorSession {
             if !hotMap.isEmpty {
                 mergeHotPaths(hotMap, rootPath: target.rootPath)
                 if !eventGapOccurred {
-                    for relativePath in hotMap.keys {
-                        if pendingDirtyBranches.count < 64 {
-                            pendingDirtyBranches.insert(relativePath)
-                        } else {
-                            // 脏分支数量超过上限时标记走整卷安全复扫
-                            eventGapOccurred = true
-                            pendingDirtyBranches.removeAll(keepingCapacity: true)
-                            break
-                        }
+                    if let pruned = Self.mergeAndPruneDirtyBranches(
+                        existing: pendingDirtyBranches,
+                        incoming: hotMap.keys,
+                        maxDepth: activeDepth,
+                        maxBranches: 48
+                    ) {
+                        pendingDirtyBranches = pruned
+                    } else {
+                        // 归并至第 2 层仍超过上限时回退整卷安全复扫
+                        eventGapOccurred = true
+                        pendingDirtyBranches.removeAll(keepingCapacity: true)
                     }
                 }
             }
@@ -786,6 +851,11 @@ final class BurstRadarMonitorSession {
         }
         if alertTimeline.count > 100 {
             alertTimeline.removeLast(alertTimeline.count - 100)
+        }
+        // 限制历史告警水位字典规模，避免长跑后字典键无限增长
+        if lastAlertDeltaByPath.count > 256 {
+            let activePaths = Set(alertTimeline.map(\.relativePath))
+            lastAlertDeltaByPath = lastAlertDeltaByPath.filter { activePaths.contains($0.key) }
         }
     }
 }
