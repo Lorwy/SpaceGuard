@@ -187,10 +187,8 @@ final class SpaceReclaimController {
 
     func confirmCleanSelected() {
         guard phase == .confirming else { return }
-        let reclaimItems = selectedReclaimItems
-        let largeFiles = selectedLargeFiles
-        let heavyDirs = selectedHeavyDirectories
-        guard !reclaimItems.isEmpty || !largeFiles.isEmpty || !heavyDirs.isEmpty else {
+        let selection = deduplicatedSelection
+        guard selection.effectiveItemCount > 0 else {
             phase = .ready
             return
         }
@@ -199,13 +197,14 @@ final class SpaceReclaimController {
         generation = token
         phase = .cleaning
         let cleaner = self.cleaner
+        let coveredLargeFileIDs = Set(selectedLargeFiles.map(\.id)).subtracting(selection.largeFiles.map(\.id))
 
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
                 cleaner.remove(
-                    reclaimItems: reclaimItems,
-                    largeFiles: largeFiles,
-                    heavyDirectories: heavyDirs
+                    reclaimItems: selection.reclaimItems,
+                    largeFiles: selection.largeFiles,
+                    heavyDirectories: selection.heavyDirectories
                 )
             }
             let executionReport = await withTaskCancellationHandler {
@@ -216,14 +215,15 @@ final class SpaceReclaimController {
             guard let self, self.generation == token else { return }
             self.report = executionReport
             let succeededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
+            let removedLargeIDs = succeededIDs.union(executionReport.movedCount > 0 ? coveredLargeFileIDs : [])
             self.selectedReclaimIDs.subtract(succeededIDs)
-            self.selectedLargeFileIDs.subtract(succeededIDs)
+            self.selectedLargeFileIDs.subtract(removedLargeIDs)
             self.selectedHeavyDirIDs.subtract(succeededIDs)
 
             if let current = self.scanResult {
                 self.scanResult = SpaceReclaimScanResult(
                     reclaimItems: current.reclaimItems.filter { !succeededIDs.contains($0.id) },
-                    largeFiles: current.largeFiles.filter { !succeededIDs.contains($0.id) },
+                    largeFiles: current.largeFiles.filter { !removedLargeIDs.contains($0.id) },
                     heavyDirectories: current.heavyDirectories.filter { !succeededIDs.contains($0.id) },
                     scannedRootPath: current.scannedRootPath,
                     thresholdBytes: current.thresholdBytes,
@@ -261,24 +261,20 @@ final class SpaceReclaimController {
         scanResult?.heavyDirectories.filter { selectedHeavyDirIDs.contains($0.id) } ?? []
     }
 
+    var deduplicatedSelection: SpaceReclaimDeduplicatedSelection {
+        cleaner.deduplicatedSelection(
+            reclaimItems: selectedReclaimItems,
+            largeFiles: selectedLargeFiles,
+            heavyDirectories: selectedHeavyDirectories
+        )
+    }
+
     var totalSelectedCount: Int {
-        selectedReclaimItems.count + selectedLargeFiles.count + selectedHeavyDirectories.count
+        deduplicatedSelection.effectiveItemCount
     }
 
     var estimatedSelectedBytes: Int64 {
-        var total: Int64 = 0
-        func add(_ bytes: Int64) {
-            guard bytes > 0 else { return }
-            let (next, overflow) = total.addingReportingOverflow(bytes)
-            total = overflow ? Int64.max : next
-        }
-        for item in selectedReclaimItems { add(item.allocatedBytes) }
-        for file in selectedLargeFiles { add(file.allocatedBytes) }
-        for dir in selectedHeavyDirectories {
-            let mode = cleaner.cleanMode(for: dir)
-            add(mode == .wholeDirectory ? dir.totalSubtreeBytes : dir.directFileBytes)
-        }
-        return total
+        deduplicatedSelection.estimatedTrashBytes
     }
 
     func filteredReclaimCategories(using localization: LocalizationController) -> [(category: ReclaimCategory, items: [ReclaimCandidateItem])] {
@@ -939,8 +935,9 @@ struct SpaceReclaimPage: View {
     // MARK: - 底部确认与清理报告
 
     private var pinnedFooterBar: some View {
-        let count = controller.totalSelectedCount
-        let bytes = controller.estimatedSelectedBytes
+        let selection = controller.deduplicatedSelection
+        let count = selection.effectiveItemCount
+        let bytes = selection.estimatedTrashBytes
         return FreshCard(
             padding: 13,
             cornerRadius: 14,
@@ -972,9 +969,15 @@ struct SpaceReclaimPage: View {
                         Text(localization.text("reclaim.footer.selected_summary", "\(count)", ByteFormatters.formatBytes(bytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        Text(localization.text("reclaim.footer.selection_hint"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if selection.omittedDuplicateCount > 0 {
+                            Text(localization.text("reclaim.footer.dedup_notice", "\(selection.omittedDuplicateCount)"))
+                                .font(.caption2)
+                                .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        } else {
+                            Text(localization.text("reclaim.footer.selection_hint"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     Button(role: .destructive) {

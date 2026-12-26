@@ -142,11 +142,15 @@ final class SpaceReclaimScannerTests: XCTestCase {
         XCTAssertTrue(clipsItem.isLeafDirectory)
         XCTAssertEqual(clipsItem.directFileCount, 3)
         XCTAssertEqual(clipsItem.directFileRatio, 1.0, accuracy: 0.01)
+        XCTAssertEqual(clipsItem.directFiles.count, 3)
+        XCTAssertFalse(clipsItem.directFilesTruncated)
+        XCTAssertEqual(Set(clipsItem.directFiles.map(\.name)), ["clip-1.mov", "clip-2.mov", "clip-3.mov"])
 
         let mixedItem = try XCTUnwrap(heavyByPath[mixedDir.path])
         XCTAssertFalse(mixedItem.isLeafDirectory)
         XCTAssertEqual(mixedItem.subdirectoryCount, 1)
         XCTAssertEqual(mixedItem.directFileCount, 3)
+        XCTAssertEqual(mixedItem.directFiles.count, 3)
         XCTAssertGreaterThanOrEqual(mixedItem.directFileRatio, 0.70)
 
         XCTAssertNil(heavyByPath[projectsDir.path], "仅含子目录的壳父目录不应入选密集大目录")

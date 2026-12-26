@@ -201,108 +201,34 @@ struct AppCompleteUninstallExecutor: Sendable {
         isAppBundle: Bool,
         expectedBytes: Int64?
     ) -> AppUninstallItemResult {
-        guard let normalized = denylist.normalizePath(path) else {
+        let verification = SafeTrashPathVerifier.verify(
+            path: path,
+            expectedIdentity: expectedIdentity,
+            expectDirectory: expectDirectory,
+            denylist: denylist
+        )
+
+        let verified: SafeTrashPathVerifier.VerifiedTarget
+        switch verification {
+        case let .verified(target):
+            verified = target
+        case let .blocked(message):
             return AppUninstallItemResult(
                 id: path,
                 path: path,
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径格式非法，已拒绝移除"))
+                outcome: .skipped(message: message)
             )
         }
 
-        if let denied = denylist.match(path: normalized, isDirectory: expectDirectory) {
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: denied.message)
-            )
-        }
-
-        // 执行前 lstat TOCTOU 复核：不跟随符号链接、确认身份一致且非云占位
-        var info = stat()
-        guard Darwin.lstat(normalized, &info) == 0 else {
-            let code = errno
-            let msg: LocalizedMessage
-            if code == ENOENT {
-                msg = LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在，无需移除")
-            } else {
-                msg = LocalizedMessage(
-                    key: "cleaner.error.metadata_errno",
-                    arguments: ["\(code)"],
-                    fallback: "无法读取目标元数据（errno \(code)）"
-                )
-            }
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: msg)
-            )
-        }
-
-        let fileType = info.st_mode & S_IFMT
-        if fileType == S_IFLNK {
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: LocalizedMessage(key: "cleaner.error.symlink_blocked", fallback: "目标已变为符号链接，已阻断移除"))
-            )
-        }
-
-        let expectedType: mode_t = expectDirectory ? S_IFDIR : S_IFREG
-        guard fileType == expectedType else {
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: LocalizedMessage(key: "cleaner.error.file_type_changed", fallback: "目标文件类型已变化，已阻断移除"))
-            )
-        }
-
-        guard (info.st_flags & UInt32(SF_DATALESS)) == 0 else {
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: LocalizedMessage(key: "cleaner.error.cloud_placeholder", fallback: "目标为云端占位文件，已阻断移除"))
-            )
-        }
-
-        let liveIdentity = FileIdentity(
-            volumeID: UInt64(UInt32(bitPattern: info.st_dev)),
-            fileID: UInt64(info.st_ino)
-        )
-        guard liveIdentity == expectedIdentity else {
-            return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
-                displayName: displayName,
-                isAppBundle: isAppBundle,
-                expectedBytes: expectedBytes,
-                outcome: .skipped(message: LocalizedMessage(key: "cleaner.error.toctou", fallback: "文件身份已变更（TOCTOU），已跳过"))
-            )
-        }
-
-        let url = URL(fileURLWithPath: normalized, isDirectory: expectDirectory)
+        let url = URL(fileURLWithPath: verified.realPath, isDirectory: expectDirectory)
         do {
             let destination = try trashMover.moveToTrash(at: url)
             return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
+                id: verified.realPath,
+                path: verified.realPath,
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
@@ -320,8 +246,8 @@ struct AppCompleteUninstallExecutor: Sendable {
                 msg = .literal(error.localizedDescription)
             }
             return AppUninstallItemResult(
-                id: normalized,
-                path: normalized,
+                id: verified.realPath,
+                path: verified.realPath,
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,

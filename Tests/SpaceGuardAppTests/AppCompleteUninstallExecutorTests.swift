@@ -209,4 +209,72 @@ final class AppCompleteUninstallExecutorTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: okCache.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: externalVictim.path))
     }
+
+    func testExecutorBlocksParentDirectorySymlinkEscape() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        let apps = root.appendingPathComponent("Applications", isDirectory: true)
+        let trash = root.appendingPathComponent("MockTrash", isDirectory: true)
+
+        let appURL = apps.appendingPathComponent("EscapeApp.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+
+        // 构造中间父目录指向 ~/.ssh 的符号链接逃逸场景
+        let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_rsa")
+        try Data("secret-key".utf8).write(to: sshKey)
+        let sshKeyID = try fileIdentity(at: sshKey.path)
+
+        let cachesDir = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+        let symlinkParent = cachesDir.appendingPathComponent("com.acme.escape")
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: sshDir)
+
+        let escapedTargetPath = symlinkParent.appendingPathComponent("id_rsa").path
+        let scanResult = AppUninstallScanResult(
+            appPath: appURL.path,
+            appIdentity: try fileIdentity(at: appURL.path),
+            appBundleID: "com.acme.escape",
+            appName: "EscapeApp",
+            appAllocatedBytes: 4096,
+            artifacts: [
+                AppUninstallArtifact(
+                    path: escapedTargetPath,
+                    displayName: "id_rsa",
+                    category: .caches,
+                    isDirectory: false,
+                    identity: sshKeyID,
+                    allocatedBytes: 4096,
+                    reason: "测试父目录符号链接逃逸",
+                    protection: .none
+                )
+            ],
+            hasDuplicateAppCopy: false
+        )
+
+        let executor = AppCompleteUninstallExecutor(
+            denylist: HardcodedDenylist(homeDirectory: home.path),
+            trashMover: TempDirectoryTrashMover(trashRoot: trash, failingPaths: []),
+            currentBundleID: "com.lorwy.SpaceGuard",
+            currentBundlePath: nil
+        )
+
+        let report = executor.execute(
+            scanResult: scanResult,
+            selectedArtifactIDs: [escapedTargetPath]
+        )
+
+        XCTAssertTrue(report.appBundleMoved)
+        XCTAssertEqual(report.movedCount, 1)
+        XCTAssertEqual(report.failedOrSkippedResults.count, 1)
+        if case let .skipped(msg) = report.failedOrSkippedResults[0].outcome {
+            XCTAssertEqual(msg.key, "cleaner.error.parent_symlink_blocked")
+        } else {
+            XCTFail("期望通过父目录符号链接拦截跳过")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sshKey.path), "受保护密钥文件绝不能被移走")
+    }
 }

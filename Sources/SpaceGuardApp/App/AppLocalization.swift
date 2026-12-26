@@ -119,12 +119,69 @@ struct LocalizedCatalog: Sendable {
         return "en"
     }
 
-    /// 从指定 Bundle 加载并解析 `Localizable.xcstrings`（默认读取 `Bundle.module`）。
+    /// 从指定 Bundle 加载并解析多语言词典（默认读取 `Bundle.module`）。
+    ///
+    /// 跨工具链双格式兼容：
+    /// 1. 优先读取 Xcode / SwiftPM 编译产出的标准 `*.lproj/Localizable.strings`（支持文本与二进制 plist 两种 `.strings` 格式）；
+    /// 2. 若资源包保留了未编译的原始 `Localizable.xcstrings` JSON，则无缝回退解析 `.xcstrings`。
     static func load(from bundle: Bundle = .module) -> LocalizedCatalog {
+        if let compiled = loadFromCompiledLprojStrings(in: bundle) {
+            return compiled
+        }
+        return loadFromRawXCStringCatalog(in: bundle) ?? LocalizedCatalog(translationsByKey: [:])
+    }
+
+    /// 加载所有 `*.lproj/Localizable.strings`（兼容 Xcode String Catalog 编译产物，自动支持未来新增语言）。
+    private static func loadFromCompiledLprojStrings(in bundle: Bundle) -> LocalizedCatalog? {
+        let lprojURLs: [URL]
+        if let discovered = bundle.urls(forResourcesWithExtension: "lproj", subdirectory: nil), !discovered.isEmpty {
+            lprojURLs = discovered
+        } else if let resourceRoot = bundle.resourceURL,
+                  let entries = try? FileManager.default.contentsOfDirectory(
+                      at: resourceRoot,
+                      includingPropertiesForKeys: nil,
+                      options: [.skipsHiddenFiles]
+                  ) {
+            lprojURLs = entries.filter { $0.pathExtension.lowercased() == "lproj" }
+        } else {
+            return nil
+        }
+
+        var map: [String: [String: String]] = [:]
+        var loadedLocales = Set<String>()
+        for lprojURL in lprojURLs {
+            let localeID = lprojURL.deletingPathExtension().lastPathComponent
+            guard !localeID.isEmpty, localeID != "Base" else { continue }
+            let stringsURL = lprojURL.appendingPathComponent("Localizable.strings")
+            guard FileManager.default.fileExists(atPath: stringsURL.path),
+                  let dict = NSDictionary(contentsOf: stringsURL) as? [String: String],
+                  !dict.isEmpty else {
+                continue
+            }
+            loadedLocales.insert(localeID)
+            for (key, value) in dict {
+                map[key, default: [:]][localeID] = value
+            }
+        }
+        guard !map.isEmpty else { return nil }
+        let devLocale = bundle.developmentLocalization
+        let sourceLanguage: String
+        if let devLocale, loadedLocales.contains(devLocale) {
+            sourceLanguage = devLocale
+        } else if loadedLocales.contains("zh-Hans") {
+            sourceLanguage = "zh-Hans"
+        } else {
+            sourceLanguage = loadedLocales.sorted().first ?? "zh-Hans"
+        }
+        return LocalizedCatalog(sourceLanguage: sourceLanguage, translationsByKey: map)
+    }
+
+    /// 回退解析未编译的原始 `Localizable.xcstrings` JSON 文件。
+    private static func loadFromRawXCStringCatalog(in bundle: Bundle) -> LocalizedCatalog? {
         guard let url = bundle.url(forResource: "Localizable", withExtension: "xcstrings"),
               let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(XCStringCatalogDocument.self, from: data) else {
-            return LocalizedCatalog(translationsByKey: [:])
+            return nil
         }
 
         var map: [String: [String: String]] = [:]

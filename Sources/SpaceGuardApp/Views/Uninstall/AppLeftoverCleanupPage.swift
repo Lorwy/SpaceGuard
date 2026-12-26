@@ -52,63 +52,34 @@ struct LocalLeftoverCleaner: Sendable {
 
         for item in items {
             if Task.isCancelled { break }
-            guard let normalized = denylist.normalizePath(item.path) else {
+            let verification = SafeTrashPathVerifier.verify(
+                path: item.path,
+                expectedIdentity: item.identity,
+                expectDirectory: item.isDirectory,
+                denylist: denylist
+            )
+            let verified: SafeTrashPathVerifier.VerifiedTarget
+            switch verification {
+            case let .verified(target):
+                verified = target
+            case let .blocked(message):
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: item.path, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径非法，已跳过")
-                ))
-                continue
-            }
-            if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
-                outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false,
-                    message: denied.message
-                ))
-                continue
-            }
-            var st = stat()
-            guard Darwin.lstat(normalized, &st) == 0 else {
-                outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在")
-                ))
-                continue
-            }
-            let kind = st.st_mode & S_IFMT
-            guard kind != S_IFLNK, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.symlink_or_cloud", fallback: "目标已变为符号链接或云占位，已阻断")
-                ))
-                continue
-            }
-            let liveID = FileIdentity(
-                volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
-                fileID: UInt64(st.st_ino)
-            )
-            guard liveID == item.identity else {
-                outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.toctou", fallback: "文件身份已变更（TOCTOU），已跳过")
+                    bytes: item.allocatedBytes, succeeded: false, message: message
                 ))
                 continue
             }
 
             do {
-                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
+                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: item.isDirectory))
                 outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
+                    id: item.id, path: verified.realPath, displayName: item.displayName,
                     bytes: item.allocatedBytes, succeeded: true,
                     message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")
                 ))
             } catch {
                 outcomes.append(LeftoverRemovalOutcome(
-                    id: item.id, path: normalized, displayName: item.displayName,
+                    id: item.id, path: verified.realPath, displayName: item.displayName,
                     bytes: item.allocatedBytes, succeeded: false, message: .literal(error.localizedDescription)
                 ))
             }

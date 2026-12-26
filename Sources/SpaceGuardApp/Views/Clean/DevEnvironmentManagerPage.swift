@@ -87,30 +87,22 @@ struct DevEnvironmentRemover: Sendable {
             }
 
         case .moveToTrash:
-            guard let normalized = denylist.normalizePath(item.path) else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径非法，已拒绝操作")
-                )
-            }
-            if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
-                return Outcome(succeeded: false, message: denied.message)
-            }
-            var st = stat()
-            guard Darwin.lstat(normalized, &st) == 0 else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在")
-                )
-            }
-            guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.cloud_placeholder", fallback: "目标为云占位文件，已跳过")
-                )
+            let verification = SafeTrashPathVerifier.verify(
+                path: item.path,
+                expectedIdentity: nil,
+                expectDirectory: item.isDirectory,
+                denylist: denylist,
+                allowLeafSymlink: !item.isDirectory
+            )
+            let verified: SafeTrashPathVerifier.VerifiedTarget
+            switch verification {
+            case let .verified(target):
+                verified = target
+            case let .blocked(message):
+                return Outcome(succeeded: false, message: message)
             }
             do {
-                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
+                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: item.isDirectory))
                 return Outcome(
                     succeeded: true,
                     message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")

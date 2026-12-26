@@ -97,6 +97,22 @@
         }
       }
     },
+    "cleaner.error.cancelled": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理已取消"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleanup cancelled"
+          }
+        }
+      }
+    },
     "cleaner.error.cloud_placeholder": {
       "localizations": {
         "zh-Hans": {
@@ -189,6 +205,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Target no longer exists"
+          }
+        }
+      }
+    },
+    "cleaner.error.parent_symlink_blocked": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "父目录路径包含符号链接或已发生替换，已阻断移除"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parent directory path contains a symlink or changed; removal blocked"
           }
         }
       }
@@ -6918,13 +6950,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "预计释放 {0}。所有文件都将移入系统废纸篓（可在系统废纸篓中找回），对含子目录的大目录仅移除直属文件，子目录完好保留。"
+            "value": "预计移入废纸篓约 {0}（已自动去除重叠项）。移入废纸篓不会立即增加可用空间，实际物理释放量以清倒废纸篓后的系统可用空间为准；含子目录的大目录仅移走扫描确认时的直属文件，子目录与新增文件完好保留。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Estimated {0} reclaimed. Items move to macOS Trash; folders with subfolders only clean direct files."
+            "value": "Estimated ~{0} to macOS Trash (duplicates excluded). Moving to Trash does not free disk space until Trash is emptied; folders with subfolders only move confirmed direct files."
           }
         }
       }
@@ -7094,13 +7126,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未找到可清理的直属普通文件"
+            "value": "未找到可清理的已确认直属普通文件"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No cleanable direct files found"
+            "value": "No cleanable confirmed direct files found"
           }
         }
       }
@@ -7110,13 +7142,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "直属文件移入废纸篓失败（可能权限不足）"
+            "value": "已确认直属文件均已变更、受保护或移入废纸篓失败"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Failed to move direct files to Trash (permissions may be required)"
+            "value": "Confirmed direct files changed, were protected, or failed to move to Trash"
           }
         }
       }
@@ -7137,18 +7169,50 @@
         }
       }
     },
-    "reclaim.footer.selected_summary": {
+    "reclaim.error.unfrozen_manifest": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已选 {0} 项 · 预计释放 {1}"
+            "value": "缺少已确认的直属文件清单，已按安全原则跳过"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "{0} selected · ~{1} to reclaim"
+            "value": "Missing confirmed direct-file manifest; skipped for safety"
+          }
+        }
+      }
+    },
+    "reclaim.footer.dedup_notice": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动排除 {0} 个与已选目录重叠的重复项，避免重复计数与重复移动。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically excluded {0} overlapping item(s) already covered by selected folders."
+          }
+        }
+      }
+    },
+    "reclaim.footer.selected_summary": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 {0} 项 · 预计移入废纸篓约 {1}"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} selected · ~{1} to Trash"
           }
         }
       }
@@ -7158,13 +7222,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认仅预选「可放心清理」项；大文件与大目录默认不勾选，请按需挑选。"
+            "value": "默认仅预选「可放心清理」项；大文件与大目录默认不勾选，移入废纸篓后需清倒废纸篓才会释放实际空间。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Only Safe items are pre-selected. Large files and heavy folders stay unchecked by default."
+            "value": "Only Safe items are pre-selected. Emptying macOS Trash is required to actually free disk space."
           }
         }
       }
@@ -7414,13 +7478,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "如需立刻腾出物理可用空间，请前往 macOS 废纸篓执行清倒。"
+            "value": "移入废纸篓的字节数不等于当前已释放空间，实际可用空间增量以清倒系统废纸篓后实测为准。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Empty macOS Trash when ready to immediately free physical disk space."
+            "value": "Bytes moved to Trash are not freed yet; actual available disk space increases after emptying macOS Trash."
           }
         }
       }
@@ -7430,13 +7494,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已完成空间释放：成功移入废纸篓 {0} 项，释放约 {1}"
+            "value": "已移入废纸篓 {0} 项（约 {1}）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cleanup complete: moved {0} item(s) to Trash, reclaimed ~{1}"
+            "value": "Moved {0} item(s) to Trash (~{1})"
           }
         }
       }
@@ -8166,13 +8230,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已将 {0} 个直属文件移入废纸篓，子目录与目录本身完好保留"
+            "value": "已将 {0} 个已确认直属文件移入废纸篓，目录与子目录/新增文件完好保留"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved {0} direct file(s) to Trash; folder and subfolders preserved"
+            "value": "Moved {0} confirmed direct file(s) to Trash; folder, subfolders, and new files preserved"
           }
         }
       }
@@ -8182,13 +8246,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已将 {0} 个直属文件移入废纸篓，子目录与目录本身完好保留（另有 {1} 个跳过或失败）"
+            "value": "已将 {0} 个已确认直属文件移入废纸篓，目录与子目录/新增文件完好保留（另有 {1} 个跳过或失败）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved {0} direct file(s) to Trash; folder preserved ({1} skipped or failed)"
+            "value": "Moved {0} confirmed direct file(s) to Trash; folder preserved ({1} skipped or failed)"
           }
         }
       }
