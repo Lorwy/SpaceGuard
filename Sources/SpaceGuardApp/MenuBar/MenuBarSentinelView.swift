@@ -26,13 +26,10 @@ struct MenuBarSentinelView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             headerSection
-            Divider()
             distributionSection
-            Divider()
             burstRadarSection
-            Divider()
             if let volumeSummary = volumeGrowthSummary {
                 let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
                 MenuBarVolumeGrowthSectionView(
@@ -43,66 +40,77 @@ struct MenuBarSentinelView: View {
                     onResume: { shellState.volumeGrowth.resume() },
                     onStop: { shellState.volumeGrowth.stop() }
                 )
-                Divider()
             }
             if shellState.directoryMonitor.phase != .idle {
                 directoryMonitorSection
-                Divider()
             }
+            Divider().opacity(0.45)
             footerActions
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: 312)
         .environment(\.locale, localization.locale)
     }
 
     private var headerSection: some View {
-        HStack(spacing: 10) {
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        let isLow = shellState.sentinelState.isLowSpaceWarning
+        return HStack(alignment: .center, spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(SpaceGuardTheme.brandGradient)
                     .frame(width: 28, height: 28)
                 Image(systemName: "shield.lefthalf.filled")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
             }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(localization.text("menubar.title"))
-                    .font(.system(.headline, design: .rounded))
-                Text(localization.effectiveLocaleIdentifier.hasPrefix("en") ? "Disk Radar & Uninstaller" : "暴增雷达与彻底卸载")
+            Text("SpaceGuard")
+                .font(.system(.headline, design: .rounded, weight: .bold))
+            Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(shellState.sentinelState.menuBarLabelText(using: localization))
+                    .font(.system(.title3, design: .rounded, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(isLow ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
+                Text(english ? "free" : "可用")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            Text(shellState.sentinelState.menuBarLabelText(using: localization))
-                .font(.system(.title3, design: .rounded, weight: .bold))
-                .monospacedDigit()
-                .foregroundStyle(shellState.sentinelState.isLowSpaceWarning ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
         }
     }
 
     private var distributionSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(localization.text("menubar.distribution.title"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+        let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
+        return FreshCard(padding: 11, cornerRadius: 11) {
+            VStack(alignment: .leading, spacing: 7) {
+                if let summary = shellState.sentinelState.capacitySummary {
+                    let usedPct = Int((summary.usedRatio * 100).rounded())
+                    HStack {
+                        Text(english ? "Startup Disk" : "启动盘容量")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(clamping: summary.usedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: summary.totalBytes), countStyle: .file)) (\(usedPct)%)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
 
-            if let summary = shellState.sentinelState.capacitySummary {
-                FreshCapacityBar(
-                    ratio: summary.usedRatio,
-                    isWarning: summary.isLowSpaceWarning,
-                    height: 8
-                )
+                    FreshCapacityBar(
+                        ratio: summary.usedRatio,
+                        isWarning: summary.isLowSpaceWarning,
+                        height: 8
+                    )
 
-                if summary.isLowSpaceWarning {
-                    Label(localization.text("menubar.warning.low_space"), systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(SpaceGuardTheme.alertCoral)
+                    if summary.isLowSpaceWarning {
+                        Label(localization.text("menubar.warning.low_space"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(SpaceGuardTheme.alertCoral)
+                    }
+                } else {
+                    Text(localization.text("menubar.distribution.empty"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Text(localization.text("menubar.distribution.empty"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -110,89 +118,109 @@ struct MenuBarSentinelView: View {
     private var burstRadarSection: some View {
         let english = localization.effectiveLocaleIdentifier.hasPrefix("en")
         let radar = shellState.burstRadar
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(english ? "Burst Radar (≤\(radar.preferences.maxDepth) levels)" : "暴增雷达（≤\(radar.preferences.maxDepth) 层）")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(english ? "Alert ≥\(radar.preferences.burstThresholdMB) MB" : "阈值 \(radar.preferences.burstThresholdMB) MB")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if radar.isRunning, let summary = radar.summary {
-                HStack {
-                    Text(english ? "Volume net delta" : "卷根净变化")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        let hasAlerts = !(radar.summary?.burstAlerts.isEmpty ?? true)
+        return FreshCard(
+            padding: 11,
+            cornerRadius: 11,
+            tint: hasAlerts ? SpaceGuardTheme.alertCoral : nil
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hasAlerts ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky)
+                    Text(english ? "Burst Radar" : "暴增雷达")
+                        .font(.caption.weight(.semibold))
+                    Text(english ? "≤\(radar.preferences.maxDepth)L · \(radar.preferences.burstThresholdMB)MB" : "≤\(radar.preferences.maxDepth)层 · \(radar.preferences.burstThresholdMB)MB")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                     Spacer()
-                    Text(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))
-                        .font(.caption.bold().monospacedDigit())
+                    FreshPillBadge(
+                        title: radar.isRunning
+                            ? (radar.phase == .paused ? (english ? "Paused" : "已暂停") : (english ? "Active" : "运行中"))
+                            : (english ? "Idle" : "未启动"),
+                        color: radar.isRunning
+                            ? (radar.phase == .paused ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.healthyGreen)
+                            : .secondary
+                    )
                 }
-                if summary.topThreeGrowing.isEmpty {
-                    Text(english ? "Monitoring · no growing folders yet." : "监控中 · 暂未检测到目录增长。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(summary.topThreeGrowing) { item in
-                        HStack(spacing: 6) {
-                            Image(systemName: item.isBurstAlert ? "flame.fill" : "folder")
-                                .font(.caption2)
-                                .foregroundStyle(item.isBurstAlert ? .red : .secondary)
-                            Text(verbatim: item.displayPath)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
-                                .font(.caption.monospacedDigit().bold())
-                                .foregroundStyle(item.isBurstAlert ? .red : .primary)
+
+                if radar.isRunning, let summary = radar.summary {
+                    HStack {
+                        Text(english ? "Volume net delta" : "卷根净变化")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(summary.rootNetBytes >= radar.preferences.burstThresholdBytes ? SpaceGuardTheme.alertCoral : .primary)
+                    }
+                    if summary.topThreeGrowing.isEmpty {
+                        Text(english ? "No growing folders detected yet." : "暂未检测到目录增长。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 4) {
+                            ForEach(summary.topThreeGrowing) { item in
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.isBurstAlert ? "flame.fill" : "folder.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky)
+                                    Text(verbatim: item.displayPath)
+                                        .font(.caption2.monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
+                                        .font(.caption2.monospacedDigit().bold())
+                                        .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : .primary)
+                                }
+                            }
                         }
                     }
-                }
-            } else if radar.isBusyScanning {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(english ? "Building baseline (\(radar.visitedEntries))…" : "建立基线中（\(radar.visitedEntries)）…")
-                        .font(.caption)
+                } else if radar.isBusyScanning {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(english ? "Building baseline (\(radar.visitedEntries))…" : "建立基线中（\(radar.visitedEntries)）…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(english ? "Idle · click below to start watching." : "未启动 · 点击下方开始实时监控暴增目录。")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-            } else {
-                Text(english ? "Radar idle. Start to watch growing folders." : "雷达未启动，点击下方即可开始监控暴增目录。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
 
-            HStack(spacing: 8) {
-                if !radar.isRunning {
-                    Button(english ? "Start Radar" : "开始监控") {
-                        radar.start()
+                HStack {
+                    if !radar.isRunning {
+                        Button {
+                            radar.start()
+                        } label: {
+                            Label(english ? "Start Radar" : "开始监控", systemImage: "play.fill")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
+                    } else if radar.phase == .paused {
+                        Button {
+                            radar.resume()
+                        } label: {
+                            Label(english ? "Resume" : "继续监控", systemImage: "play.fill")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
+                    } else {
+                        Button {
+                            radar.pause()
+                        } label: {
+                            Label(english ? "Pause" : "暂停监控", systemImage: "pause.fill")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                } else if radar.phase == .paused {
-                    Button(english ? "Resume" : "继续") {
-                        radar.resume()
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    Button(english ? "Pause" : "暂停") {
-                        radar.pause()
-                    }
-                    .controlSize(.small)
+                    Spacer()
                 }
-                Button(english ? "Open Radar" : "打开雷达") {
-                    openSpaceMonitor()
-                }
-                .controlSize(.small)
-                Button(english ? "Uninstall" : "软件卸载") {
-                    shellState.navigate(to: .uninstall)
-                    openWindow(id: SpaceGuardApp.mainWindowID)
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                }
-                .controlSize(.small)
             }
         }
     }
@@ -254,11 +282,10 @@ struct MenuBarSentinelView: View {
         return MenuBarVolumeGrowthSummary.from(shellState.volumeGrowth, english: english)
     }
 
-    /// 切换至空间守护页并激活主窗口（不改变指定目录守护的内层聚焦状态）。
+    /// 切换至空间守护页并唤醒已有主窗口（不重复开启多个窗口）。
     func openSpaceMonitor() {
         shellState.navigate(to: .growth)
-        openWindow(id: SpaceGuardApp.mainWindowID)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
     }
 
     /// 基于当前语言与 `SelectedDirectoryMonitor` 状态计算菜单栏只读摘要，严禁混入重启断档净差。
@@ -436,8 +463,7 @@ struct MenuBarSentinelView: View {
                 Button(english ? "View growth" : "查看增长") {
                     monitor.reveal()
                     shellState.navigate(to: .growth)
-                    openWindow(id: SpaceGuardApp.mainWindowID)
-                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
                 }
                 if summary.canStop {
                     Button(english ? "Stop monitoring" : "停止监控") { monitor.stop() }
@@ -479,17 +505,13 @@ struct MenuBarSentinelView: View {
 
     private var footerActions: some View {
         HStack {
-            Button(localization.text("menubar.action.open_main")) {
-                openWindow(id: SpaceGuardApp.mainWindowID)
-                NSApplication.shared.activate(ignoringOtherApps: true)
+            Button {
+                SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
+            } label: {
+                Label(localization.text("menubar.action.open_main"), systemImage: "macwindow")
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-
-            Button(localization.text("menubar.action.recheck_fda")) {
-                shellState.fdaChecker.refresh()
-            }
-            .buttonStyle(.bordered)
+            .tint(SpaceGuardTheme.brandTeal)
             .controlSize(.small)
 
             Spacer()

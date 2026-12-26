@@ -127,15 +127,6 @@ struct OverviewPage: View {
         VStack(alignment: .leading, spacing: 0) {
             let summary = liveMonitorSummary
             let volumeSummary = liveVolumeGrowthSummary
-            if summary == nil, volumeSummary == nil, onOpenUninstall != nil {
-                HStack(spacing: 12) {
-                    uninstallButton
-                    monitorButton
-                }
-                .controlSize(.large)
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-            }
             if let summary {
                 liveMonitorBanner(summary)
                     .padding(.horizontal, 12)

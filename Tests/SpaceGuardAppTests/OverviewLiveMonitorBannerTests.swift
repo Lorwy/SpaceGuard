@@ -143,11 +143,17 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
         try renderNormalizedView(page, english: english)
     }
 
-    /// 真实主窗口最小尺寸，离屏检查首屏；无需全局辅助功能权限。
-    private func assertMainActions(_ window: MainWindowView, english: Bool) throws {
+    /// 真实主窗口最小尺寸，离屏检查首屏：默认空闲总览不再显示顶部突兀裸按钮，仅在实时监控横幅激活时展示横幅操作。
+    private func assertMainActions(_ window: MainWindowView, english: Bool, expectsBannerButtons: Bool = true) throws {
         let text = try renderNormalizedView(window, english: english, size: NSSize(width: 840, height: 560))
-        XCTAssertTrue(text.contains(english ? "uninstallapp" : "卸载app"), text)
-        XCTAssertEqual(text.components(separatedBy: english ? "openspacemonitor" : "打开空间守护").count, 2, text)
+        XCTAssertTrue(text.contains(english ? "spaceguardoverview" : "spaceguard总览"), text)
+        if expectsBannerButtons {
+            XCTAssertTrue(text.contains(english ? "uninstallapp" : "卸载app"), text)
+            XCTAssertEqual(text.components(separatedBy: english ? "openspacemonitor" : "打开空间守护").count, 2, text)
+        } else {
+            XCTAssertFalse(text.contains(english ? "uninstallapp" : "卸载app"), text)
+            XCTAssertFalse(text.contains(english ? "openspacemonitor" : "打开空间守护"), text)
+        }
     }
 
     func testMainWindowOffersBothActionsAndRoutesWithoutStartingAnything() throws {
@@ -158,7 +164,7 @@ final class OverviewLiveMonitorBannerTests: XCTestCase {
             let shell = AppShellState(directoryMonitor: monitor, localization: localization, fdaChecker: checker)
             let window = MainWindowView(shellState: shell)
             let beforeCalls = probe.callCount
-            try assertMainActions(window, english: language == .en)
+            try assertMainActions(window, english: language == .en, expectsBannerButtons: false)
             XCTAssertEqual(probe.callCount, beforeCalls)
             XCTAssertEqual(shell.selectedDestination, .overview)
             XCTAssertEqual(monitor.phase, .idle)
