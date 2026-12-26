@@ -4,10 +4,11 @@ import Observation
 import SpaceGuardCore
 import SwiftUI
 
-/// SpaceGuard 1.0 主窗口 5 大核心导航视图。
+/// SpaceGuard 1.0 主窗口 6 大核心导航视图。
 enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     case overview
     case growth
+    case reclaim
     case uninstall
     case leftovers
     case clean
@@ -24,6 +25,8 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
             return isEnglish ? "Overview" : "总览"
         case .growth:
             return isEnglish ? "Burst Radar" : "暴增雷达"
+        case .reclaim:
+            return isEnglish ? "Space Reclaim" : "空间释放"
         case .uninstall:
             return isEnglish ? "App Uninstaller" : "软件卸载"
         case .leftovers:
@@ -38,6 +41,7 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .growth: return "waveform.path.ecg"
+        case .reclaim: return "externaldrive.badge.minus"
         case .uninstall: return "trash.slash"
         case .leftovers: return "sparkles.rectangle.stack"
         case .clean: return "terminal"

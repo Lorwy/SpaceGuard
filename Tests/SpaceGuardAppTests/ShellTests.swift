@@ -11,13 +11,14 @@ final class ShellTests: XCTestCase {
         let expectedOrder: [AppDestination] = [
             .overview,
             .growth,
+            .reclaim,
             .uninstall,
             .leftovers,
             .clean
         ]
 
         XCTAssertEqual(AppDestination.allCases, expectedOrder)
-        XCTAssertEqual(AppDestination.allCases.count, 5)
+        XCTAssertEqual(AppDestination.allCases.count, 6)
 
         let catalog = LocalizedCatalog.load()
         for destination in AppDestination.allCases {

@@ -683,15 +683,16 @@ public enum BurstVolumeScanner {
         }
     }
 
-    // MARK: - 底层 getattrlistbulk 轻量解析（零 Date/Metadata 对象分配）
+    // MARK: - 底层 getattrlistbulk 轻量解析（零 Date/Metadata 对象分配，供同模块扫描器复用）
 
-    private struct RawBulkEntry {
+    struct RawBulkEntry {
         let namePtr: UnsafeRawPointer
         let nameLen: Int
         let device: dev_t
         let objType: UInt32
         let flags: UInt32
         let fileID: UInt64
+        let modSec: Int
         let linkCount: UInt32
         let allocSize: Int64
 
@@ -706,20 +707,25 @@ public enum BurstVolumeScanner {
         }
     }
 
-    private static func enumerateBulk(
+    static func enumerateBulk(
         fd: Int32,
         buffer: UnsafeMutableRawBufferPointer,
+        includeModTime: Bool = false,
         visitor: (RawBulkEntry) -> Void
     ) throws {
         var attrList = attrlist()
         attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
-        attrList.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        var common = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
             | attrgroup_t(ATTR_CMN_NAME)
             | attrgroup_t(ATTR_CMN_DEVID)
             | attrgroup_t(ATTR_CMN_OBJTYPE)
             | attrgroup_t(ATTR_CMN_FLAGS)
             | attrgroup_t(ATTR_CMN_FILEID)
             | attrgroup_t(ATTR_CMN_ERROR)
+        if includeModTime {
+            common |= attrgroup_t(ATTR_CMN_MODTIME)
+        }
+        attrList.commonattr = common
         attrList.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT)
             | attrgroup_t(ATTR_FILE_ALLOCSIZE)
 
@@ -794,6 +800,14 @@ public enum BurstVolumeScanner {
             cursor += MemoryLayout<UInt32>.size
         }
 
+        var modSec: Int = 0
+        if (returned.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
+            guard cursor + MemoryLayout<timespec>.size <= length else { return }
+            let ts = entryPtr.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
+            modSec = Int(ts.tv_sec)
+            cursor += MemoryLayout<timespec>.size
+        }
+
         var flags: UInt32 = 0
         if (returned.commonattr & attrgroup_t(ATTR_CMN_FLAGS)) != 0 {
             guard cursor + MemoryLayout<UInt32>.size <= length else { return }
@@ -850,6 +864,7 @@ public enum BurstVolumeScanner {
                 objType: objType,
                 flags: flags,
                 fileID: fileID,
+                modSec: modSec,
                 linkCount: linkCount,
                 allocSize: allocSize
             )
@@ -891,6 +906,7 @@ public enum BurstVolumeScanner {
                         objType: objType,
                         flags: st.st_flags,
                         fileID: UInt64(st.st_ino),
+                        modSec: Int(st.st_mtimespec.tv_sec),
                         linkCount: UInt32(st.st_nlink),
                         allocSize: overflow ? 0 : max(0, bytes)
                     )

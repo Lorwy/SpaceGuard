@@ -1457,6 +1457,54 @@
         }
       }
     },
+    "nav.reclaim.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reclaim disk space from build caches, temporary files, large files, and file-heavy directories."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "梳理存量构建缓存、临时文件、大文件与直属文件密集目录，按需勾选移入废纸篓释放空间。"
+          }
+        }
+      }
+    },
+    "nav.reclaim.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Build caches, temp folders, large files & file-heavy directories"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "构建缓存、临时目录、大文件与直属文件密集大目录"
+          }
+        }
+      }
+    },
+    "nav.reclaim.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Space Reclaim"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空间释放"
+          }
+        }
+      }
+    },
     "nav.uninstall.placeholder": {
       "localizations": {
         "en": {

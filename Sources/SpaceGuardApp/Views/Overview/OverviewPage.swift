@@ -221,6 +221,15 @@ struct OverviewPage: View {
                     }
                     Spacer()
                     Button {
+                        onNavigate(.reclaim)
+                    } label: {
+                        Label(isEnglish ? "Reclaim Space" : "空间释放", systemImage: "externaldrive.badge.minus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint((capacitySummary?.isLowSpaceWarning ?? false) ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
+                    .controlSize(.small)
+
+                    Button {
                         onUpdateCapacitySummary(readVolumeCapacity())
                     } label: {
                         Label(isEnglish ? "Refresh" : "刷新", systemImage: "arrow.clockwise")
