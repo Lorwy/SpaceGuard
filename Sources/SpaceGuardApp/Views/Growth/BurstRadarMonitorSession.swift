@@ -111,6 +111,12 @@ final class BurstRadarMonitorSession {
         case incremental(branchCount: Int)
     }
 
+    /// 用户对暴增目录的标记类型（已知忽略本次增长 / 已手动删除需刷新低水位）。
+    enum AcknowledgeKind: Equatable, Sendable {
+        case known
+        case deleted
+    }
+
     typealias CompactScanCapture = @Sendable (VolumeScanTarget, Int, @escaping @Sendable (Int) -> Void) async throws -> CompactVolumeSnapshot
     typealias IncrementalScanCapture = @Sendable (VolumeScanTarget, CompactVolumeSnapshot, Set<String>, @escaping @Sendable (Int) -> Void) async throws -> IncrementalVolumeScanOutcome
 
@@ -124,6 +130,8 @@ final class BurstRadarMonitorSession {
     private(set) var latestSnapshot: CompactVolumeSnapshot?
     private(set) var summary: BurstRadarComparisonSummary?
     private(set) var alertTimeline: [BurstAlertRecord] = []
+    /// 用户标记为「已知」或「已删」的目录基线水位（相对路径 -> 已确认字节数）；目录缩小后会自动下调水位，后续再度增长时重新出现。
+    private(set) var acknowledgedBaselineByPath: [String: Int64] = [:]
     private(set) var hotDirectories: [HotWriteDirectory] = []
     private(set) var pendingChangeDetected: Bool = false
     private(set) var eventGapOccurred: Bool = false
@@ -213,6 +221,11 @@ final class BurstRadarMonitorSession {
         phase == .buildingBaseline || phase == .scanningDelta
     }
 
+    /// 当前会话已标记（已知 / 已删）的目录数量。
+    var acknowledgedDirectoryCount: Int {
+        acknowledgedBaselineByPath.count
+    }
+
     /// 设置页中的层级与当前监控基线层级不一致时提示用户可一键按新层级重建基线。
     var hasPendingDepthChange: Bool {
         isRunning && activeDepth != preferences.maxDepth
@@ -242,6 +255,7 @@ final class BurstRadarMonitorSession {
             latestSnapshot = nil
             summary = nil
             alertTimeline.removeAll()
+            acknowledgedBaselineByPath.removeAll()
             hotDirectories.removeAll()
             lastAlertDeltaByPath.removeAll()
             eventGapOccurred = false
@@ -304,8 +318,101 @@ final class BurstRadarMonitorSession {
             current: current,
             baseline: baseline,
             thresholdBytes: preferences.burstThresholdBytes,
-            rootPath: target.rootPath
+            rootPath: target.rootPath,
+            acknowledgedBaselines: acknowledgedBaselineByPath
         )
+    }
+
+    /// 将指定暴增/增长目录标记为「已知」或「已删」：
+    /// - 立即把该目录的当前体积吸收为新基准水位，并同步扣减其祖先链中由该目录贡献的已知增量，从榜单与告警记录中移除；
+    /// - 若目录之后再次增长（超出新水位），将自动重新出现在榜单并在达到阈值时再次告警；
+    /// - 若标记为「已删」，还会立即触发该单分支的局部增量复扫，把水位自动下调至删除后的真实低值。
+    func acknowledgeDirectory(relativePath: String, kind: AcknowledgeKind) {
+        let normalized = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalized.isEmpty else { return }
+
+        if let current = latestSnapshot, let baseline = baselineSnapshot {
+            let currentBytes = current.directoryBytes[normalized] ?? 0
+            let priorBytes = acknowledgedBaselineByPath[normalized] ?? baseline.directoryBytes[normalized] ?? 0
+            let absorbedDelta = max(0, currentBytes - priorBytes)
+
+            acknowledgedBaselineByPath[normalized] = currentBytes
+
+            // 若标记的是父目录，同时把其当前所有增长中的子目录也吸收到最新水位，避免子目录继续滞留刷屏
+            let childPrefix = normalized + "/"
+            for (path, bytes) in current.directoryBytes where path.hasPrefix(childPrefix) {
+                let childPrior = acknowledgedBaselineByPath[path] ?? baseline.directoryBytes[path] ?? 0
+                if bytes > childPrior {
+                    acknowledgedBaselineByPath[path] = bytes
+                }
+            }
+
+            // 将本次已确认的增量同步吸收到祖先链（仅扣减该目录贡献的增量，保留同级兄弟目录的未确认增长）
+            if absorbedDelta > 0 {
+                var ancestor = normalized
+                while let slash = ancestor.lastIndex(of: "/") {
+                    ancestor = String(ancestor[..<slash])
+                    if let ancestorCurrent = current.directoryBytes[ancestor] {
+                        let ancestorPrior = acknowledgedBaselineByPath[ancestor]
+                            ?? baseline.directoryBytes[ancestor]
+                            ?? 0
+                        let nextWatermark = min(ancestorCurrent, Self.clampedAdd(ancestorPrior, absorbedDelta))
+                        acknowledgedBaselineByPath[ancestor] = max(ancestorPrior, nextWatermark)
+                    }
+                }
+            }
+
+            if let target {
+                summary = Self.evaluateCompactChanges(
+                    current: current,
+                    baseline: baseline,
+                    thresholdBytes: preferences.burstThresholdBytes,
+                    rootPath: target.rootPath,
+                    acknowledgedBaselines: acknowledgedBaselineByPath
+                )
+            }
+        } else {
+            acknowledgedBaselineByPath[normalized] = 0
+        }
+
+        // 从告警记录与去重水位中移除该目录、其子目录，以及已不再超过阈值的祖先记录
+        let remainingAlerts = Set(summary?.burstAlerts.map(\.relativePath) ?? [])
+        let childPrefix = normalized + "/"
+        let ancestorPaths = Self.ancestorPaths(of: normalized)
+        alertTimeline.removeAll { record in
+            if record.relativePath == normalized || record.relativePath.hasPrefix(childPrefix) {
+                return true
+            }
+            if ancestorPaths.contains(record.relativePath), !remainingAlerts.contains(record.relativePath) {
+                return true
+            }
+            return false
+        }
+        lastAlertDeltaByPath = lastAlertDeltaByPath.filter { key, _ in
+            if key == normalized || key.hasPrefix(childPrefix) { return false }
+            if ancestorPaths.contains(key), !remainingAlerts.contains(key) { return false }
+            return true
+        }
+
+        // 标记为「已删」时，若雷达正在运行则立即触发该单分支的局部增量复扫，把水位精确下调至删除后的真实体积
+        if kind == .deleted, isRunning, phase != .paused {
+            if !isBusyScanning, let previous = latestSnapshot {
+                triggerIncrementalScan(previous: previous, dirtyBranches: [normalized])
+            } else {
+                pendingDirtyBranches.insert(normalized)
+                pendingChangeDetected = true
+                let now = ContinuousClock.now
+                if firstDirtyAt == nil { firstDirtyAt = now }
+                lastDirtyAt = now
+            }
+        }
+    }
+
+    /// 清除所有「已知 / 已删」标记，恢复按本次监控原始基线对比全部目录。
+    func clearAcknowledgments() {
+        guard !acknowledgedBaselineByPath.isEmpty else { return }
+        acknowledgedBaselineByPath.removeAll()
+        refreshThresholdClassification()
     }
 
     func pause() {
@@ -380,12 +487,29 @@ final class BurstRadarMonitorSession {
         return Set(pruned)
     }
 
-    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、Top-120 有界筛选、渲染条目有界封顶）。
+    /// 水位自动下调（Low-Water Mark Ratchet）：
+    /// 当已标记目录（例如用户手动删除文件后）实际体积缩小或消失时，自动将已确认水位下调至最新低值，
+    /// 这样后续只要该目录再次出现新增写入，便能立刻重新捕获并报警。
+    static func ratchetAcknowledgedBaselines(
+        _ acknowledged: inout [String: Int64],
+        snapshot: CompactVolumeSnapshot
+    ) {
+        guard !acknowledged.isEmpty else { return }
+        for (path, watermark) in acknowledged {
+            let liveBytes = snapshot.directoryBytes[path] ?? 0
+            if liveBytes < watermark {
+                acknowledged[path] = liveBytes
+            }
+        }
+    }
+
+    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、Top-120 有界筛选、渲染条目有界封顶、支持已确认目录水位过滤）。
     static func evaluateCompactChanges(
         current: CompactVolumeSnapshot,
         baseline: CompactVolumeSnapshot,
         thresholdBytes: Int64,
-        rootPath: String
+        rootPath: String,
+        acknowledgedBaselines: [String: Int64] = [:]
     ) -> BurstRadarComparisonSummary {
         let rootNetBytes = current.rootObservedBytes - baseline.rootObservedBytes
         let topUsageLimit = 120
@@ -429,9 +553,12 @@ final class BurstRadarMonitorSession {
                 }
             }
 
-            if let priorBytes = baseline.directoryBytes[relativePath] {
+            let acknowledgedBytes = acknowledgedBaselines[relativePath]
+            let baselineBytes = baseline.directoryBytes[relativePath]
+            if let priorBytes = acknowledgedBytes ?? baselineBytes {
                 let delta = observedBytes - priorBytes
                 guard delta > 0 else { continue }
+                let isNew = (baselineBytes == nil && priorBytes == 0)
                 changedItems.append(
                     BurstDirectoryItem(
                         id: relativePath,
@@ -440,7 +567,7 @@ final class BurstRadarMonitorSession {
                         depth: depth,
                         deltaBytes: delta,
                         currentBytes: observedBytes,
-                        isNewDirectory: false,
+                        isNewDirectory: isNew,
                         isBurstAlert: delta >= thresholdBytes,
                         isDirectory: true
                     )
@@ -510,6 +637,7 @@ final class BurstRadarMonitorSession {
             lastScanElapsedMilliseconds = nil
             hotDirectories.removeAll()
             alertTimeline.removeAll()
+            acknowledgedBaselineByPath.removeAll()
             lastAlertDeltaByPath.removeAll()
             MemoryFootprintRelief.releaseUnusedHeapPages()
         }
@@ -801,26 +929,49 @@ final class BurstRadarMonitorSession {
         }
     }
 
-    private func applyScannedSnapshot(_ snapshot: CompactVolumeSnapshot, isBaseline: Bool, rootPath: String) {
+    /// 应用最新扫描快照（包内公开以供单元测试直接驱动多轮增长、标记与复现流程）。
+    func applyScannedSnapshot(_ snapshot: CompactVolumeSnapshot, isBaseline: Bool, rootPath: String) {
         latestSnapshot = snapshot
         if isBaseline || baselineSnapshot == nil {
             baselineSnapshot = snapshot
+            acknowledgedBaselineByPath.removeAll()
             summary = Self.evaluateCompactChanges(
                 current: snapshot,
                 baseline: snapshot,
                 thresholdBytes: preferences.burstThresholdBytes,
-                rootPath: rootPath
+                rootPath: rootPath,
+                acknowledgedBaselines: acknowledgedBaselineByPath
             )
         } else if let baseline = baselineSnapshot {
+            Self.ratchetAcknowledgedBaselines(&acknowledgedBaselineByPath, snapshot: snapshot)
             let evaluated = Self.evaluateCompactChanges(
                 current: snapshot,
                 baseline: baseline,
                 thresholdBytes: preferences.burstThresholdBytes,
-                rootPath: rootPath
+                rootPath: rootPath,
+                acknowledgedBaselines: acknowledgedBaselineByPath
             )
             summary = evaluated
             recordNewBurstAlerts(from: evaluated)
         }
+    }
+
+    private static func ancestorPaths(of relativePath: String) -> Set<String> {
+        var result = Set<String>()
+        var current = relativePath
+        while let slash = current.lastIndex(of: "/") {
+            current = String(current[..<slash])
+            result.insert(current)
+        }
+        return result
+    }
+
+    private static func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return rhs > 0 ? Int64.max : 0
+        }
+        return sum
     }
 
     private static func milliseconds(from duration: Duration) -> Int {

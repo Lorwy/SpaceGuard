@@ -372,6 +372,23 @@ struct BurstRadarView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
+            if session.acknowledgedDirectoryCount > 0 {
+                HStack(spacing: 6) {
+                    FreshPillBadge(
+                        title: word("已标记 \(session.acknowledgedDirectoryCount) 项",
+                                    "\(session.acknowledgedDirectoryCount) marked"),
+                        color: SpaceGuardTheme.brandTeal
+                    )
+                    Button(word("恢复显示", "Restore")) {
+                        session.clearAcknowledgments()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .help(word("清除所有「已知 / 已删」标记，恢复按初始基线对比",
+                               "Clear all Known / Deleted marks and compare against original baseline"))
+                }
+            }
+
             if selectedSection == .alerts, !session.alertTimeline.isEmpty {
                 Button(word("清空记录", "Clear")) {
                     session.clearAlertTimeline()
@@ -444,6 +461,7 @@ struct BurstRadarView: View {
                             .monospacedDigit()
                             .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : .primary)
 
+                        acknowledgeButtons(relativePath: item.relativePath)
                         rowUtilityButtons(displayPath: item.displayPath)
                     }
                     .padding(.vertical, 4)
@@ -497,6 +515,7 @@ struct BurstRadarView: View {
                         .font(.system(.callout, design: .rounded, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
+                    acknowledgeButtons(relativePath: record.relativePath)
                     rowUtilityButtons(displayPath: record.displayPath)
                 }
                 .padding(.vertical, 4)
@@ -549,6 +568,34 @@ struct BurstRadarView: View {
             .padding(.vertical, 2)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .foregroundStyle(.secondary)
+    }
+
+    private func acknowledgeButtons(relativePath: String) -> some View {
+        HStack(spacing: 5) {
+            Button {
+                session.acknowledgeDirectory(relativePath: relativePath, kind: .known)
+            } label: {
+                Label(word("已知", "Known"), systemImage: "checkmark.circle")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(SpaceGuardTheme.brandTeal)
+            .controlSize(.mini)
+            .help(word("标为已知：忽略本次增长并从榜单及记录移除；后续再次增长会重新出现",
+                       "Mark as known: hide current growth from list and alerts; reappears if it grows again"))
+
+            Button {
+                session.acknowledgeDirectory(relativePath: relativePath, kind: .deleted)
+            } label: {
+                Label(word("已删", "Deleted"), systemImage: "minus.circle")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(SpaceGuardTheme.brandSky)
+            .controlSize(.mini)
+            .help(word("标为已删：从榜单及记录移除并立即刷新该目录水位；后续再次增长会重新出现",
+                       "Mark as deleted: remove from list and alerts and refresh baseline; reappears on future growth"))
+        }
     }
 
     private func rowUtilityButtons(displayPath: String) -> some View {

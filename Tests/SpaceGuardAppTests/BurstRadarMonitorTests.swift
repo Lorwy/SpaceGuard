@@ -257,4 +257,125 @@ final class BurstRadarMonitorTests: XCTestCase {
         }.prefix(120).map(\.key)
         XCTAssertEqual(summary.topUsage.map(\.relativePath), expectedTop120)
     }
+
+    func testAcknowledgeKnownAndDeletedRemovesFromListAndAlertsAndReappearsOnFutureGrowth() {
+        let store = InMemoryRadarPreferencesStore()
+        let prefs = RadarPreferences(store: store)
+        prefs.burstThresholdMB = 100
+        let session = BurstRadarMonitorSession(preferences: prefs, supportURL: nil)
+        session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+
+        let volUUID = UUID()
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+
+        func snapshot(at offset: TimeInterval, dirs: [String: Int64], rootBytes: Int64) -> CompactVolumeSnapshot {
+            CompactVolumeSnapshot(
+                volumeUUID: volUUID,
+                rootIdentity: rootID,
+                rootPath: VolumeScanTarget.startupData,
+                depth: 5,
+                startedAt: t0.addingTimeInterval(offset),
+                finishedAt: t0.addingTimeInterval(offset),
+                rootObservedBytes: rootBytes,
+                directoryBytes: dirs,
+                visitedEntries: dirs.count
+            )
+        }
+
+        // 1. 建立初始基线
+        let base = snapshot(
+            at: 0,
+            dirs: [
+                "Users/lorwy": 100_000_000,
+                "Users/lorwy/Caches": 100_000_000,
+                "Users/lorwy/Caches/BigApp": 100_000_000,
+                "Users/lorwy/Caches/Sibling": 0
+            ],
+            rootBytes: 100_000_000
+        )
+        session.applyScannedSnapshot(base, isBaseline: true, rootPath: VolumeScanTarget.startupData)
+        XCTAssertEqual(session.summary?.items.count, 0)
+
+        // 2. BigApp 暴增 +150 MB，Sibling 增长 +30 MB
+        let burst1 = snapshot(
+            at: 10,
+            dirs: [
+                "Users/lorwy": 280_000_000,
+                "Users/lorwy/Caches": 280_000_000,
+                "Users/lorwy/Caches/BigApp": 250_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 280_000_000
+        )
+        session.applyScannedSnapshot(burst1, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        XCTAssertTrue(session.summary?.burstAlerts.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) == true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
+
+        // 3. 将 BigApp 标为「已知」：BigApp 立即从榜单与告警记录消失；祖先 Caches 仅保留 Sibling 贡献的 +30 MB（不再误报暴增）
+        session.acknowledgeDirectory(relativePath: "Users/lorwy/Caches/BigApp", kind: .known)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+        XCTAssertFalse(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
+        let cachesAfterAck = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches" })
+        XCTAssertEqual(cachesAfterAck?.deltaBytes, 30_000_000)
+        XCTAssertEqual(cachesAfterAck?.isBurstAlert, false)
+        XCTAssertEqual(session.summary?.burstAlerts.count, 0)
+
+        // 4. 随后 BigApp 再次暴增 +120 MB（达到 370 MB）-> 必须重新出现在榜单并再次写入告警记录！
+        let burst2 = snapshot(
+            at: 20,
+            dirs: [
+                "Users/lorwy": 400_000_000,
+                "Users/lorwy/Caches": 400_000_000,
+                "Users/lorwy/Caches/BigApp": 370_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 400_000_000
+        )
+        session.applyScannedSnapshot(burst2, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        let bigAppReappeared = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(bigAppReappeared?.deltaBytes, 120_000_000)
+        XCTAssertEqual(bigAppReappeared?.isBurstAlert, true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" && $0.deltaBytes == 120_000_000 }))
+
+        // 5. 用户去删除 BigApp 文件后标为「已删」，随后扫描测到 BigApp 降至 50 MB -> 水位自动下调至 50 MB 且保持隐藏
+        session.acknowledgeDirectory(relativePath: "Users/lorwy/Caches/BigApp", kind: .deleted)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+        let afterDelete = snapshot(
+            at: 30,
+            dirs: [
+                "Users/lorwy": 80_000_000,
+                "Users/lorwy/Caches": 80_000_000,
+                "Users/lorwy/Caches/BigApp": 50_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 80_000_000
+        )
+        session.applyScannedSnapshot(afterDelete, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        XCTAssertEqual(session.acknowledgedBaselineByPath["Users/lorwy/Caches/BigApp"], 50_000_000)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+
+        // 6. 删除之后 BigApp 又长了 +110 MB（从 50 MB 涨到 160 MB）-> 即使低于之前 370 MB 历史峰值，仍立刻重新出现并报警！
+        let burstAfterDelete = snapshot(
+            at: 40,
+            dirs: [
+                "Users/lorwy": 190_000_000,
+                "Users/lorwy/Caches": 190_000_000,
+                "Users/lorwy/Caches/BigApp": 160_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 190_000_000
+        )
+        session.applyScannedSnapshot(burstAfterDelete, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        let regrown = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(regrown?.deltaBytes, 110_000_000)
+        XCTAssertEqual(regrown?.isBurstAlert, true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" && $0.deltaBytes == 110_000_000 }))
+
+        // 7. 清除所有标记后，恢复按初始基线（100 MB）对比：160 - 100 = +60 MB
+        session.clearAcknowledgments()
+        XCTAssertEqual(session.acknowledgedDirectoryCount, 0)
+        let restored = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(restored?.deltaBytes, 60_000_000)
+    }
 }
