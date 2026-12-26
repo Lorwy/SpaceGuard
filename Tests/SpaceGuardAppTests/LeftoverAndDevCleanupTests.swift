@@ -73,7 +73,11 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertEqual(report.movedCount, 1)
         XCTAssertEqual(report.failedCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: validDir.path))
-        XCTAssertTrue(report.results[1].message.contains("符号链接"))
+        XCTAssertEqual(report.results[1].message.key, "cleaner.error.symlink_or_cloud")
+        let zhMsg = LocalizedCatalog.shared.resolve(report.results[1].message, localeIdentifier: "zh-Hans")
+        let enMsg = LocalizedCatalog.shared.resolve(report.results[1].message, localeIdentifier: "en")
+        XCTAssertTrue(zhMsg.contains("符号链接"))
+        XCTAssertTrue(enMsg.lowercased().contains("symlink"))
     }
 
     func testDevEnvironmentRemoverMovesStandaloneBinaryAndBlocksManagedOrProtectedItems() throws {

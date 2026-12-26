@@ -14,7 +14,7 @@ struct LeftoverRemovalOutcome: Identifiable, Sendable, Equatable {
     let displayName: String
     let bytes: Int64?
     let succeeded: Bool
-    let message: String
+    let message: LocalizedMessage
 }
 
 /// 残留清理执行汇总。
@@ -55,14 +55,16 @@ struct LocalLeftoverCleaner: Sendable {
             guard let normalized = denylist.normalizePath(item.path) else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: item.path, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "路径非法，已跳过"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径非法，已跳过")
                 ))
                 continue
             }
             if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "命中保护红线：\(denied.reason)"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: denied.message
                 ))
                 continue
             }
@@ -70,7 +72,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard Darwin.lstat(normalized, &st) == 0 else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "目标已不存在"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在")
                 ))
                 continue
             }
@@ -78,7 +81,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard kind != S_IFLNK, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "目标已变为符号链接或云占位，已阻断"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.symlink_or_cloud", fallback: "目标已变为符号链接或云占位，已阻断")
                 ))
                 continue
             }
@@ -89,7 +93,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard liveID == item.identity else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "文件身份已变更，已跳过"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.toctou", fallback: "文件身份已变更（TOCTOU），已跳过")
                 ))
                 continue
             }
@@ -98,12 +103,13 @@ struct LocalLeftoverCleaner: Sendable {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: true, message: "已移入系统废纸篓"
+                    bytes: item.allocatedBytes, succeeded: true,
+                    message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")
                 ))
             } catch {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: error.localizedDescription
+                    bytes: item.allocatedBytes, succeeded: false, message: .literal(error.localizedDescription)
                 ))
             }
         }
@@ -212,7 +218,10 @@ final class AppLeftoverCleanupController {
 
         scanTask = Task { [weak self] in
             let fastWorker = Task.detached(priority: .userInitiated) {
-                scanner.scan(runningBundleIDs: runningIDs, ignoredKeys: ignored, includeSizes: false)
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    scanner.scan(runningBundleIDs: runningIDs, ignoredKeys: ignored, includeSizes: false)
+                }
             }
             let fastResult = await withTaskCancellationHandler {
                 await fastWorker.value
@@ -233,7 +242,8 @@ final class AppLeftoverCleanupController {
             self.isCalculatingSizes = true
             self.sizingTask = Task { [weak self] in
                 let sizeWorker = Task.detached(priority: .background) { () -> [String: Int64?] in
-                    await withTaskGroup(of: (String, Int64?).self) { group in
+                    defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                    return await withTaskGroup(of: (String, Int64?).self) { group in
                         var nextIndex = 0
                         let concurrency = min(2, pendingPaths.count)
                         func enqueueNext() {
@@ -429,10 +439,6 @@ struct AppLeftoverCleanupPage: View {
     @State private var controller = AppLeftoverCleanupController()
     @State private var showIgnoreSheet = false
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
@@ -457,6 +463,7 @@ struct AppLeftoverCleanupPage: View {
         }
         .onDisappear {
             controller.cancelTasks()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
         .sheet(isPresented: $showIgnoreSheet) {
             ignoreListSheet
@@ -473,11 +480,11 @@ struct AppLeftoverCleanupPage: View {
             )
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text(word("软件残留清理", "App Leftovers"))
+                    Text(localization.text("leftovers.title"))
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     if let groups = controller.scanResult?.groups {
                         FreshPillBadge(
-                            title: word("\(groups.count) 组", "\(groups.count) groups"),
+                            title: localization.text("leftovers.groups_count", "\(groups.count)"),
                             color: SpaceGuardTheme.brandSky
                         )
                     }
@@ -485,8 +492,7 @@ struct AppLeftoverCleanupPage: View {
                         ProgressView().controlSize(.mini)
                     }
                 }
-                Text(word("找出已删应用留下的孤儿数据与隐藏目录",
-                          "Find orphaned data and hidden folders left by removed apps."))
+                Text(localization.text("leftovers.subtitle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -495,8 +501,7 @@ struct AppLeftoverCleanupPage: View {
                 showIgnoreSheet = true
             } label: {
                 Label(
-                    word("忽略名单 (\(controller.ignoreStore.ignoredKeys.count))",
-                         "Ignored (\(controller.ignoreStore.ignoredKeys.count))"),
+                    localization.text("leftovers.action.ignored_list", "\(controller.ignoreStore.ignoredKeys.count)"),
                     systemImage: "eye.slash"
                 )
             }
@@ -506,7 +511,7 @@ struct AppLeftoverCleanupPage: View {
             Button {
                 controller.scan()
             } label: {
-                Label(word("重新扫描", "Rescan"), systemImage: "arrow.clockwise")
+                Label(localization.text("leftovers.action.rescan"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
             .tint(SpaceGuardTheme.brandTeal)
@@ -521,7 +526,7 @@ struct AppLeftoverCleanupPage: View {
                     Image(systemName: "magnifyingglass")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField(word("搜索应用标识或残留路径", "Search bundle ID or leftover path"), text: $controller.searchText)
+                    TextField(localization.text("leftovers.search.placeholder"), text: $controller.searchText)
                         .textFieldStyle(.plain)
                     if !controller.searchText.isEmpty {
                         Button { controller.searchText = "" } label: {
@@ -538,10 +543,10 @@ struct AppLeftoverCleanupPage: View {
                 .frame(minWidth: 200, maxWidth: 320)
 
                 Picker("", selection: $controller.filter) {
-                    Text(word("全部", "All")).tag(AppLeftoverCleanupController.ConfidenceFilter.all)
-                    Text(word("高置信", "High")).tag(AppLeftoverCleanupController.ConfidenceFilter.highOnly)
-                    Text(word("隐藏目录 (.xxx)", "Hidden (.xxx)")).tag(AppLeftoverCleanupController.ConfidenceFilter.hiddenOnly)
-                    Text(word("疑似需核对", "Review")).tag(AppLeftoverCleanupController.ConfidenceFilter.reviewOnly)
+                    Text(localization.text("leftovers.filter.all")).tag(AppLeftoverCleanupController.ConfidenceFilter.all)
+                    Text(localization.text("leftovers.filter.high")).tag(AppLeftoverCleanupController.ConfidenceFilter.highOnly)
+                    Text(localization.text("leftovers.filter.hidden")).tag(AppLeftoverCleanupController.ConfidenceFilter.hiddenOnly)
+                    Text(localization.text("leftovers.filter.review")).tag(AppLeftoverCleanupController.ConfidenceFilter.reviewOnly)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -550,13 +555,13 @@ struct AppLeftoverCleanupPage: View {
                 Spacer()
 
                 if controller.phase == .ready {
-                    Button(word("仅选高置信", "High Only")) {
+                    Button(localization.text("leftovers.action.high_only")) {
                         controller.selectHighConfidenceOnly()
                     }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
 
-                    Button(word("清空选择", "Clear")) {
+                    Button(localization.text("leftovers.action.clear_selection")) {
                         controller.clearSelection()
                     }
                     .controlSize(.small)
@@ -574,11 +579,9 @@ struct AppLeftoverCleanupPage: View {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("正在交叉比对本机应用、废纸篓、~/Library 与 ~/.xxx 隐藏目录…",
-                                  "Cross-checking installed apps, Trash, ~/Library, and ~/.xxx hidden folders…"))
+                        Text(localization.text("leftovers.scanning.title"))
                             .font(.callout.weight(.medium))
-                        Text(word("自动跳过 macOS 系统组件与 Homebrew / Rust / Node / Python 等 CLI 工具链。",
-                                  "Automatically skips macOS system services and CLI developer toolchains."))
+                        Text(localization.text("leftovers.scanning.hint"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -591,7 +594,7 @@ struct AppLeftoverCleanupPage: View {
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
-                    Text(word("正在将所选残留移入系统废纸篓…", "Moving selected leftovers to Trash…"))
+                    Text(localization.text("leftovers.cleaning.title"))
                         .font(.callout.weight(.medium))
                     Spacer()
                 }
@@ -609,10 +612,9 @@ struct AppLeftoverCleanupPage: View {
                             size: 46,
                             iconSize: 22
                         )
-                        Text(word("没有发现匹配的软件残留", "No matching app leftovers found"))
+                        Text(localization.text("leftovers.empty.title"))
                             .font(.headline)
-                        Text(word("当前筛选范围内非常干净；如果你把某个软件直接拖进废纸篓，点击「重新扫描」就能立刻揪出它的残留目录。",
-                                  "Everything looks clean here. Click Rescan anytime after dragging an app to Trash."))
+                        Text(localization.text("leftovers.empty.hint"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -655,29 +657,28 @@ struct AppLeftoverCleanupPage: View {
                                 .font(.callout.bold().monospaced())
                                 .lineLimit(1)
                             if group.foundMatchingAppInTrash {
-                                FreshPillBadge(title: word("废纸篓已删应用", "In Trash"), color: SpaceGuardTheme.alertCoral)
+                                FreshPillBadge(title: localization.text("leftovers.badge.in_trash"), color: SpaceGuardTheme.alertCoral)
                             }
                             FreshPillBadge(
-                                title: group.confidence.label(isEnglish: isEnglish),
+                                title: localization.text(group.confidence.labelKey),
                                 color: group.confidence == .high ? SpaceGuardTheme.brandTeal : SpaceGuardTheme.warmAmber
                             )
                         }
-                        Text(word("\(group.items.count) 个残留项 · 约 \(formatBytes(group.totalKnownBytes))",
-                                  "\(group.items.count) item(s) · ~\(formatBytes(group.totalKnownBytes))"))
+                        Text(localization.text("leftovers.group.summary", "\(group.items.count)", formatBytes(group.totalKnownBytes)))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
 
                     if controller.phase == .ready {
-                        Button(allSelected ? word("取消本组", "Uncheck") : word("全选本组", "Check All")) {
+                        Button(allSelected ? localization.text("uninstall.action.uncheck_group") : localization.text("uninstall.action.check_group")) {
                             controller.setGroupSelected(group, isSelected: !allSelected)
                         }
                         .buttonStyle(.borderless)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(SpaceGuardTheme.brandTeal)
 
-                        Button(word("加入忽略", "Ignore")) {
+                        Button(localization.text("leftovers.action.ignore")) {
                             controller.ignoreGroup(group)
                         }
                         .buttonStyle(.bordered)
@@ -704,7 +705,7 @@ struct AppLeftoverCleanupPage: View {
                                 Text(verbatim: item.displayName)
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
-                                Text(verbatim: item.locationLabel)
+                                Text(verbatim: localization.resolve(item.locationMessage))
                                     .font(.caption2)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
@@ -712,7 +713,7 @@ struct AppLeftoverCleanupPage: View {
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Text(verbatim: item.allocatedBytes.map(formatBytes)
-                                     ?? (controller.isCalculatingSizes ? word("计算中…", "Sizing…") : word("未知", "Unknown")))
+                                     ?? (controller.isCalculatingSizes ? localization.text("common.sizing") : localization.text("common.unknown")))
                                     .font(.caption.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
                             }
@@ -723,12 +724,11 @@ struct AppLeftoverCleanupPage: View {
                                 .truncationMode(.middle)
                                 .help(item.path)
                             HStack(spacing: 8) {
-                                Text(verbatim: item.reason)
+                                Text(verbatim: localization.resolve(item.reasonMessage))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                                 if let mod = item.modifiedAt {
-                                    Text(word("· 更新于 \(mod.formatted(date: .abbreviated, time: .omitted))",
-                                              "· Modified \(mod.formatted(date: .abbreviated, time: .omitted))"))
+                                    Text(localization.text("common.modified_at", mod.formatted(date: .abbreviated, time: .omitted)))
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }
@@ -743,7 +743,7 @@ struct AppLeftoverCleanupPage: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .help(word("在访达中显示", "Reveal in Finder"))
+                        .help(localization.text("common.reveal_in_finder"))
                     }
                     if item.id != group.items.last?.id {
                         Divider().opacity(0.3)
@@ -763,19 +763,18 @@ struct AppLeftoverCleanupPage: View {
         ) {
             if controller.phase == .confirming {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(word("确认清理这 \(count) 项软件残留？", "Confirm removing \(count) leftover item(s)?"))
+                    Text(localization.text("leftovers.confirm.title", "\(count)"))
                         .font(.headline)
-                    Text(word("预计释放 \(formatBytes(bytes))。所有文件将直接移入系统废纸篓（可在系统废纸篓中找回），不提供应用内撤销。",
-                              "Estimated ~\(formatBytes(bytes)). Items will move directly to macOS Trash."))
+                    Text(localization.text("leftovers.confirm.body", formatBytes(bytes)))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                     HStack {
-                        Button(word("取消", "Cancel")) {
+                        Button(localization.text("common.cancel")) {
                             controller.cancelConfirmation()
                         }
                         .buttonStyle(.bordered)
                         Spacer()
-                        Button(word("确认移入废纸篓", "Move to Trash"), role: .destructive) {
+                        Button(localization.text("common.confirm_move_to_trash"), role: .destructive) {
                             controller.confirmCleanSelected()
                         }
                         .buttonStyle(.borderedProminent)
@@ -785,12 +784,10 @@ struct AppLeftoverCleanupPage: View {
             } else {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("已选 \(count) 项残留 · 预计清理 \(formatBytes(bytes))",
-                                  "\(count) selected · ~\(formatBytes(bytes))"))
+                        Text(localization.text("leftovers.footer.summary", "\(count)", formatBytes(bytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        Text(word("高置信残留已默认勾选；疑似残留默认不选，请按需勾选或加入忽略名单。",
-                                  "High-confidence items are pre-selected; review-needed items stay unchecked by default."))
+                        Text(localization.text("leftovers.footer.hint"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -798,7 +795,7 @@ struct AppLeftoverCleanupPage: View {
                     Button(role: .destructive) {
                         controller.requestCleanConfirmation()
                     } label: {
-                        Label(word("清理已选残留", "Clean Leftovers"), systemImage: "trash.fill")
+                        Label(localization.text("leftovers.action.clean_selected"), systemImage: "trash.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(SpaceGuardTheme.alertCoral)
@@ -821,15 +818,14 @@ struct AppLeftoverCleanupPage: View {
                         iconSize: 19
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("残留清理完成", "Leftover Cleanup Complete"))
+                        Text(localization.text("leftovers.report.title"))
                             .font(.headline)
-                        Text(word("已移入废纸篓 \(report.movedCount)/\(report.results.count) 项 · 清理约 \(formatBytes(report.cleanedBytes))",
-                                  "Moved \(report.movedCount)/\(report.results.count) item(s) · ~\(formatBytes(report.cleanedBytes))"))
+                        Text(localization.text("leftovers.report.summary", "\(report.movedCount)", "\(report.results.count)", formatBytes(report.cleanedBytes)))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(word("返回列表", "Back to List")) {
+                    Button(localization.text("common.back_to_list")) {
                         controller.dismissReport()
                     }
                     .buttonStyle(.borderedProminent)
@@ -847,7 +843,7 @@ struct AppLeftoverCleanupPage: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(verbatim: outcome.displayName).font(.callout.weight(.medium))
                                     Text(verbatim: outcome.path).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                    Text(verbatim: outcome.message)
+                                    Text(verbatim: localization.resolve(outcome.message))
                                         .font(.caption2)
                                         .foregroundStyle(outcome.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral)
                                 }
@@ -867,24 +863,24 @@ struct AppLeftoverCleanupPage: View {
         let keys = Array(controller.ignoreStore.ignoredKeys).sorted()
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(word("残留扫描忽略名单", "Leftover Ignore List"))
+                Text(localization.text("leftovers.ignore_sheet.title"))
                     .font(.headline)
                 Spacer()
                 if !keys.isEmpty {
-                    Button(word("全部恢复", "Reset All")) {
+                    Button(localization.text("leftovers.ignore_sheet.reset_all")) {
                         controller.ignoreStore.clearAll()
                         controller.scan()
                     }
                     .controlSize(.small)
                 }
-                Button(word("关闭", "Close")) {
+                Button(localization.text("leftovers.ignore_sheet.close")) {
                     showIgnoreSheet = false
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(SpaceGuardTheme.brandTeal)
             }
             if keys.isEmpty {
-                Text(word("暂无被忽略的残留分组。", "No ignored leftover groups."))
+                Text(localization.text("leftovers.ignore_sheet.empty"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 20)
@@ -893,7 +889,7 @@ struct AppLeftoverCleanupPage: View {
                     HStack {
                         Text(verbatim: key).font(.callout.monospaced())
                         Spacer()
-                        Button(word("恢复扫描", "Restore")) {
+                        Button(localization.text("leftovers.ignore_sheet.restore")) {
                             controller.ignoreStore.remove(key)
                             controller.scan()
                         }
@@ -908,9 +904,5 @@ struct AppLeftoverCleanupPage: View {
 
     private func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
-    }
-
-    private func word(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
     }
 }

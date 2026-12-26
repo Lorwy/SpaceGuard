@@ -54,7 +54,11 @@ struct SpaceGuardApp: App {
         Window(shellState.localization.text("app.name"), id: Self.mainWindowID) {
             SpaceGuardLaunchSceneView(shellState: shellState)
         }
-        .defaultSize(width: 1080, height: 740)
+        .defaultSize(
+            width: MainWindowView.defaultWindowWidth,
+            height: MainWindowView.defaultWindowHeight
+        )
+        .windowResizability(.contentMinSize)
 
         MenuBarExtra {
             MenuBarSentinelView(shellState: shellState)

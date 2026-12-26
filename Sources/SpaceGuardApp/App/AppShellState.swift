@@ -4,10 +4,11 @@ import Observation
 import SpaceGuardCore
 import SwiftUI
 
-/// SpaceGuard 1.0 主窗口 5 大核心导航视图。
+/// SpaceGuard 1.0 主窗口 6 大核心导航视图。
 enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     case overview
     case growth
+    case reclaim
     case uninstall
     case leftovers
     case clean
@@ -17,27 +18,15 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     /// 1.0 侧边栏展示顺序（保留别名以兼容已有测试）。
     static let v1SidebarDestinations: [AppDestination] = allCases
 
-    /// 1.0 侧边栏展示标题。
-    func v1DisplayTitle(isEnglish: Bool) -> String {
-        switch self {
-        case .overview:
-            return isEnglish ? "Overview" : "总览"
-        case .growth:
-            return isEnglish ? "Burst Radar" : "暴增雷达"
-        case .uninstall:
-            return isEnglish ? "App Uninstaller" : "软件卸载"
-        case .leftovers:
-            return isEnglish ? "App Leftovers" : "残留清理"
-        case .clean:
-            return isEnglish ? "Dev Tools & CLI" : "开发环境"
-        }
-    }
+    /// 1.0 侧边栏展示标题键（统一由 `Localizable.xcstrings` 提供）。
+    var sidebarTitleKey: String { "sidebar.nav.\(rawValue)" }
 
     /// 1.0 侧边栏图标。
     var v1SymbolName: String {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .growth: return "waveform.path.ecg"
+        case .reclaim: return "externaldrive.badge.minus"
         case .uninstall: return "trash.slash"
         case .leftovers: return "sparkles.rectangle.stack"
         case .clean: return "terminal"

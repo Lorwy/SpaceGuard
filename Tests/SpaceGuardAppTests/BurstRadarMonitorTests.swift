@@ -119,7 +119,7 @@ final class BurstRadarMonitorTests: XCTestCase {
     func testV1SidebarDestinationsIncludeFiveCorePages() {
         XCTAssertEqual(
             AppDestination.v1SidebarDestinations,
-            [.overview, .growth, .uninstall, .leftovers, .clean]
+            [.overview, .growth, .reclaim, .uninstall, .leftovers, .clean]
         )
     }
 
@@ -195,6 +195,302 @@ final class BurstRadarMonitorTests: XCTestCase {
         if let ratio = live.cpuUsageRatio {
             XCTAssertGreaterThanOrEqual(ratio, 0.0)
             XCTAssertLessThanOrEqual(ratio, 1.0)
+        }
+    }
+
+    func testMergeAndPruneDirtyBranchesCollapsesNestedAndSiblingBurstsToAvoidFullRescan() {
+        // 同一父目录下突发 80 个第 5 层子目录变更时，自动收敛到第 4 层父目录而非回退整卷重扫
+        let siblingBurst = (0..<80).map { "Users/lorwy/Library/Caches/App\($0)" }
+        let collapsed = BurstRadarMonitorSession.mergeAndPruneDirtyBranches(
+            existing: ["Users/lorwy/Downloads/FileA"],
+            incoming: siblingBurst,
+            maxDepth: 5,
+            maxBranches: 48
+        )
+        XCTAssertEqual(collapsed, [
+            "Users/lorwy/Downloads/FileA",
+            "Users/lorwy/Library/Caches"
+        ])
+
+        // 若分布在超过上限（48）个互不相关的 2 层目录，则安全返回 nil 触发整卷重扫
+        let wideBurst = (0..<60).map { "Top\($0)/Sub\($0)/Leaf" }
+        let overflowed = BurstRadarMonitorSession.mergeAndPruneDirtyBranches(
+            existing: [],
+            incoming: wideBurst,
+            maxDepth: 5,
+            maxBranches: 48
+        )
+        XCTAssertNil(overflowed)
+    }
+
+    func testEvaluateCompactChangesBoundedTopUsageMatchesExactTop120Order() {
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t1 = Date(timeIntervalSince1970: 1_765_000_000)
+        var dirs: [String: Int64] = [:]
+        // 构造 500 个目录，包含同字节数并列项以验证字典序稳定性
+        for idx in 0..<500 {
+            dirs[String(format: "Users/lorwy/Dir%03d", idx)] = Int64((idx % 200) + 1) * 1_000_000
+        }
+        let snapshot = CompactVolumeSnapshot(
+            volumeUUID: UUID(),
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t1,
+            finishedAt: t1,
+            rootObservedBytes: 100_000_000_000,
+            directoryBytes: dirs,
+            visitedEntries: 500
+        )
+
+        let summary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: snapshot,
+            baseline: snapshot,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+        XCTAssertEqual(summary.topUsage.count, 120)
+
+        let expectedTop120 = dirs.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key.utf8.lexicographicallyPrecedes(rhs.key.utf8)
+        }.prefix(120).map(\.key)
+        XCTAssertEqual(summary.topUsage.map(\.relativePath), expectedTop120)
+    }
+
+    func testAcknowledgeKnownAndDeletedRemovesFromListAndAlertsAndReappearsOnFutureGrowth() {
+        let store = InMemoryRadarPreferencesStore()
+        let prefs = RadarPreferences(store: store)
+        prefs.burstThresholdMB = 100
+        let session = BurstRadarMonitorSession(preferences: prefs, supportURL: nil)
+        session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+
+        let volUUID = UUID()
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+
+        func snapshot(at offset: TimeInterval, dirs: [String: Int64], rootBytes: Int64) -> CompactVolumeSnapshot {
+            CompactVolumeSnapshot(
+                volumeUUID: volUUID,
+                rootIdentity: rootID,
+                rootPath: VolumeScanTarget.startupData,
+                depth: 5,
+                startedAt: t0.addingTimeInterval(offset),
+                finishedAt: t0.addingTimeInterval(offset),
+                rootObservedBytes: rootBytes,
+                directoryBytes: dirs,
+                visitedEntries: dirs.count
+            )
+        }
+
+        // 1. 建立初始基线
+        let base = snapshot(
+            at: 0,
+            dirs: [
+                "Users/lorwy": 100_000_000,
+                "Users/lorwy/Caches": 100_000_000,
+                "Users/lorwy/Caches/BigApp": 100_000_000,
+                "Users/lorwy/Caches/Sibling": 0
+            ],
+            rootBytes: 100_000_000
+        )
+        session.applyScannedSnapshot(base, isBaseline: true, rootPath: VolumeScanTarget.startupData)
+        XCTAssertEqual(session.summary?.items.count, 0)
+
+        // 2. BigApp 暴增 +150 MB，Sibling 增长 +30 MB
+        let burst1 = snapshot(
+            at: 10,
+            dirs: [
+                "Users/lorwy": 280_000_000,
+                "Users/lorwy/Caches": 280_000_000,
+                "Users/lorwy/Caches/BigApp": 250_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 280_000_000
+        )
+        session.applyScannedSnapshot(burst1, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        XCTAssertTrue(session.summary?.burstAlerts.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) == true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
+
+        // 3. 将 BigApp 标为「已知」：BigApp 立即从榜单与告警记录消失；且祖先链不重复刷屏，仅保留同级未确认的 Sibling (+30 MB)
+        session.acknowledgeDirectory(relativePath: "Users/lorwy/Caches/BigApp", kind: .known)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+        XCTAssertFalse(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }))
+        XCTAssertEqual(session.summary?.items.map(\.relativePath), ["Users/lorwy/Caches/Sibling"])
+        XCTAssertEqual(session.summary?.items.first?.deltaBytes, 30_000_000)
+        XCTAssertEqual(session.summary?.burstAlerts.count, 0)
+
+        // 4. 随后 BigApp 再次暴增 +120 MB（达到 370 MB）-> 必须重新出现在榜单并再次写入告警记录！
+        let burst2 = snapshot(
+            at: 20,
+            dirs: [
+                "Users/lorwy": 400_000_000,
+                "Users/lorwy/Caches": 400_000_000,
+                "Users/lorwy/Caches/BigApp": 370_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 400_000_000
+        )
+        session.applyScannedSnapshot(burst2, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        let bigAppReappeared = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(bigAppReappeared?.deltaBytes, 120_000_000)
+        XCTAssertEqual(bigAppReappeared?.isBurstAlert, true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" && $0.deltaBytes == 120_000_000 }))
+
+        // 5. 用户去删除 BigApp 文件后标为「已删」，随后扫描测到 BigApp 降至 50 MB -> 水位自动下调至 50 MB 且保持隐藏
+        session.acknowledgeDirectory(relativePath: "Users/lorwy/Caches/BigApp", kind: .deleted)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+        let afterDelete = snapshot(
+            at: 30,
+            dirs: [
+                "Users/lorwy": 80_000_000,
+                "Users/lorwy/Caches": 80_000_000,
+                "Users/lorwy/Caches/BigApp": 50_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 80_000_000
+        )
+        session.applyScannedSnapshot(afterDelete, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        XCTAssertEqual(session.acknowledgedBaselineByPath["Users/lorwy/Caches/BigApp"], 50_000_000)
+        XCTAssertFalse(session.summary?.items.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" }) ?? true)
+
+        // 6. 删除之后 BigApp 又长了 +110 MB（从 50 MB 涨到 160 MB）-> 即使低于之前 370 MB 历史峰值，仍立刻重新出现并报警！
+        let burstAfterDelete = snapshot(
+            at: 40,
+            dirs: [
+                "Users/lorwy": 190_000_000,
+                "Users/lorwy/Caches": 190_000_000,
+                "Users/lorwy/Caches/BigApp": 160_000_000,
+                "Users/lorwy/Caches/Sibling": 30_000_000
+            ],
+            rootBytes: 190_000_000
+        )
+        session.applyScannedSnapshot(burstAfterDelete, isBaseline: false, rootPath: VolumeScanTarget.startupData)
+        let regrown = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(regrown?.deltaBytes, 110_000_000)
+        XCTAssertEqual(regrown?.isBurstAlert, true)
+        XCTAssertTrue(session.alertTimeline.contains(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" && $0.deltaBytes == 110_000_000 }))
+
+        // 7. 清除所有标记后，恢复按初始基线（100 MB）对比：160 - 100 = +60 MB
+        session.clearAcknowledgments()
+        XCTAssertEqual(session.acknowledgedDirectoryCount, 0)
+        let restored = session.summary?.items.first(where: { $0.relativePath == "Users/lorwy/Caches/BigApp" })
+        XCTAssertEqual(restored?.deltaBytes, 60_000_000)
+    }
+
+    func testEvaluateCompactChangesDeduplicatesRedundantAncestorChainAndPreservesDirectParentGrowth() {
+        let volUUID = UUID()
+        let rootID = FileIdentity(volumeID: 1, fileID: 2)
+        let t1 = Date(timeIntervalSince1970: 1_765_000_000)
+        let t2 = t1.addingTimeInterval(30)
+
+        let baseline = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t1,
+            finishedAt: t1,
+            rootObservedBytes: 1_000_000_000,
+            directoryBytes: [
+                "Users": 1_000_000_000,
+                "Users/lorwy": 1_000_000_000,
+                "Users/lorwy/Code": 800_000_000,
+                "Users/lorwy/Code/github_projects": 800_000_000,
+                "Users/lorwy/Code/github_projects/other": 100_000_000,
+                "Users/lorwy/Downloads": 200_000_000
+            ],
+            visitedEntries: 100
+        )
+
+        // 场景 A：第 5 层 other 暴增 +500 MB，所有上层祖先同步 +500 MB；
+        // 同时 Downloads (L3) 直接写入了一个 +150 MB 文件（无 L4 子目录变化）。
+        let current = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t2,
+            finishedAt: t2,
+            rootObservedBytes: 1_650_000_000,
+            directoryBytes: [
+                "Users": 1_650_000_000,
+                "Users/lorwy": 1_650_000_000,
+                "Users/lorwy/Code": 1_300_000_000,
+                "Users/lorwy/Code/github_projects": 1_300_000_000,
+                "Users/lorwy/Code/github_projects/other": 600_000_000,
+                "Users/lorwy/Downloads": 350_000_000
+            ],
+            visitedEntries: 150
+        )
+
+        let summary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: current,
+            baseline: baseline,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+
+        // 应当只展示最深层的两个真实根因目录，彻底消除 /Users、/Users/lorwy、/Users/lorwy/Code、/Users/lorwy/Code/github_projects 重复项
+        XCTAssertEqual(summary.items.map(\.relativePath), [
+            "Users/lorwy/Code/github_projects/other",
+            "Users/lorwy/Downloads"
+        ])
+        XCTAssertEqual(summary.items[0].deltaBytes, 500_000_000)
+        XCTAssertEqual(summary.items[1].deltaBytes, 150_000_000)
+        XCTAssertEqual(summary.burstAlerts.count, 2)
+
+        // 场景 B：若父目录自身有独立直属增长（+200 MB）且子目录也增长（+300 MB），两者均保留且父目录只计未解释的直属增量 (+200 MB)
+        let mixedCurrent = CompactVolumeSnapshot(
+            volumeUUID: volUUID,
+            rootIdentity: rootID,
+            rootPath: VolumeScanTarget.startupData,
+            depth: 5,
+            startedAt: t2,
+            finishedAt: t2,
+            rootObservedBytes: 1_500_000_000,
+            directoryBytes: [
+                "Users": 1_500_000_000,
+                "Users/lorwy": 1_500_000_000,
+                "Users/lorwy/Code": 1_300_000_000,
+                "Users/lorwy/Code/github_projects": 1_300_000_000,
+                "Users/lorwy/Code/github_projects/other": 400_000_000,
+                "Users/lorwy/Downloads": 200_000_000
+            ],
+            visitedEntries: 150
+        )
+        let mixedSummary = BurstRadarMonitorSession.evaluateCompactChanges(
+            current: mixedCurrent,
+            baseline: baseline,
+            thresholdBytes: 100_000_000,
+            rootPath: VolumeScanTarget.startupData
+        )
+        XCTAssertEqual(mixedSummary.items.map(\.relativePath), [
+            "Users/lorwy/Code/github_projects/other",
+            "Users/lorwy/Code/github_projects"
+        ])
+        XCTAssertEqual(mixedSummary.items[0].deltaBytes, 300_000_000)
+        XCTAssertEqual(mixedSummary.items[1].deltaBytes, 200_000_000)
+    }
+
+    func testEnglishLocalizationContainsNoChineseLeakageAcrossRadarAndDenylist() {
+        let catalog = LocalizedCatalog.load()
+        let session = BurstRadarMonitorSession(supportURL: nil)
+        XCTAssertEqual(catalog.resolve(session.targetDisplayLabelMessage, localeIdentifier: "en"), "No Volume Selected")
+        session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+        XCTAssertEqual(catalog.resolve(session.targetDisplayLabelMessage, localeIdentifier: "en"), "Startup · Data (/)")
+        XCTAssertEqual(catalog.resolve(session.targetDisplayLabelMessage, localeIdentifier: "zh-Hans"), "启动盘 · 数据卷 (/)")
+        XCTAssertEqual(
+            catalog.string(forKey: "radar.error.no_local_volume", localeIdentifier: "en"),
+            "No available local volume found"
+        )
+
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/testuser")
+        if let hit = denylist.match(path: "/Users/testuser/.ssh", isDirectory: true) {
+            let enReason = catalog.resolve(hit.message, localeIdentifier: "en")
+            XCTAssertFalse(enReason.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }, "英文 Denylist 原因不应含中文: \(enReason)")
+        } else {
+            XCTFail("期望命中 ~/.ssh Denylist")
         }
     }
 }

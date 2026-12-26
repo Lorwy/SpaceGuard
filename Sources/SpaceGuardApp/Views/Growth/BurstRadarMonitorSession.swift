@@ -102,13 +102,19 @@ final class BurstRadarMonitorSession {
         case monitoring
         case scanningDelta
         case paused
-        case failed(String)
+        case failed(LocalizedMessage)
     }
 
     enum ScanMode: Equatable, Sendable {
         case fullBaseline
         case fullRescan
         case incremental(branchCount: Int)
+    }
+
+    /// 用户对暴增目录的标记类型（已知忽略本次增长 / 已手动删除需刷新低水位）。
+    enum AcknowledgeKind: Equatable, Sendable {
+        case known
+        case deleted
     }
 
     typealias CompactScanCapture = @Sendable (VolumeScanTarget, Int, @escaping @Sendable (Int) -> Void) async throws -> CompactVolumeSnapshot
@@ -124,6 +130,8 @@ final class BurstRadarMonitorSession {
     private(set) var latestSnapshot: CompactVolumeSnapshot?
     private(set) var summary: BurstRadarComparisonSummary?
     private(set) var alertTimeline: [BurstAlertRecord] = []
+    /// 用户标记为「已知」或「已删」的目录基线水位（相对路径 -> 已确认字节数）；目录缩小后会自动下调水位，后续再度增长时重新出现。
+    private(set) var acknowledgedBaselineByPath: [String: Int64] = [:]
     private(set) var hotDirectories: [HotWriteDirectory] = []
     private(set) var pendingChangeDetected: Bool = false
     private(set) var eventGapOccurred: Bool = false
@@ -132,7 +140,7 @@ final class BurstRadarMonitorSession {
     /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，绝不与其他前台重负载程序抢 CPU。
     private(set) var deferredDueToHighLoad: Bool = false
     private(set) var lastSystemCPUPercent: Int?
-    private(set) var deferReason: String?
+    private(set) var deferReasonMessage: LocalizedMessage?
 
     @ObservationIgnored private let supportURL: URL?
     @ObservationIgnored private let captureScan: CompactScanCapture
@@ -155,19 +163,37 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
 
+    /// 雷达监控常驻快照追踪的深层（≥3 层）目录最小体积（32 KiB），裁掉海量微小空目录以降低常驻内存。
+    private static let defaultMinTrackedDirectoryBytes: Int64 = 32_768
+
     init(
         preferences: RadarPreferences = RadarPreferences(),
         supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-        debounceSeconds: Duration = .seconds(6),
-        minIncrementalCooldownSeconds: Duration = .seconds(10),
-        minFullRescanCooldownSeconds: Duration = .seconds(60),
+        debounceSeconds: Duration = .seconds(8),
+        minIncrementalCooldownSeconds: Duration = .seconds(15),
+        minFullRescanCooldownSeconds: Duration = .seconds(180),
         highLoadRetryInterval: Duration = .seconds(6),
         systemLoadMonitor: any SystemLoadSampling = SystemLoadMonitor.shared,
         captureScan: @escaping CompactScanCapture = { target, depth, progress in
-            try await BurstVolumeScanner.capture(target, depth: depth, maxConcurrency: 2, throttled: true, progress: progress)
+            try await BurstVolumeScanner.capture(
+                target,
+                depth: depth,
+                maxConcurrency: 2,
+                throttled: true,
+                minTrackedDirectoryBytes: BurstRadarMonitorSession.defaultMinTrackedDirectoryBytes,
+                progress: progress
+            )
         },
         captureIncrementalScan: @escaping IncrementalScanCapture = { target, previous, branches, progress in
-            try await BurstVolumeScanner.captureIncremental(target, previous: previous, dirtyBranches: branches, maxConcurrency: 2, throttled: true, progress: progress)
+            try await BurstVolumeScanner.captureIncremental(
+                target,
+                previous: previous,
+                dirtyBranches: branches,
+                maxConcurrency: 2,
+                throttled: true,
+                minTrackedDirectoryBytes: BurstRadarMonitorSession.defaultMinTrackedDirectoryBytes,
+                progress: progress
+            )
         }
     ) {
         self.preferences = preferences
@@ -195,18 +221,25 @@ final class BurstRadarMonitorSession {
         phase == .buildingBaseline || phase == .scanningDelta
     }
 
+    /// 当前会话已标记（已知 / 已删）的目录数量。
+    var acknowledgedDirectoryCount: Int {
+        acknowledgedBaselineByPath.count
+    }
+
     /// 设置页中的层级与当前监控基线层级不一致时提示用户可一键按新层级重建基线。
     var hasPendingDepthChange: Bool {
         isRunning && activeDepth != preferences.maxDepth
     }
 
-    /// 供界面展示的友好卷路径（`/System/Volumes/Data` 显示为 `启动盘 (/)`）。
-    var targetDisplayLabel: String {
-        guard let target else { return "未选择卷" }
-        if target.rootPath == VolumeScanTarget.startupData {
-            return "启动盘 · 数据卷 (/)"
+    /// 供界面展示的友好卷路径结构化国际化消息。
+    var targetDisplayLabelMessage: LocalizedMessage {
+        guard let target else {
+            return LocalizedMessage(key: "radar.volume.none", fallback: "未选择卷")
         }
-        return target.rootPath
+        if target.rootPath == VolumeScanTarget.startupData {
+            return LocalizedMessage(key: "radar.volume.startup_data", fallback: "启动盘 · 数据卷 (/)")
+        }
+        return .literal(target.rootPath)
     }
 
     /// 自动选择默认启动盘数据卷（若尚未选定目标卷）。
@@ -224,13 +257,20 @@ final class BurstRadarMonitorSession {
             latestSnapshot = nil
             summary = nil
             alertTimeline.removeAll()
+            acknowledgedBaselineByPath.removeAll()
             hotDirectories.removeAll()
             lastAlertDeltaByPath.removeAll()
             eventGapOccurred = false
             phase = .idle
         } catch {
             target = nil
-            phase = .failed("无法选择该卷：\(error.localizedDescription)")
+            phase = .failed(
+                LocalizedMessage(
+                    key: "radar.error.select_volume",
+                    arguments: [error.localizedDescription],
+                    fallback: "无法选择该卷：\(error.localizedDescription)"
+                )
+            )
         }
     }
 
@@ -238,7 +278,7 @@ final class BurstRadarMonitorSession {
     func start() {
         ensureDefaultVolumeSelected()
         guard let target else {
-            phase = .failed("未找到可用的本地卷")
+            phase = .failed(LocalizedMessage(key: "radar.error.no_local_volume", fallback: "未找到可用的本地卷"))
             return
         }
         stopInternal(resetData: true)
@@ -253,7 +293,7 @@ final class BurstRadarMonitorSession {
     func rescanNow() {
         guard isRunning, !isBusyScanning, phase != .paused else { return }
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         if baselineSnapshot == nil {
             triggerFullScan(isBaseline: true)
         } else if !eventGapOccurred, !pendingDirtyBranches.isEmpty, let previous = latestSnapshot {
@@ -286,8 +326,101 @@ final class BurstRadarMonitorSession {
             current: current,
             baseline: baseline,
             thresholdBytes: preferences.burstThresholdBytes,
-            rootPath: target.rootPath
+            rootPath: target.rootPath,
+            acknowledgedBaselines: acknowledgedBaselineByPath
         )
+    }
+
+    /// 将指定暴增/增长目录标记为「已知」或「已删」：
+    /// - 立即把该目录的当前体积吸收为新基准水位，并同步扣减其祖先链中由该目录贡献的已知增量，从榜单与告警记录中移除；
+    /// - 若目录之后再次增长（超出新水位），将自动重新出现在榜单并在达到阈值时再次告警；
+    /// - 若标记为「已删」，还会立即触发该单分支的局部增量复扫，把水位自动下调至删除后的真实低值。
+    func acknowledgeDirectory(relativePath: String, kind: AcknowledgeKind) {
+        let normalized = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalized.isEmpty else { return }
+
+        if let current = latestSnapshot, let baseline = baselineSnapshot {
+            let currentBytes = current.directoryBytes[normalized] ?? 0
+            let priorBytes = acknowledgedBaselineByPath[normalized] ?? baseline.directoryBytes[normalized] ?? 0
+            let absorbedDelta = max(0, currentBytes - priorBytes)
+
+            acknowledgedBaselineByPath[normalized] = currentBytes
+
+            // 若标记的是父目录，同时把其当前所有增长中的子目录也吸收到最新水位，避免子目录继续滞留刷屏
+            let childPrefix = normalized + "/"
+            for (path, bytes) in current.directoryBytes where path.hasPrefix(childPrefix) {
+                let childPrior = acknowledgedBaselineByPath[path] ?? baseline.directoryBytes[path] ?? 0
+                if bytes > childPrior {
+                    acknowledgedBaselineByPath[path] = bytes
+                }
+            }
+
+            // 将本次已确认的增量同步吸收到祖先链（仅扣减该目录贡献的增量，保留同级兄弟目录的未确认增长）
+            if absorbedDelta > 0 {
+                var ancestor = normalized
+                while let slash = ancestor.lastIndex(of: "/") {
+                    ancestor = String(ancestor[..<slash])
+                    if let ancestorCurrent = current.directoryBytes[ancestor] {
+                        let ancestorPrior = acknowledgedBaselineByPath[ancestor]
+                            ?? baseline.directoryBytes[ancestor]
+                            ?? 0
+                        let nextWatermark = min(ancestorCurrent, Self.clampedAdd(ancestorPrior, absorbedDelta))
+                        acknowledgedBaselineByPath[ancestor] = max(ancestorPrior, nextWatermark)
+                    }
+                }
+            }
+
+            if let target {
+                summary = Self.evaluateCompactChanges(
+                    current: current,
+                    baseline: baseline,
+                    thresholdBytes: preferences.burstThresholdBytes,
+                    rootPath: target.rootPath,
+                    acknowledgedBaselines: acknowledgedBaselineByPath
+                )
+            }
+        } else {
+            acknowledgedBaselineByPath[normalized] = 0
+        }
+
+        // 从告警记录与去重水位中移除该目录、其子目录，以及已不再超过阈值的祖先记录
+        let remainingAlerts = Set(summary?.burstAlerts.map(\.relativePath) ?? [])
+        let childPrefix = normalized + "/"
+        let ancestorPaths = Self.ancestorPaths(of: normalized)
+        alertTimeline.removeAll { record in
+            if record.relativePath == normalized || record.relativePath.hasPrefix(childPrefix) {
+                return true
+            }
+            if ancestorPaths.contains(record.relativePath), !remainingAlerts.contains(record.relativePath) {
+                return true
+            }
+            return false
+        }
+        lastAlertDeltaByPath = lastAlertDeltaByPath.filter { key, _ in
+            if key == normalized || key.hasPrefix(childPrefix) { return false }
+            if ancestorPaths.contains(key), !remainingAlerts.contains(key) { return false }
+            return true
+        }
+
+        // 标记为「已删」时，若雷达正在运行则立即触发该单分支的局部增量复扫，把水位精确下调至删除后的真实体积
+        if kind == .deleted, isRunning, phase != .paused {
+            if !isBusyScanning, let previous = latestSnapshot {
+                triggerIncrementalScan(previous: previous, dirtyBranches: [normalized])
+            } else {
+                pendingDirtyBranches.insert(normalized)
+                pendingChangeDetected = true
+                let now = ContinuousClock.now
+                if firstDirtyAt == nil { firstDirtyAt = now }
+                lastDirtyAt = now
+            }
+        }
+    }
+
+    /// 清除所有「已知 / 已删」标记，恢复按本次监控原始基线对比全部目录。
+    func clearAcknowledgments() {
+        guard !acknowledgedBaselineByPath.isEmpty else { return }
+        acknowledgedBaselineByPath.removeAll()
+        refreshThresholdClassification()
     }
 
     func pause() {
@@ -336,68 +469,166 @@ final class BurstRadarMonitorSession {
         return rootPath + "/" + relativePath
     }
 
-    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、渲染条目有界封顶）。
+    /// 合并并去重待增量复扫的脏分支：
+    /// 1) 先在 `maxDepth` 层做祖先/后代嵌套去重；
+    /// 2) 若仍超过 `maxBranches`（默认 48），逐级向父目录归并（最低到第 2 层）再重新去重，
+    ///    将同父目录下的突发高频写入收敛为极少数局部增量分支，避免误触发整卷重扫导致内存波峰；
+    /// 3) 归并至第 2 层仍超过上限时返回 `nil`，由调用方回退整卷安全复扫。
+    static func mergeAndPruneDirtyBranches(
+        existing: Set<String>,
+        incoming: some Sequence<String>,
+        maxDepth: Int,
+        maxBranches: Int = 48
+    ) -> Set<String>? {
+        var combined = existing
+        for path in incoming {
+            combined.insert(path)
+        }
+        guard !combined.isEmpty else { return [] }
+        var currentDepth = max(1, maxDepth)
+        var pruned = BurstVolumeScanner.pruneNestedBranches(combined, maxDepth: currentDepth)
+        while pruned.count > maxBranches && currentDepth > 2 {
+            currentDepth -= 1
+            pruned = BurstVolumeScanner.pruneNestedBranches(Set(pruned), maxDepth: currentDepth)
+        }
+        guard pruned.count <= maxBranches else { return nil }
+        return Set(pruned)
+    }
+
+    /// 水位自动下调（Low-Water Mark Ratchet）：
+    /// 当已标记目录（例如用户手动删除文件后）实际体积缩小或消失时，自动将已确认水位下调至最新低值，
+    /// 这样后续只要该目录再次出现新增写入，便能立刻重新捕获并报警。
+    static func ratchetAcknowledgedBaselines(
+        _ acknowledged: inout [String: Int64],
+        snapshot: CompactVolumeSnapshot
+    ) {
+        guard !acknowledged.isEmpty else { return }
+        for (path, watermark) in acknowledged {
+            let liveBytes = snapshot.directoryBytes[path] ?? 0
+            if liveBytes < watermark {
+                acknowledged[path] = liveBytes
+            }
+        }
+    }
+
+    /// 对比紧凑目录快照，输出暴增目录排行榜与当前大目录排行（内存占用低、Top-120 有界筛选、渲染条目有界封顶、支持已确认目录水位过滤）。
     static func evaluateCompactChanges(
         current: CompactVolumeSnapshot,
         baseline: CompactVolumeSnapshot,
         thresholdBytes: Int64,
-        rootPath: String
+        rootPath: String,
+        acknowledgedBaselines: [String: Int64] = [:]
     ) -> BurstRadarComparisonSummary {
         let rootNetBytes = current.rootObservedBytes - baseline.rootObservedBytes
+        let topUsageLimit = 120
 
-        var changedItems: [BurstDirectoryItem] = []
+        struct RawGrowthEntry {
+            let relativePath: String
+            let depth: Int
+            let deltaBytes: Int64
+            let currentBytes: Int64
+            let isNewDirectory: Bool
+        }
+
+        var rawGrowthByPath: [String: RawGrowthEntry] = [:]
         var usageItems: [TopDirectoryUsage] = []
-        usageItems.reserveCapacity(min(current.directoryBytes.count, 512))
+        usageItems.reserveCapacity(topUsageLimit * 2 + 1)
+        var minTopUsageBytes: Int64 = 0
+
+        let sortUsage: (TopDirectoryUsage, TopDirectoryUsage) -> Bool = { lhs, rhs in
+            if lhs.observedBytes != rhs.observedBytes { return lhs.observedBytes > rhs.observedBytes }
+            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        }
 
         for (relativePath, observedBytes) in current.directoryBytes where !relativePath.isEmpty {
             let depth = 1 + relativePath.utf8.count(where: { $0 == 47 })
             guard depth <= current.depth else { continue }
-            let displayPath = formatDisplayPath(relativePath: relativePath, rootPath: rootPath)
 
-            if observedBytes > 0 {
+            if observedBytes > 0 && (usageItems.count < topUsageLimit || observedBytes >= minTopUsageBytes) {
                 usageItems.append(
                     TopDirectoryUsage(
                         id: relativePath,
                         relativePath: relativePath,
-                        displayPath: displayPath,
+                        displayPath: formatDisplayPath(relativePath: relativePath, rootPath: rootPath),
                         depth: depth,
                         observedBytes: observedBytes,
                         isDirectory: true
                     )
                 )
+                if usageItems.count >= topUsageLimit * 2 {
+                    usageItems.sort(by: sortUsage)
+                    usageItems.removeSubrange(topUsageLimit...)
+                    minTopUsageBytes = usageItems.last?.observedBytes ?? 0
+                }
             }
 
-            if let priorBytes = baseline.directoryBytes[relativePath] {
+            let acknowledgedBytes = acknowledgedBaselines[relativePath]
+            let baselineBytes = baseline.directoryBytes[relativePath]
+            if let priorBytes = acknowledgedBytes ?? baselineBytes {
                 let delta = observedBytes - priorBytes
                 guard delta > 0 else { continue }
-                changedItems.append(
-                    BurstDirectoryItem(
-                        id: relativePath,
-                        relativePath: relativePath,
-                        displayPath: displayPath,
-                        depth: depth,
-                        deltaBytes: delta,
-                        currentBytes: observedBytes,
-                        isNewDirectory: false,
-                        isBurstAlert: delta >= thresholdBytes,
-                        isDirectory: true
-                    )
+                let isNew = (baselineBytes == nil && priorBytes == 0)
+                rawGrowthByPath[relativePath] = RawGrowthEntry(
+                    relativePath: relativePath,
+                    depth: depth,
+                    deltaBytes: delta,
+                    currentBytes: observedBytes,
+                    isNewDirectory: isNew
                 )
             } else if observedBytes > 0 {
-                changedItems.append(
-                    BurstDirectoryItem(
-                        id: relativePath,
-                        relativePath: relativePath,
-                        displayPath: displayPath,
-                        depth: depth,
-                        deltaBytes: observedBytes,
-                        currentBytes: observedBytes,
-                        isNewDirectory: true,
-                        isBurstAlert: observedBytes >= thresholdBytes,
-                        isDirectory: true
-                    )
+                rawGrowthByPath[relativePath] = RawGrowthEntry(
+                    relativePath: relativePath,
+                    depth: depth,
+                    deltaBytes: observedBytes,
+                    currentBytes: observedBytes,
+                    isNewDirectory: true
                 )
             }
+        }
+
+        // 根因归属去重（消除祖先链重复刷屏）：
+        // 每个增长目录仅将自身增长量归功给最近的增长祖先；若祖先目录的增长已基本被子目录解释，
+        // 则不再重复列出祖先目录（如 /Users、/Users/xxx），仅展示最深层的真实根因目录。
+        var explainedChildGrowth: [String: Int64] = [:]
+        explainedChildGrowth.reserveCapacity(rawGrowthByPath.count)
+        for (path, entry) in rawGrowthByPath {
+            var cursor = path
+            while let slash = cursor.lastIndex(of: "/") {
+                cursor = String(cursor[..<slash])
+                if rawGrowthByPath[cursor] != nil {
+                    explainedChildGrowth[cursor] = clampedAdd(explainedChildGrowth[cursor] ?? 0, entry.deltaBytes)
+                    break
+                }
+            }
+        }
+
+        var changedItems: [BurstDirectoryItem] = []
+        changedItems.reserveCapacity(rawGrowthByPath.count)
+        for (path, entry) in rawGrowthByPath {
+            let explained = explainedChildGrowth[path] ?? 0
+            let effectiveDelta: Int64
+            if explained > 0 {
+                let residual = entry.deltaBytes - explained
+                let minResidual = max(Int64(65_536), entry.deltaBytes / 20)
+                guard residual >= minResidual else { continue }
+                effectiveDelta = residual
+            } else {
+                effectiveDelta = entry.deltaBytes
+            }
+
+            changedItems.append(
+                BurstDirectoryItem(
+                    id: path,
+                    relativePath: path,
+                    displayPath: formatDisplayPath(relativePath: path, rootPath: rootPath),
+                    depth: entry.depth,
+                    deltaBytes: effectiveDelta,
+                    currentBytes: entry.currentBytes,
+                    isNewDirectory: entry.isNewDirectory,
+                    isBurstAlert: effectiveDelta >= thresholdBytes,
+                    isDirectory: true
+                )
+            )
         }
 
         changedItems.sort { lhs, rhs in
@@ -407,9 +638,9 @@ final class BurstRadarMonitorSession {
             return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
         }
 
-        usageItems.sort { lhs, rhs in
-            if lhs.observedBytes != rhs.observedBytes { return lhs.observedBytes > rhs.observedBytes }
-            return lhs.relativePath.utf8.lexicographicallyPrecedes(rhs.relativePath.utf8)
+        usageItems.sort(by: sortUsage)
+        if usageItems.count > topUsageLimit {
+            usageItems.removeSubrange(topUsageLimit...)
         }
 
         let totalGrowing = changedItems.count
@@ -419,7 +650,7 @@ final class BurstRadarMonitorSession {
             rootNetBytes: rootNetBytes,
             items: Array(changedItems.prefix(BurstRadarComparisonSummary.maxDisplayedItems)),
             totalGrowingCount: totalGrowing,
-            topUsage: Array(usageItems.prefix(120)),
+            topUsage: usageItems,
             scannedDepth: current.depth
         )
     }
@@ -434,7 +665,7 @@ final class BurstRadarMonitorSession {
         scanTask = nil
         pendingChangeDetected = false
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         firstDirtyAt = nil
         lastDirtyAt = nil
         lastHighLoadCheckAt = nil
@@ -448,7 +679,9 @@ final class BurstRadarMonitorSession {
             lastScanElapsedMilliseconds = nil
             hotDirectories.removeAll()
             alertTimeline.removeAll()
+            acknowledgedBaselineByPath.removeAll()
             lastAlertDeltaByPath.removeAll()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -506,15 +739,17 @@ final class BurstRadarMonitorSession {
             if !hotMap.isEmpty {
                 mergeHotPaths(hotMap, rootPath: target.rootPath)
                 if !eventGapOccurred {
-                    for relativePath in hotMap.keys {
-                        if pendingDirtyBranches.count < 64 {
-                            pendingDirtyBranches.insert(relativePath)
-                        } else {
-                            // 脏分支数量超过上限时标记走整卷安全复扫
-                            eventGapOccurred = true
-                            pendingDirtyBranches.removeAll(keepingCapacity: true)
-                            break
-                        }
+                    if let pruned = Self.mergeAndPruneDirtyBranches(
+                        existing: pendingDirtyBranches,
+                        incoming: hotMap.keys,
+                        maxDepth: activeDepth,
+                        maxBranches: 48
+                    ) {
+                        pendingDirtyBranches = pruned
+                    } else {
+                        // 归并至第 2 层仍超过上限时回退整卷安全复扫
+                        eventGapOccurred = true
+                        pendingDirtyBranches.removeAll(keepingCapacity: true)
                     }
                 }
             }
@@ -570,17 +805,17 @@ final class BurstRadarMonitorSession {
         if mustDefer {
             deferredDueToHighLoad = true
             if load.thermalState == .serious || load.thermalState == .critical {
-                deferReason = "设备散热负载较高，已自动错峰等待降温后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.thermal", fallback: "设备散热负载较高，已自动错峰等待降温后再复扫")
             } else if let pct = load.cpuUsagePercent {
-                deferReason = "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.cpu_percent", arguments: ["\(pct)"], fallback: "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫")
             } else {
-                deferReason = "当前系统较忙，已自动错峰等待空闲后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.busy", fallback: "当前系统较忙，已自动错峰等待空闲后再复扫")
             }
             return
         }
 
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
@@ -680,7 +915,13 @@ final class BurstRadarMonitorSession {
                     self.phase = self.isRunning ? .monitoring : .idle
                 } else {
                     self.detachSignals()
-                    self.phase = .failed("局部复扫失败：\(error.localizedDescription)")
+                    self.phase = .failed(
+                        LocalizedMessage(
+                            key: "radar.error.incremental_failed",
+                            arguments: [error.localizedDescription],
+                            fallback: "局部复扫失败：\(error.localizedDescription)"
+                        )
+                    )
                 }
             }
         }
@@ -730,32 +971,61 @@ final class BurstRadarMonitorSession {
                     self.phase = self.isRunning ? .monitoring : .idle
                 } else {
                     self.detachSignals()
-                    self.phase = .failed("扫描失败：\(error.localizedDescription)")
+                    self.phase = .failed(
+                        LocalizedMessage(
+                            key: "radar.error.scan_failed",
+                            arguments: [error.localizedDescription],
+                            fallback: "扫描失败：\(error.localizedDescription)"
+                        )
+                    )
                 }
             }
         }
     }
 
-    private func applyScannedSnapshot(_ snapshot: CompactVolumeSnapshot, isBaseline: Bool, rootPath: String) {
+    /// 应用最新扫描快照（包内公开以供单元测试直接驱动多轮增长、标记与复现流程）。
+    func applyScannedSnapshot(_ snapshot: CompactVolumeSnapshot, isBaseline: Bool, rootPath: String) {
         latestSnapshot = snapshot
         if isBaseline || baselineSnapshot == nil {
             baselineSnapshot = snapshot
+            acknowledgedBaselineByPath.removeAll()
             summary = Self.evaluateCompactChanges(
                 current: snapshot,
                 baseline: snapshot,
                 thresholdBytes: preferences.burstThresholdBytes,
-                rootPath: rootPath
+                rootPath: rootPath,
+                acknowledgedBaselines: acknowledgedBaselineByPath
             )
         } else if let baseline = baselineSnapshot {
+            Self.ratchetAcknowledgedBaselines(&acknowledgedBaselineByPath, snapshot: snapshot)
             let evaluated = Self.evaluateCompactChanges(
                 current: snapshot,
                 baseline: baseline,
                 thresholdBytes: preferences.burstThresholdBytes,
-                rootPath: rootPath
+                rootPath: rootPath,
+                acknowledgedBaselines: acknowledgedBaselineByPath
             )
             summary = evaluated
             recordNewBurstAlerts(from: evaluated)
         }
+    }
+
+    private static func ancestorPaths(of relativePath: String) -> Set<String> {
+        var result = Set<String>()
+        var current = relativePath
+        while let slash = current.lastIndex(of: "/") {
+            current = String(current[..<slash])
+            result.insert(current)
+        }
+        return result
+    }
+
+    private static func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return rhs > 0 ? Int64.max : 0
+        }
+        return sum
     }
 
     private static func milliseconds(from duration: Duration) -> Int {
@@ -786,6 +1056,11 @@ final class BurstRadarMonitorSession {
         }
         if alertTimeline.count > 100 {
             alertTimeline.removeLast(alertTimeline.count - 100)
+        }
+        // 限制历史告警水位字典规模，避免长跑后字典键无限增长
+        if lastAlertDeltaByPath.count > 256 {
+            let activePaths = Set(alertTimeline.map(\.relativePath))
+            lastAlertDeltaByPath = lastAlertDeltaByPath.filter { activePaths.contains($0.key) }
         }
     }
 }

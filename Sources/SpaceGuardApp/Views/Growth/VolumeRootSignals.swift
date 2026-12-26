@@ -212,33 +212,35 @@ final class VolumeRootSignals {
 
     private static let callback: FSEventStreamCallback = { _, context, count, raw, flags, _ in
         guard let context else { return }
-        let inbox = Unmanaged<Inbox>.fromOpaque(context).takeUnretainedValue()
-        guard (0...1_024).contains(count) else { inbox.offer(.gap); return }
-        let paths = raw.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
-        let lost = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
-            kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged |
-            kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)
-        var dirty = false
-        var rolledPaths: [String] = []
-        var left = 128 * 1_024
-        for i in 0..<count {
-            guard flags[i] & lost == 0 else { inbox.offer(.gap); return }
-            if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
-            guard let pointer = paths[i] else { inbox.offer(.gap); return }
-            let length = strnlen(pointer, 4_097)
-            guard length <= 4_096, length <= left else { inbox.offer(.gap); return }
-            left -= length
-            let bytes = UnsafeRawBufferPointer(start: pointer, count: length)
-            if !inbox.privateRoots.contains(where: { $0.excludes(bytes) }) {
-                dirty = true
-                if rolledPaths.count < 128,
-                   let pathText = String(bytes: bytes, encoding: .utf8),
-                   let rolled = VolumeRootSignals.rollUpPath(pathText, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth) {
-                    rolledPaths.append(rolled)
+        autoreleasepool {
+            let inbox = Unmanaged<Inbox>.fromOpaque(context).takeUnretainedValue()
+            guard (0...1_024).contains(count) else { inbox.offer(.gap); return }
+            let paths = raw.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
+            let lost = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
+                kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged |
+                kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)
+            var dirty = false
+            var rolledPaths: [String] = []
+            var left = 128 * 1_024
+            for i in 0..<count {
+                guard flags[i] & lost == 0 else { inbox.offer(.gap); return }
+                if flags[i] & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
+                guard let pointer = paths[i] else { inbox.offer(.gap); return }
+                let length = strnlen(pointer, 4_097)
+                guard length <= 4_096, length <= left else { inbox.offer(.gap); return }
+                left -= length
+                let bytes = UnsafeRawBufferPointer(start: pointer, count: length)
+                if !inbox.privateRoots.contains(where: { $0.excludes(bytes) }) {
+                    dirty = true
+                    if rolledPaths.count < 128,
+                       let pathText = String(bytes: bytes, encoding: .utf8),
+                       let rolled = VolumeRootSignals.rollUpPath(pathText, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth) {
+                        rolledPaths.append(rolled)
+                    }
                 }
             }
+            if !rolledPaths.isEmpty { inbox.recordHotPaths(rolledPaths) }
+            if dirty { inbox.offer(.dirty) }
         }
-        if !rolledPaths.isEmpty { inbox.recordHotPaths(rolledPaths) }
-        if dirty { inbox.offer(.dirty) }
     }
 }

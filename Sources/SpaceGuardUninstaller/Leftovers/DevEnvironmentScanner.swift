@@ -14,16 +14,8 @@ public enum DevEnvironmentCategory: String, CaseIterable, Identifiable, Sendable
 
     public var id: String { rawValue }
 
-    public func title(isEnglish: Bool) -> String {
-        switch self {
-        case .homebrew:
-            return isEnglish ? "Homebrew" : "Homebrew 软件包"
-        case .standaloneCLI:
-            return isEnglish ? "Standalone CLI Tools" : "独立命令行工具（非 Brew）"
-        case .runtimeEnvironment:
-            return isEnglish ? "Dev Runtimes & SDKs" : "开发运行时与环境"
-        }
-    }
+    /// 对应 `Localizable.xcstrings` 的分类标题键。
+    public var titleKey: String { "dev.category.\(rawValue)" }
 }
 
 /// 单个已发现的开发软件 / 命令行工具 / 运行时环境条目。
@@ -40,40 +32,52 @@ public struct DevEnvironmentItem: Identifiable, Sendable, Equatable, Hashable {
 
     public let id: String
     public let name: String
+    public let nameMessage: LocalizedMessage
     public let version: String?
     public let category: DevEnvironmentCategory
     public let sourceBadge: String
+    public let sourceBadgeMessage: LocalizedMessage
     public let path: String
     public let resolvedPath: String?
     public let isDirectory: Bool
     public let allocatedBytes: Int64?
     public let description: String
+    public let descriptionMessage: LocalizedMessage
     public let removalKind: RemovalKind
+    public let readOnlyMessage: LocalizedMessage?
 
     public init(
         id: String,
         name: String,
+        nameMessage: LocalizedMessage? = nil,
         version: String?,
         category: DevEnvironmentCategory,
         sourceBadge: String,
+        sourceBadgeMessage: LocalizedMessage? = nil,
         path: String,
         resolvedPath: String?,
         isDirectory: Bool,
         allocatedBytes: Int64?,
         description: String,
-        removalKind: RemovalKind
+        descriptionMessage: LocalizedMessage? = nil,
+        removalKind: RemovalKind,
+        readOnlyMessage: LocalizedMessage? = nil
     ) {
         self.id = id
         self.name = name
+        self.nameMessage = nameMessage ?? .literal(name)
         self.version = version
         self.category = category
         self.sourceBadge = sourceBadge
+        self.sourceBadgeMessage = sourceBadgeMessage ?? .literal(sourceBadge)
         self.path = path
         self.resolvedPath = resolvedPath
         self.isDirectory = isDirectory
         self.allocatedBytes = allocatedBytes
         self.description = description
+        self.descriptionMessage = descriptionMessage ?? .literal(description)
         self.removalKind = removalKind
+        self.readOnlyMessage = readOnlyMessage
     }
 }
 
@@ -93,15 +97,19 @@ public struct DevEnvironmentScanResult: Sendable, Equatable {
             return DevEnvironmentItem(
                 id: item.id,
                 name: item.name,
+                nameMessage: item.nameMessage,
                 version: item.version,
                 category: item.category,
                 sourceBadge: item.sourceBadge,
+                sourceBadgeMessage: item.sourceBadgeMessage,
                 path: item.path,
                 resolvedPath: item.resolvedPath,
                 isDirectory: item.isDirectory,
                 allocatedBytes: resolved,
                 description: item.description,
-                removalKind: item.removalKind
+                descriptionMessage: item.descriptionMessage,
+                removalKind: item.removalKind,
+                readOnlyMessage: item.readOnlyMessage
             )
         }
         return DevEnvironmentScanResult(items: updated, scannedAt: scannedAt)
@@ -183,6 +191,7 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "通过 Homebrew 安装的命令行软件包",
+                        descriptionMessage: LocalizedMessage(key: "dev.desc.homebrew_formula", fallback: "通过 Homebrew 安装的命令行软件包"),
                         removalKind: .homebrewCommand(
                             brewExecutable: resolvedBrew,
                             arguments: ["uninstall", name],
@@ -212,6 +221,7 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "通过 Homebrew Cask 安装的软件包",
+                        descriptionMessage: LocalizedMessage(key: "dev.desc.homebrew_cask", fallback: "通过 Homebrew Cask 安装的软件包"),
                         removalKind: .homebrewCommand(
                             brewExecutable: resolvedBrew,
                             arguments: ["uninstall", "--cask", name],
@@ -256,7 +266,7 @@ public struct DevEnvironmentScanner: Sendable {
                 let id = "cli:\(fullPath)"
                 guard seenIDs.insert(id).inserted else { return }
 
-                let (sourceBadge, description, removalKind) = Self.classifyStandaloneBinary(
+                let classified = Self.classifyStandaloneBinary(
                     name: name,
                     path: fullPath,
                     resolvedPath: resolvedTarget,
@@ -281,13 +291,16 @@ public struct DevEnvironmentScanner: Sendable {
                         name: name,
                         version: nil,
                         category: .standaloneCLI,
-                        sourceBadge: sourceBadge,
+                        sourceBadge: classified.badge,
+                        sourceBadgeMessage: classified.badgeMessage,
                         path: fullPath,
                         resolvedPath: resolvedTarget,
                         isDirectory: false,
                         allocatedBytes: size,
-                        description: description,
-                        removalKind: removalKind
+                        description: classified.description,
+                        descriptionMessage: classified.descriptionMessage,
+                        removalKind: classified.removal,
+                        readOnlyMessage: classified.readOnlyMessage
                     )
                 )
             }
@@ -307,18 +320,30 @@ public struct DevEnvironmentScanner: Sendable {
 
             let size = includeSizes ? BurstVolumeScanner.fastAllocatedBytes(atPath: loc.path) : nil
             let removal: DevEnvironmentItem.RemovalKind
+            let readOnlyMessage: LocalizedMessage?
             if let reason = loc.readOnlyReason {
                 removal = .readOnlyNotice(reason: reason)
+                readOnlyMessage = .literal(reason)
             } else if let denied = denylist.match(path: loc.path, isDirectory: isDir) {
                 removal = .readOnlyNotice(reason: denied.reason)
+                readOnlyMessage = denied.message
             } else {
                 removal = .moveToTrash
+                readOnlyMessage = nil
             }
 
+            let runtimeID = Self.runtimeID(forPath: loc.path)
+            let nameMsg: LocalizedMessage = runtimeID.map {
+                LocalizedMessage(key: "dev.runtime.\($0).name", fallback: loc.name)
+            } ?? .literal(loc.name)
+            let descMsg: LocalizedMessage = runtimeID.map {
+                LocalizedMessage(key: "dev.runtime.\($0).desc", fallback: loc.description)
+            } ?? .literal(loc.description)
             items.append(
                 DevEnvironmentItem(
                     id: id,
                     name: loc.name,
+                    nameMessage: nameMsg,
                     version: nil,
                     category: .runtimeEnvironment,
                     sourceBadge: loc.source,
@@ -327,7 +352,9 @@ public struct DevEnvironmentScanner: Sendable {
                     isDirectory: isDir,
                     allocatedBytes: size,
                     description: loc.description,
-                    removalKind: removal
+                    descriptionMessage: descMsg,
+                    removalKind: removal,
+                    readOnlyMessage: readOnlyMessage
                 )
             )
         }
@@ -344,6 +371,7 @@ public struct DevEnvironmentScanner: Sendable {
                 guard seenIDs.insert(id).inserted else { return }
                 let size = includeSizes ? BurstVolumeScanner.fastAllocatedBytes(atPath: fullPath) : nil
                 let isUserOwned = fullPath.hasPrefix(homeDirectory.path)
+                let jdkReadOnly = "系统级 JDK 目录，建议按需在访达中管理员删除"
                 items.append(
                     DevEnvironmentItem(
                         id: id,
@@ -356,7 +384,9 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "Java 开发工具包 (JDK)",
-                        removalKind: isUserOwned ? .moveToTrash : .readOnlyNotice(reason: "系统级 JDK 目录，建议按需在访达中管理员删除")
+                        descriptionMessage: LocalizedMessage(key: "dev.desc.jdk", fallback: "Java 开发工具包 (JDK)"),
+                        removalKind: isUserOwned ? .moveToTrash : .readOnlyNotice(reason: jdkReadOnly),
+                        readOnlyMessage: isUserOwned ? nil : LocalizedMessage(key: "dev.readonly.system_jdk", fallback: jdkReadOnly)
                     )
                 )
             }
@@ -442,6 +472,81 @@ public struct DevEnvironmentScanner: Sendable {
         ]
     }
 
+    private static let runtimeSuffixIDs: [(suffix: String, id: String)] = [
+        ("/.rustup", "rustup"),
+        ("/.cargo/registry", "cargo_registry"),
+        ("/.nvm/versions", "nvm"),
+        ("/.local/share/fnm", "fnm"),
+        ("/.volta", "volta"),
+        ("/.npm", "npm"),
+        ("/.pnpm-store", "pnpm"),
+        ("/.yarn", "yarn"),
+        ("/.bun", "bun"),
+        ("/.deno", "deno"),
+        ("/.pyenv/versions", "pyenv"),
+        ("/miniconda3", "miniconda"),
+        ("/anaconda3", "anaconda"),
+        ("/.cache/pip", "pip"),
+        ("/.local/share/uv", "uv"),
+        ("/.cache/uv", "uv_cache"),
+        ("/.local/pipx/venvs", "pipx"),
+        ("/go/pkg/mod", "go_mod"),
+        ("/.gradle", "gradle"),
+        ("/.m2", "maven"),
+        ("/.cocoapods", "cocoapods"),
+        ("/.pub-cache", "flutter_pub"),
+        ("/.rbenv/versions", "rbenv"),
+        ("/.android", "android_home"),
+        ("/Library/Android/sdk", "android_sdk"),
+        ("/.cache/ms-playwright", "playwright"),
+        ("/.cache/puppeteer", "puppeteer"),
+        ("/.ollama/models", "ollama"),
+        ("/.lmstudio", "lmstudio"),
+        ("/.cache/huggingface", "huggingface"),
+        ("/Library/Developer/Xcode/DerivedData", "xcode_derived_data"),
+        ("/Library/Developer/CoreSimulator", "xcode_simulators")
+    ]
+
+    /// 供单元测试核验本扫描器使用的全部 i18n Key 均已在 `Localizable.xcstrings` 中定义。
+    public static var allLocalizationKeys: [String] {
+        var keys = DevEnvironmentCategory.allCases.map(\.titleKey) + [
+            "dev.desc.homebrew_formula",
+            "dev.desc.homebrew_cask",
+            "dev.desc.jdk",
+            "dev.readonly.system_jdk",
+            "dev.badge.app_cli",
+            "dev.desc.app_cli",
+            "dev.badge.cargo_bin",
+            "dev.desc.cargo_bin",
+            "dev.badge.go_bin",
+            "dev.desc.go_bin",
+            "dev.desc.macports",
+            "dev.readonly.macports",
+            "dev.badge.symlink",
+            "dev.desc.symlink",
+            "dev.badge.standalone",
+            "dev.desc.standalone"
+        ]
+        for entry in runtimeSuffixIDs {
+            keys.append("dev.runtime.\(entry.id).name")
+            keys.append("dev.runtime.\(entry.id).desc")
+        }
+        return keys
+    }
+
+    private static func runtimeID(forPath path: String) -> String? {
+        runtimeSuffixIDs.first(where: { path.hasSuffix($0.suffix) })?.id
+    }
+
+    private struct StandaloneClassification {
+        let badge: String
+        let badgeMessage: LocalizedMessage
+        let description: String
+        let descriptionMessage: LocalizedMessage
+        let removal: DevEnvironmentItem.RemovalKind
+        let readOnlyMessage: LocalizedMessage?
+    }
+
     private static func classifyStandaloneBinary(
         name: String,
         path: String,
@@ -449,29 +554,80 @@ public struct DevEnvironmentScanner: Sendable {
         isSymlink: Bool,
         binDir: String,
         homePath: String
-    ) -> (badge: String, description: String, removal: DevEnvironmentItem.RemovalKind) {
+    ) -> StandaloneClassification {
         if let target = resolvedPath, let appRange = target.range(of: ".app/") {
             let appPath = String(target[..<appRange.upperBound].dropLast())
             let appName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
-            return (
-                "App 命令行 (\(appName))",
-                "指向已安装应用 \(appName) 内部的命令行入口",
-                .managedByApp(appPath: appPath)
+            let badge = "App 命令行 (\(appName))"
+            let desc = "指向已安装应用 \(appName) 内部的命令行入口"
+            return StandaloneClassification(
+                badge: badge,
+                badgeMessage: LocalizedMessage(key: "dev.badge.app_cli", arguments: [appName], fallback: badge),
+                description: desc,
+                descriptionMessage: LocalizedMessage(key: "dev.desc.app_cli", arguments: [appName], fallback: desc),
+                removal: .managedByApp(appPath: appPath),
+                readOnlyMessage: nil
             )
         }
         if binDir.hasPrefix(homePath + "/.cargo/bin") {
-            return ("Cargo 二进制", "通过 cargo install 或 rustup 安装的可执行文件", .moveToTrash)
+            let badge = "Cargo 二进制"
+            let desc = "通过 cargo install 或 rustup 安装的可执行文件"
+            return StandaloneClassification(
+                badge: badge,
+                badgeMessage: LocalizedMessage(key: "dev.badge.cargo_bin", fallback: badge),
+                description: desc,
+                descriptionMessage: LocalizedMessage(key: "dev.desc.cargo_bin", fallback: desc),
+                removal: .moveToTrash,
+                readOnlyMessage: nil
+            )
         }
         if binDir.hasPrefix(homePath + "/go/bin") {
-            return ("Go 二进制", "通过 go install 编译安装的可执行文件", .moveToTrash)
+            let badge = "Go 二进制"
+            let desc = "通过 go install 编译安装的可执行文件"
+            return StandaloneClassification(
+                badge: badge,
+                badgeMessage: LocalizedMessage(key: "dev.badge.go_bin", fallback: badge),
+                description: desc,
+                descriptionMessage: LocalizedMessage(key: "dev.desc.go_bin", fallback: desc),
+                removal: .moveToTrash,
+                readOnlyMessage: nil
+            )
         }
         if binDir.hasPrefix("/opt/local/") {
-            return ("MacPorts", "通过 MacPorts 安装的命令行工具", .readOnlyNotice(reason: "建议使用 sudo port uninstall \(name) 卸载"))
+            let desc = "通过 MacPorts 安装的命令行工具"
+            let ro = "建议使用 sudo port uninstall \(name) 卸载"
+            return StandaloneClassification(
+                badge: "MacPorts",
+                badgeMessage: .literal("MacPorts"),
+                description: desc,
+                descriptionMessage: LocalizedMessage(key: "dev.desc.macports", fallback: desc),
+                removal: .readOnlyNotice(reason: ro),
+                readOnlyMessage: LocalizedMessage(key: "dev.readonly.macports", arguments: [name], fallback: ro)
+            )
         }
         if isSymlink, let target = resolvedPath {
-            return ("独立链接 (\(URL(fileURLWithPath: binDir).lastPathComponent))", "指向 \(target) 的命令行入口", .moveToTrash)
+            let folder = URL(fileURLWithPath: binDir).lastPathComponent
+            let badge = "独立链接 (\(folder))"
+            let desc = "指向 \(target) 的命令行入口"
+            return StandaloneClassification(
+                badge: badge,
+                badgeMessage: LocalizedMessage(key: "dev.badge.symlink", arguments: [folder], fallback: badge),
+                description: desc,
+                descriptionMessage: LocalizedMessage(key: "dev.desc.symlink", arguments: [target], fallback: desc),
+                removal: .moveToTrash,
+                readOnlyMessage: nil
+            )
         }
-        return ("独立安装 (非 Brew)", "直接放置在 \(binDir) 的独立可执行文件（如手动下载编译的 \(name)）", .moveToTrash)
+        let badge = "独立安装 (非 Brew)"
+        let desc = "直接放置在 \(binDir) 的独立可执行文件（如手动下载编译的 \(name)）"
+        return StandaloneClassification(
+            badge: badge,
+            badgeMessage: LocalizedMessage(key: "dev.badge.standalone", fallback: badge),
+            description: desc,
+            descriptionMessage: LocalizedMessage(key: "dev.desc.standalone", arguments: [binDir, name], fallback: desc),
+            removal: .moveToTrash,
+            readOnlyMessage: nil
+        )
     }
 
     private static func isSystemProtectedBinDir(_ path: String) -> Bool {

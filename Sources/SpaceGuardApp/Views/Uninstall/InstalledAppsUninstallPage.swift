@@ -2,6 +2,8 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import SpaceGuardCore
+import SpaceGuardScanner
 import SpaceGuardUninstaller
 import SwiftUI
 import UniformTypeIdentifiers
@@ -66,13 +68,13 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
     }
 }
 
-/// 仅限主线程的有界应用图标缓存：统一将 1024px 系统大图标下采样为 64×64（32pt @2x），总内存封顶 4 MB。
+/// 仅限主线程的有界应用图标缓存：统一将 1024px 系统大图标通过 `CGContext` 下采样为 64×64（32pt @2x），总内存封顶 2 MB。
 @MainActor
 private enum InstalledAppIconCache {
     static let storage: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 128
-        cache.totalCostLimit = 4 * 1024 * 1024
+        cache.countLimit = 64
+        cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
 
@@ -80,15 +82,42 @@ private enum InstalledAppIconCache {
         "\(entry.installation.volumeID)-\(entry.installation.fileID)-\(entry.path)" as NSString
     }
 
-    /// 把系统返回的多分辨率巨型 `NSImage` 缩为紧凑 32pt 位图，单张内存从 ~1 MB 骤降至 ~16 KB。
+    static func clear() {
+        storage.removeAllObjects()
+    }
+
+    /// 使用纯 `CGContext` 把系统返回的多分辨率巨型 `NSImage` 光栅化为紧凑 64×64（32pt @2x）`CGImage`，
+    /// 彻底避免 `NSImage.lockFocus()` 产生的 AppKit 离屏缓存，单张占用 ~16 KB。
     static func downsample(_ image: NSImage, targetPointSize: CGFloat = 32) -> NSImage {
-        let target = NSSize(width: targetPointSize, height: targetPointSize)
-        let small = NSImage(size: target)
-        small.lockFocus()
-        defer { small.unlockFocus() }
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        return small
+        let pixelSide = max(16, Int((targetPointSize * 2).rounded()))
+        let targetRect = CGRect(x: 0, y: 0, width: pixelSide, height: pixelSide)
+        let rendered: CGImage? = autoreleasepool {
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(
+                      data: nil,
+                      width: pixelSide,
+                      height: pixelSide,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 0,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
+            context.interpolationQuality = .high
+            var proposed = targetRect
+            if let cgSource = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
+                context.draw(cgSource, in: targetRect)
+                return context.makeImage()
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            image.draw(in: targetRect, from: .zero, operation: .copy, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+            return context.makeImage()
+        }
+        guard let rendered else { return image }
+        return NSImage(cgImage: rendered, size: NSSize(width: targetPointSize, height: targetPointSize))
     }
 }
 
@@ -117,10 +146,15 @@ struct InstalledAppRowIcon: View {
                 let key = InstalledAppIconCache.cacheKey(for: entry)
                 if let cached = InstalledAppIconCache.storage.object(forKey: key) {
                     icon = cached
-                } else if let loaded = Self.loadIcon(for: entry) {
-                    let compact = InstalledAppIconCache.downsample(loaded)
-                    InstalledAppIconCache.storage.setObject(compact, forKey: key, cost: 16 * 1024)
-                    icon = compact
+                } else {
+                    let compact: NSImage? = autoreleasepool {
+                        guard let loaded = Self.loadIcon(for: entry) else { return nil }
+                        return InstalledAppIconCache.downsample(loaded)
+                    }
+                    if let compact {
+                        InstalledAppIconCache.storage.setObject(compact, forKey: key, cost: 16 * 1024)
+                        icon = compact
+                    }
                 }
             }
         }
@@ -341,138 +375,143 @@ final class InstalledAppsListController {
         let referenceDate = self.referenceDate
 
         let operation = Task { [weak self] in
-            let background = Task.detached(priority: .userInitiated) {
-                let snapshot = catalog.scan()
-                if Task.isCancelled { return (snapshot, [InstalledAppListItem]()) }
+            let background = Task.detached(priority: .userInitiated) { () -> (LocalInstalledAppCatalog.Snapshot, [InstalledAppListItem]) in
+                defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
+                return autoreleasepool {
+                    let snapshot = catalog.scan()
+                    if Task.isCancelled { return (snapshot, [InstalledAppListItem]()) }
 
-                // 合并标准应用目录与非应用目录应用（按物理身份 volumeID+fileID 去重，标准目录优先归类）
-                var taggedEntries: [(entry: LocalInstalledAppCatalog.Entry, group: AppLocationGroup)] = []
-                taggedEntries.reserveCapacity(snapshot.apps.count + 16)
-                var seenPhysicalIDs = Set<String>()
-                for entry in snapshot.apps {
-                    let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
-                    if seenPhysicalIDs.insert(physKey).inserted {
-                        taggedEntries.append((entry, .applicationsDirectory))
+                    // 合并标准应用目录与非应用目录应用（按物理身份 volumeID+fileID 去重，标准目录优先归类）
+                    var taggedEntries: [(entry: LocalInstalledAppCatalog.Entry, group: AppLocationGroup)] = []
+                    taggedEntries.reserveCapacity(snapshot.apps.count + 16)
+                    var seenPhysicalIDs = Set<String>()
+                    for entry in snapshot.apps {
+                        let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
+                        if seenPhysicalIDs.insert(physKey).inserted {
+                            taggedEntries.append((entry, .applicationsDirectory))
+                        }
                     }
-                }
-                let externalApps = externalProvider()
-                for entry in externalApps {
-                    if Task.isCancelled { break }
-                    let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
-                    if seenPhysicalIDs.insert(physKey).inserted {
-                        let group: AppLocationGroup = LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(entry.path)
-                            ? .temporaryOrBuild
-                            : .externalLocation
-                        taggedEntries.append((entry, group))
+                    let externalApps = autoreleasepool { externalProvider() }
+                    for entry in externalApps {
+                        if Task.isCancelled { break }
+                        let physKey = "\(entry.installation.volumeID):\(entry.installation.fileID)"
+                        if seenPhysicalIDs.insert(physKey).inserted {
+                            let group: AppLocationGroup = LocalInstalledAppCatalog.isTemporaryOrBuildArtifactPath(entry.path)
+                                ? .temporaryOrBuild
+                                : .externalLocation
+                            taggedEntries.append((entry, group))
+                        }
                     }
-                }
 
-                let runningIDs = runningProvider()
-                var installations: [AppLastUseInstallation] = []
-                var evidences: [AppLastUseEvidence] = []
-                installations.reserveCapacity(taggedEntries.count)
-                evidences.reserveCapacity(taggedEntries.count)
+                    let runningIDs = autoreleasepool { runningProvider() }
+                    var installations: [AppLastUseInstallation] = []
+                    var evidences: [AppLastUseEvidence] = []
+                    installations.reserveCapacity(taggedEntries.count)
+                    evidences.reserveCapacity(taggedEntries.count)
 
-                for (entry, _) in taggedEntries {
-                    if Task.isCancelled { break }
-                    let isCurrent = Self.matchesCurrentApp(
-                        entry: entry,
-                        currentBundleID: currentBundleID,
-                        currentBundlePath: currentBundlePath,
-                        canonicalCurrentPath: canonicalCurrentPath
+                    for (entry, _) in taggedEntries {
+                        if Task.isCancelled { break }
+                        autoreleasepool {
+                            let isCurrent = Self.matchesCurrentApp(
+                                entry: entry,
+                                currentBundleID: currentBundleID,
+                                currentBundlePath: currentBundlePath,
+                                canonicalCurrentPath: canonicalCurrentPath
+                            )
+                            let isRunning: Bool
+                            if isCurrent {
+                                isRunning = true
+                            } else if let currentBundleID, !currentBundleID.isEmpty,
+                                      entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                                      let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                                // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                                // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                                isRunning = false
+                            } else {
+                                isRunning = runningIDs.contains(entry.info.bundleID)
+                            }
+                            installations.append(
+                                AppLastUseInstallation(
+                                    installation: entry.installation,
+                                    displayName: entry.info.name,
+                                    path: entry.path
+                                )
+                            )
+                            if isRunning {
+                                evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
+                            } else if let date = spotlightReader.readLastOpened(for: entry) {
+                                evidences.append(
+                                    AppLastUseEvidence(
+                                        installation: entry.installation,
+                                        kind: .lastOpened(date)
+                                    )
+                                )
+                            } else {
+                                evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .unavailable))
+                            }
+                        }
+                    }
+
+                    let (now, calendar) = referenceDate()
+                    let directory = AppLastUsePresenter.build(
+                        installations: installations,
+                        evidences: evidences,
+                        now: now,
+                        calendar: calendar
                     )
-                    let isRunning: Bool
-                    if isCurrent {
-                        isRunning = true
-                    } else if let currentBundleID, !currentBundleID.isEmpty,
-                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
-                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
-                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
-                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
-                        isRunning = false
-                    } else {
-                        isRunning = runningIDs.contains(entry.info.bundleID)
-                    }
-                    installations.append(
-                        AppLastUseInstallation(
+                    let rowsByKey = Dictionary(
+                        (directory.recordedOldestFirst + directory.running + directory.unknown).map { ($0.installation, $0) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+
+                    var built: [InstalledAppListItem] = []
+                    built.reserveCapacity(taggedEntries.count)
+                    for (entry, group) in taggedEntries {
+                        let isCurrent = Self.matchesCurrentApp(
+                            entry: entry,
+                            currentBundleID: currentBundleID,
+                            currentBundlePath: currentBundlePath,
+                            canonicalCurrentPath: canonicalCurrentPath
+                        )
+                        let isRunning: Bool
+                        if isCurrent {
+                            isRunning = true
+                        } else if let currentBundleID, !currentBundleID.isEmpty,
+                                  entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
+                                  let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
+                            // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
+                            // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
+                            isRunning = false
+                        } else {
+                            isRunning = runningIDs.contains(entry.info.bundleID)
+                        }
+                        let fallbackRow = AppLastUseRow(
                             installation: entry.installation,
                             displayName: entry.info.name,
-                            path: entry.path
+                            path: entry.path,
+                            state: isRunning ? .running : .unknown(.noRecord),
+                            elapsedDays: nil,
+                            formattedDate: nil
                         )
-                    )
-                    if isRunning {
-                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .running))
-                    } else if let date = spotlightReader.readLastOpened(for: entry) {
-                        evidences.append(
-                            AppLastUseEvidence(
-                                installation: entry.installation,
-                                kind: .lastOpened(date)
+                        let row = rowsByKey[entry.installation] ?? fallbackRow
+                        let isSystem = entry.info.bundleID.lowercased().hasPrefix("com.apple.")
+                        built.append(
+                            InstalledAppListItem(
+                                entry: entry,
+                                lastUseRow: row,
+                                isRunning: isRunning,
+                                isSystemProtected: isSystem,
+                                isCurrentApp: isCurrent,
+                                hasExactDuplicateBundleID: false,
+                                hasCaseOnlyDuplicateBundleID: false,
+                                locationGroup: group
                             )
                         )
-                    } else {
-                        evidences.append(AppLastUseEvidence(installation: entry.installation, kind: .unavailable))
                     }
+
+                    Self.recomputeDuplicateFlags(&built)
+                    return (snapshot, built)
                 }
-
-                let (now, calendar) = referenceDate()
-                let directory = AppLastUsePresenter.build(
-                    installations: installations,
-                    evidences: evidences,
-                    now: now,
-                    calendar: calendar
-                )
-                let rowsByKey = Dictionary(
-                    (directory.recordedOldestFirst + directory.running + directory.unknown).map { ($0.installation, $0) },
-                    uniquingKeysWith: { first, _ in first }
-                )
-
-                var built: [InstalledAppListItem] = []
-                built.reserveCapacity(taggedEntries.count)
-                for (entry, group) in taggedEntries {
-                    let isCurrent = Self.matchesCurrentApp(
-                        entry: entry,
-                        currentBundleID: currentBundleID,
-                        currentBundlePath: currentBundlePath,
-                        canonicalCurrentPath: canonicalCurrentPath
-                    )
-                    let isRunning: Bool
-                    if isCurrent {
-                        isRunning = true
-                    } else if let currentBundleID, !currentBundleID.isEmpty,
-                              entry.info.bundleID.utf8.elementsEqual(currentBundleID.utf8),
-                              let canonicalCurrentPath, canonicalCurrentPath.lowercased().hasSuffix(".app") {
-                        // 与当前应用同 Bundle ID 但路径不同的历史副本（例如 /private/tmp 下的旧打包版本）：
-                        // 不应因自身运行而被误判为运行中，从而允许用户放心清理旧版 .app 本体（共享数据已由多副本锁保护）
-                        isRunning = false
-                    } else {
-                        isRunning = runningIDs.contains(entry.info.bundleID)
-                    }
-                    let fallbackRow = AppLastUseRow(
-                        installation: entry.installation,
-                        displayName: entry.info.name,
-                        path: entry.path,
-                        state: isRunning ? .running : .unknown(.noRecord),
-                        elapsedDays: nil,
-                        formattedDate: nil
-                    )
-                    let row = rowsByKey[entry.installation] ?? fallbackRow
-                    let isSystem = entry.info.bundleID.lowercased().hasPrefix("com.apple.")
-                    built.append(
-                        InstalledAppListItem(
-                            entry: entry,
-                            lastUseRow: row,
-                            isRunning: isRunning,
-                            isSystemProtected: isSystem,
-                            isCurrentApp: isCurrent,
-                            hasExactDuplicateBundleID: false,
-                            hasCaseOnlyDuplicateBundleID: false,
-                            locationGroup: group
-                        )
-                    )
-                }
-
-                Self.recomputeDuplicateFlags(&built)
-                return (snapshot, built)
             }
 
             let (snapshot, builtItems) = await withTaskCancellationHandler {
@@ -734,8 +773,8 @@ struct InstalledAppsUninstallPage: View {
         _completeSession = State(initialValue: completeSession)
     }
 
-    private var isEnglish: Bool {
-        locale.language.languageCode?.identifier == "en"
+    private var localeID: String {
+        LocalizedCatalog.normalizedLocaleIdentifier(from: locale)
     }
 
     var body: some View {
@@ -748,8 +787,7 @@ struct InstalledAppsUninstallPage: View {
                         Image(systemName: "hammer.fill")
                             .font(.caption)
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
-                        Text(word("此分类汇聚临时目录（/private/tmp）与编译构建产物（DerivedData、.build 等），除运行中的自身外通常均可放心清理。",
-                                  "Collects apps in temporary folders (/private/tmp) and build outputs (DerivedData, .build). Safe to remove except the running app itself."))
+                        Text(t("uninstall.temp_build.notice"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -757,8 +795,7 @@ struct InstalledAppsUninstallPage: View {
                 }
             }
             if catalogController.filterMode == .lastRecordedOpen90DaysAgo {
-                Text(word("只显示系统上次记录打开已满 90 天的应用；不包含运行中或没有记录的应用。",
-                          "Only apps last recorded opened at least 90 days ago. Running apps and missing records are excluded."))
+                Text(t("uninstall.filter.ninety_days_notice"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if hasDiscoveryNotice {
@@ -785,6 +822,8 @@ struct InstalledAppsUninstallPage: View {
             let active = panel
             panel = nil
             active?.cancel(nil)
+            InstalledAppIconCache.clear()
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -798,7 +837,7 @@ struct InstalledAppsUninstallPage: View {
             )
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text(word("已安装应用", "Installed Apps"))
+                    Text(t("uninstall.title"))
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     if catalogController.phase == .loaded {
                         FreshPillBadge(
@@ -810,8 +849,7 @@ struct InstalledAppsUninstallPage: View {
                         ProgressView().controlSize(.small)
                     }
                 }
-                Text(word("连同关联缓存与配置，干干净净移除应用",
-                          "Remove apps along with their caches and support files."))
+                Text(t("uninstall.subtitle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -820,12 +858,12 @@ struct InstalledAppsUninstallPage: View {
                 completeSession.reset()
                 catalogController.reload()
             } label: {
-                Label(word("刷新列表", "Refresh"), systemImage: "arrow.clockwise")
+                Label(t("uninstall.action.refresh_list"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.bordered)
             .disabled(catalogController.phase == .loading || completeSession.isBusy)
 
-            Button(word("选择其他位置…", "Choose Other Location…"), action: pickCustomApp)
+            Button(t("uninstall.action.choose_other"), action: pickCustomApp)
                 .buttonStyle(.bordered)
                 .disabled(panel != nil || completeSession.isBusy)
         }
@@ -835,24 +873,20 @@ struct InstalledAppsUninstallPage: View {
         FreshCard(padding: 10, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    Picker(word("来源分类", "Location"), selection: Binding(
+                    Picker(t("uninstall.location.label"), selection: Binding(
                         get: { catalogController.locationFilter },
                         set: {
                             catalogController.applyLocationFilter($0)
                             if catalogController.selectedCatalogItem == nil { completeSession.reset() }
                         }
                     )) {
-                        Text(word("全部 (\(catalogController.items.count))",
-                                  "All (\(catalogController.items.count))"))
+                        Text(t("uninstall.location.all", "\(catalogController.items.count)"))
                             .tag(InstalledAppsListController.LocationFilter.all)
-                        Text(word("应用程序 (\(catalogController.applicationsDirectoryCount))",
-                                  "Applications (\(catalogController.applicationsDirectoryCount))"))
+                        Text(t("uninstall.location.applications", "\(catalogController.applicationsDirectoryCount)"))
                             .tag(InstalledAppsListController.LocationFilter.applicationsDirectory)
-                        Text(word("便携/其他 (\(catalogController.externalLocationCount))",
-                                  "Portable (\(catalogController.externalLocationCount))"))
+                        Text(t("uninstall.location.external", "\(catalogController.externalLocationCount)"))
                             .tag(InstalledAppsListController.LocationFilter.externalLocation)
-                        Text(word("临时/构建 (\(catalogController.temporaryOrBuildCount))",
-                                  "Temp & Build (\(catalogController.temporaryOrBuildCount))"))
+                        Text(t("uninstall.location.temp_build", "\(catalogController.temporaryOrBuildCount)"))
                             .tag(InstalledAppsListController.LocationFilter.temporaryOrBuild)
                     }
                     .pickerStyle(.segmented)
@@ -863,7 +897,7 @@ struct InstalledAppsUninstallPage: View {
                     Spacer()
 
                     if catalogController.duplicateFocusBundleID != nil {
-                        Button(word("清除副本筛选", "Clear Copy Filter")) {
+                        Button(t("uninstall.action.clear_copy_filter")) {
                             catalogController.duplicateFocusBundleID = nil
                         }
                         .controlSize(.small)
@@ -875,7 +909,7 @@ struct InstalledAppsUninstallPage: View {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField(word("搜索应用名称、Bundle ID 或路径", "Search name, Bundle ID, or path"), text: $catalogController.searchText)
+                        TextField(t("uninstall.search.placeholder"), text: $catalogController.searchText)
                             .textFieldStyle(.plain)
                         if !catalogController.searchText.isEmpty {
                             Button {
@@ -893,18 +927,18 @@ struct InstalledAppsUninstallPage: View {
                     .background(SpaceGuardTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .frame(minWidth: 200, maxWidth: 320)
 
-                    Picker(word("筛选", "Filter"), selection: Binding(
+                    Picker(t("uninstall.filter.label"), selection: Binding(
                         get: { catalogController.filterMode },
                         set: {
                             catalogController.applyFilter($0)
                             if catalogController.selectedCatalogItem == nil { completeSession.reset() }
                         }
                     )) {
-                        Text(word("全部状态", "All Status")).tag(InstalledAppsListController.FilterMode.all)
-                        Text(word("可卸载", "Removable")).tag(InstalledAppsListController.FilterMode.removable)
-                        Text(word("≥90 天未打开", "≥90 days unused"))
+                        Text(t("uninstall.filter.all")).tag(InstalledAppsListController.FilterMode.all)
+                        Text(t("uninstall.filter.removable")).tag(InstalledAppsListController.FilterMode.removable)
+                        Text(t("uninstall.filter.unused_90d"))
                             .tag(InstalledAppsListController.FilterMode.lastRecordedOpen90DaysAgo)
-                        Text(word("运行中", "Running")).tag(InstalledAppsListController.FilterMode.running)
+                        Text(t("uninstall.filter.running")).tag(InstalledAppsListController.FilterMode.running)
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
@@ -913,10 +947,10 @@ struct InstalledAppsUninstallPage: View {
 
                     Spacer()
 
-                    Picker(word("排序", "Sort"), selection: $catalogController.sortMode) {
-                        Text(word("按名称", "Name")).tag(InstalledAppsListController.SortMode.nameAscending)
-                        Text(word("最久未打开", "Least Recently Opened")).tag(InstalledAppsListController.SortMode.leastRecentlyOpened)
-                        Text(word("可卸载优先", "Removable First")).tag(InstalledAppsListController.SortMode.removableFirst)
+                    Picker(t("uninstall.sort.label"), selection: $catalogController.sortMode) {
+                        Text(t("uninstall.sort.name")).tag(InstalledAppsListController.SortMode.nameAscending)
+                        Text(t("uninstall.sort.least_recent")).tag(InstalledAppsListController.SortMode.leastRecentlyOpened)
+                        Text(t("uninstall.sort.removable_first")).tag(InstalledAppsListController.SortMode.removableFirst)
                     }
                     .frame(width: 175)
                 }
@@ -946,41 +980,28 @@ struct InstalledAppsUninstallPage: View {
         var parts: [String] = []
         let references = catalogController.skippedReferences.count
         if references > 0 {
-            parts.append(word("已跳过 \(references) 个系统链接或应用替身，未访问目标",
-                              "Skipped \(references) system links or app aliases without opening their targets"))
+            parts.append(t("uninstall.notice.skipped_references", "\(references)"))
         }
         let unknown = catalogController.skippedCount - references
         if unknown > 0 {
-            parts.append(word("另有 \(unknown) 项无法核实，卸载时将保留缓存",
-                              "\(unknown) unverified entries. Caches will be kept during uninstall."))
+            parts.append(t("uninstall.notice.unverified", "\(unknown)"))
         }
         if catalogController.wasTruncated {
-            parts.append(word("达到单目录扫描上限，列表可能未包含全部应用",
-                              "Reached per-folder scan limit; list may be incomplete"))
+            parts.append(t("uninstall.notice.truncated"))
         }
         if !catalogController.rootIssues.isEmpty {
-            parts.append(word("有 \(catalogController.rootIssues.count) 个应用目录受限或不可读",
-                              "\(catalogController.rootIssues.count) application folder(s) were restricted or unreadable"))
+            parts.append(t("uninstall.notice.root_issues", "\(catalogController.rootIssues.count)"))
         }
-        return parts.joined(separator: isEnglish ? " · " : " · ")
+        return parts.joined(separator: " · ")
     }
 
     private var contentArea: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 16) {
-                appListPanel
-                    .frame(minWidth: 320, idealWidth: 390, maxWidth: 460, maxHeight: .infinity, alignment: .topLeading)
-                Divider()
-                detailPanel
-                    .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                appListPanel
-                    .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 320, alignment: .topLeading)
-                Divider()
-                detailPanel
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
+        HStack(alignment: .top, spacing: 14) {
+            appListPanel
+                .frame(minWidth: 295, idealWidth: 330, maxWidth: 360, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            detailPanel
+                .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -992,9 +1013,8 @@ struct InstalledAppsUninstallPage: View {
         case .idle where catalogController.items.isEmpty,
              .loading where catalogController.items.isEmpty:
             VStack(alignment: .leading, spacing: 8) {
-                ProgressView(word("正在自动读取本机应用列表…", "Reading installed apps…"))
-                Text(word("仅读取 /Applications 与 ~/Applications 直属应用的元数据，不会扫描用户文档或自动删除任何文件。",
-                          "Reads metadata only for apps directly inside /Applications and ~/Applications."))
+                ProgressView(t("uninstall.loading.title"))
+                Text(t("uninstall.loading.hint"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1006,10 +1026,9 @@ struct InstalledAppsUninstallPage: View {
         default:
             if rows.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(word("没有匹配的应用", "No matching apps"))
+                    Text(t("uninstall.empty.title"))
                         .font(.headline)
-                    Text(word("可调整搜索词、筛选条件或点击右上角“刷新列表”。",
-                              "Try adjusting your search or filter, or click Refresh."))
+                    Text(t("uninstall.empty.hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1024,7 +1043,7 @@ struct InstalledAppsUninstallPage: View {
                         if catalogController.locationFilter == .all && activeGroupCount > 1 {
                             if !inApps.isEmpty {
                                 appSectionHeader(
-                                    title: word("应用程序目录", "Applications"),
+                                    title: t("uninstall.section.applications"),
                                     subtitle: "/Applications · ~/Applications",
                                     count: inApps.count,
                                     color: SpaceGuardTheme.brandTeal
@@ -1035,8 +1054,8 @@ struct InstalledAppsUninstallPage: View {
                             }
                             if !externalApps.isEmpty {
                                 appSectionHeader(
-                                    title: word("便携 / 其他位置", "Portable & Custom Folders"),
-                                    subtitle: word("非应用目录中的独立软件", "Standalone apps outside Applications"),
+                                    title: t("uninstall.section.external"),
+                                    subtitle: t("uninstall.section.external_sub"),
                                     count: externalApps.count,
                                     color: SpaceGuardTheme.brandSky
                                 )
@@ -1047,8 +1066,8 @@ struct InstalledAppsUninstallPage: View {
                             }
                             if !tempBuildApps.isEmpty {
                                 appSectionHeader(
-                                    title: word("临时 / 构建产物", "Temp & Build Outputs"),
-                                    subtitle: word("临时目录与编译产物，通常可放心清理", "Temp & build artifacts, generally safe to clean"),
+                                    title: t("uninstall.section.temp_build"),
+                                    subtitle: t("uninstall.section.temp_build_sub"),
                                     count: tempBuildApps.count,
                                     color: SpaceGuardTheme.warmAmber
                                 )
@@ -1093,42 +1112,44 @@ struct InstalledAppsUninstallPage: View {
         return Button {
             selectApp(item)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 InstalledAppRowIcon(entry: item.entry)
                     .id(item.entry.installation)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
                         Text(verbatim: item.entry.info.name)
-                            .font(.headline)
+                            .font(.callout.weight(.semibold))
                             .lineLimit(1)
                         if let version = item.entry.info.version {
                             Text(verbatim: version)
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                         statusBadges(for: item)
                     }
                     Text(verbatim: item.entry.info.bundleID)
-                        .font(.caption.monospaced())
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
+                        .truncationMode(.middle)
+                    HStack(spacing: 5) {
                         Text(verbatim: compactRootLabel(item.entry.rootPath))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text("·").foregroundStyle(.secondary)
-                        Text(verbatim: item.lastUseRow.label(isEnglish: isEnglish))
+                        Text(verbatim: resolve(item.lastUseRow.labelMessage))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
             }
-            .padding(11)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? SpaceGuardTheme.selectedRowFill : SpaceGuardTheme.cardFill,
@@ -1150,19 +1171,19 @@ struct InstalledAppsUninstallPage: View {
     private func statusBadges(for item: InstalledAppListItem) -> some View {
         HStack(spacing: 4) {
             if item.isCurrentApp {
-                badge(word("当前应用（自身）", "Current App"), color: SpaceGuardTheme.brandSky)
+                badge(t("uninstall.badge.current_app"), color: SpaceGuardTheme.brandSky)
             } else if item.isSystemProtected {
-                badge(word("系统内置", "System"), color: .secondary)
+                badge(t("uninstall.badge.system"), color: .secondary)
             } else if item.isRunning {
-                badge(word("运行中", "Running"), color: SpaceGuardTheme.healthyGreen)
+                badge(t("uninstall.badge.running"), color: SpaceGuardTheme.healthyGreen)
             }
             if item.locationGroup == .externalLocation {
-                badge(word("便携/其他", "Portable"), color: SpaceGuardTheme.softIndigo)
+                badge(t("uninstall.badge.external"), color: SpaceGuardTheme.softIndigo)
             } else if item.locationGroup == .temporaryOrBuild {
-                badge(word("临时/构建", "Temp/Build"), color: SpaceGuardTheme.warmAmber)
+                badge(t("uninstall.badge.temp_build"), color: SpaceGuardTheme.warmAmber)
             }
             if item.hasExactDuplicateBundleID || item.hasCaseOnlyDuplicateBundleID {
-                badge(word("多副本", "Copies"), color: SpaceGuardTheme.warmAmber)
+                badge(t("uninstall.badge.copies"), color: SpaceGuardTheme.warmAmber)
             }
         }
     }
@@ -1207,10 +1228,9 @@ struct InstalledAppsUninstallPage: View {
                                     size: 46,
                                     iconSize: 22
                                 )
-                                Text(word("选择左侧应用查看全部关联缓存并卸载", "Select an app to inspect all caches and uninstall"))
+                                Text(t("uninstall.detail.empty_title"))
                                     .font(.headline)
-                                Text(word("点击任意应用将自动扫描缓存、日志、偏好设置、Application Support 与容器，默认勾选所有可安全清理项，一键彻底移入系统废纸篓。",
-                                          "Select any app to scan caches, logs, preferences, Application Support, and containers, then move them cleanly to Trash."))
+                                Text(t("uninstall.detail.empty_hint"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -1267,7 +1287,7 @@ struct InstalledAppsUninstallPage: View {
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.entry.path)])
                         } label: {
-                            Label(word("访达", "Finder"), systemImage: "folder")
+                            Label(t("uninstall.action.finder"), systemImage: "folder")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1275,25 +1295,25 @@ struct InstalledAppsUninstallPage: View {
 
                     HStack(spacing: 10) {
                         FreshMetricTile(
-                            title: word("最近打开", "Last Opened"),
-                            value: item.lastUseRow.label(isEnglish: isEnglish)
+                            title: t("uninstall.metric.last_opened"),
+                            value: resolve(item.lastUseRow.labelMessage)
                         )
                         if let appBytes = completeSession.scanResult?.appAllocatedBytes {
                             FreshMetricTile(
-                                title: word("应用本体", "App Bundle"),
+                                title: t("uninstall.metric.app_bundle"),
                                 value: formatBytes(appBytes)
                             )
                         } else if completeSession.isCalculatingSizes {
                             FreshMetricTile(
-                                title: word("应用本体", "App Bundle"),
-                                value: word("计算中…", "Sizing…")
+                                title: t("uninstall.metric.app_bundle"),
+                                value: t("common.sizing")
                             )
                         }
                         if completeSession.phase == .ready || completeSession.phase == .confirming {
                             FreshMetricTile(
-                                title: word("预计共清理", "Total Selected"),
+                                title: t("uninstall.metric.total_selected"),
                                 value: completeSession.isCalculatingSizes && completeSession.estimatedTotalSelectedBytes == 0
-                                    ? word("计算中…", "Sizing…")
+                                    ? t("common.sizing")
                                     : formatBytes(completeSession.estimatedTotalSelectedBytes),
                                 accent: SpaceGuardTheme.brandTeal
                             )
@@ -1307,12 +1327,11 @@ struct InstalledAppsUninstallPage: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
-                        Text(word("检测到同 Bundle ID 的其他副本，为避免误伤，关联共享数据已自动锁定保留。",
-                                  "Another copy with this Bundle ID exists. Shared data is automatically locked to prevent data loss."))
+                        Text(t("uninstall.duplicate.notice"))
                             .font(.caption)
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
                         Spacer()
-                        Button(word("只看这些副本", "Show Copies")) {
+                        Button(t("uninstall.action.show_copies")) {
                             catalogController.duplicateFocusBundleID = item.entry.info.bundleID
                         }
                         .controlSize(.small)
@@ -1323,7 +1342,7 @@ struct InstalledAppsUninstallPage: View {
 
             if let quitError = completeSession.quitFailedMessage {
                 FreshCard(padding: 11, cornerRadius: 12, tint: SpaceGuardTheme.alertCoral) {
-                    Text(verbatim: quitError)
+                    Text(verbatim: resolve(quitError))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                 }
@@ -1334,8 +1353,7 @@ struct InstalledAppsUninstallPage: View {
                 FreshCard(padding: 18, cornerRadius: 14) {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text(word("正在深度扫描关联缓存、日志、偏好设置与容器…",
-                                  "Scanning associated caches, logs, preferences, and containers…"))
+                        Text(t("uninstall.phase.scanning"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1344,7 +1362,7 @@ struct InstalledAppsUninstallPage: View {
                 FreshCard(padding: 18, cornerRadius: 14) {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text(word("正在优雅退出运行中的应用…", "Quitting running app…"))
+                        Text(t("uninstall.phase.quitting"))
                     }
                 }
 
@@ -1352,8 +1370,7 @@ struct InstalledAppsUninstallPage: View {
                 FreshCard(padding: 18, cornerRadius: 14) {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text(word("正在将应用本体及所选关联缓存移入系统废纸篓…",
-                                  "Moving app bundle and selected caches/data to Trash…"))
+                        Text(t("uninstall.phase.uninstalling"))
                     }
                 }
 
@@ -1364,7 +1381,7 @@ struct InstalledAppsUninstallPage: View {
 
             case let .failed(message):
                 FreshCard(padding: 14, cornerRadius: 12, tint: SpaceGuardTheme.alertCoral) {
-                    Text(verbatim: message)
+                    Text(verbatim: resolve(message))
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                 }
 
@@ -1383,17 +1400,16 @@ struct InstalledAppsUninstallPage: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(word("关联缓存与数据（共 \(result.artifacts.count) 项）",
-                          "Associated Caches & Data (\(result.artifacts.count))"))
+                Text(t("uninstall.artifacts.title", "\(result.artifacts.count)"))
                     .font(.headline)
                 Spacer()
                 if completeSession.selectableArtifactsCount > 0, completeSession.phase == .ready {
-                    Button(word("全选", "Select All")) {
+                    Button(t("uninstall.action.select_all")) {
                         completeSession.setAllSelectable(true)
                     }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
-                    Button(word("全不选", "None")) {
+                    Button(t("uninstall.action.select_none")) {
                         completeSession.setAllSelectable(false)
                     }
                     .controlSize(.small)
@@ -1403,8 +1419,7 @@ struct InstalledAppsUninstallPage: View {
 
             if grouped.isEmpty {
                 FreshCard(padding: 14, cornerRadius: 12) {
-                    Text(word("未在 ~/Library 标准目录发现额外缓存或配置文件；卸载将仅移除应用本体。",
-                              "No additional caches or configuration files were found in ~/Library; uninstall will remove the app bundle only."))
+                    Text(t("uninstall.artifacts.empty"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1436,12 +1451,12 @@ struct InstalledAppsUninstallPage: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     FreshIconBadge(systemName: style.icon, color: style.color, size: 26, iconSize: 12)
-                    Text(verbatim: category.title(isEnglish: isEnglish))
+                    Text(verbatim: t(category.titleKey))
                         .font(.subheadline.weight(.semibold))
                     FreshPillBadge(title: "\(items.count)", color: style.color)
                     Spacer()
                     if !selectable.isEmpty, completeSession.phase == .ready {
-                        Button(allSelected ? word("取消本组", "Uncheck") : word("全选本组", "Check All")) {
+                        Button(allSelected ? t("uninstall.action.uncheck_group") : t("uninstall.action.check_group")) {
                             completeSession.setCategorySelected(category, isSelected: !allSelected)
                         }
                         .buttonStyle(.borderless)
@@ -1478,7 +1493,7 @@ struct InstalledAppsUninstallPage: View {
                                     .lineLimit(1)
                                 Spacer()
                                 Text(verbatim: artifact.allocatedBytes.map(formatBytes)
-                                     ?? (completeSession.isCalculatingSizes ? word("计算中…", "Sizing…") : word("大小未知", "Unknown")))
+                                     ?? (completeSession.isCalculatingSizes ? t("common.sizing") : t("uninstall.size_unknown")))
                                     .font(.caption.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
                             }
@@ -1490,19 +1505,21 @@ struct InstalledAppsUninstallPage: View {
                                 .help(artifact.path)
                             switch artifact.protection {
                             case .none:
-                                Text(verbatim: artifact.reason)
+                                Text(verbatim: resolve(artifact.reasonMessage))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
-                            case let .denylistProtected(reason):
-                                Text(word("红线保护已锁定：\(reason)", "Protected: \(reason)"))
+                            case .denylistProtected:
+                                let detail = artifact.protectionMessage.map(resolve) ?? ""
+                                Text(t("uninstall.protection.denylist", detail))
                                     .font(.caption2)
                                     .foregroundStyle(SpaceGuardTheme.warmAmber)
-                            case let .sharedConflict(reason):
-                                Text(word("共享冲突已锁定：\(reason)", "Shared conflict: \(reason)"))
+                            case .sharedConflict:
+                                let detail = artifact.protectionMessage.map(resolve) ?? ""
+                                Text(t("uninstall.protection.shared", detail))
                                     .font(.caption2)
                                     .foregroundStyle(SpaceGuardTheme.warmAmber)
                             case .permissionDenied:
-                                Text(word("权限不足已锁定", "Permission denied"))
+                                Text(t("uninstall.protection.permission"))
                                     .font(.caption2)
                                     .foregroundStyle(SpaceGuardTheme.warmAmber)
                             }
@@ -1529,41 +1546,37 @@ struct InstalledAppsUninstallPage: View {
             if item.isCurrentApp {
                 HStack(spacing: 8) {
                     Image(systemName: "shield.fill").foregroundStyle(SpaceGuardTheme.brandSky)
-                    Text(word("这是当前正在运行的 SpaceGuard 本身，运行中不支持自行卸载（仍可在上方查看安装路径与关联缓存）。",
-                              "This is the currently running SpaceGuard app itself and cannot be uninstalled while running."))
+                    Text(t("uninstall.footer.current_app_notice"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
             } else if item.isSystemProtected {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield.fill").foregroundStyle(.secondary)
-                    Text(word("这是系统内置应用（com.apple.*），受保护不可卸载。",
-                              "This is a system app (com.apple.*) and is protected from uninstall."))
+                    Text(t("uninstall.footer.system_app_notice"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
             } else if completeSession.phase == .confirming {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(word("确认彻底卸载「\(result.appName)」？", "Confirm uninstalling \"\(result.appName)\"?"))
+                    Text(t("uninstall.confirm.title", result.appName))
                         .font(.headline)
-                    Text(word("共 \(totalCount) 项（本体 + \(completeSession.selectedArtifactsCount) 项关联缓存与配置），预计清理 \(formatBytes(totalBytes))。将直接移入系统废纸篓，不提供应用内撤销。",
-                              "\(totalCount) item(s) total (app + \(completeSession.selectedArtifactsCount) associated caches/data), estimated \(formatBytes(totalBytes)). Moves directly to macOS Trash with no in-app undo."))
+                    Text(t("uninstall.confirm.body", "\(totalCount)", "\(completeSession.selectedArtifactsCount)", formatBytes(totalBytes)))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                     if item.isRunning {
-                        Text(word("该应用当前正在运行，确认后将先自动优雅退出再执行卸载。",
-                                  "This app is currently running and will be quit gracefully before uninstalling."))
+                        Text(t("uninstall.confirm.running_notice"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 10) {
-                        Button(word("取消", "Cancel")) {
+                        Button(t("common.cancel")) {
                             completeSession.cancelConfirmation()
                         }
                         .keyboardShortcut(.cancelAction)
                         .buttonStyle(.bordered)
                         Spacer()
-                        Button(word("确认彻底卸载", "Confirm Uninstall"), role: .destructive) {
+                        Button(t("uninstall.confirm.button"), role: .destructive) {
                             completeSession.confirmAndUninstall(isRunning: item.isRunning)
                         }
                         .buttonStyle(.borderedProminent)
@@ -1573,12 +1586,10 @@ struct InstalledAppsUninstallPage: View {
             } else {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("已选 \(totalCount) 项 · 预计清理 \(formatBytes(totalBytes))",
-                                  "\(totalCount) item(s) · ~\(formatBytes(totalBytes))"))
+                        Text(t("uninstall.footer.summary", "\(totalCount)", formatBytes(totalBytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        Text(word("应用本体 + \(completeSession.selectedArtifactsCount) 项关联缓存与配置，直接移入系统废纸篓",
-                                  "App bundle + \(completeSession.selectedArtifactsCount) caches/data, moves to Trash"))
+                        Text(t("uninstall.footer.subsummary", "\(completeSession.selectedArtifactsCount)"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1588,8 +1599,8 @@ struct InstalledAppsUninstallPage: View {
                     } label: {
                         Label(
                             item.isRunning
-                                ? word("退出并彻底卸载", "Quit & Uninstall")
-                                : word("一键彻底卸载", "Uninstall Completely"),
+                                ? t("uninstall.action.quit_and_uninstall")
+                                : t("uninstall.action.uninstall_completely"),
                             systemImage: "trash.fill"
                         )
                     }
@@ -1614,15 +1625,14 @@ struct InstalledAppsUninstallPage: View {
                         iconSize: 19
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("「\(report.appName)」卸载完成", "Finished uninstalling \"\(report.appName)\""))
+                        Text(t("uninstall.report.title", report.appName))
                             .font(.headline)
-                        Text(word("已移入废纸篓 \(report.movedCount)/\(report.itemResults.count) 项 · 清理约 \(formatBytes(report.estimatedCleanedBytes))",
-                                  "Moved \(report.movedCount)/\(report.itemResults.count) item(s) to Trash · ~\(formatBytes(report.estimatedCleanedBytes))"))
+                        Text(t("uninstall.report.summary", "\(report.movedCount)", "\(report.itemResults.count)", formatBytes(report.estimatedCleanedBytes)))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(word("刷新列表", "Refresh List")) {
+                    Button(t("uninstall.action.refresh_list")) {
                         completeSession.reset()
                         catalogController.reload()
                     }
@@ -1647,22 +1657,22 @@ struct InstalledAppsUninstallPage: View {
                                     .truncationMode(.middle)
                                 switch item.outcome {
                                 case .movedToTrash:
-                                    Text(word("已移入系统废纸篓", "Moved to Trash"))
+                                    Text(t("cleaner.success.moved_to_trash"))
                                         .font(.caption2)
                                         .foregroundStyle(SpaceGuardTheme.healthyGreen)
-                                case let .skipped(reason):
-                                    Text(word("已跳过：\(reason)", "Skipped: \(reason)"))
+                                case let .skipped(message):
+                                    Text(t("uninstall.report.skipped", resolve(message)))
                                         .font(.caption2)
                                         .foregroundStyle(SpaceGuardTheme.warmAmber)
-                                case let .failed(reason):
-                                    Text(word("失败：\(reason)", "Failed: \(reason)"))
+                                case let .failed(message):
+                                    Text(t("uninstall.report.failed", resolve(message)))
                                         .font(.caption2)
                                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                                 }
                             }
                             Spacer()
                             if !item.succeeded {
-                                Button(word("在访达中显示", "Reveal")) {
+                                Button(t("common.reveal_in_finder")) {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                                 }
                                 .buttonStyle(.bordered)
@@ -1698,7 +1708,7 @@ struct InstalledAppsUninstallPage: View {
         picker.resolvesAliases = false
         picker.allowsMultipleSelection = false
         picker.allowedContentTypes = [.applicationBundle]
-        picker.prompt = word("选择", "Select")
+        picker.prompt = t("uninstall.panel.select")
         panel = picker
         picker.begin { response in
             guard panel === picker else { return }
@@ -1737,7 +1747,11 @@ struct InstalledAppsUninstallPage: View {
         }
     }
 
-    private func word(_ chinese: String, _ english: String) -> String {
-        isEnglish ? english : chinese
+    private func t(_ key: String, _ args: String...) -> String {
+        LocalizedCatalog.shared.format(key: key, arguments: args, localeIdentifier: localeID)
+    }
+
+    private func resolve(_ message: LocalizedMessage) -> String {
+        LocalizedCatalog.shared.resolve(message, localeIdentifier: localeID)
     }
 }

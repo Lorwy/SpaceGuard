@@ -9,10 +9,6 @@ struct SettingsView: View {
         shellState.localization
     }
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
@@ -34,23 +30,23 @@ struct SettingsView: View {
             }
 
             Form {
-                Section(isEnglish ? "Appearance" : "外观模式") {
+                Section(localization.text("settings.section.appearance")) {
                     Picker(
-                        isEnglish ? "Theme" : "显示模式",
+                        localization.text("settings.appearance.label"),
                         selection: Binding(
                             get: { shellState.appearancePreference },
                             set: { shellState.setAppearancePreference($0) }
                         )
                     ) {
                         ForEach(AppAppearancePreference.allCases) { mode in
-                            Label(mode.displayTitle(isEnglish: isEnglish), systemImage: mode.symbolName)
+                            Label(localization.text(mode.titleKey), systemImage: mode.symbolName)
                                 .tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
                 }
 
-                Section(isEnglish ? "Burst Radar Monitoring" : "暴增雷达监控") {
+                Section(localization.text("settings.section.radar")) {
                     Stepper(
                         value: Binding(
                             get: { shellState.radarPreferences.maxDepth },
@@ -59,18 +55,14 @@ struct SettingsView: View {
                         in: RadarPreferences.allowedDepthRange
                     ) {
                         HStack {
-                            Text(isEnglish ? "Max scan depth from root" : "根目录最大下沉层级")
+                            Text(localization.text("settings.radar.depth_label"))
                             Spacer()
-                            Text(isEnglish
-                                 ? "\(shellState.radarPreferences.maxDepth) levels"
-                                 : "最多 \(shellState.radarPreferences.maxDepth) 层")
+                            Text(localization.text("settings.radar.depth_value", "\(shellState.radarPreferences.maxDepth)"))
                                 .font(.body.monospacedDigit().weight(.medium))
                         }
                     }
 
-                    Text(isEnglish
-                         ? "Default is 5 levels. Deeper growth automatically rolls up into the deepest tracked folder."
-                         : "默认 5 层；超过该深度的增量会自动归并到最末层目录。")
+                    Text(localization.text("settings.radar.depth_hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -86,7 +78,7 @@ struct SettingsView: View {
                         step: 50
                     ) {
                         HStack {
-                            Text(isEnglish ? "Burst alert threshold" : "暴增告警阈值")
+                            Text(localization.text("settings.radar.threshold_label"))
                             Spacer()
                             Text("\(shellState.radarPreferences.burstThresholdMB) MB")
                                 .font(.body.monospacedDigit().weight(.medium))
@@ -94,7 +86,7 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 6) {
-                        Text(isEnglish ? "Quick presets:" : "常用阈值：")
+                        Text(localization.text("settings.radar.presets_label"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         ForEach(RadarPreferences.presetThresholdMBs, id: \.self) { mb in
@@ -109,7 +101,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Section(isEnglish ? "Language" : "界面语言") {
+                Section(localization.text("settings.section.language")) {
                     Picker(
                         localization.text("settings.language.label"),
                         selection: Binding(

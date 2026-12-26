@@ -57,9 +57,9 @@ public enum BurstVolumeScanner {
     /// 防止极端目录树栈溢出的递归深度保护上限。
     private static let maxHardRecursionDepth = 48
     /// 单分支硬链接去重表上限（防止极端 pnpm/git 仓库撑爆内存）。
-    private static let maxBranchHardlinks = 32_768
+    private static let maxBranchHardlinks = 8_192
     /// 跨分支硬链接汇总表上限。
-    private static let maxMergedHardlinks = 65_536
+    private static let maxMergedHardlinks = 16_384
 
     /// 在当前扫描线程启用 macOS 磁盘 I/O 降权（`IOPOL_THROTTLE`），礼让前台应用磁盘与 CPU 资源。
     @inline(__always)
@@ -78,11 +78,13 @@ public enum BurstVolumeScanner {
     }
 
     /// 高速扫描本地卷根下沉最多 `depth` 层目录的物理占用（默认 2 路低优先级能效核并发，低 CPU 占用）。
+    /// - Parameter minTrackedDirectoryBytes: 第 3 层及以下目录纳入 `directoryBytes` 快照的最小字节阈值（默认 `0` 表示全部保留；生产雷达传入 `32_768` 可裁掉 ~70% 微小目录键，大幅降低常驻内存，且不影响父目录与卷根汇总精确度）。
     public static func capture(
         _ target: VolumeScanTarget,
         depth: Int,
         maxConcurrency: Int = 2,
         throttled: Bool = true,
+        minTrackedDirectoryBytes: Int64 = 0,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) async throws -> CompactVolumeSnapshot {
         guard VolumeScan.depths.contains(depth) else {
@@ -237,37 +239,40 @@ public enum BurstVolumeScanner {
                     if throttled {
                         applyThrottledDiskIOPolicy()
                     }
-                    return try DatalessPolicyGuard.withMaterializationDisabled {
-                        let fd = Darwin.open(item.fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                        guard fd >= 0 else { return nil }
-                        defer { _ = Darwin.close(fd) }
-                        var st = stat()
-                        guard Darwin.fstat(fd, &st) == 0,
-                              st.st_dev == rootDevice,
-                              UInt64(st.st_ino) == item.expectedInode,
-                              (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                            return nil
+                    return try autoreleasepool {
+                        try DatalessPolicyGuard.withMaterializationDisabled {
+                            let fd = Darwin.open(item.fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                            guard fd >= 0 else { return nil }
+                            defer { _ = Darwin.close(fd) }
+                            var st = stat()
+                            guard Darwin.fstat(fd, &st) == 0,
+                                  st.st_dev == rootDevice,
+                                  UInt64(st.st_ino) == item.expectedInode,
+                                  (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                                return nil
+                            }
+                            let walker = BulkBranchWalker(
+                                rootDevice: rootDevice,
+                                rootVolumeID: target.rootIdentity.volumeID,
+                                maxDepth: depth,
+                                exclusions: exclusions,
+                                throttled: throttled,
+                                minTrackedDirectoryBytes: minTrackedDirectoryBytes,
+                                progressCounter: totalVisited,
+                                progressCallback: progress
+                            )
+                            let bytes = try walker.walkDirectory(
+                                fd: fd,
+                                relativePath: item.relativePath,
+                                level: item.level
+                            )
+                            return BranchResult(
+                                rootRelativePath: item.relativePath,
+                                branchTotalBytes: bytes,
+                                directoryBytes: walker.directoryBytes,
+                                hardlinks: walker.hardlinks
+                            )
                         }
-                        let walker = BulkBranchWalker(
-                            rootDevice: rootDevice,
-                            rootVolumeID: target.rootIdentity.volumeID,
-                            maxDepth: depth,
-                            exclusions: exclusions,
-                            throttled: throttled,
-                            progressCounter: totalVisited,
-                            progressCallback: progress
-                        )
-                        let bytes = try walker.walkDirectory(
-                            fd: fd,
-                            relativePath: item.relativePath,
-                            level: item.level
-                        )
-                        return BranchResult(
-                            rootRelativePath: item.relativePath,
-                            branchTotalBytes: bytes,
-                            directoryBytes: walker.directoryBytes,
-                            hardlinks: walker.hardlinks
-                        )
                     }
                 }
             }
@@ -309,6 +314,7 @@ public enum BurstVolumeScanner {
 
         let finalVisited = totalVisited.withLock { $0 }
         progress(finalVisited)
+        MemoryFootprintRelief.releaseUnusedHeapPages()
 
         return CompactVolumeSnapshot(
             volumeUUID: target.volumeUUID,
@@ -362,6 +368,7 @@ public enum BurstVolumeScanner {
         dirtyBranches: Set<String>,
         maxConcurrency: Int = 2,
         throttled: Bool = true,
+        minTrackedDirectoryBytes: Int64 = 0,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) async throws -> IncrementalVolumeScanOutcome {
         let depth = previous.depth
@@ -433,47 +440,52 @@ public enum BurstVolumeScanner {
                     if throttled {
                         applyThrottledDiskIOPolicy()
                     }
-                    return try DatalessPolicyGuard.withMaterializationDisabled {
-                        let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
-                        var st = stat()
-                        guard Darwin.lstat(fullPath, &st) == 0 else {
-                            if errno == ENOENT {
+                    return try autoreleasepool {
+                        try DatalessPolicyGuard.withMaterializationDisabled {
+                            let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
+                            var st = stat()
+                            guard Darwin.lstat(fullPath, &st) == 0 else {
+                                if errno == ENOENT {
+                                    return .vanished(branchPath: branchPath)
+                                }
+                                return .needsFullRescan
+                            }
+                            let kind = st.st_mode & S_IFMT
+                            if kind == S_IFLNK {
                                 return .vanished(branchPath: branchPath)
                             }
-                            return .needsFullRescan
-                        }
-                        let kind = st.st_mode & S_IFMT
-                        if kind == S_IFLNK {
-                            return .vanished(branchPath: branchPath)
-                        }
-                        guard kind == S_IFDIR else {
-                            // 顶层普通文件发生变更时回退整卷以确保根文件体积精确
-                            return .needsFullRescan
-                        }
-                        guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                            return .vanished(branchPath: branchPath)
-                        }
-                        let fd = Darwin.open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                        guard fd >= 0 else {
-                            if errno == ENOENT { return .vanished(branchPath: branchPath) }
-                            return .needsFullRescan
-                        }
-                        defer { _ = Darwin.close(fd) }
+                            guard kind == S_IFDIR else {
+                                // 顶层普通文件发生变更时回退整卷以确保根文件体积精确
+                                return .needsFullRescan
+                            }
+                            guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                                return .vanished(branchPath: branchPath)
+                            }
+                            let fd = Darwin.open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                            guard fd >= 0 else {
+                                if errno == ENOENT { return .vanished(branchPath: branchPath) }
+                                return .needsFullRescan
+                            }
+                            defer { _ = Darwin.close(fd) }
 
-                        let level = 1 + branchPath.utf8.count(where: { $0 == 47 })
-                        let walker = BulkBranchWalker(
-                            rootDevice: rootDevice,
-                            rootVolumeID: target.rootIdentity.volumeID,
-                            maxDepth: depth,
-                            exclusions: exclusions,
-                            throttled: throttled,
-                            progressCounter: totalVisited,
-                            progressCallback: progress
-                        )
-                        let branchBytes = try walker.walkDirectory(fd: fd, relativePath: branchPath, level: level)
-                        var updatedSubdirs = walker.directoryBytes
-                        updatedSubdirs[branchPath] = branchBytes
-                        return .rescanned(branchPath: branchPath, totalBytes: branchBytes, subdirs: updatedSubdirs)
+                            let level = 1 + branchPath.utf8.count(where: { $0 == 47 })
+                            let walker = BulkBranchWalker(
+                                rootDevice: rootDevice,
+                                rootVolumeID: target.rootIdentity.volumeID,
+                                maxDepth: depth,
+                                exclusions: exclusions,
+                                throttled: throttled,
+                                minTrackedDirectoryBytes: minTrackedDirectoryBytes,
+                                progressCounter: totalVisited,
+                                progressCallback: progress
+                            )
+                            let branchBytes = try walker.walkDirectory(fd: fd, relativePath: branchPath, level: level)
+                            var updatedSubdirs = walker.directoryBytes
+                            if branchBytes > 0 && (level <= 2 || branchBytes >= minTrackedDirectoryBytes) {
+                                updatedSubdirs[branchPath] = branchBytes
+                            }
+                            return .rescanned(branchPath: branchPath, totalBytes: branchBytes, subdirs: updatedSubdirs)
+                        }
                     }
                 }
             }
@@ -540,6 +552,7 @@ public enum BurstVolumeScanner {
 
         let finalVisited = totalVisited.withLock { $0 }
         progress(finalVisited)
+        MemoryFootprintRelief.releaseUnusedHeapPages()
 
         let updatedSnapshot = CompactVolumeSnapshot(
             volumeUUID: previous.volumeUUID,
@@ -670,15 +683,16 @@ public enum BurstVolumeScanner {
         }
     }
 
-    // MARK: - 底层 getattrlistbulk 轻量解析（零 Date/Metadata 对象分配）
+    // MARK: - 底层 getattrlistbulk 轻量解析（零 Date/Metadata 对象分配，供同模块扫描器复用）
 
-    private struct RawBulkEntry {
+    struct RawBulkEntry {
         let namePtr: UnsafeRawPointer
         let nameLen: Int
         let device: dev_t
         let objType: UInt32
         let flags: UInt32
         let fileID: UInt64
+        let modSec: Int
         let linkCount: UInt32
         let allocSize: Int64
 
@@ -693,20 +707,25 @@ public enum BurstVolumeScanner {
         }
     }
 
-    private static func enumerateBulk(
+    static func enumerateBulk(
         fd: Int32,
         buffer: UnsafeMutableRawBufferPointer,
+        includeModTime: Bool = false,
         visitor: (RawBulkEntry) -> Void
     ) throws {
         var attrList = attrlist()
         attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
-        attrList.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        var common = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
             | attrgroup_t(ATTR_CMN_NAME)
             | attrgroup_t(ATTR_CMN_DEVID)
             | attrgroup_t(ATTR_CMN_OBJTYPE)
             | attrgroup_t(ATTR_CMN_FLAGS)
             | attrgroup_t(ATTR_CMN_FILEID)
             | attrgroup_t(ATTR_CMN_ERROR)
+        if includeModTime {
+            common |= attrgroup_t(ATTR_CMN_MODTIME)
+        }
+        attrList.commonattr = common
         attrList.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT)
             | attrgroup_t(ATTR_FILE_ALLOCSIZE)
 
@@ -781,6 +800,14 @@ public enum BurstVolumeScanner {
             cursor += MemoryLayout<UInt32>.size
         }
 
+        var modSec: Int = 0
+        if (returned.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
+            guard cursor + MemoryLayout<timespec>.size <= length else { return }
+            let ts = entryPtr.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
+            modSec = Int(ts.tv_sec)
+            cursor += MemoryLayout<timespec>.size
+        }
+
         var flags: UInt32 = 0
         if (returned.commonattr & attrgroup_t(ATTR_CMN_FLAGS)) != 0 {
             guard cursor + MemoryLayout<UInt32>.size <= length else { return }
@@ -837,6 +864,7 @@ public enum BurstVolumeScanner {
                 objType: objType,
                 flags: flags,
                 fileID: fileID,
+                modSec: modSec,
                 linkCount: linkCount,
                 allocSize: allocSize
             )
@@ -878,6 +906,7 @@ public enum BurstVolumeScanner {
                         objType: objType,
                         flags: st.st_flags,
                         fileID: UInt64(st.st_ino),
+                        modSec: Int(st.st_mtimespec.tv_sec),
                         linkCount: UInt32(st.st_nlink),
                         allocSize: overflow ? 0 : max(0, bytes)
                     )
@@ -892,6 +921,7 @@ public enum BurstVolumeScanner {
         let maxDepth: Int
         let exclusions: Set<FileIdentity>
         let throttled: Bool
+        let minTrackedDirectoryBytes: Int64
         let progressCounter: OSAllocatedUnfairLock<Int>
         let progressCallback: @Sendable (Int) -> Void
 
@@ -907,6 +937,7 @@ public enum BurstVolumeScanner {
             maxDepth: Int,
             exclusions: Set<FileIdentity>,
             throttled: Bool,
+            minTrackedDirectoryBytes: Int64,
             progressCounter: OSAllocatedUnfairLock<Int>,
             progressCallback: @escaping @Sendable (Int) -> Void
         ) {
@@ -915,6 +946,7 @@ public enum BurstVolumeScanner {
             self.maxDepth = maxDepth
             self.exclusions = exclusions
             self.throttled = throttled
+            self.minTrackedDirectoryBytes = max(0, minTrackedDirectoryBytes)
             self.progressCounter = progressCounter
             self.progressCallback = progressCallback
             self.buffer = UnsafeMutableRawBufferPointer.allocate(
@@ -996,8 +1028,9 @@ public enum BurstVolumeScanner {
                 totalBytes = BurstVolumeScanner.saturatingAdd(totalBytes, subBytes)
             }
 
-            // 仅存储非空目录（totalBytes > 0），大幅缩减快照字典的常驻内存
-            if let relativePath, level <= maxDepth, totalBytes > 0 {
+            // 仅存储非空且达到追踪阈值的目录（1–2 层始终保留，3 层及以下跳过极小目录），大幅缩减快照字典常驻内存
+            if let relativePath, level <= maxDepth, totalBytes > 0,
+               (level <= 2 || totalBytes >= minTrackedDirectoryBytes) {
                 directoryBytes[relativePath] = totalBytes
             }
             if localVisited > 0, level <= 2 {

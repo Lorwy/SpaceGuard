@@ -133,4 +133,47 @@ final class BurstVolumeScannerTests: XCTestCase {
         XCTAssertEqual(afterDelete.directoryBytes["Beta/Keep"], initialBeta)
         XCTAssertEqual(afterDelete.rootObservedBytes, initialBeta)
     }
+
+    func testMinTrackedDirectoryBytesPrunesDeepTinyDirectoriesWhilePreservingAncestorTotals() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let tinyDir = root.appendingPathComponent("Top/Mid/Tiny", isDirectory: true)
+        let largeDir = root.appendingPathComponent("Top/Mid/Large", isDirectory: true)
+        try FileManager.default.createDirectory(at: tinyDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: largeDir, withIntermediateDirectories: true)
+
+        let tinyFile = tinyDir.appendingPathComponent("small.bin")
+        let largeFile = largeDir.appendingPathComponent("big.bin")
+        try Data(repeating: 0x10, count: 4_096).write(to: tinyFile)
+        try Data(repeating: 0x20, count: 65_536).write(to: largeFile)
+
+        var tinyStat = stat()
+        var largeStat = stat()
+        XCTAssertEqual(Darwin.lstat(tinyFile.path, &tinyStat), 0)
+        XCTAssertEqual(Darwin.lstat(largeFile.path, &largeStat), 0)
+        let tinyBytes = Int64(tinyStat.st_blocks) * 512
+        let largeBytes = Int64(largeStat.st_blocks) * 512
+
+        let target = VolumeScanTarget(
+            rootPath: root.path,
+            rootIdentity: try dirIdentity(at: root.path),
+            volumeUUID: UUID()
+        )
+
+        let snapshot = try await BurstVolumeScanner.capture(
+            target,
+            depth: 5,
+            minTrackedDirectoryBytes: 32_768
+        )
+        // 3 层微小目录应被剪除，3 层大目录保留，1–2 层祖先与卷根汇总完全精确
+        XCTAssertNil(snapshot.directoryBytes["Top/Mid/Tiny"])
+        XCTAssertEqual(snapshot.directoryBytes["Top/Mid/Large"], largeBytes)
+        XCTAssertEqual(snapshot.directoryBytes["Top/Mid"], tinyBytes + largeBytes)
+        XCTAssertEqual(snapshot.directoryBytes["Top"], tinyBytes + largeBytes)
+        XCTAssertEqual(snapshot.rootObservedBytes, tinyBytes + largeBytes)
+
+        // 堆页归还接口可安全调用
+        MemoryFootprintRelief.releaseUnusedHeapPages()
+    }
 }

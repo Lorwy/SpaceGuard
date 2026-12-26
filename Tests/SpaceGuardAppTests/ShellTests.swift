@@ -4,6 +4,8 @@ import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
+import SpaceGuardScanner
+import SpaceGuardUninstaller
 
 /// 主窗口骨架、多语言体系、FDA 权限引导与只读菜单栏哨兵单元测试。
 final class ShellTests: XCTestCase {
@@ -11,13 +13,14 @@ final class ShellTests: XCTestCase {
         let expectedOrder: [AppDestination] = [
             .overview,
             .growth,
+            .reclaim,
             .uninstall,
             .leftovers,
             .clean
         ]
 
         XCTAssertEqual(AppDestination.allCases, expectedOrder)
-        XCTAssertEqual(AppDestination.allCases.count, 5)
+        XCTAssertEqual(AppDestination.allCases.count, 6)
 
         let catalog = LocalizedCatalog.load()
         for destination in AppDestination.allCases {
@@ -239,6 +242,30 @@ final class ShellTests: XCTestCase {
 
         XCTAssertEqual(catalog.missingKeys(for: "zh-Hans"), [])
         XCTAssertEqual(catalog.missingKeys(for: "en"), [])
+
+        // 校验全仓各底层模块与枚举声明的每一个 i18n Key 均已在 Localizable.xcstrings 中完整定义
+        let requiredModuleKeys =
+            HardcodedDenylist.allLocalizationKeys
+            + SpaceReclaimScanner.allLocalizationKeys
+            + AppUninstallArtifactScanner.allLocalizationKeys
+            + LocalLeftoverScanner.allLocalizationKeys
+            + DevEnvironmentScanner.allLocalizationKeys
+            + AppDestination.allCases.map(\.sidebarTitleKey)
+            + AppAppearancePreference.allCases.map(\.titleKey)
+
+        let missingRequired = Set(requiredModuleKeys).filter { !catalog.containsKey($0) }.sorted()
+        XCTAssertEqual(missingRequired, [], "存在未收录进 Localizable.xcstrings 的模块词条键")
+
+        // 校验除语言自称（简体中文）外，所有英文词条绝不夹杂中文字符
+        let allowedCJKInEnglish: Set<String> = ["settings.language.zh_hans"]
+        var cjkLeaks: [String] = []
+        for key in catalog.allKeys where !allowedCJKInEnglish.contains(key) {
+            let enValue = catalog.string(forKey: key, localeIdentifier: "en")
+            if enValue.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                cjkLeaks.append("\(key)=\(enValue)")
+            }
+        }
+        XCTAssertEqual(cjkLeaks, [], "英文词典不应泄漏中文字符")
     }
 
     @MainActor
@@ -264,7 +291,12 @@ final class ShellTests: XCTestCase {
         )
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: MainWindowView.defaultWindowWidth,
+                height: MainWindowView.defaultWindowHeight
+            ),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -283,7 +315,14 @@ final class ShellTests: XCTestCase {
         XCTAssertFalse(window.isKeyWindow, "冒烟窗口不得抢占键盘焦点")
 
         let languages: [AppLanguagePreference] = [.zhHans, .en]
-        let sizes: [NSSize] = [NSSize(width: 1100, height: 760), NSSize(width: 840, height: 560)]
+        let sizes: [NSSize] = [
+            NSSize(width: MainWindowView.defaultWindowWidth, height: MainWindowView.defaultWindowHeight),
+            NSSize(width: 1360, height: 920)
+        ]
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(window.contentMinSize.width, MainWindowView.defaultWindowWidth)
+        XCTAssertEqual(window.contentMinSize.height, MainWindowView.defaultWindowHeight)
 
         for language in languages {
             localization.setPreference(language)

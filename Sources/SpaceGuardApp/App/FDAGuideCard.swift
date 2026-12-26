@@ -11,10 +11,6 @@ struct FDAGuideCard: View {
         fdaChecker.status == .granted
     }
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         FreshCard(
             padding: 15,
@@ -39,13 +35,7 @@ struct FDAGuideCard: View {
                                 color: isAuthorizationGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
                             )
                         }
-                        Text(isAuthorizationGranted
-                             ? (isEnglish
-                                ? "Full access active for burst radar and deep app cache cleanup."
-                                : "已完整解锁磁盘暴增扫描与应用深层缓存清理。")
-                             : (isEnglish
-                                ? "Open the floating guide and drag SpaceGuard into System Settings."
-                                : "未授权时部分应用缓存与目录不可见，可呼出悬浮窗直接拖入图标授权。"))
+                        Text(localization.text(isAuthorizationGranted ? "fda.guide.granted_summary" : "fda.guide.missing_summary"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -66,7 +56,7 @@ struct FDAGuideCard: View {
                         if let onPresentFloatingGuide {
                             Button(action: onPresentFloatingGuide) {
                                 Label(
-                                    isEnglish ? "Open Floating Guide (Drag Icon)…" : "弹出悬浮引导（支持拖图标）…",
+                                    localization.text("fda.guide.open_floating"),
                                     systemImage: "hand.draw.fill"
                                 )
                             }

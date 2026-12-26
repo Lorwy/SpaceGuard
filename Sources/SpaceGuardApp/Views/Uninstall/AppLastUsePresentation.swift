@@ -1,4 +1,5 @@
 import Foundation
+import SpaceGuardCore
 import SpaceGuardUninstaller
 
 /// 卸载预览阶段的应用安装副本标识（严格按安装副本区分，不按 Bundle ID 合并）。
@@ -55,26 +56,35 @@ struct AppLastUseRow: Sendable, Equatable, Identifiable {
 
     var id: AppInstallationKey { installation }
 
-    /// 生成中英双语展示文案（绝不使用「从未使用」或 `"Never used"`）。
-    func label(isEnglish: Bool) -> String {
+    /// 结构化本地化展示消息（绝不使用「从未使用」或 `"Never used"`）。
+    var labelMessage: LocalizedMessage {
         switch state {
         case .running:
-            return isEnglish ? "Running" : "运行中"
+            return LocalizedMessage(key: "uninstall.last_use.running", fallback: "运行中")
         case .recordedLastOpened:
             guard let formattedDate, let elapsedDays else {
-                return isEnglish ? "System last recorded open · Unknown" : "系统上次记录打开 · 未知"
+                return LocalizedMessage(key: "uninstall.last_use.unknown", fallback: "系统上次记录打开 · 未知")
             }
             if elapsedDays == 0 {
-                return isEnglish
-                    ? "System last recorded open · Today (\(formattedDate))"
-                    : "系统上次记录打开 · 今天（\(formattedDate)）"
+                return LocalizedMessage(
+                    key: "uninstall.last_use.today",
+                    arguments: [formattedDate],
+                    fallback: "系统上次记录打开 · 今天（\(formattedDate)）"
+                )
             }
-            return isEnglish
-                ? "System last recorded open · \(elapsedDays)d ago (\(formattedDate))"
-                : "系统上次记录打开 · \(elapsedDays) 天前（\(formattedDate)）"
+            return LocalizedMessage(
+                key: "uninstall.last_use.days_ago",
+                arguments: ["\(elapsedDays)", formattedDate],
+                fallback: "系统上次记录打开 · \(elapsedDays) 天前（\(formattedDate)）"
+            )
         case .unknown:
-            return isEnglish ? "System last recorded open · Unknown" : "系统上次记录打开 · 未知"
+            return LocalizedMessage(key: "uninstall.last_use.unknown", fallback: "系统上次记录打开 · 未知")
         }
+    }
+
+    /// 兼容既有单测的便捷方法：内部委托标准 `Localizable.xcstrings` 目录解析。
+    func label(isEnglish: Bool) -> String {
+        LocalizedCatalog.shared.resolve(labelMessage, localeIdentifier: isEnglish ? "en" : "zh-Hans")
     }
 }
 
