@@ -32,6 +32,7 @@ struct SidebarView: View {
                         .frame(width: 20)
                     Text(localization.text(destination.sidebarTitleKey))
                         .font(.system(size: 13.5, weight: shellState.selectedDestination == destination ? .semibold : .regular))
+                        .lineLimit(1)
                 }
                 .padding(.vertical, 3)
                 .tag(destination)
@@ -47,14 +48,18 @@ struct SidebarView: View {
     }
 
     private var brandHeader: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             FreshAppIconMark(size: 34)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text("SpaceGuard")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("1.0")
                         .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(SpaceGuardTheme.brandTeal.opacity(0.14), in: Capsule())
@@ -63,10 +68,11 @@ struct SidebarView: View {
                 Text(localization.text("sidebar.brand.subtitle"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.top, 12)
         .padding(.bottom, 8)
     }
