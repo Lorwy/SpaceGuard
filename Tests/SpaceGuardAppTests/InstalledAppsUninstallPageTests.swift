@@ -512,6 +512,80 @@ final class InstalledAppsUninstallPageTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
+    func testSeparatesApplicationsDirectoryFromExternalAppsAndListsRunningSelfAsProtected() async throws {
+        let fixture = try makeSyntheticAppsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+
+        // 模拟用户家目录 Downloads 中的便携软件，以及从 /private/tmp 风格外部路径运行的 SpaceGuard 自身
+        let fakeHome = fixture.base.appendingPathComponent("FakeHome", isDirectory: true)
+        let downloads = fakeHome.appendingPathComponent("Downloads", isDirectory: true)
+        let tempBuildDir = fixture.base.appendingPathComponent("TempRun", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempBuildDir, withIntermediateDirectories: true)
+
+        let portableApp = try makeApp(
+            in: downloads,
+            folder: "PortableTool.app",
+            name: "PortableTool",
+            bundleID: "com.example.portable",
+            version: "1.2"
+        )
+        let selfApp = try makeApp(
+            in: tempBuildDir,
+            folder: "SpaceGuard.app",
+            name: "SpaceGuard",
+            bundleID: "com.lorwy.SpaceGuard",
+            version: "1.0"
+        )
+
+        let controller = InstalledAppsListController(
+            catalog: LocalInstalledAppCatalog(roots: [fixture.systemRoot, fixture.userRoot]),
+            runningBundleIDsProvider: { ["com.example.running", "com.lorwy.SpaceGuard"] },
+            externalAppsProvider: {
+                InstalledAppsListController.defaultDiscoverExternalApps(
+                    homeDirectory: fakeHome,
+                    currentBundleURL: selfApp,
+                    runningAppURLs: [selfApp, fixture.runningApp]
+                )
+            },
+            currentBundleID: "com.lorwy.SpaceGuard",
+            currentBundlePath: selfApp.path
+        )
+
+        await controller.loadIfNeeded()?.value
+        XCTAssertEqual(controller.phase, .loaded)
+        XCTAssertEqual(controller.applicationsDirectoryCount, 5)
+        XCTAssertEqual(controller.externalLocationCount, 2)
+        XCTAssertEqual(controller.items.count, 7)
+
+        let byPath = Dictionary(uniqueKeysWithValues: controller.items.map { ($0.entry.path, $0) })
+
+        // SpaceGuard 自身应被归入非应用目录，处于运行中且受保护不可卸载
+        let selfItem = try XCTUnwrap(byPath[selfApp.path])
+        XCTAssertEqual(selfItem.locationGroup, .externalLocation)
+        XCTAssertTrue(selfItem.isCurrentApp)
+        XCTAssertTrue(selfItem.isRunning)
+        XCTAssertFalse(selfItem.isUninstallEligible)
+
+        // Downloads 中的便携应用归入非应用目录且可卸载
+        let portableItem = try XCTUnwrap(byPath[portableApp.path])
+        XCTAssertEqual(portableItem.locationGroup, .externalLocation)
+        XCTAssertFalse(portableItem.isCurrentApp)
+        XCTAssertTrue(portableItem.isUninstallEligible)
+
+        // 标准目录中的运行中应用不会重复归入外部目录
+        let standardRunning = try XCTUnwrap(byPath[fixture.runningApp.path])
+        XCTAssertEqual(standardRunning.locationGroup, .applicationsDirectory)
+
+        // 位置筛选器切换验证
+        controller.locationFilter = .externalLocation
+        XCTAssertEqual(Set(controller.filteredItems.map(\.entry.path)), [selfApp.path, portableApp.path])
+        controller.locationFilter = .applicationsDirectory
+        XCTAssertEqual(controller.filteredItems.count, 5)
+        controller.locationFilter = .all
+        XCTAssertEqual(controller.filteredItems.count, 7)
+    }
+
     private func recognizeNormalizedText(in view: NSView) throws -> String {
         let bounds = view.bounds
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: bounds))

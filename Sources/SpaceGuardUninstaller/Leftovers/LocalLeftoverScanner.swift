@@ -222,13 +222,13 @@ public struct LocalLeftoverScanner: Sendable {
     ) {
         let resolvedHome = Self.canonicalURL(homeDirectory)
         self.homeDirectory = resolvedHome
-        let rawRoots = applicationRoots ?? [
+        let rawRoots = applicationRoots ?? ([
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             resolvedHome.appendingPathComponent("Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
             URL(fileURLWithPath: "/System/Library/CoreServices", isDirectory: true)
-        ]
+        ] + LocalInstalledAppCatalog.defaultExternalApplicationRoots(homeDirectory: resolvedHome))
         self.applicationRoots = rawRoots.map { Self.canonicalURL($0) }
         self.denylist = denylist ?? HardcodedDenylist(homeDirectory: resolvedHome.path)
     }

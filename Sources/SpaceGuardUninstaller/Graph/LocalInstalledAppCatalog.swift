@@ -118,6 +118,65 @@ package struct LocalInstalledAppCatalog: Sendable {
         ]
     }
 
+    /// 常见存放非应用程序目录便携/绿色版 `.app` 的用户目录（浅层只读无跟随扫描）。
+    package static func defaultExternalApplicationRoots(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let resolvedHome: URL
+        if let ptr = Darwin.realpath(homeDirectory.path, nil) {
+            defer { free(ptr) }
+            resolvedHome = URL(fileURLWithPath: String(cString: ptr), isDirectory: true)
+        } else {
+            resolvedHome = homeDirectory.standardizedFileURL
+        }
+        return ["Downloads", "Desktop", "Documents", "Apps", "Tools"].map {
+            resolvedHome.appendingPathComponent($0, isDirectory: true)
+        }
+    }
+
+    /// 只读核实单个独立 `.app` 包（例如从 `/private/tmp` 或自定义目录运行的当前应用或便携软件）。
+    /// 跳过系统路径、嵌套在其他 `.app/Contents/` 内的 Helper，以及符号链接/云占位。
+    package static func inspectStandaloneApp(at appURL: URL, allowSystemBundle: Bool = false) -> Entry? {
+        guard appURL.isFileURL else { return nil }
+        let rawPath: String
+        if let ptr = Darwin.realpath(appURL.path, nil) {
+            defer { free(ptr) }
+            rawPath = String(cString: ptr)
+        } else {
+            rawPath = appURL.standardizedFileURL.path
+        }
+
+        let lowered = rawPath.lowercased()
+        guard lowered.hasSuffix(".app") else { return nil }
+        // 排除嵌套在其他 .app/Contents/ 内的 Helper / XPC / Framework 应用
+        if lowered.contains(".app/contents/") || lowered.contains(".app/frameworks/") {
+            return nil
+        }
+        if !allowSystemBundle && (lowered.hasPrefix("/system/") || lowered.hasPrefix("/library/")) {
+            return nil
+        }
+
+        let canonicalURL = URL(fileURLWithPath: rawPath, isDirectory: true)
+        var initial = stat()
+        guard Darwin.lstat(rawPath, &initial) == 0,
+              let identity = Self.directDirectoryIdentity(initial) else {
+            return nil
+        }
+        guard let observed = try? PosixScopedSignalRoot.observeSelectedLocalApp(at: canonicalURL),
+              observed.installation.isValid,
+              observed.installation.volumeID == identity.volumeID,
+              observed.installation.fileID == identity.fileID else {
+            return nil
+        }
+        let parentPath = canonicalURL.deletingLastPathComponent().path
+        return Entry(
+            path: rawPath,
+            rootPath: parentPath,
+            info: observed.info,
+            installation: observed.installation
+        )
+    }
+
     /// 执行一次受限、无跟随的本机应用列表只读扫描。
     package func scan() -> Snapshot {
         var entries: [Entry] = []
