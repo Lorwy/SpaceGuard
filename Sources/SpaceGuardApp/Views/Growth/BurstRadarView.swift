@@ -21,10 +21,6 @@ struct BurstRadarView: View {
     @State private var selectedSection: ListSection = .growth
     @State private var openPanel: NSOpenPanel?
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerSection
@@ -40,7 +36,7 @@ struct BurstRadarView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
-                        Text(verbatim: BurstRadarMonitorSession.localizedFailureMessage(message, isEnglish: isEnglish))
+                        Text(verbatim: localization.resolve(message))
                             .font(.callout)
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
                     }
@@ -75,12 +71,11 @@ struct BurstRadarView: View {
             )
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(word("暴增目录雷达监控", "Burst Directory Radar"))
+                    Text(localization.text("radar.title"))
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     statusBadge
                 }
-                Text(word("实时捕捉异常膨胀的目录，第一时间定位空间去向",
-                          "Catch fast-growing folders in real time."))
+                Text(localization.text("radar.subtitle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -88,17 +83,17 @@ struct BurstRadarView: View {
             Spacer()
             HStack(spacing: 6) {
                 FreshPillBadge(
-                    title: word("深度 ≤\(session.preferences.maxDepth) 层", "Depth ≤\(session.preferences.maxDepth)"),
+                    title: localization.text("radar.pill.depth", "\(session.preferences.maxDepth)"),
                     color: SpaceGuardTheme.brandTeal
                 )
                 FreshPillBadge(
-                    title: word("阈值 \(session.preferences.burstThresholdMB) MB", "Alert \(session.preferences.burstThresholdMB) MB"),
+                    title: localization.text("radar.pill.threshold", "\(session.preferences.burstThresholdMB)"),
                     color: SpaceGuardTheme.brandSky
                 )
                 Button {
                     onOpenSettings()
                 } label: {
-                    Label(word("设置", "Settings"), systemImage: "slider.horizontal.3")
+                    Label(localization.text("common.settings"), systemImage: "slider.horizontal.3")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -110,20 +105,20 @@ struct BurstRadarView: View {
         let (title, color): (String, Color) = {
             switch session.phase {
             case .idle:
-                return (word("未启动", "Idle"), .secondary)
+                return (localization.text("radar.status.idle"), .secondary)
             case .buildingBaseline:
-                return (word("建立基线中", "Baselining"), SpaceGuardTheme.brandSky)
+                return (localization.text("radar.status.baselining"), SpaceGuardTheme.brandSky)
             case .monitoring:
                 if session.deferredDueToHighLoad {
-                    return (word("错峰等待空闲", "Waiting for Idle CPU"), SpaceGuardTheme.warmAmber)
+                    return (localization.text("radar.status.waiting_cpu"), SpaceGuardTheme.warmAmber)
                 }
-                return (word("监控中", "Monitoring"), SpaceGuardTheme.healthyGreen)
+                return (localization.text("radar.status.monitoring"), SpaceGuardTheme.healthyGreen)
             case .scanningDelta:
-                return (word("复扫对比中", "Scanning"), SpaceGuardTheme.brandSky)
+                return (localization.text("radar.status.scanning"), SpaceGuardTheme.brandSky)
             case .paused:
-                return (word("已暂停", "Paused"), SpaceGuardTheme.warmAmber)
+                return (localization.text("radar.status.paused"), SpaceGuardTheme.warmAmber)
             case .failed:
-                return (word("异常", "Error"), SpaceGuardTheme.alertCoral)
+                return (localization.text("radar.status.error"), SpaceGuardTheme.alertCoral)
             }
         }()
         return FreshPillBadge(title: title, color: color)
@@ -133,14 +128,14 @@ struct BurstRadarView: View {
         FreshCard(padding: 12, cornerRadius: 12) {
             HStack(spacing: 10) {
                 Menu {
-                    Button(word("启动盘 · 数据卷 (/)", "Startup · Data (/)")) {
+                    Button(localization.text("radar.volume.startup_data")) {
                         session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
                     }
-                    Button(word("选择其他已挂载卷…", "Choose Another Volume…")) {
+                    Button(localization.text("radar.volume.choose_other")) {
                         selectVolumeRoot()
                     }
                 } label: {
-                    Label(session.targetDisplayLabel(isEnglish: isEnglish), systemImage: "internaldrive.fill")
+                    Label(localization.resolve(session.targetDisplayLabelMessage), systemImage: "internaldrive.fill")
                         .lineLimit(1)
                 }
                 .menuStyle(.borderedButton)
@@ -151,7 +146,7 @@ struct BurstRadarView: View {
                         fdaChecker.refresh()
                         session.start()
                     } label: {
-                        Label(word("开始雷达监控", "Start Radar"), systemImage: "play.fill")
+                        Label(localization.text("radar.action.start"), systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(SpaceGuardTheme.brandTeal)
@@ -161,7 +156,7 @@ struct BurstRadarView: View {
                         Button {
                             session.resume()
                         } label: {
-                            Label(word("继续监控", "Resume"), systemImage: "play.fill")
+                            Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.brandTeal)
@@ -169,7 +164,7 @@ struct BurstRadarView: View {
                         Button {
                             session.rescanNow()
                         } label: {
-                            Label(word("立即复扫", "Scan Now"), systemImage: "arrow.clockwise")
+                            Label(localization.text("radar.action.scan_now"), systemImage: "arrow.clockwise")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.brandTeal)
@@ -178,12 +173,12 @@ struct BurstRadarView: View {
                         Button {
                             session.pause()
                         } label: {
-                            Label(word("暂停", "Pause"), systemImage: "pause.fill")
+                            Label(localization.text("radar.action.pause"), systemImage: "pause.fill")
                         }
                         .buttonStyle(.bordered)
                     }
 
-                    Button(word("停止监控", "Stop")) {
+                    Button(localization.text("radar.action.stop")) {
                         session.stop()
                     }
                     .buttonStyle(.bordered)
@@ -199,7 +194,7 @@ struct BurstRadarView: View {
                             fdaChecker.openSystemSettings()
                         }
                     } label: {
-                        Label(word("开启完全磁盘访问权限…", "Enable Full Disk Access…"), systemImage: "lock.shield")
+                        Label(localization.text("radar.action.enable_fda"), systemImage: "lock.shield")
                     }
                     .buttonStyle(.bordered)
                     .tint(SpaceGuardTheme.warmAmber)
@@ -214,11 +209,10 @@ struct BurstRadarView: View {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .foregroundStyle(SpaceGuardTheme.warmAmber)
-                Text(word("设置中的监控深度已修改为 \(session.preferences.maxDepth) 层（当前基线为 \(session.activeDepth) 层）。",
-                          "Max depth changed to \(session.preferences.maxDepth) in Settings (active baseline is \(session.activeDepth))."))
+                Text(localization.text("radar.banner.depth_changed", "\(session.preferences.maxDepth)", "\(session.activeDepth)"))
                     .font(.caption)
                 Spacer()
-                Button(word("按新层级重建基线", "Rebuild Baseline")) {
+                Button(localization.text("radar.action.rebuild_baseline")) {
                     session.restartWithUpdatedDepth()
                 }
                 .controlSize(.small)
@@ -233,12 +227,10 @@ struct BurstRadarView: View {
             HStack(spacing: 10) {
                 Image(systemName: "cpu")
                     .foregroundStyle(SpaceGuardTheme.warmAmber)
-                Text(verbatim: isEnglish
-                     ? "System CPU is busy\(session.lastSystemCPUPercent.map { " (\($0)%)" } ?? "") · rescan deferred automatically until idle."
-                     : (session.deferReason ?? "当前系统 CPU 较忙，已自动错峰等待空闲后再复扫"))
+                Text(verbatim: session.deferReasonMessage.map { localization.resolve($0) } ?? localization.text("radar.defer.busy"))
                     .font(.caption)
                 Spacer()
-                Button(word("仍立即复扫", "Scan Anyway")) {
+                Button(localization.text("radar.action.scan_anyway")) {
                     session.rescanNow()
                 }
                 .controlSize(.small)
@@ -254,10 +246,10 @@ struct BurstRadarView: View {
                     ProgressView().controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(session.phase == .buildingBaseline
-                             ? word("正在建立 \(session.activeDepth) 层空间基线…", "Building \(session.activeDepth)-level baseline…")
-                             : word("正在复扫并计算目录增量…", "Scanning directory deltas…"))
+                             ? localization.text("radar.progress.baselining", "\(session.activeDepth)")
+                             : localization.text("radar.progress.scanning_delta"))
                             .font(.callout.weight(.medium))
-                        Text(word("已检查 \(session.visitedEntries) 项元数据", "\(session.visitedEntries) entries checked"))
+                        Text(localization.text("radar.progress.checked_entries", "\(session.visitedEntries)"))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -267,32 +259,30 @@ struct BurstRadarView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
                         FreshMetricTile(
-                            title: word("卷根净变化", "Volume Net Delta"),
+                            title: localization.text("radar.metric.volume_delta"),
                             value: formatDelta(summary.rootNetBytes),
                             accent: summary.rootNetBytes >= session.preferences.burstThresholdBytes
                                 ? SpaceGuardTheme.alertCoral
                                 : .primary
                         )
                         FreshMetricTile(
-                            title: word("暴增告警目录", "Burst Alerts"),
+                            title: localization.text("radar.metric.burst_alerts"),
                             value: "\(summary.burstAlerts.count)",
                             accent: summary.burstAlerts.isEmpty ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral
                         )
                         FreshMetricTile(
-                            title: word("增长 / 新增目录", "Growing / New"),
+                            title: localization.text("radar.metric.growing_dirs"),
                             value: "\(summary.totalGrowingCount)",
                             accent: SpaceGuardTheme.brandSky
                         )
                     }
                     HStack(spacing: 14) {
                         Label(
-                            word("基线 \(summary.baselineAt.formatted(date: .omitted, time: .standard))",
-                                 "Baseline \(summary.baselineAt.formatted(date: .omitted, time: .standard))"),
+                            localization.text("radar.meta.baseline_time", summary.baselineAt.formatted(date: .omitted, time: .standard)),
                             systemImage: "clock"
                         )
                         Label(
-                            word("最近复扫 \(summary.latestAt.formatted(date: .omitted, time: .standard))",
-                                 "Latest \(summary.latestAt.formatted(date: .omitted, time: .standard))"),
+                            localization.text("radar.meta.latest_time", summary.latestAt.formatted(date: .omitted, time: .standard)),
                             systemImage: "arrow.triangle.2.circlepath"
                         )
                         if let mode = session.lastScanMode, let ms = session.lastScanElapsedMilliseconds {
@@ -307,7 +297,7 @@ struct BurstRadarView: View {
                         Spacer()
                         if session.pendingChangeDetected {
                             FreshPillBadge(
-                                title: word("检测到写入，即将自动复扫…", "Writes detected; rescan queued…"),
+                                title: localization.text("radar.pill.writes_queued"),
                                 color: SpaceGuardTheme.warmAmber
                             )
                         }
@@ -319,8 +309,7 @@ struct BurstRadarView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(SpaceGuardTheme.brandTeal)
-                    Text(word("点击「开始雷达监控」建立前 \(session.preferences.maxDepth) 层空间基线，随后自动捕获暴增目录。",
-                              "Click Start Radar to capture a \(session.preferences.maxDepth)-level baseline and detect rapidly growing folders."))
+                    Text(localization.text("radar.idle.banner", "\(session.preferences.maxDepth)"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -331,8 +320,7 @@ struct BurstRadarView: View {
 
     private var hotWriteStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(word("实时活跃写入目录（已归并至 ≤\(session.activeDepth) 层）",
-                      "Live Write Activity (rolled up to ≤\(session.activeDepth) levels)"))
+            Text(localization.text("radar.hot_writes.title", "\(session.activeDepth)"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -363,10 +351,10 @@ struct BurstRadarView: View {
     private var sectionPicker: some View {
         HStack {
             Picker("", selection: $selectedSection) {
-                Text(word("暴增与增长榜单", "Growing & Burst")).tag(ListSection.growth)
-                Text(word("暴增告警记录 (\(session.alertTimeline.count))", "Burst Alerts (\(session.alertTimeline.count))"))
+                Text(localization.text("radar.tab.growth")).tag(ListSection.growth)
+                Text(localization.text("radar.tab.alerts", "\(session.alertTimeline.count)"))
                     .tag(ListSection.alerts)
-                Text(word("当前大目录占用（≤\(session.activeDepth) 层）", "Top Usage (≤\(session.activeDepth) levels)"))
+                Text(localization.text("radar.tab.top_usage", "\(session.activeDepth)"))
                     .tag(ListSection.topUsage)
             }
             .pickerStyle(.segmented)
@@ -375,22 +363,20 @@ struct BurstRadarView: View {
             if session.acknowledgedDirectoryCount > 0 {
                 HStack(spacing: 6) {
                     FreshPillBadge(
-                        title: word("已标记 \(session.acknowledgedDirectoryCount) 项",
-                                    "\(session.acknowledgedDirectoryCount) marked"),
+                        title: localization.text("radar.ack.marked_count", "\(session.acknowledgedDirectoryCount)"),
                         color: SpaceGuardTheme.brandTeal
                     )
-                    Button(word("恢复显示", "Restore")) {
+                    Button(localization.text("radar.ack.restore")) {
                         session.clearAcknowledgments()
                     }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
-                    .help(word("清除所有「已知 / 已删」标记，恢复按初始基线对比",
-                               "Clear all Known / Deleted marks and compare against original baseline"))
+                    .help(localization.text("radar.ack.restore_help"))
                 }
             }
 
             if selectedSection == .alerts, !session.alertTimeline.isEmpty {
-                Button(word("清空记录", "Clear")) {
+                Button(localization.text("radar.action.clear_alerts")) {
                     session.clearAlertTimeline()
                 }
                 .controlSize(.small)
@@ -420,9 +406,8 @@ struct BurstRadarView: View {
             if summary.items.isEmpty {
                 emptyListView(
                     icon: "checkmark.circle",
-                    title: word("暂未发现净增长或新出现的目录", "No growing or new directories detected yet"),
-                    subtitle: word("写入文件后雷达会在防抖结束自动复扫对比，你也可以点击「立即复扫」。",
-                                   "Changes will be compared automatically after writes settle, or click Scan Now.")
+                    title: localization.text("radar.empty.no_growth_title"),
+                    subtitle: localization.text("radar.empty.no_growth_subtitle")
                 )
             } else {
                 List(summary.items) { item in
@@ -443,13 +428,13 @@ struct BurstRadarView: View {
                                     .help(item.displayPath)
                                 depthTag(item.depth)
                                 if item.isBurstAlert {
-                                    FreshPillBadge(title: word("暴增", "BURST"), color: SpaceGuardTheme.alertCoral)
+                                    FreshPillBadge(title: localization.text("radar.badge.burst"), color: SpaceGuardTheme.alertCoral)
                                 }
                                 if item.isNewDirectory {
-                                    FreshPillBadge(title: word("新出现", "NEW"), color: SpaceGuardTheme.brandSky)
+                                    FreshPillBadge(title: localization.text("radar.badge.new"), color: SpaceGuardTheme.brandSky)
                                 }
                             }
-                            Text(word("当前占用：\(formatBytes(item.currentBytes))", "Current: \(formatBytes(item.currentBytes))"))
+                            Text(localization.text("radar.row.current_usage", formatBytes(item.currentBytes)))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -472,9 +457,8 @@ struct BurstRadarView: View {
         } else {
             emptyListView(
                 icon: "waveform.path.ecg",
-                title: word("雷达尚未启动", "Radar is not running"),
-                subtitle: word("点击上方「开始雷达监控」后，这里将按增长量降序实时展示前 \(session.preferences.maxDepth) 层的暴增目录。",
-                               "Click Start Radar above to monitor growing folders up to \(session.preferences.maxDepth) levels deep.")
+                title: localization.text("radar.empty.not_running_title"),
+                subtitle: localization.text("radar.empty.not_running_subtitle", "\(session.preferences.maxDepth)")
             )
         }
     }
@@ -484,9 +468,8 @@ struct BurstRadarView: View {
         if session.alertTimeline.isEmpty {
             emptyListView(
                 icon: "bell.slash",
-                title: word("本次监控尚未触发暴增告警", "No burst alerts triggered in this session"),
-                subtitle: word("当任意 ≤\(session.preferences.maxDepth) 层目录净增长达到 \(session.preferences.burstThresholdMB) MB 时会自动记录在此。",
-                               "Any folder within \(session.preferences.maxDepth) levels growing by at least \(session.preferences.burstThresholdMB) MB will be logged here.")
+                title: localization.text("radar.empty.no_alerts_title"),
+                subtitle: localization.text("radar.empty.no_alerts_subtitle", "\(session.preferences.maxDepth)", "\(session.preferences.burstThresholdMB)")
             )
         } else {
             List(session.alertTimeline) { record in
@@ -554,9 +537,8 @@ struct BurstRadarView: View {
         } else {
             emptyListView(
                 icon: "folder.badge.questionmark",
-                title: word("暂无目录占用快照", "No directory usage snapshot yet"),
-                subtitle: word("启动雷达监控后，将展示根目录下沉最多 \(session.preferences.maxDepth) 层的大目录排行。",
-                               "Start radar monitoring to view top directories up to \(session.preferences.maxDepth) levels deep.")
+                title: localization.text("radar.empty.no_usage_title"),
+                subtitle: localization.text("radar.empty.no_usage_subtitle", "\(session.preferences.maxDepth)")
             )
         }
     }
@@ -575,26 +557,24 @@ struct BurstRadarView: View {
             Button {
                 session.acknowledgeDirectory(relativePath: relativePath, kind: .known)
             } label: {
-                Label(word("已知", "Known"), systemImage: "checkmark.circle")
+                Label(localization.text("radar.ack.known"), systemImage: "checkmark.circle")
                     .font(.caption2.weight(.medium))
             }
             .buttonStyle(.bordered)
             .tint(SpaceGuardTheme.brandTeal)
             .controlSize(.mini)
-            .help(word("标为已知：忽略本次增长并从榜单及记录移除；后续再次增长会重新出现",
-                       "Mark as known: hide current growth from list and alerts; reappears if it grows again"))
+            .help(localization.text("radar.ack.known_help"))
 
             Button {
                 session.acknowledgeDirectory(relativePath: relativePath, kind: .deleted)
             } label: {
-                Label(word("已删", "Deleted"), systemImage: "minus.circle")
+                Label(localization.text("radar.ack.deleted"), systemImage: "minus.circle")
                     .font(.caption2.weight(.medium))
             }
             .buttonStyle(.bordered)
             .tint(SpaceGuardTheme.brandSky)
             .controlSize(.mini)
-            .help(word("标为已删：从榜单及记录移除并立即刷新该目录水位；后续再次增长会重新出现",
-                       "Mark as deleted: remove from list and alerts and refresh baseline; reappears on future growth"))
+            .help(localization.text("radar.ack.deleted_help"))
         }
     }
 
@@ -608,7 +588,7 @@ struct BurstRadarView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .help(word("在访达中显示", "Reveal in Finder"))
+            .help(localization.text("common.reveal_in_finder"))
 
             Button {
                 NSPasteboard.general.clearContents()
@@ -619,7 +599,7 @@ struct BurstRadarView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .help(word("复制路径", "Copy Path"))
+            .help(localization.text("common.copy_path"))
         }
     }
 
@@ -653,7 +633,7 @@ struct BurstRadarView: View {
         picker.allowsMultipleSelection = false
         picker.resolvesAliases = false
         picker.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
-        picker.prompt = word("选择卷根", "Select Volume")
+        picker.prompt = localization.text("radar.volume.select_prompt")
         openPanel = picker
         picker.begin { response in
             guard openPanel === picker else { return }
@@ -679,15 +659,11 @@ struct BurstRadarView: View {
             : "\(milliseconds)ms"
         switch mode {
         case .fullBaseline:
-            return word("整卷基线 · \(durationText)", "Baseline · \(durationText)")
+            return localization.text("radar.scan_mode.baseline", durationText)
         case .fullRescan:
-            return word("整卷复扫 · \(durationText)", "Full scan · \(durationText)")
+            return localization.text("radar.scan_mode.full", durationText)
         case let .incremental(branchCount):
-            return word("局部增量 (\(branchCount) 分支) · \(durationText)", "Incremental (\(branchCount)) · \(durationText)")
+            return localization.text("radar.scan_mode.incremental", "\(branchCount)", durationText)
         }
-    }
-
-    private func word(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
     }
 }

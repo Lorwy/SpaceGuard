@@ -22,17 +22,21 @@ struct DevEnvironmentRemover: Sendable {
 
     struct Outcome: Sendable, Equatable {
         let succeeded: Bool
-        let message: String
+        let message: LocalizedMessage
     }
 
     /// 移除单个条目：Homebrew 走无 shell 注入的 `Process(executableURL: brew, arguments: ["uninstall", ...])`，独立二进制/目录走废纸篓。
-    func remove(_ item: DevEnvironmentItem, isEnglish: Bool = false) -> Outcome {
+    func remove(_ item: DevEnvironmentItem) -> Outcome {
         switch item.removalKind {
         case let .homebrewCommand(brewExecutable, arguments, _):
             guard FileManager.default.isExecutableFile(atPath: brewExecutable) else {
                 return Outcome(
                     succeeded: false,
-                    message: isEnglish ? "Executable brew not found: \(brewExecutable)" : "未找到可执行 brew：\(brewExecutable)"
+                    message: LocalizedMessage(
+                        key: "dev.error.brew_not_found",
+                        arguments: [brewExecutable],
+                        fallback: "未找到可执行 brew：\(brewExecutable)"
+                    )
                 )
             }
             let process = Process()
@@ -48,60 +52,91 @@ struct DevEnvironmentRemover: Sendable {
                 let output = String(decoding: outputData, as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if process.terminationStatus == 0 {
-                    return Outcome(succeeded: true, message: isEnglish ? "Uninstalled via Homebrew" : "Homebrew 卸载成功")
+                    return Outcome(
+                        succeeded: true,
+                        message: LocalizedMessage(key: "dev.success.brew_uninstalled", fallback: "Homebrew 卸载成功")
+                    )
                 }
-                let fallback = isEnglish ? "exit code \(process.terminationStatus)" : "退出码 \(process.terminationStatus)"
-                let summary = output.split(separator: "\n").last.map(String.init) ?? fallback
+                if let lastLine = output.split(separator: "\n").last.map(String.init), !lastLine.isEmpty {
+                    return Outcome(
+                        succeeded: false,
+                        message: LocalizedMessage(
+                            key: "dev.error.brew_uninstall_failed",
+                            arguments: [lastLine],
+                            fallback: "brew 卸载失败（可能存在被其他包依赖）：\(lastLine)"
+                        )
+                    )
+                }
                 return Outcome(
                     succeeded: false,
-                    message: isEnglish
-                        ? "brew uninstall failed (possibly required by another package): \(summary)"
-                        : "brew 卸载失败（可能存在被其他包依赖）：\(summary)"
+                    message: LocalizedMessage(
+                        key: "dev.error.brew_uninstall_exit_code",
+                        arguments: ["\(process.terminationStatus)"],
+                        fallback: "brew 卸载失败（退出码 \(process.terminationStatus)）"
+                    )
                 )
             } catch {
                 return Outcome(
                     succeeded: false,
-                    message: isEnglish ? "Failed to launch brew: \(error.localizedDescription)" : "启动 brew 失败：\(error.localizedDescription)"
+                    message: LocalizedMessage(
+                        key: "dev.error.brew_launch_failed",
+                        arguments: [error.localizedDescription],
+                        fallback: "启动 brew 失败：\(error.localizedDescription)"
+                    )
                 )
             }
 
         case .moveToTrash:
             guard let normalized = denylist.normalizePath(item.path) else {
-                return Outcome(succeeded: false, message: isEnglish ? "Invalid path; operation rejected" : "路径非法，已拒绝操作")
+                return Outcome(
+                    succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径非法，已拒绝操作")
+                )
             }
             if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
-                let reason = denied.localizedReason(isEnglish: isEnglish)
-                return Outcome(succeeded: false, message: isEnglish ? "Protected: \(reason)" : "命中系统红线保护：\(reason)")
+                return Outcome(succeeded: false, message: denied.message)
             }
             var st = stat()
             guard Darwin.lstat(normalized, &st) == 0 else {
-                return Outcome(succeeded: false, message: isEnglish ? "Target no longer exists" : "目标已不存在")
+                return Outcome(
+                    succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在")
+                )
             }
             guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                return Outcome(succeeded: false, message: isEnglish ? "Target is a cloud placeholder; skipped" : "目标为云占位文件，已跳过")
+                return Outcome(
+                    succeeded: false,
+                    message: LocalizedMessage(key: "cleaner.error.cloud_placeholder", fallback: "目标为云占位文件，已跳过")
+                )
             }
             do {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
-                return Outcome(succeeded: true, message: isEnglish ? "Moved to macOS Trash" : "已移入系统废纸篓")
+                return Outcome(
+                    succeeded: true,
+                    message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")
+                )
             } catch {
                 return Outcome(
                     succeeded: false,
-                    message: isEnglish
-                        ? "Failed to move to Trash (admin privileges or Finder removal may be required): \(error.localizedDescription)"
-                        : "移入废纸篓失败（可能需要管理员权限或在访达中操作）：\(error.localizedDescription)"
+                    message: LocalizedMessage(
+                        key: "dev.error.trash_failed",
+                        arguments: [error.localizedDescription],
+                        fallback: "移入废纸篓失败（可能需要管理员权限或在访达中操作）：\(error.localizedDescription)"
+                    )
                 )
             }
 
         case .managedByApp:
             return Outcome(
                 succeeded: false,
-                message: isEnglish
-                    ? "Managed by an installed app; remove the parent app via App Uninstaller"
-                    : "该命令归属已安装 App，请通过「软件卸载」移除对应应用"
+                message: LocalizedMessage(
+                    key: "dev.error.managed_by_app",
+                    fallback: "该命令归属已安装 App，请通过「软件卸载」移除对应应用"
+                )
             )
 
         case let .readOnlyNotice(reason):
-            return Outcome(succeeded: false, message: isEnglish ? (item.englishReadOnlyReason ?? reason) : reason)
+            return Outcome(succeeded: false, message: item.readOnlyMessage ?? .literal(reason))
         }
     }
 }
@@ -126,10 +161,16 @@ final class DevEnvironmentManagerController {
         var id: String { rawValue }
     }
 
+    struct ActionBanner: Equatable {
+        let succeeded: Bool
+        let itemName: LocalizedMessage?
+        let message: LocalizedMessage
+    }
+
     private(set) var phase: Phase = .idle
     private(set) var scanResult: DevEnvironmentScanResult?
     private(set) var isCalculatingSizes = false
-    var lastActionBanner: (succeeded: Bool, message: String)?
+    var lastActionBanner: ActionBanner?
     var pendingConfirmItem: DevEnvironmentItem?
     var filter: FilterCategory = .all
     var searchText: String = ""
@@ -232,18 +273,17 @@ final class DevEnvironmentManagerController {
         }
     }
 
-    func confirmRemove(_ item: DevEnvironmentItem, isEnglish: Bool = false) {
+    func confirmRemove(_ item: DevEnvironmentItem) {
         pendingConfirmItem = nil
         lastActionBanner = nil
         let token = UUID()
         generation = token
         phase = .removing(itemID: item.id)
         let remover = self.remover
-        let displayName = item.localizedName(isEnglish: isEnglish)
 
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                remover.remove(item, isEnglish: isEnglish)
+                remover.remove(item)
             }
             let outcome = await withTaskCancellationHandler {
                 await worker.value
@@ -251,9 +291,10 @@ final class DevEnvironmentManagerController {
                 worker.cancel()
             }
             guard let self, self.generation == token else { return }
-            self.lastActionBanner = (
-                outcome.succeeded,
-                isEnglish ? "\"\(displayName)\": \(outcome.message)" : "「\(displayName)」：\(outcome.message)"
+            self.lastActionBanner = ActionBanner(
+                succeeded: outcome.succeeded,
+                itemName: item.nameMessage,
+                message: outcome.message
             )
             if outcome.succeeded, let current = self.scanResult {
                 let remaining = current.items.filter { $0.id != item.id }
@@ -275,6 +316,7 @@ final class DevEnvironmentManagerController {
     var filteredItems: [DevEnvironmentItem] {
         guard let items = scanResult?.items else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let catalog = LocalizedCatalog.shared
         return items.filter { item in
             switch filter {
             case .all: break
@@ -284,10 +326,10 @@ final class DevEnvironmentManagerController {
             }
             if !query.isEmpty {
                 return item.name.lowercased().contains(query)
-                    || item.localizedName(isEnglish: true).lowercased().contains(query)
+                    || catalog.resolve(item.nameMessage, localeIdentifier: "en").lowercased().contains(query)
                     || item.path.lowercased().contains(query)
                     || item.sourceBadge.lowercased().contains(query)
-                    || item.localizedSourceBadge(isEnglish: true).lowercased().contains(query)
+                    || catalog.resolve(item.sourceBadgeMessage, localeIdentifier: "en").lowercased().contains(query)
                     || (item.resolvedPath?.lowercased().contains(query) ?? false)
             }
             return true
@@ -305,10 +347,6 @@ struct DevEnvironmentManagerPage: View {
     let localization: LocalizationController
     @State private var controller = DevEnvironmentManagerController()
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
@@ -324,8 +362,13 @@ struct DevEnvironmentManagerPage: View {
                     HStack(spacing: 8) {
                         Image(systemName: banner.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(banner.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
-                        Text(verbatim: banner.message)
-                            .font(.callout)
+                        if let itemName = banner.itemName {
+                            Text(localization.text("dev.banner.item_result", localization.resolve(itemName), localization.resolve(banner.message)))
+                                .font(.callout)
+                        } else {
+                            Text(verbatim: localization.resolve(banner.message))
+                                .font(.callout)
+                        }
                         Spacer()
                     }
                 }
@@ -358,7 +401,7 @@ struct DevEnvironmentManagerPage: View {
             )
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text(word("开发环境与命令行工具", "Dev Environments & CLI Tools"))
+                    Text(localization.text("dev.title"))
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     if let total = controller.scanResult?.items.count {
                         FreshPillBadge(title: "\(total)", color: SpaceGuardTheme.brandTeal)
@@ -367,8 +410,7 @@ struct DevEnvironmentManagerPage: View {
                         ProgressView().controlSize(.mini)
                     }
                 }
-                Text(word("管理 Homebrew、独立命令行工具与开发运行时",
-                          "Manage Homebrew packages, standalone CLI tools, and dev runtimes."))
+                Text(localization.text("dev.subtitle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -376,7 +418,7 @@ struct DevEnvironmentManagerPage: View {
             Button {
                 controller.scan()
             } label: {
-                Label(word("重新扫描", "Rescan"), systemImage: "arrow.clockwise")
+                Label(localization.text("dev.action.rescan"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
             .tint(SpaceGuardTheme.brandTeal)
@@ -387,19 +429,19 @@ struct DevEnvironmentManagerPage: View {
     private var summaryCards: some View {
         HStack(spacing: 10) {
             FreshMetricTile(
-                title: word("Homebrew 软件包", "Homebrew"),
+                title: localization.text("dev.category.homebrew"),
                 value: "\(controller.count(for: .homebrew))",
                 accent: SpaceGuardTheme.warmAmber,
                 systemImage: "mug.fill"
             )
             FreshMetricTile(
-                title: word("独立 CLI（非 Brew）", "Standalone CLI"),
+                title: localization.text("dev.category.standaloneCLI"),
                 value: "\(controller.count(for: .standaloneCLI))",
                 accent: SpaceGuardTheme.brandSky,
                 systemImage: "terminal"
             )
             FreshMetricTile(
-                title: word("开发运行时与 SDK", "Runtimes & SDKs"),
+                title: localization.text("dev.category.runtimeEnvironment"),
                 value: "\(controller.count(for: .runtimeEnvironment))",
                 accent: SpaceGuardTheme.brandTeal,
                 systemImage: "cube.box"
@@ -414,7 +456,7 @@ struct DevEnvironmentManagerPage: View {
                     Image(systemName: "magnifyingglass")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField(word("搜索工具名（如 ffmpeg、node、python）或路径", "Search tool name (e.g. ffmpeg, node) or path"), text: $controller.searchText)
+                    TextField(localization.text("dev.search.placeholder"), text: $controller.searchText)
                         .textFieldStyle(.plain)
                     if !controller.searchText.isEmpty {
                         Button { controller.searchText = "" } label: {
@@ -431,10 +473,10 @@ struct DevEnvironmentManagerPage: View {
                 .frame(minWidth: 210, maxWidth: 340)
 
                 Picker("", selection: $controller.filter) {
-                    Text(word("全部", "All")).tag(DevEnvironmentManagerController.FilterCategory.all)
+                    Text(localization.text("dev.filter.all")).tag(DevEnvironmentManagerController.FilterCategory.all)
                     Text("Homebrew").tag(DevEnvironmentManagerController.FilterCategory.homebrew)
-                    Text(word("独立 CLI", "Standalone CLI")).tag(DevEnvironmentManagerController.FilterCategory.standaloneCLI)
-                    Text(word("运行时与环境", "Runtimes")).tag(DevEnvironmentManagerController.FilterCategory.runtimeEnvironment)
+                    Text(localization.text("dev.filter.standalone")).tag(DevEnvironmentManagerController.FilterCategory.standaloneCLI)
+                    Text(localization.text("dev.filter.runtime")).tag(DevEnvironmentManagerController.FilterCategory.runtimeEnvironment)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -443,33 +485,31 @@ struct DevEnvironmentManagerPage: View {
     }
 
     private func confirmRemovalBanner(_ item: DevEnvironmentItem) -> some View {
-        let displayName = item.localizedName(isEnglish: isEnglish)
+        let displayName = localization.resolve(item.nameMessage)
         return FreshCard(padding: 13, cornerRadius: 13, tint: SpaceGuardTheme.alertCoral) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(word("确认移除「\(displayName)」？", "Confirm removing \"\(displayName)\"?"))
+                Text(localization.text("dev.confirm.title", displayName))
                     .font(.headline)
                 switch item.removalKind {
                 case let .homebrewCommand(_, _, command):
-                    Text(word("将执行官方命令 `\(command)` 卸载此软件包及其符号链接。",
-                              "Will execute `\(command)` to cleanly uninstall this package."))
+                    Text(localization.text("dev.confirm.brew_body", command))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                 case .moveToTrash:
-                    Text(word("将把 \(item.path) 直接移入系统废纸篓（不提供应用内撤销）。",
-                              "Will move \(item.path) directly to macOS Trash."))
+                    Text(localization.text("dev.confirm.trash_body", item.path))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                 default:
                     EmptyView()
                 }
                 HStack {
-                    Button(word("取消", "Cancel")) {
+                    Button(localization.text("common.cancel")) {
                         controller.pendingConfirmItem = nil
                     }
                     .buttonStyle(.bordered)
                     Spacer()
-                    Button(word("确认执行", "Confirm"), role: .destructive) {
-                        controller.confirmRemove(item, isEnglish: isEnglish)
+                    Button(localization.text("dev.confirm.button"), role: .destructive) {
+                        controller.confirmRemove(item)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(SpaceGuardTheme.alertCoral)
@@ -485,8 +525,7 @@ struct DevEnvironmentManagerPage: View {
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
-                    Text(word("正在扫描 Homebrew、独立命令行工具（/usr/local/bin、~/.local/bin 等）与开发运行时…",
-                              "Scanning Homebrew, standalone CLI directories, and dev runtimes…"))
+                    Text(localization.text("dev.scanning.title"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -500,9 +539,9 @@ struct DevEnvironmentManagerPage: View {
                 FreshCard(padding: 28, cornerRadius: 14) {
                     VStack(spacing: 10) {
                         FreshIconBadge(systemName: "terminal", color: SpaceGuardTheme.brandTeal, size: 44, iconSize: 20)
-                        Text(word("未找到匹配的开发工具或环境", "No matching dev tools or environments"))
+                        Text(localization.text("dev.empty.title"))
                             .font(.headline)
-                        Text(word("可清空搜索关键词或切换顶部分类标签。", "Try clearing your search or switching category tabs."))
+                        Text(localization.text("dev.empty.hint"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -535,13 +574,13 @@ struct DevEnvironmentManagerPage: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(verbatim: item.localizedName(isEnglish: isEnglish))
+                    Text(verbatim: localization.resolve(item.nameMessage))
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
                     if let version = item.version {
                         FreshPillBadge(title: version, color: .secondary)
                     }
-                    FreshPillBadge(title: item.localizedSourceBadge(isEnglish: isEnglish), color: iconColor(for: item.category))
+                    FreshPillBadge(title: localization.resolve(item.sourceBadgeMessage), color: iconColor(for: item.category))
                 }
                 Text(verbatim: item.resolvedPath.map { "\(item.path) → \($0)" } ?? item.path)
                     .font(.caption2.monospaced())
@@ -549,7 +588,7 @@ struct DevEnvironmentManagerPage: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(item.resolvedPath ?? item.path)
-                Text(verbatim: item.localizedDescription(isEnglish: isEnglish))
+                Text(verbatim: localization.resolve(item.descriptionMessage))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -558,7 +597,7 @@ struct DevEnvironmentManagerPage: View {
             Spacer()
 
             Text(verbatim: item.allocatedBytes.map(formatBytes)
-                 ?? (controller.isCalculatingSizes ? word("计算中…", "Sizing…") : "—"))
+                 ?? (controller.isCalculatingSizes ? localization.text("common.sizing") : "—"))
                 .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 64, alignment: .trailing)
@@ -582,23 +621,31 @@ struct DevEnvironmentManagerPage: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .help(word("在访达中显示", "Reveal in Finder"))
+            .help(localization.text("common.reveal_in_finder"))
 
             switch item.removalKind {
             case let .homebrewCommand(_, _, displayCommand):
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(displayCommand, forType: .string)
-                    controller.lastActionBanner = (true, word("已复制命令：\(displayCommand)", "Copied: \(displayCommand)"))
+                    controller.lastActionBanner = DevEnvironmentManagerController.ActionBanner(
+                        succeeded: true,
+                        itemName: nil,
+                        message: LocalizedMessage(
+                            key: "dev.banner.copied_command",
+                            arguments: [displayCommand],
+                            fallback: "已复制命令：\(displayCommand)"
+                        )
+                    )
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help(word("复制：\(displayCommand)", "Copy: \(displayCommand)"))
+                .help(localization.text("dev.action.copy_command", displayCommand))
 
-                Button(word("卸载", "Uninstall"), role: .destructive) {
+                Button(localization.text("dev.action.uninstall"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
                 .buttonStyle(.bordered)
@@ -606,7 +653,7 @@ struct DevEnvironmentManagerPage: View {
                 .controlSize(.small)
 
             case .moveToTrash:
-                Button(word("移入废纸篓", "Trash"), role: .destructive) {
+                Button(localization.text("common.move_to_trash"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
                 .buttonStyle(.bordered)
@@ -614,7 +661,7 @@ struct DevEnvironmentManagerPage: View {
                 .controlSize(.small)
 
             case let .managedByApp(appPath):
-                Button(word("定位 App", "Show App")) {
+                Button(localization.text("dev.action.show_app")) {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: appPath)])
                 }
                 .buttonStyle(.bordered)
@@ -644,9 +691,5 @@ struct DevEnvironmentManagerPage: View {
 
     private func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
-    }
-
-    private func word(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
     }
 }

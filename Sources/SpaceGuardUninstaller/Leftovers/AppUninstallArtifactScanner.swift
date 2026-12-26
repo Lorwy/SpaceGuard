@@ -17,25 +17,8 @@ public enum AppUninstallArtifactCategory: String, CaseIterable, Identifiable, Se
 
     public var id: String { rawValue }
 
-    /// 中文/英文分组标题。
-    public func title(isEnglish: Bool) -> String {
-        switch self {
-        case .caches:
-            return isEnglish ? "Caches & Temporary Files" : "缓存与临时文件"
-        case .logs:
-            return isEnglish ? "Logs & Crash Reports" : "日志与诊断报告"
-        case .preferences:
-            return isEnglish ? "Preferences" : "偏好设置"
-        case .applicationSupport:
-            return isEnglish ? "Application Support" : "应用支持数据"
-        case .containers:
-            return isEnglish ? "Containers & Scripts" : "沙盒容器与应用脚本"
-        case .groupContainers:
-            return isEnglish ? "Group Containers" : "共享组容器"
-        case .launchAgents:
-            return isEnglish ? "Launch Agents" : "后台启动项"
-        }
-    }
+    /// 对应 `Localizable.xcstrings` 的分组标题键。
+    public var titleKey: String { "uninstall.category.\(rawValue)" }
 }
 
 /// 单条关联文件的安全保护状态。
@@ -56,26 +39,9 @@ public struct AppUninstallArtifact: Identifiable, Sendable, Equatable, Hashable 
     public let identity: FileIdentity
     public let allocatedBytes: Int64?
     public let reason: String
-    public let englishReason: String?
+    public let reasonMessage: LocalizedMessage
     public let protection: AppUninstallArtifactProtection
-    public let protectionEnglishReason: String?
-
-    public func localizedReason(isEnglish: Bool) -> String {
-        isEnglish ? (englishReason ?? reason) : reason
-    }
-
-    public func localizedProtectionReason(isEnglish: Bool) -> String? {
-        switch protection {
-        case .none:
-            return nil
-        case let .denylistProtected(reason):
-            return isEnglish ? (protectionEnglishReason ?? reason) : reason
-        case let .sharedConflict(reason):
-            return isEnglish ? (protectionEnglishReason ?? reason) : reason
-        case .permissionDenied:
-            return isEnglish ? "Permission denied" : "权限不足已锁定"
-        }
-    }
+    public let protectionMessage: LocalizedMessage?
 
     public var isSelectable: Bool {
         protection == .none
@@ -93,9 +59,9 @@ public struct AppUninstallArtifact: Identifiable, Sendable, Equatable, Hashable 
         identity: FileIdentity,
         allocatedBytes: Int64?,
         reason: String,
-        englishReason: String? = nil,
+        reasonMessage: LocalizedMessage? = nil,
         protection: AppUninstallArtifactProtection,
-        protectionEnglishReason: String? = nil
+        protectionMessage: LocalizedMessage? = nil
     ) {
         self.id = path
         self.path = path
@@ -105,9 +71,9 @@ public struct AppUninstallArtifact: Identifiable, Sendable, Equatable, Hashable 
         self.identity = identity
         self.allocatedBytes = allocatedBytes
         self.reason = reason
-        self.englishReason = englishReason
+        self.reasonMessage = reasonMessage ?? .literal(reason)
         self.protection = protection
-        self.protectionEnglishReason = protectionEnglishReason
+        self.protectionMessage = protectionMessage
     }
 }
 
@@ -171,9 +137,9 @@ public struct AppUninstallScanResult: Sendable, Equatable {
                 identity: item.identity,
                 allocatedBytes: resolved,
                 reason: item.reason,
-                englishReason: item.englishReason,
+                reasonMessage: item.reasonMessage,
                 protection: item.protection,
-                protectionEnglishReason: item.protectionEnglishReason
+                protectionMessage: item.protectionMessage
             )
         }
         return AppUninstallScanResult(
@@ -235,6 +201,34 @@ private final class AppGroupEntitlementCache: @unchecked Sendable {
 /// - 全程只读、不跟随符号链接、启用 TN3150 防云占位实体化；
 /// - 自动拦截 `HardcodedDenylist` 红线路径、同 Bundle ID 多副本共享冲突以及跨应用共享 Group Container。
 public struct AppUninstallArtifactScanner: Sendable {
+    /// 供单元测试核验本扫描器使用的全部 i18n Key 均已在 `Localizable.xcstrings` 中定义。
+    public static var allLocalizationKeys: [String] {
+        AppUninstallArtifactCategory.allCases.map(\.titleKey) + [
+            "uninstall.artifact.protected_container_cache",
+            "uninstall.artifact.protected_container_tmp",
+            "uninstall.artifact.cache_bundle_id",
+            "uninstall.artifact.cache_app_name",
+            "uninstall.artifact.http_storage",
+            "uninstall.artifact.webkit",
+            "uninstall.artifact.saved_state",
+            "uninstall.artifact.cookies",
+            "uninstall.artifact.logs_bundle_id",
+            "uninstall.artifact.logs_app_name",
+            "uninstall.artifact.diagnostic_reports",
+            "uninstall.artifact.preferences",
+            "uninstall.artifact.preferences_byhost",
+            "uninstall.artifact.app_support_bundle_id",
+            "uninstall.artifact.app_support_app_name",
+            "uninstall.artifact.container",
+            "uninstall.artifact.container_metadata",
+            "uninstall.artifact.app_scripts",
+            "uninstall.artifact.launch_agent",
+            "uninstall.artifact.group_container",
+            "uninstall.conflict.duplicate_bundle_id",
+            "uninstall.conflict.shared_group_container",
+            "uninstall.conflict.unverified_group_container"
+        ]
+    }
     public let homeDirectory: URL
     public let denylist: HardcodedDenylist
 
@@ -339,9 +333,10 @@ public struct AppUninstallArtifactScanner: Sendable {
             path: String,
             category: AppUninstallArtifactCategory,
             reason: String,
-            englishReason: String,
+            reasonKey: String,
+            reasonArgs: [String] = [],
             sharedReason: String? = nil,
-            sharedEnglishReason: String? = nil,
+            sharedMessage: LocalizedMessage? = nil,
             allowProtectedContainerCacheFallback: Bool = false
         ) {
             guard !Task.isCancelled else { return }
@@ -375,10 +370,10 @@ public struct AppUninstallArtifactScanner: Sendable {
             }
 
             let protection: AppUninstallArtifactProtection
-            let protectionEnglishReason: String?
+            let protectionMessage: LocalizedMessage?
             if let denied = denylist.match(path: normalizedPath, isDirectory: isDir) {
                 protection = .denylistProtected(reason: denied.reason)
-                protectionEnglishReason = denied.localizedReason(isEnglish: true)
+                protectionMessage = denied.message
                 if allowProtectedContainerCacheFallback, isDir {
                     // 若整容器命中硬编码保护（如微信聊天库），额外检查其独立安全缓存分支，确保仍能安全清理缓存。
                     let containerCaches = normalizedPath + "/Data/Library/Caches"
@@ -386,9 +381,9 @@ public struct AppUninstallArtifactScanner: Sendable {
                         path: containerCaches,
                         category: .caches,
                         reason: "受保护容器内的独立可重建缓存目录",
-                        englishReason: "Rebuildable cache directory inside protected container",
+                        reasonKey: "uninstall.artifact.protected_container_cache",
                         sharedReason: sharedReason,
-                        sharedEnglishReason: sharedEnglishReason,
+                        sharedMessage: sharedMessage,
                         allowProtectedContainerCacheFallback: false
                     )
                     let containerTmp = normalizedPath + "/Data/tmp"
@@ -396,21 +391,22 @@ public struct AppUninstallArtifactScanner: Sendable {
                         path: containerTmp,
                         category: .caches,
                         reason: "受保护容器内的独立临时目录",
-                        englishReason: "Temporary folder inside protected container",
+                        reasonKey: "uninstall.artifact.protected_container_tmp",
                         sharedReason: sharedReason,
-                        sharedEnglishReason: sharedEnglishReason,
+                        sharedMessage: sharedMessage,
                         allowProtectedContainerCacheFallback: false
                     )
                 }
             } else if duplicateExists {
-                protection = .sharedConflict(reason: "检测到同 Bundle ID 的其他已安装副本，自动保留共享数据")
-                protectionEnglishReason = "Another installed copy shares this Bundle ID; shared data preserved"
+                let dupReason = "检测到同 Bundle ID 的其他已安装副本，自动保留共享数据"
+                protection = .sharedConflict(reason: dupReason)
+                protectionMessage = LocalizedMessage(key: "uninstall.conflict.duplicate_bundle_id", fallback: dupReason)
             } else if let sharedReason {
                 protection = .sharedConflict(reason: sharedReason)
-                protectionEnglishReason = sharedEnglishReason
+                protectionMessage = sharedMessage ?? .literal(sharedReason)
             } else {
                 protection = .none
-                protectionEnglishReason = nil
+                protectionMessage = nil
             }
 
             collected.append(
@@ -422,9 +418,9 @@ public struct AppUninstallArtifactScanner: Sendable {
                     identity: identity,
                     allocatedBytes: size,
                     reason: reason,
-                    englishReason: englishReason,
+                    reasonMessage: LocalizedMessage(key: reasonKey, arguments: reasonArgs, fallback: reason),
                     protection: protection,
-                    protectionEnglishReason: protectionEnglishReason
+                    protectionMessage: protectionMessage
                 )
             )
         }
@@ -432,30 +428,30 @@ public struct AppUninstallArtifactScanner: Sendable {
         // 1. ~/Library/Caches（精确 Bundle ID、Bundle ID 前缀、安全应用名）
         scanDirectory(at: libraryURL.appendingPathComponent("Caches", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .caches, reason: "匹配 Bundle ID 的缓存目录", englishReason: "Cache folder matching Bundle ID")
+                appendCandidate(path: fullPath, category: .caches, reason: "匹配 Bundle ID 的缓存目录", reasonKey: "uninstall.artifact.cache_bundle_id")
             } else if Self.matchesSafeName(name, tokens: nameTokens) {
-                appendCandidate(path: fullPath, category: .caches, reason: "匹配应用名的缓存目录", englishReason: "Cache folder matching app name")
+                appendCandidate(path: fullPath, category: .caches, reason: "匹配应用名的缓存目录", reasonKey: "uninstall.artifact.cache_app_name")
             }
         }
 
         // 2. ~/Library/HTTPStorages
         scanDirectory(at: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .caches, reason: "网络请求与 HTTP 缓存", englishReason: "HTTP & network storage cache")
+                appendCandidate(path: fullPath, category: .caches, reason: "网络请求与 HTTP 缓存", reasonKey: "uninstall.artifact.http_storage")
             }
         }
 
         // 3. ~/Library/WebKit
         scanDirectory(at: libraryURL.appendingPathComponent("WebKit", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .caches, reason: "WebKit 网页渲染缓存", englishReason: "WebKit web rendering cache")
+                appendCandidate(path: fullPath, category: .caches, reason: "WebKit 网页渲染缓存", reasonKey: "uninstall.artifact.webkit")
             }
         }
 
         // 4. ~/Library/Saved Application State
         scanDirectory(at: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true)) { name, fullPath in
             if name.lowercased() == loweredBundleID + ".savedstate" {
-                appendCandidate(path: fullPath, category: .caches, reason: "窗口恢复状态缓存", englishReason: "Saved window state cache")
+                appendCandidate(path: fullPath, category: .caches, reason: "窗口恢复状态缓存", reasonKey: "uninstall.artifact.saved_state")
             }
         }
 
@@ -463,7 +459,7 @@ public struct AppUninstallArtifactScanner: Sendable {
         scanDirectory(at: libraryURL.appendingPathComponent("Cookies", isDirectory: true)) { name, fullPath in
             let lowered = name.lowercased()
             if lowered == loweredBundleID + ".binarycookies" || lowered == loweredBundleID + ".cookies" {
-                appendCandidate(path: fullPath, category: .caches, reason: "应用 Cookie 缓存文件", englishReason: "App cookie cache file")
+                appendCandidate(path: fullPath, category: .caches, reason: "应用 Cookie 缓存文件", reasonKey: "uninstall.artifact.cookies")
             }
         }
 
@@ -471,15 +467,15 @@ public struct AppUninstallArtifactScanner: Sendable {
         let logsURL = libraryURL.appendingPathComponent("Logs", isDirectory: true)
         scanDirectory(at: logsURL) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .logs, reason: "匹配 Bundle ID 的应用日志", englishReason: "App logs matching Bundle ID")
+                appendCandidate(path: fullPath, category: .logs, reason: "匹配 Bundle ID 的应用日志", reasonKey: "uninstall.artifact.logs_bundle_id")
             } else if Self.matchesSafeName(name, tokens: nameTokens) {
-                appendCandidate(path: fullPath, category: .logs, reason: "匹配应用名的运行日志", englishReason: "App logs matching app name")
+                appendCandidate(path: fullPath, category: .logs, reason: "匹配应用名的运行日志", reasonKey: "uninstall.artifact.logs_app_name")
             }
         }
         scanDirectory(at: logsURL.appendingPathComponent("DiagnosticReports", isDirectory: true)) { name, fullPath in
             let lowered = name.lowercased()
             if nameTokens.contains(where: { lowered.hasPrefix($0 + "-") || lowered.hasPrefix($0 + "_") || lowered.hasPrefix($0 + ".") }) {
-                appendCandidate(path: fullPath, category: .logs, reason: "应用崩溃与诊断报告", englishReason: "Crash & diagnostic report")
+                appendCandidate(path: fullPath, category: .logs, reason: "应用崩溃与诊断报告", reasonKey: "uninstall.artifact.diagnostic_reports")
             }
         }
 
@@ -487,21 +483,21 @@ public struct AppUninstallArtifactScanner: Sendable {
         let prefsURL = libraryURL.appendingPathComponent("Preferences", isDirectory: true)
         scanDirectory(at: prefsURL) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: true) {
-                appendCandidate(path: fullPath, category: .preferences, reason: "应用偏好设置文件", englishReason: "App preferences file")
+                appendCandidate(path: fullPath, category: .preferences, reason: "应用偏好设置文件", reasonKey: "uninstall.artifact.preferences")
             }
         }
         scanDirectory(at: prefsURL.appendingPathComponent("ByHost", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: true) {
-                appendCandidate(path: fullPath, category: .preferences, reason: "本机专属偏好设置文件 (ByHost)", englishReason: "Host-specific preferences file (ByHost)")
+                appendCandidate(path: fullPath, category: .preferences, reason: "本机专属偏好设置文件 (ByHost)", reasonKey: "uninstall.artifact.preferences_byhost")
             }
         }
 
         // 8. ~/Library/Application Support
         scanDirectory(at: libraryURL.appendingPathComponent("Application Support", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .applicationSupport, reason: "匹配 Bundle ID 的应用支持数据", englishReason: "Application Support data matching Bundle ID")
+                appendCandidate(path: fullPath, category: .applicationSupport, reason: "匹配 Bundle ID 的应用支持数据", reasonKey: "uninstall.artifact.app_support_bundle_id")
             } else if Self.matchesSafeName(name, tokens: nameTokens) {
-                appendCandidate(path: fullPath, category: .applicationSupport, reason: "匹配应用名的应用支持数据", englishReason: "Application Support data matching app name")
+                appendCandidate(path: fullPath, category: .applicationSupport, reason: "匹配应用名的应用支持数据", reasonKey: "uninstall.artifact.app_support_app_name")
             }
         }
 
@@ -512,7 +508,7 @@ public struct AppUninstallArtifactScanner: Sendable {
                     path: fullPath,
                     category: .containers,
                     reason: "应用沙盒容器",
-                    englishReason: "App sandbox container",
+                    reasonKey: "uninstall.artifact.container",
                     allowProtectedContainerCacheFallback: true
                 )
             } else if !name.contains("."),
@@ -522,7 +518,7 @@ public struct AppUninstallArtifactScanner: Sendable {
                     path: fullPath,
                     category: .containers,
                     reason: "容器元数据 (MCMMetadataIdentifier) 精确归属",
-                    englishReason: "Exact container ownership match (MCMMetadataIdentifier)",
+                    reasonKey: "uninstall.artifact.container_metadata",
                     allowProtectedContainerCacheFallback: true
                 )
             }
@@ -531,14 +527,14 @@ public struct AppUninstallArtifactScanner: Sendable {
         // 10. ~/Library/Application Scripts
         scanDirectory(at: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: false) {
-                appendCandidate(path: fullPath, category: .containers, reason: "应用沙盒脚本目录", englishReason: "App sandbox scripts folder")
+                appendCandidate(path: fullPath, category: .containers, reason: "应用沙盒脚本目录", reasonKey: "uninstall.artifact.app_scripts")
             }
         }
 
         // 11. ~/Library/LaunchAgents
         scanDirectory(at: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true)) { name, fullPath in
             if Self.matchesBundleID(name, bundleID: loweredBundleID, allowPlistSuffix: true) {
-                appendCandidate(path: fullPath, category: .launchAgents, reason: "用户级后台启动项配置", englishReason: "User LaunchAgent configuration")
+                appendCandidate(path: fullPath, category: .launchAgents, reason: "用户级后台启动项配置", reasonKey: "uninstall.artifact.launch_agent")
             }
         }
 
@@ -547,26 +543,36 @@ public struct AppUninstallArtifactScanner: Sendable {
             let lowered = entry.name.lowercased()
             let sharedOwners = otherGroupOwners[lowered] ?? []
             let conflictReason: String?
-            let conflictEnglishReason: String?
+            let conflictMessage: LocalizedMessage?
             if !sharedOwners.isEmpty {
                 let joined = sharedOwners.joined(separator: ", ")
-                conflictReason = "与其他已安装应用共享组容器（\(joined)），已自动保留"
-                conflictEnglishReason = "Shared with other installed app(s) (\(joined)); automatically preserved"
+                let text = "与其他已安装应用共享组容器（\(joined)），已自动保留"
+                conflictReason = text
+                conflictMessage = LocalizedMessage(
+                    key: "uninstall.conflict.shared_group_container",
+                    arguments: [joined],
+                    fallback: text
+                )
             } else if !entry.exactGroup {
                 // 未从签名 entitlements 明确读到该 Group ID，但名称包含 bundleID：仍按保守共享冲突阻断
-                conflictReason = "未取得签名组归属确认，按共享容器保守保留"
-                conflictEnglishReason = "Group ownership not confirmed by code signature; conservatively preserved"
+                let text = "未取得签名组归属确认，按共享容器保守保留"
+                conflictReason = text
+                conflictMessage = LocalizedMessage(
+                    key: "uninstall.conflict.unverified_group_container",
+                    fallback: text
+                )
             } else {
                 conflictReason = nil
-                conflictEnglishReason = nil
+                conflictMessage = nil
             }
             appendCandidate(
                 path: entry.fullPath,
                 category: .groupContainers,
                 reason: "应用签名声明的组容器 (\(entry.name))",
-                englishReason: "Group container declared in app signature (\(entry.name))",
+                reasonKey: "uninstall.artifact.group_container",
+                reasonArgs: [entry.name],
                 sharedReason: conflictReason,
-                sharedEnglishReason: conflictEnglishReason,
+                sharedMessage: conflictMessage,
                 allowProtectedContainerCacheFallback: true
             )
         }

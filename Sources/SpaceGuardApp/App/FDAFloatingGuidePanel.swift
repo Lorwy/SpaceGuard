@@ -141,10 +141,6 @@ struct FDAFloatingGuideContentView: View {
     let onRelaunchApp: () -> Void
     let onDismiss: () -> Void
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     private var isGranted: Bool {
         fdaChecker.status == .granted
     }
@@ -189,15 +185,9 @@ struct FDAFloatingGuideContentView: View {
             )
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(isGranted
-                     ? word("已获得完全磁盘访问权限", "Full Disk Access Granted")
-                     : word("开启「完全磁盘访问权限」", "Enable Full Disk Access"))
+                Text(localization.text(isGranted ? "fda.floating.title_granted" : "fda.floating.title_request"))
                     .font(.system(.headline, design: .rounded, weight: .bold))
-                Text(isGranted
-                     ? word("SpaceGuard 现在可以完整扫描磁盘暴增目录与应用缓存。",
-                            "SpaceGuard can now scan growing folders and app caches with full coverage.")
-                     : word("授权后即可完整扫描受保护目录、精准捕获暴增文件夹并彻底清理缓存。",
-                            "Required to monitor protected folders, catch space bursts, and clean all app caches."))
+                Text(localization.text(isGranted ? "fda.floating.subtitle_granted" : "fda.floating.subtitle_request"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -212,14 +202,14 @@ struct FDAFloatingGuideContentView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(SpaceGuardTheme.healthyGreen)
-                    Text(word("系统授权已生效，即将自动关闭此引导窗…", "Permission is active. Closing automatically…"))
+                    Text(localization.text("fda.floating.granted_autoclose"))
                         .font(.callout.weight(.medium))
                 }
             }
 
             HStack {
                 Spacer()
-                Button(word("开始使用 SpaceGuard", "Start Using SpaceGuard"), action: onDismiss)
+                Button(localization.text("fda.floating.action_start"), action: onDismiss)
                     .buttonStyle(.borderedProminent)
                     .tint(SpaceGuardTheme.brandTeal)
             }
@@ -239,18 +229,17 @@ struct FDAFloatingGuideContentView: View {
                             .foregroundStyle(SpaceGuardTheme.brandTeal.opacity(0.65))
                     )
                     .shadow(color: SpaceGuardTheme.brandTeal.opacity(0.14), radius: 6, x: 0, y: 2)
-                    .help(word("按住图标直接拖入系统设置窗口", "Drag this icon directly into System Settings"))
+                    .help(localization.text("fda.floating.drag_help"))
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 5) {
                         Image(systemName: "hand.draw.fill")
                             .font(.caption)
                             .foregroundStyle(SpaceGuardTheme.brandTeal)
-                        Text(word("按住左侧图标，拖入系统设置", "Drag icon into System Settings"))
+                        Text(localization.text("fda.floating.drag_title"))
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(word("点击下方打开系统设置后，本窗会保持置顶。直接拖进右侧列表即可；若列表中已有 SpaceGuard，直接打开开关。",
-                              "This panel floats on top when System Settings opens. Drag the icon into the list, or toggle SpaceGuard on."))
+                    Text(localization.text("fda.floating.drag_body"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -261,9 +250,9 @@ struct FDAFloatingGuideContentView: View {
 
     private var stepsSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            stepRow("1", word("点击「打开系统设置」直达完全磁盘访问权限", "Click \"Open Full Disk Access Settings\" below"))
-            stepRow("2", word("将上方 SpaceGuard 图标拖入列表（或直接拨开开关）", "Drag the SpaceGuard icon into the list (or toggle it ON)"))
-            stepRow("3", word("若系统弹窗提示「退出并重新打开」，点击同意即可生效", "If macOS prompts \"Quit & Reopen\", accept to apply"))
+            stepRow("1", localization.text("fda.floating.step1"))
+            stepRow("2", localization.text("fda.floating.step2"))
+            stepRow("3", localization.text("fda.floating.step3"))
         }
         .padding(.horizontal, 2)
     }
@@ -287,7 +276,7 @@ struct FDAFloatingGuideContentView: View {
             Button(action: onOpenSettings) {
                 HStack(spacing: 6) {
                     Image(systemName: "gearshape.fill")
-                    Text(word("打开系统设置（完全磁盘访问权限）", "Open Full Disk Access Settings"))
+                    Text(localization.text("fda.floating.action_open_settings"))
                         .fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity)
@@ -297,19 +286,19 @@ struct FDAFloatingGuideContentView: View {
             .controlSize(.large)
 
             HStack(spacing: 8) {
-                Button(word("在访达中定位", "Reveal .app"), action: onRevealInFinder)
+                Button(localization.text("fda.floating.action_reveal"), action: onRevealInFinder)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
                 if appURL.pathExtension == "app" {
-                    Button(word("重启以生效", "Relaunch App"), action: onRelaunchApp)
+                    Button(localization.text("fda.floating.action_relaunch"), action: onRelaunchApp)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
 
                 Spacer()
 
-                Button(word("稍后再说", "Later"), action: onDismiss)
+                Button(localization.text("fda.floating.action_later"), action: onDismiss)
                     .buttonStyle(.plain)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -317,15 +306,11 @@ struct FDAFloatingGuideContentView: View {
 
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
-                Text(word("正在实时检测授权状态，开启后将自动识别…", "Watching permission status automatically…"))
+                Text(localization.text("fda.floating.watching"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
-    }
-
-    private func word(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
     }
 }
 

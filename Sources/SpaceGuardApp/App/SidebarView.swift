@@ -9,10 +9,6 @@ struct SidebarView: View {
         shellState.localization
     }
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             brandHeader
@@ -34,7 +30,7 @@ struct SidebarView: View {
                                 : .secondary
                         )
                         .frame(width: 20)
-                    Text(destination.v1DisplayTitle(isEnglish: isEnglish))
+                    Text(localization.text(destination.sidebarTitleKey))
                         .font(.system(size: 13.5, weight: shellState.selectedDestination == destination ? .semibold : .regular))
                 }
                 .padding(.vertical, 3)
@@ -71,7 +67,7 @@ struct SidebarView: View {
                         .background(SpaceGuardTheme.brandTeal.opacity(0.14), in: Capsule())
                         .foregroundStyle(SpaceGuardTheme.brandTeal)
                 }
-                Text(isEnglish ? "macOS Space Guard" : "空间守卫")
+                Text(localization.text("sidebar.brand.subtitle"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

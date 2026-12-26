@@ -102,7 +102,7 @@ final class BurstRadarMonitorSession {
         case monitoring
         case scanningDelta
         case paused
-        case failed(String)
+        case failed(LocalizedMessage)
     }
 
     enum ScanMode: Equatable, Sendable {
@@ -140,7 +140,7 @@ final class BurstRadarMonitorSession {
     /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，绝不与其他前台重负载程序抢 CPU。
     private(set) var deferredDueToHighLoad: Bool = false
     private(set) var lastSystemCPUPercent: Int?
-    private(set) var deferReason: String?
+    private(set) var deferReasonMessage: LocalizedMessage?
 
     @ObservationIgnored private let supportURL: URL?
     @ObservationIgnored private let captureScan: CompactScanCapture
@@ -231,17 +231,15 @@ final class BurstRadarMonitorSession {
         isRunning && activeDepth != preferences.maxDepth
     }
 
-    /// 供界面展示的友好卷路径（`/System/Volumes/Data` 显示为 `启动盘 · 数据卷 (/)` 或英文 `Startup · Data (/)`）。
-    var targetDisplayLabel: String {
-        targetDisplayLabel(isEnglish: false)
-    }
-
-    func targetDisplayLabel(isEnglish: Bool) -> String {
-        guard let target else { return isEnglish ? "No Volume Selected" : "未选择卷" }
-        if target.rootPath == VolumeScanTarget.startupData {
-            return isEnglish ? "Startup · Data (/)" : "启动盘 · 数据卷 (/)"
+    /// 供界面展示的友好卷路径结构化国际化消息。
+    var targetDisplayLabelMessage: LocalizedMessage {
+        guard let target else {
+            return LocalizedMessage(key: "radar.volume.none", fallback: "未选择卷")
         }
-        return target.rootPath
+        if target.rootPath == VolumeScanTarget.startupData {
+            return LocalizedMessage(key: "radar.volume.startup_data", fallback: "启动盘 · 数据卷 (/)")
+        }
+        return .literal(target.rootPath)
     }
 
     /// 自动选择默认启动盘数据卷（若尚未选定目标卷）。
@@ -266,31 +264,21 @@ final class BurstRadarMonitorSession {
             phase = .idle
         } catch {
             target = nil
-            phase = .failed("无法选择该卷：\(error.localizedDescription)")
+            phase = .failed(
+                LocalizedMessage(
+                    key: "radar.error.select_volume",
+                    arguments: [error.localizedDescription],
+                    fallback: "无法选择该卷：\(error.localizedDescription)"
+                )
+            )
         }
-    }
-
-    /// 按当前界面语言返回失败提示文案（兼容单测直接比对 `phase`）。
-    static func localizedFailureMessage(_ raw: String, isEnglish: Bool) -> String {
-        guard isEnglish else { return raw }
-        if raw == "未找到可用的本地卷" { return "No available local volume found" }
-        if raw.hasPrefix("无法选择该卷：") {
-            return "Unable to select volume: " + raw.dropFirst("无法选择该卷：".count)
-        }
-        if raw.hasPrefix("局部复扫失败：") {
-            return "Incremental rescan failed: " + raw.dropFirst("局部复扫失败：".count)
-        }
-        if raw.hasPrefix("扫描失败：") {
-            return "Scan failed: " + raw.dropFirst("扫描失败：".count)
-        }
-        return raw
     }
 
     /// 开始暴增雷达监控（使用设置页当前配置的 `maxDepth`，默认 5 层）。
     func start() {
         ensureDefaultVolumeSelected()
         guard let target else {
-            phase = .failed("未找到可用的本地卷")
+            phase = .failed(LocalizedMessage(key: "radar.error.no_local_volume", fallback: "未找到可用的本地卷"))
             return
         }
         stopInternal(resetData: true)
@@ -305,7 +293,7 @@ final class BurstRadarMonitorSession {
     func rescanNow() {
         guard isRunning, !isBusyScanning, phase != .paused else { return }
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         if baselineSnapshot == nil {
             triggerFullScan(isBaseline: true)
         } else if !eventGapOccurred, !pendingDirtyBranches.isEmpty, let previous = latestSnapshot {
@@ -677,7 +665,7 @@ final class BurstRadarMonitorSession {
         scanTask = nil
         pendingChangeDetected = false
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         firstDirtyAt = nil
         lastDirtyAt = nil
         lastHighLoadCheckAt = nil
@@ -817,17 +805,17 @@ final class BurstRadarMonitorSession {
         if mustDefer {
             deferredDueToHighLoad = true
             if load.thermalState == .serious || load.thermalState == .critical {
-                deferReason = "设备散热负载较高，已自动错峰等待降温后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.thermal", fallback: "设备散热负载较高，已自动错峰等待降温后再复扫")
             } else if let pct = load.cpuUsagePercent {
-                deferReason = "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.cpu_percent", arguments: ["\(pct)"], fallback: "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫")
             } else {
-                deferReason = "当前系统较忙，已自动错峰等待空闲后再复扫"
+                deferReasonMessage = LocalizedMessage(key: "radar.defer.busy", fallback: "当前系统较忙，已自动错峰等待空闲后再复扫")
             }
             return
         }
 
         deferredDueToHighLoad = false
-        deferReason = nil
+        deferReasonMessage = nil
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
@@ -927,7 +915,13 @@ final class BurstRadarMonitorSession {
                     self.phase = self.isRunning ? .monitoring : .idle
                 } else {
                     self.detachSignals()
-                    self.phase = .failed("局部复扫失败：\(error.localizedDescription)")
+                    self.phase = .failed(
+                        LocalizedMessage(
+                            key: "radar.error.incremental_failed",
+                            arguments: [error.localizedDescription],
+                            fallback: "局部复扫失败：\(error.localizedDescription)"
+                        )
+                    )
                 }
             }
         }
@@ -977,7 +971,13 @@ final class BurstRadarMonitorSession {
                     self.phase = self.isRunning ? .monitoring : .idle
                 } else {
                     self.detachSignals()
-                    self.phase = .failed("扫描失败：\(error.localizedDescription)")
+                    self.phase = .failed(
+                        LocalizedMessage(
+                            key: "radar.error.scan_failed",
+                            arguments: [error.localizedDescription],
+                            fallback: "扫描失败：\(error.localizedDescription)"
+                        )
+                    )
                 }
             }
         }

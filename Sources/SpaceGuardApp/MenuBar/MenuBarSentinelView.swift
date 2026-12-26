@@ -25,10 +25,6 @@ struct MenuBarSentinelView: View {
         shellState.localization
     }
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             headerSection
@@ -61,7 +57,7 @@ struct MenuBarSentinelView: View {
                     .font(.system(.title3, design: .rounded, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(isLow ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
-                Text(isEnglish ? "free" : "可用")
+                Text(localization.text("menubar.free_suffix"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -74,7 +70,7 @@ struct MenuBarSentinelView: View {
                 if let summary = shellState.sentinelState.capacitySummary {
                     let usedPct = Int((summary.usedRatio * 100).rounded())
                     HStack {
-                        Text(isEnglish ? "Startup Disk" : "启动盘容量")
+                        Text(localization.text("menubar.startup_disk"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -116,16 +112,20 @@ struct MenuBarSentinelView: View {
                     Image(systemName: "waveform.path.ecg")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(hasAlerts ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky)
-                    Text(isEnglish ? "Burst Radar" : "暴增雷达")
+                    Text(localization.text("menubar.radar.title"))
                         .font(.caption.weight(.semibold))
-                    Text(isEnglish ? "≤\(radar.preferences.maxDepth)L · \(radar.preferences.burstThresholdMB)MB" : "≤\(radar.preferences.maxDepth)层 · \(radar.preferences.burstThresholdMB)MB")
+                    Text(localization.text("menubar.radar.meta", "\(radar.preferences.maxDepth)", "\(radar.preferences.burstThresholdMB)"))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
                     Spacer()
                     FreshPillBadge(
                         title: radar.isRunning
-                            ? (radar.phase == .paused ? (isEnglish ? "Paused" : "已暂停") : (radar.deferredDueToHighLoad ? (isEnglish ? "Waiting" : "错峰中") : (isEnglish ? "Active" : "运行中")))
-                            : (isEnglish ? "Idle" : "未启动"),
+                            ? (radar.phase == .paused
+                                ? localization.text("radar.status.paused")
+                                : (radar.deferredDueToHighLoad
+                                    ? localization.text("menubar.radar.status_waiting")
+                                    : localization.text("radar.status.active")))
+                            : localization.text("radar.status.idle"),
                         color: radar.isRunning
                             ? (radar.phase == .paused || radar.deferredDueToHighLoad ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.healthyGreen)
                             : .secondary
@@ -134,7 +134,7 @@ struct MenuBarSentinelView: View {
 
                 if radar.isRunning, let summary = radar.summary {
                     HStack {
-                        Text(isEnglish ? "Volume net delta" : "卷根净变化")
+                        Text(localization.text("radar.metric.volume_delta"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -143,7 +143,7 @@ struct MenuBarSentinelView: View {
                             .foregroundStyle(summary.rootNetBytes >= radar.preferences.burstThresholdBytes ? SpaceGuardTheme.alertCoral : .primary)
                     }
                     if summary.topThreeGrowing.isEmpty {
-                        Text(isEnglish ? "No growing folders detected yet." : "暂未检测到目录增长。")
+                        Text(localization.text("menubar.radar.empty_growing"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
@@ -168,12 +168,12 @@ struct MenuBarSentinelView: View {
                 } else if radar.isBusyScanning {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text(isEnglish ? "Building baseline (\(radar.visitedEntries))…" : "建立基线中（\(radar.visitedEntries)）…")
+                        Text(localization.text("menubar.radar.baselining", "\(radar.visitedEntries)"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text(isEnglish ? "Idle · click below to start watching." : "未启动 · 点击下方开始实时监控暴增目录。")
+                    Text(localization.text("menubar.radar.idle_hint"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -183,7 +183,7 @@ struct MenuBarSentinelView: View {
                         Button {
                             radar.start()
                         } label: {
-                            Label(isEnglish ? "Start Radar" : "开始监控", systemImage: "play.fill")
+                            Label(localization.text("menubar.radar.action_start"), systemImage: "play.fill")
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
@@ -192,7 +192,7 @@ struct MenuBarSentinelView: View {
                         Button {
                             radar.resume()
                         } label: {
-                            Label(isEnglish ? "Resume" : "继续监控", systemImage: "play.fill")
+                            Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
@@ -201,7 +201,7 @@ struct MenuBarSentinelView: View {
                         Button {
                             radar.pause()
                         } label: {
-                            Label(isEnglish ? "Pause" : "暂停监控", systemImage: "pause.fill")
+                            Label(localization.text("menubar.radar.action_pause"), systemImage: "pause.fill")
                         }
                         .controlSize(.small)
                         .buttonStyle(.bordered)

@@ -100,17 +100,11 @@ struct MainWindowView: View {
                     let effectiveDark = shellState.appearancePreference == .dark
                         || (shellState.appearancePreference == .system && colorScheme == .dark)
                     Label(
-                        localization.effectiveLocaleIdentifier.hasPrefix("en")
-                            ? (effectiveDark ? "Switch to Light Mode" : "Switch to Dark Mode")
-                            : (effectiveDark ? "切换为浅色模式" : "切换为深色模式"),
+                        localization.text(effectiveDark ? "toolbar.appearance.to_light" : "toolbar.appearance.to_dark"),
                         systemImage: effectiveDark ? "sun.max.fill" : "moon.stars.fill"
                     )
                 }
-                .help(
-                    localization.effectiveLocaleIdentifier.hasPrefix("en")
-                        ? "Toggle Light / Dark Mode"
-                        : "切换浅色 / 深色外观"
-                )
+                .help(localization.text("toolbar.appearance.help"))
 
                 Button {
                     shellState.isShowingSettings = true

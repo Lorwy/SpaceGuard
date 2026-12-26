@@ -32,8 +32,6 @@ struct OverviewPage: View {
         self.onNavigate = onNavigate
     }
 
-    private var isEnglish: Bool { localization.effectiveLocaleIdentifier.hasPrefix("en") }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -67,11 +65,9 @@ struct OverviewPage: View {
                 iconSize: 19
             )
             VStack(alignment: .leading, spacing: 3) {
-                Text(isEnglish ? "SpaceGuard Overview" : "SpaceGuard 总览")
+                Text(localization.text("overview.title"))
                     .font(.system(.title2, design: .rounded, weight: .bold))
-                Text(isEnglish
-                     ? "Disk usage, live alerts, and storage health."
-                     : "磁盘占用、实时预警与空间概览")
+                Text(localization.text("overview.subtitle"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -95,19 +91,21 @@ struct OverviewPage: View {
                         iconSize: 16
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isEnglish ? "Burst Directory Radar" : "暴增目录雷达监控")
+                        Text(localization.text("radar.title"))
                             .font(.headline)
-                        Text(isEnglish
-                             ? "Up to \(radar.preferences.maxDepth) levels · Alert ≥ \(radar.preferences.burstThresholdMB) MB"
-                             : "根目录最多 \(radar.preferences.maxDepth) 层 · 暴增阈值 \(radar.preferences.burstThresholdMB) MB")
+                        Text(localization.text("overview.radar.config_summary", "\(radar.preferences.maxDepth)", "\(radar.preferences.burstThresholdMB)"))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                     FreshPillBadge(
                         title: radar.isRunning
-                            ? (radar.phase == .paused ? (isEnglish ? "Paused" : "已暂停") : (radar.deferredDueToHighLoad ? (isEnglish ? "Waiting Idle" : "错峰中") : (isEnglish ? "Active" : "运行中")))
-                            : (isEnglish ? "Idle" : "未启动"),
+                            ? (radar.phase == .paused
+                                ? localization.text("radar.status.paused")
+                                : (radar.deferredDueToHighLoad
+                                    ? localization.text("menubar.radar.status_waiting")
+                                    : localization.text("radar.status.active")))
+                            : localization.text("radar.status.idle"),
                         color: radar.isRunning
                             ? (radar.phase == .paused || radar.deferredDueToHighLoad ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.healthyGreen)
                             : .secondary
@@ -117,12 +115,12 @@ struct OverviewPage: View {
                 if radar.isRunning, let summary = radar.summary {
                     HStack(spacing: 10) {
                         FreshMetricTile(
-                            title: isEnglish ? "Volume Net Delta" : "卷根净变化",
+                            title: localization.text("radar.metric.volume_delta"),
                             value: ByteFormatters.formatDeltaBytes(summary.rootNetBytes),
                             accent: summary.rootNetBytes >= radar.preferences.burstThresholdBytes ? SpaceGuardTheme.alertCoral : .primary
                         )
                         FreshMetricTile(
-                            title: isEnglish ? "Burst Alerts" : "暴增告警",
+                            title: localization.text("overview.radar.burst_alerts"),
                             value: "\(summary.burstAlerts.count)",
                             accent: summary.burstAlerts.isEmpty ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral
                         )
@@ -154,9 +152,7 @@ struct OverviewPage: View {
                         }
                     }
                 } else {
-                    Text(isEnglish
-                         ? "Start monitoring to catch rapidly growing folders up to \(radar.preferences.maxDepth) levels deep."
-                         : "一键开启即可实时监测根目录下沉最多 \(radar.preferences.maxDepth) 层的空间暴增目录。")
+                    Text(localization.text("overview.radar.idle_hint", "\(radar.preferences.maxDepth)"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -166,7 +162,7 @@ struct OverviewPage: View {
                         Button {
                             radar.start()
                         } label: {
-                            Label(isEnglish ? "Start Radar" : "开始雷达监控", systemImage: "play.fill")
+                            Label(localization.text("radar.action.start"), systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.brandTeal)
@@ -175,7 +171,7 @@ struct OverviewPage: View {
                         Button {
                             radar.resume()
                         } label: {
-                            Label(isEnglish ? "Resume" : "继续监控", systemImage: "play.fill")
+                            Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.brandTeal)
@@ -184,12 +180,12 @@ struct OverviewPage: View {
                         Button {
                             radar.pause()
                         } label: {
-                            Label(isEnglish ? "Pause" : "暂停", systemImage: "pause.fill")
+                            Label(localization.text("radar.action.pause"), systemImage: "pause.fill")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    Button(isEnglish ? "Open Burst Radar" : "进入暴增雷达") {
+                    Button(localization.text("overview.radar.open")) {
                         onNavigate(.growth)
                     }
                     .buttonStyle(.bordered)
@@ -210,11 +206,11 @@ struct OverviewPage: View {
                         iconSize: 16
                     )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isEnglish ? "Local System Volume (/)" : "本机系统卷实时容量")
+                        Text(localization.text("overview.capacity.title"))
                             .font(.headline)
                         if let capacity = capacitySummary {
                             let pct = Int((capacity.usedRatio * 100).rounded())
-                            Text(isEnglish ? "\(pct)% used on startup disk" : "启动盘已使用 \(pct)%")
+                            Text(localization.text("overview.capacity.used_pct", "\(pct)"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -223,7 +219,7 @@ struct OverviewPage: View {
                     Button {
                         onNavigate(.reclaim)
                     } label: {
-                        Label(isEnglish ? "Reclaim Space" : "空间释放", systemImage: "externaldrive.badge.minus")
+                        Label(localization.text("sidebar.nav.reclaim"), systemImage: "externaldrive.badge.minus")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint((capacitySummary?.isLowSpaceWarning ?? false) ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
@@ -232,7 +228,7 @@ struct OverviewPage: View {
                     Button {
                         onUpdateCapacitySummary(readVolumeCapacity())
                     } label: {
-                        Label(isEnglish ? "Refresh" : "刷新", systemImage: "arrow.clockwise")
+                        Label(localization.text("common.refresh"), systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -247,23 +243,21 @@ struct OverviewPage: View {
 
                     HStack(spacing: 10) {
                         FreshMetricTile(
-                            title: isEnglish ? "Total" : "总容量",
+                            title: localization.text("overview.capacity.total"),
                             value: ByteFormatters.formatBytes(Int64(clamping: capacity.totalBytes))
                         )
                         FreshMetricTile(
-                            title: isEnglish ? "Used" : "已用空间",
+                            title: localization.text("overview.capacity.used"),
                             value: ByteFormatters.formatBytes(Int64(clamping: capacity.usedBytes))
                         )
                         FreshMetricTile(
-                            title: isEnglish ? "Available" : "剩余可用",
+                            title: localization.text("overview.capacity.available"),
                             value: ByteFormatters.formatBytes(Int64(clamping: capacity.availableBytes)),
                             accent: capacity.isLowSpaceWarning ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.healthyGreen
                         )
                     }
                 } else {
-                    Text(isEnglish
-                         ? "Click Refresh to read real local disk capacity."
-                         : "点击「刷新」获取本机真实磁盘容量。")
+                    Text(localization.text("overview.capacity.empty_hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

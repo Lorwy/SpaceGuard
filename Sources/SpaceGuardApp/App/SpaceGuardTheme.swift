@@ -33,13 +33,8 @@ enum AppAppearancePreference: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    func displayTitle(isEnglish: Bool) -> String {
-        switch self {
-        case .system: return isEnglish ? "System" : "跟随系统"
-        case .light: return isEnglish ? "Light" : "浅色"
-        case .dark: return isEnglish ? "Dark" : "深色"
-        }
-    }
+    /// 对应 `Localizable.xcstrings` 的外观名称键。
+    var titleKey: String { "appearance.\(rawValue)" }
 }
 
 /// 外观模式持久化接口（生产用 UserDefaults，单测可注入内存实现）。

@@ -4,6 +4,8 @@ import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 import SpaceGuardCore
+import SpaceGuardScanner
+import SpaceGuardUninstaller
 
 /// 主窗口骨架、多语言体系、FDA 权限引导与只读菜单栏哨兵单元测试。
 final class ShellTests: XCTestCase {
@@ -240,6 +242,30 @@ final class ShellTests: XCTestCase {
 
         XCTAssertEqual(catalog.missingKeys(for: "zh-Hans"), [])
         XCTAssertEqual(catalog.missingKeys(for: "en"), [])
+
+        // 校验全仓各底层模块与枚举声明的每一个 i18n Key 均已在 Localizable.xcstrings 中完整定义
+        let requiredModuleKeys =
+            HardcodedDenylist.allLocalizationKeys
+            + SpaceReclaimScanner.allLocalizationKeys
+            + AppUninstallArtifactScanner.allLocalizationKeys
+            + LocalLeftoverScanner.allLocalizationKeys
+            + DevEnvironmentScanner.allLocalizationKeys
+            + AppDestination.allCases.map(\.sidebarTitleKey)
+            + AppAppearancePreference.allCases.map(\.titleKey)
+
+        let missingRequired = Set(requiredModuleKeys).filter { !catalog.containsKey($0) }.sorted()
+        XCTAssertEqual(missingRequired, [], "存在未收录进 Localizable.xcstrings 的模块词条键")
+
+        // 校验除语言自称（简体中文）外，所有英文词条绝不夹杂中文字符
+        let allowedCJKInEnglish: Set<String> = ["settings.language.zh_hans"]
+        var cjkLeaks: [String] = []
+        for key in catalog.allKeys where !allowedCJKInEnglish.contains(key) {
+            let enValue = catalog.string(forKey: key, localeIdentifier: "en")
+            if enValue.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                cjkLeaks.append("\(key)=\(enValue)")
+            }
+        }
+        XCTAssertEqual(cjkLeaks, [], "英文词典不应泄漏中文字符")
     }
 
     @MainActor

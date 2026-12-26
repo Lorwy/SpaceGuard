@@ -18,23 +18,8 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     /// 1.0 侧边栏展示顺序（保留别名以兼容已有测试）。
     static let v1SidebarDestinations: [AppDestination] = allCases
 
-    /// 1.0 侧边栏展示标题。
-    func v1DisplayTitle(isEnglish: Bool) -> String {
-        switch self {
-        case .overview:
-            return isEnglish ? "Overview" : "总览"
-        case .growth:
-            return isEnglish ? "Burst Radar" : "暴增雷达"
-        case .reclaim:
-            return isEnglish ? "Space Reclaim" : "空间释放"
-        case .uninstall:
-            return isEnglish ? "App Uninstaller" : "软件卸载"
-        case .leftovers:
-            return isEnglish ? "App Leftovers" : "残留清理"
-        case .clean:
-            return isEnglish ? "Dev Tools & CLI" : "开发环境"
-        }
-    }
+    /// 1.0 侧边栏展示标题键（统一由 `Localizable.xcstrings` 提供）。
+    var sidebarTitleKey: String { "sidebar.nav.\(rawValue)" }
 
     /// 1.0 侧边栏图标。
     var v1SymbolName: String {

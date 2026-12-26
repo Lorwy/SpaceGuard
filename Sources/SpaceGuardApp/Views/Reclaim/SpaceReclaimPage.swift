@@ -34,7 +34,7 @@ final class SpaceReclaimController {
 
         var id: Int64 { rawValue }
 
-        func label(isEnglish: Bool) -> String {
+        var label: String {
             switch self {
             case .mb50: return "≥ 50 MB"
             case .mb100: return "≥ 100 MB"
@@ -185,7 +185,7 @@ final class SpaceReclaimController {
         phase = .ready
     }
 
-    func confirmCleanSelected(isEnglish: Bool = false) {
+    func confirmCleanSelected() {
         guard phase == .confirming else { return }
         let reclaimItems = selectedReclaimItems
         let largeFiles = selectedLargeFiles
@@ -205,8 +205,7 @@ final class SpaceReclaimController {
                 cleaner.remove(
                     reclaimItems: reclaimItems,
                     largeFiles: largeFiles,
-                    heavyDirectories: heavyDirs,
-                    isEnglish: isEnglish
+                    heavyDirectories: heavyDirs
                 )
             }
             let executionReport = await withTaskCancellationHandler {
@@ -282,18 +281,17 @@ final class SpaceReclaimController {
         return total
     }
 
-    var filteredReclaimCategories: [(category: ReclaimCategory, items: [ReclaimCandidateItem])] {
+    func filteredReclaimCategories(using localization: LocalizationController) -> [(category: ReclaimCategory, items: [ReclaimCandidateItem])] {
         guard let result = scanResult else { return [] }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let categories = categoryFilter.map { [$0] } ?? ReclaimCategory.allCases
         return categories.compactMap { cat in
             let list = result.items(in: cat).filter { item in
                 guard !query.isEmpty else { return true }
-                return item.displayName.lowercased().contains(query)
-                    || item.localizedDisplayName(isEnglish: true).lowercased().contains(query)
+                return localization.resolve(item.displayNameMessage).lowercased().contains(query)
+                    || item.displayName.lowercased().contains(query)
                     || item.path.lowercased().contains(query)
-                    || item.reason.lowercased().contains(query)
-                    || item.localizedReason(isEnglish: true).lowercased().contains(query)
+                    || localization.resolve(item.reasonMessage).lowercased().contains(query)
             }
             return list.isEmpty ? nil : (cat, list)
         }
@@ -338,10 +336,6 @@ struct SpaceReclaimPage: View {
     @State private var controller = SpaceReclaimController()
     @State private var folderPanel: NSOpenPanel?
 
-    private var isEnglish: Bool {
-        localization.effectiveLocaleIdentifier.hasPrefix("en")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
@@ -385,18 +379,16 @@ struct SpaceReclaimPage: View {
             )
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text(word("空间释放", "Space Reclaim"))
+                    Text(localization.text("reclaim.title"))
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     if let result = controller.scanResult {
                         FreshPillBadge(
-                            title: word("可释放 \(ByteFormatters.formatBytes(result.totalReclaimableBytes))",
-                                        "Reclaimable \(ByteFormatters.formatBytes(result.totalReclaimableBytes))"),
+                            title: localization.text("reclaim.pill.reclaimable", ByteFormatters.formatBytes(result.totalReclaimableBytes)),
                             color: SpaceGuardTheme.brandTeal
                         )
                     }
                 }
-                Text(word("梳理存量缓存、构建产物、大文件与直属文件密集目录",
-                          "Review build caches, temp files, large files, and file-heavy folders."))
+                Text(localization.text("reclaim.subtitle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -404,7 +396,7 @@ struct SpaceReclaimPage: View {
             Button {
                 controller.scan()
             } label: {
-                Label(word("重新体检", "Rescan"), systemImage: "arrow.clockwise")
+                Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
             .tint(SpaceGuardTheme.brandTeal)
@@ -417,26 +409,25 @@ struct SpaceReclaimPage: View {
         return HStack(spacing: 10) {
             selectableSummaryTile(
                 tab: .categorized,
-                title: word("分类缓存与构建产物", "Caches & Build Artifacts"),
+                title: localization.text("reclaim.tile.categorized"),
                 value: result.map { ByteFormatters.formatBytes($0.totalReclaimableBytes) } ?? "—",
-                detail: result.map { word("\($0.reclaimItems.count) 项可评估", "\($0.reclaimItems.count) item(s)") } ?? "",
+                detail: result.map { localization.text("reclaim.tile.items_count", "\($0.reclaimItems.count)") } ?? "",
                 accent: SpaceGuardTheme.brandTeal,
                 symbol: "hammer.fill"
             )
             selectableSummaryTile(
                 tab: .largeFiles,
-                title: word("大文件 (\(controller.thresholdPreset.label(isEnglish: isEnglish)))",
-                            "Large Files (\(controller.thresholdPreset.label(isEnglish: isEnglish)))"),
+                title: localization.text("reclaim.tile.large_files", controller.thresholdPreset.label),
                 value: result.map { ByteFormatters.formatBytes($0.totalLargeFilesBytes) } ?? "—",
-                detail: result.map { word("\($0.largeFiles.count) 个文件", "\($0.largeFiles.count) file(s)") } ?? "",
+                detail: result.map { localization.text("reclaim.tile.files_count", "\($0.largeFiles.count)") } ?? "",
                 accent: SpaceGuardTheme.warmAmber,
                 symbol: "doc.fill"
             )
             selectableSummaryTile(
                 tab: .heavyDirectories,
-                title: word("直属文件密集大目录", "File-Heavy Directories"),
+                title: localization.text("reclaim.tile.heavy_dirs"),
                 value: result.map { ByteFormatters.formatBytes($0.totalHeavyDirectoriesBytes) } ?? "—",
-                detail: result.map { word("\($0.heavyDirectories.count) 个目录", "\($0.heavyDirectories.count) folder(s)") } ?? "",
+                detail: result.map { localization.text("reclaim.tile.dirs_count", "\($0.heavyDirectories.count)") } ?? "",
                 accent: SpaceGuardTheme.brandSky,
                 symbol: "folder.fill.badge.gearshape"
             )
@@ -504,9 +495,9 @@ struct SpaceReclaimPage: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Picker("", selection: $controller.activeTab) {
-                        Text(word("分类清理", "Categorized")).tag(SpaceReclaimController.SectionTab.categorized)
-                        Text(word("大文件", "Large Files")).tag(SpaceReclaimController.SectionTab.largeFiles)
-                        Text(word("密集大目录", "Heavy Folders")).tag(SpaceReclaimController.SectionTab.heavyDirectories)
+                        Text(localization.text("reclaim.tab.categorized")).tag(SpaceReclaimController.SectionTab.categorized)
+                        Text(localization.text("reclaim.tab.large_files")).tag(SpaceReclaimController.SectionTab.largeFiles)
+                        Text(localization.text("reclaim.tab.heavy_dirs")).tag(SpaceReclaimController.SectionTab.heavyDirectories)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -516,7 +507,7 @@ struct SpaceReclaimPage: View {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField(word("搜索目录名、文件名或路径", "Search name or path"), text: $controller.searchText)
+                        TextField(localization.text("reclaim.search.placeholder"), text: $controller.searchText)
                             .textFieldStyle(.plain)
                         if !controller.searchText.isEmpty {
                             Button { controller.searchText = "" } label: {
@@ -536,13 +527,13 @@ struct SpaceReclaimPage: View {
 
                     if controller.activeTab == .categorized {
                         if controller.phase == .ready {
-                            Button(word("仅选推荐", "Recommended")) {
+                            Button(localization.text("reclaim.action.select_recommended")) {
                                 controller.selectRecommendedOnly()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
-                            Button(word("清空勾选", "Clear")) {
+                            Button(localization.text("reclaim.action.clear_selection")) {
                                 controller.clearAllSelection()
                             }
                             .buttonStyle(.bordered)
@@ -554,7 +545,7 @@ struct SpaceReclaimPage: View {
                             set: { controller.updateThreshold($0) }
                         )) {
                             ForEach(SpaceReclaimController.ThresholdPreset.allCases) { preset in
-                                Text(preset.label(isEnglish: isEnglish)).tag(preset)
+                                Text(preset.label).tag(preset)
                             }
                         }
                         .pickerStyle(.segmented)
@@ -569,8 +560,7 @@ struct SpaceReclaimPage: View {
                         Image(systemName: "folder")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(word("扫描范围：\(controller.scanResult?.scannedRootPath ?? controller.scanner.homeDirectory.path)",
-                                  "Scope: \(controller.scanResult?.scannedRootPath ?? controller.scanner.homeDirectory.path)"))
+                        Text(localization.text("reclaim.scope.label", controller.scanResult?.scannedRootPath ?? controller.scanner.homeDirectory.path))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -578,14 +568,14 @@ struct SpaceReclaimPage: View {
                         Spacer()
                         if controller.activeTab == .largeFiles {
                             Picker("", selection: $controller.largeFileSort) {
-                                Text(word("按大小", "Largest")).tag(SpaceReclaimController.LargeFileSort.largestFirst)
-                                Text(word("按最久未改", "Oldest")).tag(SpaceReclaimController.LargeFileSort.oldestFirst)
+                                Text(localization.text("reclaim.sort.largest")).tag(SpaceReclaimController.LargeFileSort.largestFirst)
+                                Text(localization.text("reclaim.sort.oldest")).tag(SpaceReclaimController.LargeFileSort.oldestFirst)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
                             .frame(maxWidth: 160)
                         }
-                        Button(word("更换扫描目录…", "Choose Folder…")) {
+                        Button(localization.text("reclaim.action.choose_folder")) {
                             presentFolderPicker()
                         }
                         .buttonStyle(.bordered)
@@ -593,7 +583,7 @@ struct SpaceReclaimPage: View {
                         .disabled(controller.phase == .scanning || controller.phase == .cleaning)
 
                         if controller.customLargeScanRoot != nil {
-                            Button(word("恢复主目录", "Reset Home")) {
+                            Button(localization.text("reclaim.action.reset_home")) {
                                 controller.chooseCustomScanRoot(nil)
                             }
                             .buttonStyle(.bordered)
@@ -615,11 +605,9 @@ struct SpaceReclaimPage: View {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(word("正在体检存量构建缓存、临时目录、大文件与直属文件密集目录…",
-                                  "Scanning build caches, temp folders, large files, and file-heavy directories…"))
+                        Text(localization.text("reclaim.progress.scanning_title"))
                             .font(.callout.weight(.medium))
-                        Text(word("已扫描 \(controller.visitedEntries) 个条目 · 自动跳过 iCloud 云占位、系统核心与受保护隐私目录",
-                                  "Visited \(controller.visitedEntries) entries · Skips iCloud placeholders and protected system areas"))
+                        Text(localization.text("reclaim.progress.scanning_subtitle", "\(controller.visitedEntries)"))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -632,7 +620,7 @@ struct SpaceReclaimPage: View {
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
-                    Text(word("正在将所选项目安全移入系统废纸篓…", "Safely moving selected items to macOS Trash…"))
+                    Text(localization.text("reclaim.progress.cleaning"))
                         .font(.callout.weight(.medium))
                     Spacer()
                 }
@@ -653,13 +641,13 @@ struct SpaceReclaimPage: View {
 
     @ViewBuilder
     private var categorizedListView: some View {
-        let grouped = controller.filteredReclaimCategories
+        let grouped = controller.filteredReclaimCategories(using: localization)
         if grouped.isEmpty {
             emptyStateCard(
                 symbol: "checkmark.seal.fill",
                 color: SpaceGuardTheme.healthyGreen,
-                title: word("当前分类非常干净", "No reclaimable cache items matched"),
-                subtitle: word("没有发现超过 1 MB 的匹配缓存、日志或构建产物。", "No caches, logs, or build outputs over 1 MB matched your filter.")
+                title: localization.text("reclaim.empty.categorized_title"),
+                subtitle: localization.text("reclaim.empty.categorized_subtitle")
             )
             Spacer()
         } else {
@@ -691,21 +679,20 @@ struct SpaceReclaimPage: View {
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(verbatim: categoryTitle(category))
+                            Text(localization.text(category.titleKey))
                                 .font(.callout.weight(.semibold))
                             FreshPillBadge(
                                 title: "\(items.count)",
                                 color: categoryColor(category)
                             )
                         }
-                        Text(word("合计 \(ByteFormatters.formatBytes(totalBytes))",
-                                  "Total \(ByteFormatters.formatBytes(totalBytes))"))
+                        Text(localization.text("reclaim.category.total", ByteFormatters.formatBytes(totalBytes)))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if controller.phase == .ready {
-                        Button(allChecked ? word("取消本类", "Uncheck All") : word("全选本类", "Check All")) {
+                        Button(localization.text(allChecked ? "reclaim.action.uncheck_category" : "reclaim.action.check_category")) {
                             controller.setCategorySelected(category, isSelected: !allChecked)
                         }
                         .buttonStyle(.borderless)
@@ -730,13 +717,11 @@ struct SpaceReclaimPage: View {
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: item.localizedDisplayName(isEnglish: isEnglish))
+                                Text(verbatim: localization.resolve(item.displayNameMessage))
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                 FreshPillBadge(
-                                    title: item.safety == .safeRecommended
-                                        ? word("推荐清理", "Safe")
-                                        : word("需核对", "Review"),
+                                    title: localization.text(item.safety == .safeRecommended ? "reclaim.safety.safe" : "reclaim.safety.review"),
                                     color: item.safety == .safeRecommended
                                         ? SpaceGuardTheme.healthyGreen
                                         : SpaceGuardTheme.warmAmber
@@ -752,7 +737,7 @@ struct SpaceReclaimPage: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(item.path)
-                            Text(verbatim: item.localizedReason(isEnglish: isEnglish))
+                            Text(verbatim: localization.resolve(item.reasonMessage))
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
@@ -765,7 +750,7 @@ struct SpaceReclaimPage: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .help(word("在访达中显示", "Reveal in Finder"))
+                        .help(localization.text("common.reveal_in_finder"))
                     }
                     if item.id != items.last?.id {
                         Divider().opacity(0.28)
@@ -782,9 +767,8 @@ struct SpaceReclaimPage: View {
             emptyStateCard(
                 symbol: "doc.text.magnifyingglass",
                 color: SpaceGuardTheme.warmAmber,
-                title: word("未发现达到阈值的大文件", "No large files above threshold"),
-                subtitle: word("可调低上方阈值（例如切换为 ≥ 50 MB）或更换扫描目录。",
-                               "Try lowering the threshold (e.g. ≥ 50 MB) or choosing another folder.")
+                title: localization.text("reclaim.empty.large_files_title"),
+                subtitle: localization.text("reclaim.empty.large_files_subtitle")
             )
             Spacer()
         } else {
@@ -825,8 +809,7 @@ struct SpaceReclaimPage: View {
                                     .truncationMode(.middle)
                                     .help(file.path)
                                 if let mod = file.modifiedAt {
-                                    Text(word("· 更新于 \(mod.formatted(date: .abbreviated, time: .omitted))",
-                                              "· Modified \(mod.formatted(date: .abbreviated, time: .omitted))"))
+                                    Text(localization.text("common.modified_at", mod.formatted(date: .abbreviated, time: .omitted)))
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }
@@ -841,7 +824,7 @@ struct SpaceReclaimPage: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .help(word("在访达中显示", "Reveal in Finder"))
+                        .help(localization.text("common.reveal_in_finder"))
                     }
                     .padding(.vertical, 4)
                 }
@@ -859,9 +842,8 @@ struct SpaceReclaimPage: View {
             emptyStateCard(
                 symbol: "folder.badge.questionmark",
                 color: SpaceGuardTheme.brandSky,
-                title: word("未发现直属文件密集大目录", "No file-heavy directories above threshold"),
-                subtitle: word("这里专门统计单个目录下直属非目录普通文件合计达到阈值的目录；可调低阈值或更换目录重扫。",
-                               "Lists folders whose direct regular files sum above the threshold. Lower the threshold or pick another folder.")
+                title: localization.text("reclaim.empty.heavy_dirs_title"),
+                subtitle: localization.text("reclaim.empty.heavy_dirs_subtitle")
             )
             Spacer()
         } else {
@@ -872,8 +854,7 @@ struct SpaceReclaimPage: View {
                             Image(systemName: "info.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(SpaceGuardTheme.brandSky)
-                            Text(word("仅统计目录直属普通文件合计占用（排除壳父目录）。若目录下仍有子目录，勾选清理时会自动「仅移出直属文件、完整保留子目录」。",
-                                      "Ranks folders by direct regular files only. Folders with subfolders automatically trash direct files only and preserve subfolders."))
+                            Text(localization.text("reclaim.heavy_dirs.info_banner"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -910,14 +891,11 @@ struct SpaceReclaimPage: View {
                             .font(.callout.weight(.semibold))
                             .lineLimit(1)
                         FreshPillBadge(
-                            title: word("直属 \(dir.directFileCount) 文件 · 占本目录 \(ratioPct)%",
-                                        "\(dir.directFileCount) direct files · \(ratioPct)%"),
+                            title: localization.text("reclaim.heavy_dirs.direct_pill", "\(dir.directFileCount)", "\(ratioPct)"),
                             color: SpaceGuardTheme.brandSky
                         )
                         FreshPillBadge(
-                            title: mode == .directFilesOnly
-                                ? word("仅清直属文件（保留子目录）", "Direct Files Only")
-                                : word("纯叶目录 · 整目录移入废纸篓", "Whole Leaf Folder"),
+                            title: localization.text(mode == .directFilesOnly ? "reclaim.heavy_dirs.mode_direct" : "reclaim.heavy_dirs.mode_whole"),
                             color: mode == .directFilesOnly ? SpaceGuardTheme.softIndigo : SpaceGuardTheme.brandTeal
                         )
                         Spacer()
@@ -934,13 +912,11 @@ struct SpaceReclaimPage: View {
                         .help(dir.path)
 
                     HStack(spacing: 10) {
-                        Text(word("目录总大小：\(ByteFormatters.formatBytes(dir.totalSubtreeBytes))",
-                                  "Folder total: \(ByteFormatters.formatBytes(dir.totalSubtreeBytes))"))
+                        Text(localization.text("reclaim.heavy_dirs.folder_total", ByteFormatters.formatBytes(dir.totalSubtreeBytes)))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                         if dir.subdirectoryCount > 0 {
-                            Text(word("含 \(dir.subdirectoryCount) 个子目录（不会被删）",
-                                      "\(dir.subdirectoryCount) subfolder(s) preserved"))
+                            Text(localization.text("reclaim.heavy_dirs.subfolders_preserved", "\(dir.subdirectoryCount)"))
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
@@ -955,7 +931,7 @@ struct SpaceReclaimPage: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help(word("在访达中打开查看", "Reveal in Finder"))
+                .help(localization.text("common.reveal_in_finder"))
             }
         }
     }
@@ -972,20 +948,19 @@ struct SpaceReclaimPage: View {
         ) {
             if controller.phase == .confirming {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(word("确认释放这 \(count) 项空间？", "Confirm moving \(count) selected item(s) to Trash?"))
+                    Text(localization.text("reclaim.confirm.title", "\(count)"))
                         .font(.headline)
-                    Text(word("预计释放约 \(ByteFormatters.formatBytes(bytes))。所有目标将安全移入系统废纸篓（可在系统废纸篓找回）；含子目录的密集目录仅移走直属普通文件。",
-                              "Estimated ~\(ByteFormatters.formatBytes(bytes)). Items move to macOS Trash; directories with subfolders only trash direct regular files."))
+                    Text(localization.text("reclaim.confirm.body", ByteFormatters.formatBytes(bytes)))
                         .font(.caption)
                         .foregroundStyle(SpaceGuardTheme.alertCoral)
                     HStack {
-                        Button(word("取消", "Cancel")) {
+                        Button(localization.text("common.cancel")) {
                             controller.cancelConfirmation()
                         }
                         .buttonStyle(.bordered)
                         Spacer()
-                        Button(word("确认移入废纸篓", "Move to Trash"), role: .destructive) {
-                            controller.confirmCleanSelected(isEnglish: isEnglish)
+                        Button(localization.text("common.confirm_move_to_trash"), role: .destructive) {
+                            controller.confirmCleanSelected()
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.alertCoral)
@@ -994,12 +969,10 @@ struct SpaceReclaimPage: View {
             } else {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("已选 \(count) 项 · 预计释放 \(ByteFormatters.formatBytes(bytes))",
-                                  "\(count) selected · ~\(ByteFormatters.formatBytes(bytes))"))
+                        Text(localization.text("reclaim.footer.selected_summary", "\(count)", ByteFormatters.formatBytes(bytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        Text(word("推荐清理项已默认勾选；大文件与文件密集目录默认不选，请核对后再勾选。",
-                                  "Recommended caches are pre-selected; large files and heavy folders stay unchecked until selected."))
+                        Text(localization.text("reclaim.footer.selection_hint"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1007,7 +980,7 @@ struct SpaceReclaimPage: View {
                     Button(role: .destructive) {
                         controller.requestCleanConfirmation()
                     } label: {
-                        Label(word("移入废纸篓", "Move to Trash"), systemImage: "trash")
+                        Label(localization.text("common.move_to_trash"), systemImage: "trash")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(SpaceGuardTheme.alertCoral)
@@ -1033,16 +1006,14 @@ struct SpaceReclaimPage: View {
                             iconSize: 20
                         )
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(word("已将 \(report.movedCount) 项移入系统废纸篓，预计释放 \(ByteFormatters.formatBytes(report.cleanedBytes))",
-                                      "Moved \(report.movedCount) item(s) to Trash (~\(ByteFormatters.formatBytes(report.cleanedBytes)))"))
+                            Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
                                 .font(.headline)
-                            Text(word("如需彻底腾出可用空间，请在系统废纸篓中清空废纸篓。",
-                                      "Empty macOS Trash to finalize reclaiming disk space."))
+                            Text(localization.text("reclaim.report.empty_trash_hint"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(word("返回列表", "Back")) {
+                        Button(localization.text("common.back_to_list")) {
                             controller.dismissReport()
                         }
                         .buttonStyle(.borderedProminent)
@@ -1057,9 +1028,9 @@ struct SpaceReclaimPage: View {
                                 Image(systemName: outcome.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
                                     .foregroundStyle(outcome.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(verbatim: outcome.displayName)
+                                    Text(verbatim: localization.resolve(outcome.displayNameMessage))
                                         .font(.callout.weight(.medium))
-                                    Text(verbatim: outcome.message)
+                                    Text(verbatim: localization.resolve(outcome.message))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1098,7 +1069,7 @@ struct SpaceReclaimPage: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = word("扫描此目录", "Scan Folder")
+        panel.prompt = localization.text("reclaim.action.scan_folder_prompt")
         folderPanel = panel
         panel.begin { response in
             Task { @MainActor in
@@ -1106,15 +1077,6 @@ struct SpaceReclaimPage: View {
                 guard response == .OK, let url = panel.url else { return }
                 controller.chooseCustomScanRoot(url)
             }
-        }
-    }
-
-    private func categoryTitle(_ category: ReclaimCategory) -> String {
-        switch category {
-        case .buildAndDevCache: return word("Xcode 与开发构建缓存", "Xcode & Dev Build Caches")
-        case .appAndTempCache: return word("应用缓存与临时文件", "App & Temporary Caches")
-        case .logsAndDiagnostics: return word("日志与崩溃诊断报告", "Logs & Crash Reports")
-        case .downloadsInstallers: return word("下载安装包与磁盘镜像", "Download Installers & Images")
         }
     }
 
@@ -1134,9 +1096,5 @@ struct SpaceReclaimPage: View {
         case .logsAndDiagnostics: return SpaceGuardTheme.softIndigo
         case .downloadsInstallers: return SpaceGuardTheme.warmAmber
         }
-    }
-
-    private func word(_ zh: String, _ en: String) -> String {
-        isEnglish ? en : zh
     }
 }

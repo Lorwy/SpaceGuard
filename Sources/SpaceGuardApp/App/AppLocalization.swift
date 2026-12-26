@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SpaceGuardCore
 
 /// 应用界面语言偏好（三态：跟随系统 / 简体中文 / English）。
 enum AppLanguagePreference: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
@@ -94,14 +95,29 @@ final class UserDefaultsLanguagePreferenceStore: LanguagePreferenceStore, @unche
     }
 }
 
-/// `.xcstrings` 词典解析结果，支持按有效 Locale 标识符同步查表，实现应用内即时语言切换。
+/// `.xcstrings` 词典解析结果，支持按有效 Locale 标识符同步查表与 `{0}` 占位符安全格式化，实现应用内即时语言切换。
 struct LocalizedCatalog: Sendable {
+    /// 进程内共享的只读默认词典（不可变值类型，零并发开销）。
+    static let shared = LocalizedCatalog.load()
+
     let sourceLanguage: String
     private let translationsByKey: [String: [String: String]]
 
     init(sourceLanguage: String = "zh-Hans", translationsByKey: [String: [String: String]]) {
         self.sourceLanguage = sourceLanguage
         self.translationsByKey = translationsByKey
+    }
+
+    /// 将 SwiftUI `Locale` 映射为 `Localizable.xcstrings` 使用的标准化语言标识（支持未来社区新增语言）。
+    static func normalizedLocaleIdentifier(from locale: Locale) -> String {
+        let identifier = locale.identifier.lowercased()
+        if identifier.hasPrefix("zh") {
+            return "zh-Hans"
+        }
+        if let code = locale.language.languageCode?.identifier, !code.isEmpty {
+            return code
+        }
+        return "en"
     }
 
     /// 从指定 Bundle 加载并解析 `Localizable.xcstrings`（默认读取 `Bundle.module`）。
@@ -128,6 +144,11 @@ struct LocalizedCatalog: Sendable {
         translationsByKey.keys.sorted()
     }
 
+    /// 判断词典中是否存在指定 Key。
+    func containsKey(_ key: String) -> Bool {
+        translationsByKey[key] != nil
+    }
+
     /// 查询指定 Key 在特定 Locale 下的文案，缺失时回退至 `sourceLanguage` 或 Key 本身。
     func string(forKey key: String, localeIdentifier: String) -> String {
         guard let entry = translationsByKey[key] else {
@@ -140,6 +161,36 @@ struct LocalizedCatalog: Sendable {
             return fallback
         }
         return key
+    }
+
+    /// 按 `{0}`、`{1}`… 占位符安全格式化指定 Key 的本地化文案。
+    func format(
+        key: String,
+        arguments: [String],
+        localeIdentifier: String,
+        fallback: String? = nil
+    ) -> String {
+        guard !key.isEmpty else {
+            return fallback ?? ""
+        }
+        let template: String
+        if containsKey(key) {
+            template = string(forKey: key, localeIdentifier: localeIdentifier)
+        } else {
+            template = fallback ?? key
+        }
+        return LocalizedMessage(key: key, arguments: arguments, fallback: fallback ?? key)
+            .render(template: template)
+    }
+
+    /// 解析来自底层模块的 `LocalizedMessage`。
+    func resolve(_ message: LocalizedMessage, localeIdentifier: String) -> String {
+        format(
+            key: message.key,
+            arguments: message.arguments,
+            localeIdentifier: localeIdentifier,
+            fallback: message.fallback.isEmpty ? message.key : message.fallback
+        )
     }
 
     /// 检查给定 Locale 集合是否完整覆盖所有词条。
@@ -213,6 +264,16 @@ final class LocalizationController {
     /// 获取当前有效语言下的本地化文本。
     func text(_ key: String) -> String {
         catalog.string(forKey: key, localeIdentifier: effectiveLocaleIdentifier)
+    }
+
+    /// 获取当前有效语言下的本地化文本并按 `{0}`、`{1}`… 安全替换动态参数。
+    func text(_ key: String, _ arguments: String...) -> String {
+        catalog.format(key: key, arguments: arguments, localeIdentifier: effectiveLocaleIdentifier)
+    }
+
+    /// 解析来自底层模块的 `LocalizedMessage`。
+    func resolve(_ message: LocalizedMessage) -> String {
+        catalog.resolve(message, localeIdentifier: effectiveLocaleIdentifier)
     }
 
     /// 获取底层词典中所有可用 Key。
