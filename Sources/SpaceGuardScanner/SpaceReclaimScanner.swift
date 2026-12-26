@@ -3,7 +3,7 @@ import Foundation
 import SpaceGuardCore
 
 /// 存量空间释放的分类枚举。
-public enum ReclaimCategory: String, CaseIterable, Sendable, Hashable, Identifiable {
+public enum ReclaimCategory: String, CaseIterable, Sendable, Hashable, Identifiable, Codable {
     /// Xcode 派生数据、模拟器缓存、包管理器与开发构建缓存
     case buildAndDevCache
     /// 第三方应用缓存（`~/Library/Caches`）
@@ -24,7 +24,7 @@ public enum ReclaimCategory: String, CaseIterable, Sendable, Hashable, Identifia
 }
 
 /// 存量清理项的安全分级。
-public enum ReclaimSafetyLevel: String, Sendable, Hashable {
+public enum ReclaimSafetyLevel: String, Sendable, Hashable, Codable {
     /// 可放心清理（缓存、日志、可重建编译产物），默认勾选
     case safeRecommended
     /// 需用户自行核对（如 Xcode Archives、本地 AI 模型缓存、下载安装包），默认不勾选
@@ -32,7 +32,7 @@ public enum ReclaimSafetyLevel: String, Sendable, Hashable {
 }
 
 /// 单条分类可释放空间候选条目。
-public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable {
+public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let category: ReclaimCategory
     public let safety: ReclaimSafetyLevel
@@ -76,7 +76,7 @@ public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable {
 }
 
 /// 单个超过阈值的大文件条目。
-public struct LargeFileItem: Identifiable, Sendable, Equatable {
+public struct LargeFileItem: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let name: String
     public let path: String
@@ -108,7 +108,7 @@ public struct LargeFileItem: Identifiable, Sendable, Equatable {
 }
 
 /// 大目录扫描阶段冻结的单条直属普通文件快照（确保清理严格限定在用户确认时的物理对象，绝不误删扫描后新增文件）。
-public struct DirectFileSnapshot: Identifiable, Sendable, Equatable {
+public struct DirectFileSnapshot: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let name: String
     public let path: String
@@ -131,7 +131,7 @@ public struct DirectFileSnapshot: Identifiable, Sendable, Equatable {
 
 /// 直属非目录普通文件合计占比高的大目录条目：
 /// 专门捕捉“单文件未必很大，但直属零散普通文件合起来占用巨大”的目录，避免把只装子目录的顶层壳目录排在前面。
-public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
+public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let name: String
     public let path: String
@@ -196,7 +196,7 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
 }
 
 /// 一次完整「空间释放」体检的汇总结果。
-public struct SpaceReclaimScanResult: Sendable, Equatable {
+public struct SpaceReclaimScanResult: Sendable, Equatable, Codable {
     public let reclaimItems: [ReclaimCandidateItem]
     public let largeFiles: [LargeFileItem]
     public let heavyDirectories: [FileHeavyDirectoryItem]

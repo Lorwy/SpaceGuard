@@ -70,19 +70,51 @@ final class SpaceReclaimController {
     let scanner: SpaceReclaimScanner
     let cleaner: SpaceReclaimCleaner
 
+    @ObservationIgnored private let stateStore: any SpaceReclaimStateStoring
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var activeTask: Task<Void, Never>?
 
     init(
         scanner: SpaceReclaimScanner = SpaceReclaimScanner(),
-        cleaner: SpaceReclaimCleaner = SpaceReclaimCleaner()
+        cleaner: SpaceReclaimCleaner = SpaceReclaimCleaner(),
+        stateStore: (any SpaceReclaimStateStoring)? = nil
     ) {
         self.scanner = scanner
         self.cleaner = cleaner
+        self.stateStore = stateStore ?? LocalStateStorageLayout.defaultSpaceReclaimStore()
+    }
+
+    /// 尝试从本地落盘缓存恢复上次空间释放扫描结果（保留真实扫描时间与冻结直属文件清单），避免重启后被迫重扫。
+    @discardableResult
+    func restorePersistedStateIfAvailable() -> Bool {
+        guard phase == .idle, scanResult == nil,
+              let saved = stateStore.load() else {
+            return false
+        }
+        if let preset = ThresholdPreset(rawValue: saved.thresholdBytes) {
+            thresholdPreset = preset
+        }
+        if let customPath = saved.customLargeScanRootPath,
+           FileManager.default.fileExists(atPath: customPath) {
+            customLargeScanRoot = URL(fileURLWithPath: customPath, isDirectory: true)
+        } else {
+            customLargeScanRoot = nil
+        }
+        collapsedCategories = Set(saved.collapsedCategories)
+        scanResult = saved.scanResult
+        visitedEntries = saved.scanResult.visitedEntries
+        selectedReclaimIDs = saved.scanResult.defaultSelectedReclaimIDs
+        selectedLargeFileIDs.removeAll()
+        selectedHeavyDirIDs.removeAll()
+        phase = .ready
+        return true
     }
 
     func loadIfNeeded() {
         guard phase == .idle, scanResult == nil else { return }
+        if restorePersistedStateIfAvailable() {
+            return
+        }
         scan()
     }
 
@@ -92,6 +124,7 @@ final class SpaceReclaimController {
         } else {
             collapsedCategories.insert(category)
         }
+        persistCurrentState(synchronously: false)
     }
 
     func setAllCategoriesCollapsed(_ collapsed: Bool, visibleCategories: [ReclaimCategory]) {
@@ -100,6 +133,7 @@ final class SpaceReclaimController {
         } else {
             collapsedCategories.subtract(visibleCategories)
         }
+        persistCurrentState(synchronously: false)
     }
 
     func updateThreshold(_ preset: ThresholdPreset) {
@@ -150,6 +184,7 @@ final class SpaceReclaimController {
             self.selectedHeavyDirIDs.removeAll()
             self.phase = .ready
             self.activeTask = nil
+            self.persistCurrentState(synchronously: false)
             // 扫描完成后立即回收扫描过程产生的临时堆页，仅保留轻量结果快照
             MemoryFootprintRelief.releaseUnusedHeapPages()
         }
@@ -260,7 +295,28 @@ final class SpaceReclaimController {
             }
             self.phase = .finished
             self.activeTask = nil
+            self.persistCurrentState(synchronously: false)
             MemoryFootprintRelief.releaseUnusedHeapPages()
+        }
+    }
+
+    /// 应用退出前同步刷新空间释放快照，确保最新清理结果与折叠偏好不丢失。
+    func flushPersistenceForTermination() {
+        persistCurrentState(synchronously: true)
+    }
+
+    private func persistCurrentState(synchronously: Bool) {
+        guard let result = scanResult else { return }
+        let payload = PersistedSpaceReclaimState(
+            thresholdBytes: thresholdPreset.rawValue,
+            customLargeScanRootPath: customLargeScanRoot?.path,
+            collapsedCategories: Array(collapsedCategories),
+            scanResult: result
+        )
+        if synchronously {
+            stateStore.saveSynchronously(payload)
+        } else {
+            stateStore.saveAsync(payload)
         }
     }
 
