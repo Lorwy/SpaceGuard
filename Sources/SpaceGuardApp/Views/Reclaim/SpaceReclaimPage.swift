@@ -185,7 +185,7 @@ final class SpaceReclaimController {
         phase = .ready
     }
 
-    func confirmCleanSelected() {
+    func confirmCleanSelected(isEnglish: Bool = false) {
         guard phase == .confirming else { return }
         let reclaimItems = selectedReclaimItems
         let largeFiles = selectedLargeFiles
@@ -205,7 +205,8 @@ final class SpaceReclaimController {
                 cleaner.remove(
                     reclaimItems: reclaimItems,
                     largeFiles: largeFiles,
-                    heavyDirectories: heavyDirs
+                    heavyDirectories: heavyDirs,
+                    isEnglish: isEnglish
                 )
             }
             let executionReport = await withTaskCancellationHandler {
@@ -289,8 +290,10 @@ final class SpaceReclaimController {
             let list = result.items(in: cat).filter { item in
                 guard !query.isEmpty else { return true }
                 return item.displayName.lowercased().contains(query)
+                    || item.localizedDisplayName(isEnglish: true).lowercased().contains(query)
                     || item.path.lowercased().contains(query)
                     || item.reason.lowercased().contains(query)
+                    || item.localizedReason(isEnglish: true).lowercased().contains(query)
             }
             return list.isEmpty ? nil : (cat, list)
         }
@@ -727,7 +730,7 @@ struct SpaceReclaimPage: View {
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: item.displayName)
+                                Text(verbatim: item.localizedDisplayName(isEnglish: isEnglish))
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
                                 FreshPillBadge(
@@ -749,7 +752,7 @@ struct SpaceReclaimPage: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(item.path)
-                            Text(verbatim: item.reason)
+                            Text(verbatim: item.localizedReason(isEnglish: isEnglish))
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
@@ -982,7 +985,7 @@ struct SpaceReclaimPage: View {
                         .buttonStyle(.bordered)
                         Spacer()
                         Button(word("确认移入废纸篓", "Move to Trash"), role: .destructive) {
-                            controller.confirmCleanSelected()
+                            controller.confirmCleanSelected(isEnglish: isEnglish)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.alertCoral)

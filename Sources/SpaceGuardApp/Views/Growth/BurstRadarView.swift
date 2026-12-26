@@ -40,7 +40,7 @@ struct BurstRadarView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
-                        Text(verbatim: message)
+                        Text(verbatim: BurstRadarMonitorSession.localizedFailureMessage(message, isEnglish: isEnglish))
                             .font(.callout)
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
                     }
@@ -140,7 +140,7 @@ struct BurstRadarView: View {
                         selectVolumeRoot()
                     }
                 } label: {
-                    Label(session.targetDisplayLabel, systemImage: "internaldrive.fill")
+                    Label(session.targetDisplayLabel(isEnglish: isEnglish), systemImage: "internaldrive.fill")
                         .lineLimit(1)
                 }
                 .menuStyle(.borderedButton)

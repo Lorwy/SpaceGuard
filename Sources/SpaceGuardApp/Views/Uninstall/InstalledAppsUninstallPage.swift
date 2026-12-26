@@ -1523,15 +1523,17 @@ struct InstalledAppsUninstallPage: View {
                                 .help(artifact.path)
                             switch artifact.protection {
                             case .none:
-                                Text(verbatim: artifact.reason)
+                                Text(verbatim: artifact.localizedReason(isEnglish: isEnglish))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
-                            case let .denylistProtected(reason):
-                                Text(word("红线保护已锁定：\(reason)", "Protected: \(reason)"))
+                            case .denylistProtected:
+                                let detail = artifact.localizedProtectionReason(isEnglish: isEnglish) ?? ""
+                                Text(word("红线保护已锁定：\(detail)", "Protected: \(detail)"))
                                     .font(.caption2)
                                     .foregroundStyle(SpaceGuardTheme.warmAmber)
-                            case let .sharedConflict(reason):
-                                Text(word("共享冲突已锁定：\(reason)", "Shared conflict: \(reason)"))
+                            case .sharedConflict:
+                                let detail = artifact.localizedProtectionReason(isEnglish: isEnglish) ?? ""
+                                Text(word("共享冲突已锁定：\(detail)", "Shared conflict: \(detail)"))
                                     .font(.caption2)
                                     .foregroundStyle(SpaceGuardTheme.warmAmber)
                             case .permissionDenied:
@@ -1597,7 +1599,7 @@ struct InstalledAppsUninstallPage: View {
                         .buttonStyle(.bordered)
                         Spacer()
                         Button(word("确认彻底卸载", "Confirm Uninstall"), role: .destructive) {
-                            completeSession.confirmAndUninstall(isRunning: item.isRunning)
+                            completeSession.confirmAndUninstall(isRunning: item.isRunning, isEnglish: isEnglish)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.alertCoral)

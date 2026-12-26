@@ -30,20 +30,32 @@ public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable {
     public let category: ReclaimCategory
     public let safety: ReclaimSafetyLevel
     public let displayName: String
+    public let englishDisplayName: String?
     public let path: String
     public let reason: String
+    public let englishReason: String?
     public let identity: FileIdentity
     public let isDirectory: Bool
     public let allocatedBytes: Int64
     public let modifiedAt: Date?
+
+    public func localizedDisplayName(isEnglish: Bool) -> String {
+        isEnglish ? (englishDisplayName ?? displayName) : displayName
+    }
+
+    public func localizedReason(isEnglish: Bool) -> String {
+        isEnglish ? (englishReason ?? reason) : reason
+    }
 
     public init(
         id: String,
         category: ReclaimCategory,
         safety: ReclaimSafetyLevel,
         displayName: String,
+        englishDisplayName: String? = nil,
         path: String,
         reason: String,
+        englishReason: String? = nil,
         identity: FileIdentity,
         isDirectory: Bool,
         allocatedBytes: Int64,
@@ -53,8 +65,10 @@ public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable {
         self.category = category
         self.safety = safety
         self.displayName = displayName
+        self.englishDisplayName = englishDisplayName
         self.path = path
         self.reason = reason
+        self.englishReason = englishReason
         self.identity = identity
         self.isDirectory = isDirectory
         self.allocatedBytes = allocatedBytes
@@ -310,9 +324,11 @@ public struct SpaceReclaimScanner: Sendable {
     private struct KnownRule {
         let relativePath: String
         let displayName: String
+        let englishDisplayName: String
         let category: ReclaimCategory
         let safety: ReclaimSafetyLevel
         let reason: String
+        let englishReason: String
         let expandChildren: Bool
     }
 
@@ -325,9 +341,11 @@ public struct SpaceReclaimScanner: Sendable {
         func appendIfEligible(
             path: String,
             displayName: String,
+            englishDisplayName: String? = nil,
             category: ReclaimCategory,
             safety: ReclaimSafetyLevel,
             reason: String,
+            englishReason: String? = nil,
             threshold: Int64
         ) {
             guard !Task.isCancelled else { return }
@@ -373,8 +391,10 @@ public struct SpaceReclaimScanner: Sendable {
                     category: category,
                     safety: safety,
                     displayName: displayName,
+                    englishDisplayName: englishDisplayName,
                     path: normalized,
                     reason: reason,
+                    englishReason: englishReason,
                     identity: identity,
                     isDirectory: isDir,
                     allocatedBytes: bytes,
@@ -387,153 +407,191 @@ public struct SpaceReclaimScanner: Sendable {
             KnownRule(
                 relativePath: "Library/Developer/Xcode/DerivedData",
                 displayName: "Xcode DerivedData",
+                englishDisplayName: "Xcode DerivedData",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Xcode 编译中间产物与索引，清理后下次编译会自动重建",
+                englishReason: "Xcode build intermediates and indexes; automatically rebuilt on next build",
                 expandChildren: true
             ),
             KnownRule(
                 relativePath: "Library/Developer/Xcode/iOS DeviceSupport",
                 displayName: "Xcode iOS 调试符号",
+                englishDisplayName: "Xcode iOS DeviceSupport",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "历史真机调试符号文件，插上对应设备时会自动重新拉取",
+                englishReason: "Historical iOS device debug symbols; re-fetched when device is connected",
                 expandChildren: true
             ),
             KnownRule(
                 relativePath: "Library/Developer/Xcode/watchOS DeviceSupport",
                 displayName: "Xcode watchOS 调试符号",
+                englishDisplayName: "Xcode watchOS DeviceSupport",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "历史手表真机调试符号，可安全清理并按需重建",
+                englishReason: "Historical watchOS debug symbols; safe to clear and rebuild on demand",
                 expandChildren: true
             ),
             KnownRule(
                 relativePath: "Library/Developer/Xcode/Archives",
                 displayName: "Xcode 历史归档",
+                englishDisplayName: "Xcode Archives",
                 category: .buildAndDevCache,
                 safety: .reviewRequired,
                 reason: "App 打包归档与 dSYM 符号，若不再用于线上崩溃还原可清理",
+                englishReason: "App build archives and dSYM symbols; safe to remove if no longer needed for crash symbolication",
                 expandChildren: true
             ),
             KnownRule(
                 relativePath: "Library/Developer/CoreSimulator/Caches",
                 displayName: "iOS 模拟器缓存",
+                englishDisplayName: "CoreSimulator Caches",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "CoreSimulator 运行时缓存，清理后按需自动重新生成",
+                englishReason: "CoreSimulator runtime caches; automatically regenerated when needed",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/com.apple.dt.Xcode",
                 displayName: "Xcode 应用缓存",
+                englishDisplayName: "Xcode App Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Xcode 预览与下载临时缓存",
+                englishReason: "Temporary Xcode preview and download caches",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/CocoaPods",
                 displayName: "CocoaPods 依赖缓存",
+                englishDisplayName: "CocoaPods Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "CocoaPods 本地包缓存，pod install 时可重新下载",
+                englishReason: "Local CocoaPods package cache; re-downloaded on pod install",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/org.swift.swiftpm",
                 displayName: "SwiftPM 包缓存",
+                englishDisplayName: "SwiftPM Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Swift Package Manager 下载与构建缓存",
+                englishReason: "Swift Package Manager download and build cache",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/Homebrew",
                 displayName: "Homebrew 下载缓存",
+                englishDisplayName: "Homebrew Download Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Homebrew 已安装软件的压缩包缓存（不影响已安装工具）",
+                englishReason: "Downloaded Homebrew archive cache (does not affect installed formulae/casks)",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/pip",
                 displayName: "Python pip 缓存",
+                englishDisplayName: "Python pip Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Python pip wheel 与源码下载缓存",
+                englishReason: "Python pip wheel and source download cache",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/pnpm",
                 displayName: "pnpm 缓存",
+                englishDisplayName: "pnpm Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "pnpm 元数据与包缓存",
+                englishReason: "pnpm metadata and package cache",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/Yarn",
                 displayName: "Yarn 依赖缓存",
+                englishDisplayName: "Yarn Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Yarn 全局依赖包缓存",
+                englishReason: "Yarn global dependency cache",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/go-build",
                 displayName: "Go 编译缓存",
+                englishDisplayName: "Go Build Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Go 构建对象缓存，清理后自动重建",
+                englishReason: "Go compiler object cache; rebuilt automatically",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: "Library/Caches/JetBrains",
                 displayName: "JetBrains IDE 缓存",
+                englishDisplayName: "JetBrains IDE Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "IDEA / WebStorm / PyCharm 等索引与临时缓存",
+                englishReason: "JetBrains IDE indexes and temporary caches",
                 expandChildren: true
             ),
             KnownRule(
                 relativePath: ".npm/_cacache",
                 displayName: "npm 包下载缓存",
+                englishDisplayName: "npm Package Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "npm 本地下载缓存，清理后不影响已有项目",
+                englishReason: "Local npm download cache; does not affect existing projects",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: ".gradle/caches",
                 displayName: "Gradle 构建缓存",
+                englishDisplayName: "Gradle Build Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Android / Java Gradle 依赖与构建缓存",
+                englishReason: "Gradle dependency and build cache for Android/Java",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: ".cargo/registry/cache",
                 displayName: "Rust Cargo 包缓存",
+                englishDisplayName: "Rust Cargo Cache",
                 category: .buildAndDevCache,
                 safety: .safeRecommended,
                 reason: "Cargo crate 压缩包缓存，编译时可按需重新下载",
+                englishReason: "Cargo crate archive cache; re-downloaded on demand",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: ".cache/huggingface",
                 displayName: "Hugging Face 模型缓存",
+                englishDisplayName: "Hugging Face Model Cache",
                 category: .buildAndDevCache,
                 safety: .reviewRequired,
                 reason: "本地 AI 模型权重缓存，体积通常较大，删后需重新下载",
+                englishReason: "Local AI model weights cache; requires re-downloading if removed",
                 expandChildren: false
             ),
             KnownRule(
                 relativePath: ".ollama/models",
                 displayName: "Ollama 本地模型库",
+                englishDisplayName: "Ollama Local Models",
                 category: .buildAndDevCache,
                 safety: .reviewRequired,
                 reason: "Ollama 本地大模型文件，确认不再使用对应模型后再清理",
+                englishReason: "Local Ollama LLM weights; review before removing",
                 expandChildren: false
             )
         ]
@@ -552,9 +610,11 @@ public struct SpaceReclaimScanner: Sendable {
                             appendIfEligible(
                                 path: childPath,
                                 displayName: "\(rule.displayName) · \(childName)",
+                                englishDisplayName: "\(rule.englishDisplayName) · \(childName)",
                                 category: rule.category,
                                 safety: rule.safety,
                                 reason: rule.reason,
+                                englishReason: rule.englishReason,
                                 threshold: minItemBytes
                             )
                         }
@@ -562,9 +622,11 @@ public struct SpaceReclaimScanner: Sendable {
                         appendIfEligible(
                             path: targetPath,
                             displayName: rule.displayName,
+                            englishDisplayName: rule.englishDisplayName,
                             category: rule.category,
                             safety: rule.safety,
                             reason: rule.reason,
+                            englishReason: rule.englishReason,
                             threshold: minItemBytes
                         )
                     }
@@ -586,9 +648,11 @@ public struct SpaceReclaimScanner: Sendable {
                     appendIfEligible(
                         path: childPath,
                         displayName: childName,
+                        englishDisplayName: childName,
                         category: .appAndTempCache,
                         safety: .safeRecommended,
                         reason: "应用运行缓存目录，清理后应用会按需重新生成",
+                        englishReason: "App runtime cache folder; regenerated automatically by the app when needed",
                         threshold: minItemBytes
                     )
                 }
@@ -610,9 +674,11 @@ public struct SpaceReclaimScanner: Sendable {
                     appendIfEligible(
                         path: childPath,
                         displayName: childName,
+                        englishDisplayName: childName,
                         category: .appAndTempCache,
                         safety: .safeRecommended,
                         reason: "当前用户的临时目录/文件（\(tempRoot)），确认无程序正在使用即可清理",
+                        englishReason: "User-owned temporary item in \(tempRoot); safe to remove when not in use",
                         threshold: minItemBytes
                     )
                 }
@@ -628,11 +694,15 @@ public struct SpaceReclaimScanner: Sendable {
                     appendIfEligible(
                         path: childPath,
                         displayName: isDiag ? "崩溃诊断报告 (DiagnosticReports)" : childName,
+                        englishDisplayName: isDiag ? "Crash & Diagnostic Reports" : childName,
                         category: .logsAndDiagnostics,
                         safety: .safeRecommended,
                         reason: isDiag
                             ? "macOS 与应用历史崩溃报告，可安全清理"
                             : "应用历史运行日志，清理后不影响应用正常使用",
+                        englishReason: isDiag
+                            ? "Historical macOS and app crash reports; safe to clear"
+                            : "Historical app log files; safe to clear",
                         threshold: minItemBytes
                     )
                 }
@@ -651,9 +721,11 @@ public struct SpaceReclaimScanner: Sendable {
                     appendIfEligible(
                         path: childPath,
                         displayName: childName,
+                        englishDisplayName: childName,
                         category: .downloadsInstallers,
                         safety: .reviewRequired,
                         reason: "下载目录中的 .\(ext) 安装包/镜像，软件安装完成后通常可放心清理",
+                        englishReason: ".\(ext) installer or disk image in Downloads; usually safe to remove after installation",
                         threshold: minItemBytes
                     )
                 }

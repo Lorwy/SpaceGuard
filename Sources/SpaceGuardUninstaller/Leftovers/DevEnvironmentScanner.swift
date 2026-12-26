@@ -40,40 +40,64 @@ public struct DevEnvironmentItem: Identifiable, Sendable, Equatable, Hashable {
 
     public let id: String
     public let name: String
+    public let englishName: String?
     public let version: String?
     public let category: DevEnvironmentCategory
     public let sourceBadge: String
+    public let englishSourceBadge: String?
     public let path: String
     public let resolvedPath: String?
     public let isDirectory: Bool
     public let allocatedBytes: Int64?
     public let description: String
+    public let englishDescription: String?
     public let removalKind: RemovalKind
+    public let englishReadOnlyReason: String?
+
+    public func localizedName(isEnglish: Bool) -> String {
+        isEnglish ? (englishName ?? name) : name
+    }
+
+    public func localizedSourceBadge(isEnglish: Bool) -> String {
+        isEnglish ? (englishSourceBadge ?? sourceBadge) : sourceBadge
+    }
+
+    public func localizedDescription(isEnglish: Bool) -> String {
+        isEnglish ? (englishDescription ?? description) : description
+    }
 
     public init(
         id: String,
         name: String,
+        englishName: String? = nil,
         version: String?,
         category: DevEnvironmentCategory,
         sourceBadge: String,
+        englishSourceBadge: String? = nil,
         path: String,
         resolvedPath: String?,
         isDirectory: Bool,
         allocatedBytes: Int64?,
         description: String,
-        removalKind: RemovalKind
+        englishDescription: String? = nil,
+        removalKind: RemovalKind,
+        englishReadOnlyReason: String? = nil
     ) {
         self.id = id
         self.name = name
+        self.englishName = englishName
         self.version = version
         self.category = category
         self.sourceBadge = sourceBadge
+        self.englishSourceBadge = englishSourceBadge
         self.path = path
         self.resolvedPath = resolvedPath
         self.isDirectory = isDirectory
         self.allocatedBytes = allocatedBytes
         self.description = description
+        self.englishDescription = englishDescription
         self.removalKind = removalKind
+        self.englishReadOnlyReason = englishReadOnlyReason
     }
 }
 
@@ -93,15 +117,19 @@ public struct DevEnvironmentScanResult: Sendable, Equatable {
             return DevEnvironmentItem(
                 id: item.id,
                 name: item.name,
+                englishName: item.englishName,
                 version: item.version,
                 category: item.category,
                 sourceBadge: item.sourceBadge,
+                englishSourceBadge: item.englishSourceBadge,
                 path: item.path,
                 resolvedPath: item.resolvedPath,
                 isDirectory: item.isDirectory,
                 allocatedBytes: resolved,
                 description: item.description,
-                removalKind: item.removalKind
+                englishDescription: item.englishDescription,
+                removalKind: item.removalKind,
+                englishReadOnlyReason: item.englishReadOnlyReason
             )
         }
         return DevEnvironmentScanResult(items: updated, scannedAt: scannedAt)
@@ -183,6 +211,7 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "通过 Homebrew 安装的命令行软件包",
+                        englishDescription: "Command-line package installed via Homebrew",
                         removalKind: .homebrewCommand(
                             brewExecutable: resolvedBrew,
                             arguments: ["uninstall", name],
@@ -212,6 +241,7 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "通过 Homebrew Cask 安装的软件包",
+                        englishDescription: "Package installed via Homebrew Cask",
                         removalKind: .homebrewCommand(
                             brewExecutable: resolvedBrew,
                             arguments: ["uninstall", "--cask", name],
@@ -256,7 +286,7 @@ public struct DevEnvironmentScanner: Sendable {
                 let id = "cli:\(fullPath)"
                 guard seenIDs.insert(id).inserted else { return }
 
-                let (sourceBadge, description, removalKind) = Self.classifyStandaloneBinary(
+                let classified = Self.classifyStandaloneBinary(
                     name: name,
                     path: fullPath,
                     resolvedPath: resolvedTarget,
@@ -281,13 +311,16 @@ public struct DevEnvironmentScanner: Sendable {
                         name: name,
                         version: nil,
                         category: .standaloneCLI,
-                        sourceBadge: sourceBadge,
+                        sourceBadge: classified.badge,
+                        englishSourceBadge: classified.englishBadge,
                         path: fullPath,
                         resolvedPath: resolvedTarget,
                         isDirectory: false,
                         allocatedBytes: size,
-                        description: description,
-                        removalKind: removalKind
+                        description: classified.description,
+                        englishDescription: classified.englishDescription,
+                        removalKind: classified.removal,
+                        englishReadOnlyReason: classified.englishReadOnlyReason
                     )
                 )
             }
@@ -307,18 +340,24 @@ public struct DevEnvironmentScanner: Sendable {
 
             let size = includeSizes ? BurstVolumeScanner.fastAllocatedBytes(atPath: loc.path) : nil
             let removal: DevEnvironmentItem.RemovalKind
+            let englishReadOnly: String?
             if let reason = loc.readOnlyReason {
                 removal = .readOnlyNotice(reason: reason)
+                englishReadOnly = reason
             } else if let denied = denylist.match(path: loc.path, isDirectory: isDir) {
                 removal = .readOnlyNotice(reason: denied.reason)
+                englishReadOnly = denied.localizedReason(isEnglish: true)
             } else {
                 removal = .moveToTrash
+                englishReadOnly = nil
             }
 
+            let englishMeta = Self.englishRuntimeMetadata(forPath: loc.path)
             items.append(
                 DevEnvironmentItem(
                     id: id,
                     name: loc.name,
+                    englishName: englishMeta?.name ?? loc.name,
                     version: nil,
                     category: .runtimeEnvironment,
                     sourceBadge: loc.source,
@@ -327,7 +366,9 @@ public struct DevEnvironmentScanner: Sendable {
                     isDirectory: isDir,
                     allocatedBytes: size,
                     description: loc.description,
-                    removalKind: removal
+                    englishDescription: englishMeta?.description ?? loc.description,
+                    removalKind: removal,
+                    englishReadOnlyReason: englishReadOnly
                 )
             )
         }
@@ -356,7 +397,9 @@ public struct DevEnvironmentScanner: Sendable {
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "Java 开发工具包 (JDK)",
-                        removalKind: isUserOwned ? .moveToTrash : .readOnlyNotice(reason: "系统级 JDK 目录，建议按需在访达中管理员删除")
+                        englishDescription: "Java Development Kit (JDK)",
+                        removalKind: isUserOwned ? .moveToTrash : .readOnlyNotice(reason: "系统级 JDK 目录，建议按需在访达中管理员删除"),
+                        englishReadOnlyReason: isUserOwned ? nil : "System-level JDK folder; remove via Finder with administrator privileges if needed"
                     )
                 )
             }
@@ -442,6 +485,53 @@ public struct DevEnvironmentScanner: Sendable {
         ]
     }
 
+    private static func englishRuntimeMetadata(forPath path: String) -> (name: String, description: String)? {
+        let suffixes: [(suffix: String, name: String, description: String)] = [
+            ("/.rustup", "Rust Toolchains (rustup)", "Rust compiler toolchains and targets"),
+            ("/.cargo/registry", "Cargo Registry & Cache", "Rust crate download cache (re-downloaded on build)"),
+            ("/.nvm/versions", "NVM Node.js Runtimes", "Node.js versions managed by NVM"),
+            ("/.local/share/fnm", "FNM Node.js Runtimes", "Node.js versions managed by Fast Node Manager"),
+            ("/.volta", "Volta Toolchain", "Volta Node / npm / Yarn toolchain manager"),
+            ("/.npm", "npm Cache (~/.npm)", "npm package download cache (rebuilt automatically)"),
+            ("/.pnpm-store", "pnpm Store (~/.pnpm-store)", "pnpm global content-addressable package store"),
+            ("/.yarn", "Yarn Cache (~/.yarn)", "Yarn cache and global packages"),
+            ("/.bun", "Bun Runtime", "Bun JavaScript runtime and global cache"),
+            ("/.deno", "Deno Runtime", "Deno runtime and dependency cache"),
+            ("/.pyenv/versions", "Pyenv Python Versions", "Standalone Python runtimes managed by pyenv"),
+            ("/miniconda3", "Miniconda Environment", "Miniconda Python distribution and virtual environments"),
+            ("/anaconda3", "Anaconda Environment", "Anaconda Python distribution and virtual environments"),
+            ("/.cache/pip", "pip Cache (~/.cache/pip)", "Python pip wheel and source download cache"),
+            ("/.local/share/uv", "uv Python & Toolchains", "Python versions and tools managed by Astral uv"),
+            ("/.cache/uv", "uv Download Cache (~/.cache/uv)", "Astral uv package cache (rebuildable)"),
+            ("/.local/pipx/venvs", "pipx CLI Environments", "Isolated Python CLI tools installed via pipx"),
+            ("/go/pkg/mod", "Go Module Cache", "Go dependency module cache (re-downloaded on build)"),
+            ("/.gradle", "Gradle Cache (~/.gradle)", "Gradle dependency cache and daemon data"),
+            ("/.m2", "Maven Repository (~/.m2)", "Local Maven JAR dependency cache"),
+            ("/.cocoapods", "CocoaPods Cache (~/.cocoapods)", "iOS / macOS CocoaPods specs and cache"),
+            ("/.pub-cache", "Dart / Flutter Pub Cache (~/.pub-cache)", "Third-party Dart and Flutter package cache"),
+            ("/.rbenv/versions", "Ruby (rbenv)", "Ruby versions installed via rbenv"),
+            ("/.android", "Android Config & AVDs (~/.android)", "Android emulator AVD images, ADB cache, and config"),
+            ("/Library/Android/sdk", "Android SDK", "Android platform tools, emulator, and NDK"),
+            ("/.cache/ms-playwright", "Playwright Browsers (~/.cache/ms-playwright)", "Headless browser binaries downloaded by Playwright"),
+            ("/.cache/puppeteer", "Puppeteer Browser Cache (~/.cache/puppeteer)", "Chromium browser cache downloaded by Puppeteer"),
+            ("/.ollama/models", "Ollama Local Models", "Local LLM weights (re-pullable, typically large)"),
+            ("/.lmstudio", "LM Studio Runtime & Models (~/.lmstudio)", "LM Studio runtime and local model files"),
+            ("/.cache/huggingface", "HuggingFace Model Cache", "Locally cached HuggingFace models and datasets"),
+            ("/Library/Developer/Xcode/DerivedData", "Xcode DerivedData", "Xcode build intermediates (rebuilt automatically)"),
+            ("/Library/Developer/CoreSimulator", "Xcode iOS Simulators", "CoreSimulator runtimes and simulator devices")
+        ]
+        return suffixes.first(where: { path.hasSuffix($0.suffix) }).map { ($0.name, $0.description) }
+    }
+
+    private struct StandaloneClassification {
+        let badge: String
+        let englishBadge: String
+        let description: String
+        let englishDescription: String
+        let removal: DevEnvironmentItem.RemovalKind
+        let englishReadOnlyReason: String?
+    }
+
     private static func classifyStandaloneBinary(
         name: String,
         path: String,
@@ -449,29 +539,68 @@ public struct DevEnvironmentScanner: Sendable {
         isSymlink: Bool,
         binDir: String,
         homePath: String
-    ) -> (badge: String, description: String, removal: DevEnvironmentItem.RemovalKind) {
+    ) -> StandaloneClassification {
         if let target = resolvedPath, let appRange = target.range(of: ".app/") {
             let appPath = String(target[..<appRange.upperBound].dropLast())
             let appName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
-            return (
-                "App 命令行 (\(appName))",
-                "指向已安装应用 \(appName) 内部的命令行入口",
-                .managedByApp(appPath: appPath)
+            return StandaloneClassification(
+                badge: "App 命令行 (\(appName))",
+                englishBadge: "App CLI (\(appName))",
+                description: "指向已安装应用 \(appName) 内部的命令行入口",
+                englishDescription: "CLI entry point inside installed app \(appName)",
+                removal: .managedByApp(appPath: appPath),
+                englishReadOnlyReason: nil
             )
         }
         if binDir.hasPrefix(homePath + "/.cargo/bin") {
-            return ("Cargo 二进制", "通过 cargo install 或 rustup 安装的可执行文件", .moveToTrash)
+            return StandaloneClassification(
+                badge: "Cargo 二进制",
+                englishBadge: "Cargo Binary",
+                description: "通过 cargo install 或 rustup 安装的可执行文件",
+                englishDescription: "Executable installed via cargo install or rustup",
+                removal: .moveToTrash,
+                englishReadOnlyReason: nil
+            )
         }
         if binDir.hasPrefix(homePath + "/go/bin") {
-            return ("Go 二进制", "通过 go install 编译安装的可执行文件", .moveToTrash)
+            return StandaloneClassification(
+                badge: "Go 二进制",
+                englishBadge: "Go Binary",
+                description: "通过 go install 编译安装的可执行文件",
+                englishDescription: "Executable installed via go install",
+                removal: .moveToTrash,
+                englishReadOnlyReason: nil
+            )
         }
         if binDir.hasPrefix("/opt/local/") {
-            return ("MacPorts", "通过 MacPorts 安装的命令行工具", .readOnlyNotice(reason: "建议使用 sudo port uninstall \(name) 卸载"))
+            return StandaloneClassification(
+                badge: "MacPorts",
+                englishBadge: "MacPorts",
+                description: "通过 MacPorts 安装的命令行工具",
+                englishDescription: "Command-line tool installed via MacPorts",
+                removal: .readOnlyNotice(reason: "建议使用 sudo port uninstall \(name) 卸载"),
+                englishReadOnlyReason: "Recommended to uninstall via: sudo port uninstall \(name)"
+            )
         }
         if isSymlink, let target = resolvedPath {
-            return ("独立链接 (\(URL(fileURLWithPath: binDir).lastPathComponent))", "指向 \(target) 的命令行入口", .moveToTrash)
+            let folder = URL(fileURLWithPath: binDir).lastPathComponent
+            return StandaloneClassification(
+                badge: "独立链接 (\(folder))",
+                englishBadge: "Symlink (\(folder))",
+                description: "指向 \(target) 的命令行入口",
+                englishDescription: "Command-line symlink pointing to \(target)",
+                removal: .moveToTrash,
+                englishReadOnlyReason: nil
+            )
         }
-        return ("独立安装 (非 Brew)", "直接放置在 \(binDir) 的独立可执行文件（如手动下载编译的 \(name)）", .moveToTrash)
+        return StandaloneClassification(
+            badge: "独立安装 (非 Brew)",
+            englishBadge: "Standalone (Non-Brew)",
+            description: "直接放置在 \(binDir) 的独立可执行文件（如手动下载编译的 \(name)）",
+            englishDescription: "Standalone executable placed directly in \(binDir) (e.g. manually installed \(name))",
+            removal: .moveToTrash,
+            englishReadOnlyReason: nil
+        )
     }
 
     private static func isSystemProtectedBinDir(_ path: String) -> Bool {

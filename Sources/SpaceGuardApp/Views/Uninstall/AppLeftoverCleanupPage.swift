@@ -46,7 +46,7 @@ struct LocalLeftoverCleaner: Sendable {
         self.trashMover = trashMover
     }
 
-    func remove(items: [LocalLeftoverItem]) -> LeftoverRemovalReport {
+    func remove(items: [LocalLeftoverItem], isEnglish: Bool = false) -> LeftoverRemovalReport {
         var outcomes: [LeftoverRemovalOutcome] = []
         outcomes.reserveCapacity(items.count)
 
@@ -55,14 +55,17 @@ struct LocalLeftoverCleaner: Sendable {
             guard let normalized = denylist.normalizePath(item.path) else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: item.path, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "路径非法，已跳过"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: isEnglish ? "Invalid path; skipped" : "路径非法，已跳过"
                 ))
                 continue
             }
             if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
+                let reason = denied.localizedReason(isEnglish: isEnglish)
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "命中保护红线：\(denied.reason)"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: isEnglish ? "Protected: \(reason)" : "命中保护红线：\(reason)"
                 ))
                 continue
             }
@@ -70,7 +73,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard Darwin.lstat(normalized, &st) == 0 else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "目标已不存在"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: isEnglish ? "Target no longer exists" : "目标已不存在"
                 ))
                 continue
             }
@@ -78,7 +82,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard kind != S_IFLNK, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "目标已变为符号链接或云占位，已阻断"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: isEnglish ? "Target is a symlink or cloud placeholder; blocked" : "目标已变为符号链接或云占位，已阻断"
                 ))
                 continue
             }
@@ -89,7 +94,8 @@ struct LocalLeftoverCleaner: Sendable {
             guard liveID == item.identity else {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: false, message: "文件身份已变更，已跳过"
+                    bytes: item.allocatedBytes, succeeded: false,
+                    message: isEnglish ? "File identity changed; skipped" : "文件身份已变更，已跳过"
                 ))
                 continue
             }
@@ -98,7 +104,8 @@ struct LocalLeftoverCleaner: Sendable {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id, path: normalized, displayName: item.displayName,
-                    bytes: item.allocatedBytes, succeeded: true, message: "已移入系统废纸篓"
+                    bytes: item.allocatedBytes, succeeded: true,
+                    message: isEnglish ? "Moved to macOS Trash" : "已移入系统废纸篓"
                 ))
             } catch {
                 outcomes.append(LeftoverRemovalOutcome(
@@ -323,7 +330,7 @@ final class AppLeftoverCleanupController {
         phase = .ready
     }
 
-    func confirmCleanSelected() {
+    func confirmCleanSelected(isEnglish: Bool = false) {
         guard phase == .confirming else { return }
         let itemsToClean = selectedItems
         guard !itemsToClean.isEmpty else {
@@ -339,7 +346,7 @@ final class AppLeftoverCleanupController {
 
         scanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                cleaner.remove(items: itemsToClean)
+                cleaner.remove(items: itemsToClean, isEnglish: isEnglish)
             }
             let result = await withTaskCancellationHandler {
                 await worker.value
@@ -709,7 +716,7 @@ struct AppLeftoverCleanupPage: View {
                                 Text(verbatim: item.displayName)
                                     .font(.callout.weight(.medium))
                                     .lineLimit(1)
-                                Text(verbatim: item.locationLabel)
+                                Text(verbatim: item.localizedLocationLabel(isEnglish: isEnglish))
                                     .font(.caption2)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
@@ -728,7 +735,7 @@ struct AppLeftoverCleanupPage: View {
                                 .truncationMode(.middle)
                                 .help(item.path)
                             HStack(spacing: 8) {
-                                Text(verbatim: item.reason)
+                                Text(verbatim: item.localizedReason(isEnglish: isEnglish))
                                     .font(.caption2)
                                     .foregroundStyle(.tertiary)
                                 if let mod = item.modifiedAt {
@@ -781,7 +788,7 @@ struct AppLeftoverCleanupPage: View {
                         .buttonStyle(.bordered)
                         Spacer()
                         Button(word("确认移入废纸篓", "Move to Trash"), role: .destructive) {
-                            controller.confirmCleanSelected()
+                            controller.confirmCleanSelected(isEnglish: isEnglish)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(SpaceGuardTheme.alertCoral)

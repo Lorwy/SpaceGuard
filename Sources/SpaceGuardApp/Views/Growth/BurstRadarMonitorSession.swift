@@ -231,11 +231,15 @@ final class BurstRadarMonitorSession {
         isRunning && activeDepth != preferences.maxDepth
     }
 
-    /// 供界面展示的友好卷路径（`/System/Volumes/Data` 显示为 `启动盘 (/)`）。
+    /// 供界面展示的友好卷路径（`/System/Volumes/Data` 显示为 `启动盘 · 数据卷 (/)` 或英文 `Startup · Data (/)`）。
     var targetDisplayLabel: String {
-        guard let target else { return "未选择卷" }
+        targetDisplayLabel(isEnglish: false)
+    }
+
+    func targetDisplayLabel(isEnglish: Bool) -> String {
+        guard let target else { return isEnglish ? "No Volume Selected" : "未选择卷" }
         if target.rootPath == VolumeScanTarget.startupData {
-            return "启动盘 · 数据卷 (/)"
+            return isEnglish ? "Startup · Data (/)" : "启动盘 · 数据卷 (/)"
         }
         return target.rootPath
     }
@@ -264,6 +268,22 @@ final class BurstRadarMonitorSession {
             target = nil
             phase = .failed("无法选择该卷：\(error.localizedDescription)")
         }
+    }
+
+    /// 按当前界面语言返回失败提示文案（兼容单测直接比对 `phase`）。
+    static func localizedFailureMessage(_ raw: String, isEnglish: Bool) -> String {
+        guard isEnglish else { return raw }
+        if raw == "未找到可用的本地卷" { return "No available local volume found" }
+        if raw.hasPrefix("无法选择该卷：") {
+            return "Unable to select volume: " + raw.dropFirst("无法选择该卷：".count)
+        }
+        if raw.hasPrefix("局部复扫失败：") {
+            return "Incremental rescan failed: " + raw.dropFirst("局部复扫失败：".count)
+        }
+        if raw.hasPrefix("扫描失败：") {
+            return "Scan failed: " + raw.dropFirst("扫描失败：".count)
+        }
+        return raw
     }
 
     /// 开始暴增雷达监控（使用设置页当前配置的 `maxDepth`，默认 5 层）。

@@ -26,6 +26,7 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
     public let path: String
     public let displayName: String
     public let locationLabel: String
+    public let englishLocationLabel: String?
     public let groupKey: String
     public let groupDisplayName: String
     public let isDirectory: Bool
@@ -34,7 +35,16 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
     public let modifiedAt: Date?
     public let confidence: LocalLeftoverConfidence
     public let reason: String
+    public let englishReason: String?
     public let foundMatchingAppInTrash: Bool
+
+    public func localizedLocationLabel(isEnglish: Bool) -> String {
+        isEnglish ? (englishLocationLabel ?? locationLabel) : locationLabel
+    }
+
+    public func localizedReason(isEnglish: Bool) -> String {
+        isEnglish ? (englishReason ?? reason) : reason
+    }
 
     public var defaultSelected: Bool {
         confidence == .high
@@ -44,6 +54,7 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
         path: String,
         displayName: String,
         locationLabel: String,
+        englishLocationLabel: String? = nil,
         groupKey: String,
         groupDisplayName: String,
         isDirectory: Bool,
@@ -52,12 +63,14 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
         modifiedAt: Date?,
         confidence: LocalLeftoverConfidence,
         reason: String,
+        englishReason: String? = nil,
         foundMatchingAppInTrash: Bool
     ) {
         self.id = path
         self.path = path
         self.displayName = displayName
         self.locationLabel = locationLabel
+        self.englishLocationLabel = englishLocationLabel
         self.groupKey = groupKey
         self.groupDisplayName = groupDisplayName
         self.isDirectory = isDirectory
@@ -66,6 +79,7 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
         self.modifiedAt = modifiedAt
         self.confidence = confidence
         self.reason = reason
+        self.englishReason = englishReason
         self.foundMatchingAppInTrash = foundMatchingAppInTrash
     }
 }
@@ -136,6 +150,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
                     path: item.path,
                     displayName: item.displayName,
                     locationLabel: item.locationLabel,
+                    englishLocationLabel: item.englishLocationLabel,
                     groupKey: item.groupKey,
                     groupDisplayName: item.groupDisplayName,
                     isDirectory: item.isDirectory,
@@ -144,6 +159,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
                     modifiedAt: item.modifiedAt,
                     confidence: item.confidence,
                     reason: item.reason,
+                    englishReason: item.englishReason,
                     foundMatchingAppInTrash: item.foundMatchingAppInTrash
                 )
             }
@@ -313,6 +329,7 @@ public struct LocalLeftoverScanner: Sendable {
         struct ScanLocation {
             let directoryURL: URL
             let label: String
+            let englishLabel: String
             let onlyPlist: Bool
             let onlyHiddenDirectories: Bool
             let includeHidden: Bool
@@ -322,23 +339,23 @@ public struct LocalLeftoverScanner: Sendable {
         }
 
         let locations: [ScanLocation] = [
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Caches", isDirectory: true), label: "Caches", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true), label: "HTTPStorages", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("WebKit", isDirectory: true), label: "WebKit", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true), label: "Saved State", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".savedstate", strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Containers", isDirectory: true), label: "Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Group Containers", isDirectory: true), label: "Group Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: true),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true), label: "App Scripts", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Preferences", isDirectory: true), label: "Preferences", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Support", isDirectory: true), label: "Application Support", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Logs", isDirectory: true), label: "Logs", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true), label: "LaunchAgents", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Caches", isDirectory: true), label: "Caches", englishLabel: "Caches", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true), label: "HTTPStorages", englishLabel: "HTTPStorages", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("WebKit", isDirectory: true), label: "WebKit", englishLabel: "WebKit", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true), label: "Saved State", englishLabel: "Saved State", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".savedstate", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Containers", isDirectory: true), label: "Containers", englishLabel: "Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Group Containers", isDirectory: true), label: "Group Containers", englishLabel: "Group Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: true),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true), label: "App Scripts", englishLabel: "App Scripts", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Preferences", isDirectory: true), label: "Preferences", englishLabel: "Preferences", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Support", isDirectory: true), label: "Application Support", englishLabel: "Application Support", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Logs", isDirectory: true), label: "Logs", englishLabel: "Logs", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true), label: "LaunchAgents", englishLabel: "LaunchAgents", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
             // 家目录顶层 .xxx 隐藏目录（常见跨平台/旧软件残留）
-            ScanLocation(directoryURL: homeDirectory, label: "~ 隐藏目录", onlyPlist: false, onlyHiddenDirectories: true, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory, label: "~ 隐藏目录", englishLabel: "~ Hidden Folder", onlyPlist: false, onlyHiddenDirectories: true, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
             // XDG 隐藏配置/缓存目录（~/.config, ~/.cache, ~/.local/share）
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".config", isDirectory: true), label: "~/.config", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".cache", isDirectory: true), label: "~/.cache", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".local/share", isDirectory: true), label: "~/.local/share", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false)
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".config", isDirectory: true), label: "~/.config", englishLabel: "~/.config", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".cache", isDirectory: true), label: "~/.cache", englishLabel: "~/.cache", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".local/share", isDirectory: true), label: "~/.local/share", englishLabel: "~/.local/share", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false)
         ]
 
         var itemsByGroup: [String: [LocalLeftoverItem]] = [:]
@@ -440,29 +457,39 @@ public struct LocalLeftoverScanner: Sendable {
 
                 let confidence: LocalLeftoverConfidence
                 let reason: String
+                let englishReason: String
                 if matchedTrashed {
                     confidence = .high
                     reason = loc.onlyHiddenDirectories
                         ? "在废纸篓中发现了对应已删除应用，该家目录隐藏目录 (\(name)) 极可能为直接拖入废纸篓留下的残留"
                         : "在废纸篓中发现了对应已删除应用，极可能为直接拖入废纸篓留下的残留"
+                    englishReason = loc.onlyHiddenDirectories
+                        ? "Matching deleted app found in Trash; this hidden home folder (\(name)) is likely a leftover"
+                        : "Matching deleted app found in Trash; very likely a leftover from dragging the app to Trash"
                 } else if isReverseDNS && loc.strongBundleLocation {
                     confidence = .high
                     reason = "明确应用标识符 (\(stem))，但本机所有应用目录与运行进程均未找到对应软件"
+                    englishReason = "Explicit app identifier (\(stem)), but no matching app was found in any Applications folder or running process"
                 } else if isReverseDNS {
                     confidence = .high
                     reason = "匹配反向域名应用目录 (\(stem))，本机已无对应安装副本"
+                    englishReason = "Matches reverse-DNS app folder (\(stem)), with no installed copy remaining on this Mac"
                 } else if loc.onlyHiddenDirectories {
                     confidence = .reviewNeeded
                     reason = "家目录隐藏目录 (\(name))，未匹配本机已安装应用与常见工具链；请核对是否为旧软件残留，仍在使用的可点「忽略」"
+                    englishReason = "Hidden home folder (\(name)) does not match installed apps or known toolchains; review or click Ignore if still used"
                 } else if loc.label.hasPrefix("~/.") {
                     confidence = .reviewNeeded
                     reason = "位于 \(loc.label) 下的隐藏配置/缓存目录，未匹配本机已安装应用；请核对是否属于已卸载软件或命令行工具"
+                    englishReason = "Hidden config/cache folder under \(loc.englishLabel) does not match installed apps; check if it belongs to a removed app or CLI tool"
                 } else if isHiddenEntry {
                     confidence = .reviewNeeded
                     reason = "位于 \(loc.label) 下的隐藏目录 (\(name))，未匹配本机已安装应用；请核对是否为旧软件残留"
+                    englishReason = "Hidden folder (\(name)) under \(loc.englishLabel) does not match installed apps; verify before removing"
                 } else {
                     confidence = .reviewNeeded
                     reason = "未在本机应用列表中找到同名软件；请确认是否为独立工具、插件或旧软件残留"
+                    englishReason = "No app with this name was found locally; verify whether it is a standalone tool, plugin, or leftover"
                 }
 
                 let allocatedBytes: Int64?
@@ -484,6 +511,7 @@ public struct LocalLeftoverScanner: Sendable {
                     path: fullPath,
                     displayName: name,
                     locationLabel: loc.label,
+                    englishLocationLabel: loc.englishLabel,
                     groupKey: groupKey,
                     groupDisplayName: Self.prettyGroupName(for: groupKey, fallback: prettyFallback),
                     isDirectory: isDir,
@@ -492,6 +520,7 @@ public struct LocalLeftoverScanner: Sendable {
                     modifiedAt: modDate,
                     confidence: confidence,
                     reason: reason,
+                    englishReason: englishReason,
                     foundMatchingAppInTrash: matchedTrashed
                 )
                 itemsByGroup[groupKey, default: []].append(item)

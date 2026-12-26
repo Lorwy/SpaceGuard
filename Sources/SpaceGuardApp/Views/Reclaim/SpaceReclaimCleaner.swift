@@ -99,7 +99,8 @@ struct SpaceReclaimCleaner: Sendable {
     func remove(
         reclaimItems: [ReclaimCandidateItem],
         largeFiles: [LargeFileItem],
-        heavyDirectories: [FileHeavyDirectoryItem]
+        heavyDirectories: [FileHeavyDirectoryItem],
+        isEnglish: Bool = false
     ) -> SpaceReclaimRemovalReport {
         defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
         var outcomes: [SpaceReclaimRemovalOutcome] = []
@@ -112,10 +113,11 @@ struct SpaceReclaimCleaner: Sendable {
                     trashVerifiedItem(
                         id: item.id,
                         path: item.path,
-                        displayName: item.displayName,
+                        displayName: item.localizedDisplayName(isEnglish: isEnglish),
                         expectedIdentity: item.identity,
                         expectDirectory: item.isDirectory,
-                        expectedBytes: item.allocatedBytes
+                        expectedBytes: item.allocatedBytes,
+                        isEnglish: isEnglish
                     )
                 }
             )
@@ -131,7 +133,8 @@ struct SpaceReclaimCleaner: Sendable {
                         displayName: file.name,
                         expectedIdentity: file.identity,
                         expectDirectory: false,
-                        expectedBytes: file.allocatedBytes
+                        expectedBytes: file.allocatedBytes,
+                        isEnglish: isEnglish
                     )
                 }
             )
@@ -142,7 +145,7 @@ struct SpaceReclaimCleaner: Sendable {
             let mode = cleanMode(for: dir)
             outcomes.append(
                 autoreleasepool {
-                    cleanHeavyDirectory(dir, preferredMode: mode)
+                    cleanHeavyDirectory(dir, preferredMode: mode, isEnglish: isEnglish)
                 }
             )
         }
@@ -156,30 +159,37 @@ struct SpaceReclaimCleaner: Sendable {
         displayName: String,
         expectedIdentity: FileIdentity,
         expectDirectory: Bool,
-        expectedBytes: Int64
+        expectedBytes: Int64,
+        isEnglish: Bool
     ) -> SpaceReclaimRemovalOutcome {
         guard let normalized = denylist.normalizePath(path) else {
             return SpaceReclaimRemovalOutcome(
                 id: id, path: path, displayName: displayName,
-                bytes: expectedBytes, succeeded: false, message: "路径非法，已跳过"
+                bytes: expectedBytes, succeeded: false,
+                message: isEnglish ? "Invalid path; skipped" : "路径非法，已跳过"
             )
         }
         if let denied = denylist.match(path: normalized, isDirectory: expectDirectory) {
+            let reason = denied.localizedReason(isEnglish: isEnglish)
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
-                bytes: expectedBytes, succeeded: false, message: "命中保护红线：\(denied.reason)"
+                bytes: expectedBytes, succeeded: false,
+                message: isEnglish ? "Protected: \(reason)" : "命中保护红线：\(reason)"
             )
         }
         if expectDirectory && Self.isProtectedContainerFolder(path: normalized, homeDirectory: homeDirectory) {
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
-                bytes: expectedBytes, succeeded: false, message: "系统标准用户目录不可整体移入废纸篓"
+                bytes: expectedBytes, succeeded: false,
+                message: isEnglish ? "Standard user container folder cannot be moved as a whole" : "系统标准用户目录不可整体移入废纸篓"
             )
         }
 
         var st = stat()
         guard Darwin.lstat(normalized, &st) == 0 else {
-            let reason = errno == ENOENT ? "目标已不存在" : "无法读取目标元数据"
+            let reason = errno == ENOENT
+                ? (isEnglish ? "Target no longer exists" : "目标已不存在")
+                : (isEnglish ? "Unable to read target metadata" : "无法读取目标元数据")
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
                 bytes: expectedBytes, succeeded: false, message: reason
@@ -190,7 +200,8 @@ struct SpaceReclaimCleaner: Sendable {
         guard kind != S_IFLNK, kind == expectedKind, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
-                bytes: expectedBytes, succeeded: false, message: "目标类型变化、为符号链接或云占位，已阻断"
+                bytes: expectedBytes, succeeded: false,
+                message: isEnglish ? "Target type changed, symlink, or cloud placeholder; blocked" : "目标类型变化、为符号链接或云占位，已阻断"
             )
         }
         let liveID = FileIdentity(
@@ -200,7 +211,8 @@ struct SpaceReclaimCleaner: Sendable {
         guard liveID == expectedIdentity else {
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
-                bytes: expectedBytes, succeeded: false, message: "文件身份已变更（TOCTOU），已跳过"
+                bytes: expectedBytes, succeeded: false,
+                message: isEnglish ? "File identity changed (TOCTOU); skipped" : "文件身份已变更（TOCTOU），已跳过"
             )
         }
 
@@ -208,7 +220,8 @@ struct SpaceReclaimCleaner: Sendable {
             _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: expectDirectory))
             return SpaceReclaimRemovalOutcome(
                 id: id, path: normalized, displayName: displayName,
-                bytes: expectedBytes, succeeded: true, message: "已移入系统废纸篓"
+                bytes: expectedBytes, succeeded: true,
+                message: isEnglish ? "Moved to macOS Trash" : "已移入系统废纸篓"
             )
         } catch {
             return SpaceReclaimRemovalOutcome(
@@ -220,25 +233,31 @@ struct SpaceReclaimCleaner: Sendable {
 
     private func cleanHeavyDirectory(
         _ item: FileHeavyDirectoryItem,
-        preferredMode: HeavyDirectoryCleanMode
+        preferredMode: HeavyDirectoryCleanMode,
+        isEnglish: Bool
     ) -> SpaceReclaimRemovalOutcome {
         guard let normalized = denylist.normalizePath(item.path) else {
             return SpaceReclaimRemovalOutcome(
                 id: item.id, path: item.path, displayName: item.name,
-                bytes: item.directFileBytes, succeeded: false, message: "路径非法，已跳过"
+                bytes: item.directFileBytes, succeeded: false,
+                message: isEnglish ? "Invalid path; skipped" : "路径非法，已跳过"
             )
         }
         if let denied = denylist.match(path: normalized, isDirectory: true) {
+            let reason = denied.localizedReason(isEnglish: isEnglish)
             return SpaceReclaimRemovalOutcome(
                 id: item.id, path: normalized, displayName: item.name,
-                bytes: item.directFileBytes, succeeded: false, message: "命中保护红线：\(denied.reason)"
+                bytes: item.directFileBytes, succeeded: false,
+                message: isEnglish ? "Protected: \(reason)" : "命中保护红线：\(reason)"
             )
         }
 
         // 执行前再次打开目录句柄核验身份与当前是否存在子目录（防并发新建子目录导致误整删）
         let dirFD = Darwin.open(normalized, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else {
-            let reason = errno == ENOENT ? "目录已不存在" : "无法打开目录进行安全复核"
+            let reason = errno == ENOENT
+                ? (isEnglish ? "Folder no longer exists" : "目录已不存在")
+                : (isEnglish ? "Unable to open folder for verification" : "无法打开目录进行安全复核")
             return SpaceReclaimRemovalOutcome(
                 id: item.id, path: normalized, displayName: item.name,
                 bytes: item.directFileBytes, succeeded: false, message: reason
@@ -251,7 +270,8 @@ struct SpaceReclaimCleaner: Sendable {
             _ = Darwin.close(dirFD)
             return SpaceReclaimRemovalOutcome(
                 id: item.id, path: normalized, displayName: item.name,
-                bytes: item.directFileBytes, succeeded: false, message: "目录为云占位或不可读，已阻断"
+                bytes: item.directFileBytes, succeeded: false,
+                message: isEnglish ? "Folder is unreadable or a cloud placeholder; blocked" : "目录为云占位或不可读，已阻断"
             )
         }
         let liveID = FileIdentity(
@@ -262,7 +282,8 @@ struct SpaceReclaimCleaner: Sendable {
             _ = Darwin.close(dirFD)
             return SpaceReclaimRemovalOutcome(
                 id: item.id, path: normalized, displayName: item.name,
-                bytes: item.directFileBytes, succeeded: false, message: "目录身份已变更（TOCTOU），已跳过"
+                bytes: item.directFileBytes, succeeded: false,
+                message: isEnglish ? "Folder identity changed (TOCTOU); skipped" : "目录身份已变更（TOCTOU），已跳过"
             )
         }
 
@@ -284,7 +305,8 @@ struct SpaceReclaimCleaner: Sendable {
                 displayName: item.name,
                 expectedIdentity: item.identity,
                 expectDirectory: true,
-                expectedBytes: item.totalSubtreeBytes
+                expectedBytes: item.totalSubtreeBytes,
+                isEnglish: isEnglish
             )
         }
 
@@ -318,14 +340,21 @@ struct SpaceReclaimCleaner: Sendable {
         }
 
         if movedFiles > 0 {
-            let suffix = failedFiles > 0 ? "（另有 \(failedFiles) 个文件跳过或失败）" : ""
+            let suffix: String
+            if failedFiles > 0 {
+                suffix = isEnglish ? " (\(failedFiles) skipped or failed)" : "（另有 \(failedFiles) 个文件跳过或失败）"
+            } else {
+                suffix = ""
+            }
             return SpaceReclaimRemovalOutcome(
                 id: item.id,
                 path: normalized,
                 displayName: item.name,
                 bytes: movedBytes,
                 succeeded: true,
-                message: "已将 \(movedFiles) 个直属文件移入废纸篓，子目录与目录本身完好保留\(suffix)"
+                message: isEnglish
+                    ? "Moved \(movedFiles) direct file(s) to Trash; folder and subfolders preserved\(suffix)"
+                    : "已将 \(movedFiles) 个直属文件移入废纸篓，子目录与目录本身完好保留\(suffix)"
             )
         }
         return SpaceReclaimRemovalOutcome(
@@ -334,7 +363,9 @@ struct SpaceReclaimCleaner: Sendable {
             displayName: item.name,
             bytes: 0,
             succeeded: false,
-            message: failedFiles > 0 ? "直属文件移入废纸篓失败（可能权限不足）" : "未找到可清理的直属普通文件"
+            message: failedFiles > 0
+                ? (isEnglish ? "Failed to move direct files to Trash (permission denied)" : "直属文件移入废纸篓失败（可能权限不足）")
+                : (isEnglish ? "No removable direct regular files found" : "未找到可清理的直属普通文件")
         )
     }
 

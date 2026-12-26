@@ -113,7 +113,8 @@ struct AppCompleteUninstallExecutor: Sendable {
     /// 执行一次批量彻底卸载（应用本体 + 已勾选的全部关联缓存/数据项）。
     func execute(
         scanResult: AppUninstallScanResult,
-        selectedArtifactIDs: Set<String>
+        selectedArtifactIDs: Set<String>,
+        isEnglish: Bool = false
     ) -> AppUninstallExecutionReport {
         var results: [AppUninstallItemResult] = []
         let loweredID = scanResult.appBundleID.lowercased()
@@ -139,7 +140,11 @@ struct AppCompleteUninstallExecutor: Sendable {
                     displayName: scanResult.appName,
                     isAppBundle: true,
                     expectedBytes: scanResult.appAllocatedBytes,
-                    outcome: .skipped(reason: "受保护的系统应用或当前应用不可卸载")
+                    outcome: .skipped(
+                        reason: isEnglish
+                            ? "Protected system app or currently running app cannot be uninstalled"
+                            : "受保护的系统应用或当前应用不可卸载"
+                    )
                 )
             )
             return AppUninstallExecutionReport(
@@ -158,7 +163,8 @@ struct AppCompleteUninstallExecutor: Sendable {
             expectedIdentity: scanResult.appIdentity,
             expectDirectory: true,
             isAppBundle: true,
-            expectedBytes: scanResult.appAllocatedBytes
+            expectedBytes: scanResult.appAllocatedBytes,
+            isEnglish: isEnglish
         )
         results.append(appResult)
 
@@ -174,7 +180,8 @@ struct AppCompleteUninstallExecutor: Sendable {
                 expectedIdentity: artifact.identity,
                 expectDirectory: artifact.isDirectory,
                 isAppBundle: false,
-                expectedBytes: artifact.allocatedBytes
+                expectedBytes: artifact.allocatedBytes,
+                isEnglish: isEnglish
             )
             results.append(itemResult)
         }
@@ -194,7 +201,8 @@ struct AppCompleteUninstallExecutor: Sendable {
         expectedIdentity: FileIdentity,
         expectDirectory: Bool,
         isAppBundle: Bool,
-        expectedBytes: Int64?
+        expectedBytes: Int64?,
+        isEnglish: Bool
     ) -> AppUninstallItemResult {
         guard let normalized = denylist.normalizePath(path) else {
             return AppUninstallItemResult(
@@ -203,18 +211,19 @@ struct AppCompleteUninstallExecutor: Sendable {
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "路径格式非法，已拒绝移除")
+                outcome: .skipped(reason: isEnglish ? "Invalid path format; blocked" : "路径格式非法，已拒绝移除")
             )
         }
 
         if let denied = denylist.match(path: normalized, isDirectory: expectDirectory) {
+            let reason = denied.localizedReason(isEnglish: isEnglish)
             return AppUninstallItemResult(
                 id: normalized,
                 path: normalized,
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "命中保护红线：\(denied.reason)")
+                outcome: .skipped(reason: isEnglish ? "Protected: \(reason)" : "命中保护红线：\(reason)")
             )
         }
 
@@ -222,7 +231,12 @@ struct AppCompleteUninstallExecutor: Sendable {
         var info = stat()
         guard Darwin.lstat(normalized, &info) == 0 else {
             let code = errno
-            let reason = code == ENOENT ? "目标已不存在，无需移除" : "无法读取目标元数据（errno \(code)）"
+            let reason: String
+            if code == ENOENT {
+                reason = isEnglish ? "Target no longer exists" : "目标已不存在，无需移除"
+            } else {
+                reason = isEnglish ? "Unable to read metadata (errno \(code))" : "无法读取目标元数据（errno \(code)）"
+            }
             return AppUninstallItemResult(
                 id: normalized,
                 path: normalized,
@@ -241,7 +255,7 @@ struct AppCompleteUninstallExecutor: Sendable {
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "目标已变为符号链接，已阻断移除")
+                outcome: .skipped(reason: isEnglish ? "Target became a symlink; blocked" : "目标已变为符号链接，已阻断移除")
             )
         }
 
@@ -253,7 +267,7 @@ struct AppCompleteUninstallExecutor: Sendable {
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "目标文件类型已变化，已阻断移除")
+                outcome: .skipped(reason: isEnglish ? "Target file type changed; blocked" : "目标文件类型已变化，已阻断移除")
             )
         }
 
@@ -264,7 +278,7 @@ struct AppCompleteUninstallExecutor: Sendable {
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "目标为云端占位文件，已阻断移除")
+                outcome: .skipped(reason: isEnglish ? "Target is a cloud placeholder; blocked" : "目标为云端占位文件，已阻断移除")
             )
         }
 
@@ -279,7 +293,7 @@ struct AppCompleteUninstallExecutor: Sendable {
                 displayName: displayName,
                 isAppBundle: isAppBundle,
                 expectedBytes: expectedBytes,
-                outcome: .skipped(reason: "文件身份已变更（TOCTOU），已跳过")
+                outcome: .skipped(reason: isEnglish ? "File identity changed (TOCTOU); skipped" : "文件身份已变更（TOCTOU），已跳过")
             )
         }
 
@@ -298,7 +312,9 @@ struct AppCompleteUninstallExecutor: Sendable {
             let nsError = error as NSError
             let reason: String
             if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteNoPermissionError {
-                reason = "权限不足（可能需要管理员权限或在访达中手动删除）"
+                reason = isEnglish
+                    ? "Permission denied (administrator privileges or manual removal in Finder may be required)"
+                    : "权限不足（可能需要管理员权限或在访达中手动删除）"
             } else {
                 reason = error.localizedDescription
             }
@@ -533,7 +549,7 @@ final class AppCompleteUninstallSession {
     }
 
     /// 确认执行彻底卸载：若应用正在运行先优雅退出，再直接批量移入废纸篓。
-    func confirmAndUninstall(isRunning: Bool) {
+    func confirmAndUninstall(isRunning: Bool, isEnglish: Bool = false) {
         guard phase == .confirming, let result = scanResult else { return }
         let token = UUID()
         generation = token
@@ -551,7 +567,9 @@ final class AppCompleteUninstallSession {
                 )
                 guard self.generation == token, !Task.isCancelled else { return }
                 if !terminated {
-                    self.quitFailedMessage = "应用未能自动退出，请先手动关闭该应用后再重试卸载。"
+                    self.quitFailedMessage = isEnglish
+                        ? "Failed to quit the app automatically. Please close it manually and try again."
+                        : "应用未能自动退出，请先手动关闭该应用后再重试卸载。"
                     self.phase = .ready
                     self.activeTask = nil
                     return
@@ -560,7 +578,7 @@ final class AppCompleteUninstallSession {
 
             self.phase = .uninstalling
             let worker = Task.detached(priority: .userInitiated) {
-                executor.execute(scanResult: result, selectedArtifactIDs: selectedIDs)
+                executor.execute(scanResult: result, selectedArtifactIDs: selectedIDs, isEnglish: isEnglish)
             }
             let executionReport = await withTaskCancellationHandler {
                 await worker.value

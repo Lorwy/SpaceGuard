@@ -472,4 +472,24 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(mixedSummary.items[0].deltaBytes, 300_000_000)
         XCTAssertEqual(mixedSummary.items[1].deltaBytes, 200_000_000)
     }
+
+    func testEnglishLocalizationContainsNoChineseLeakageAcrossRadarAndDenylist() {
+        let session = BurstRadarMonitorSession(supportURL: nil)
+        XCTAssertEqual(session.targetDisplayLabel(isEnglish: true), "No Volume Selected")
+        session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+        XCTAssertEqual(session.targetDisplayLabel(isEnglish: true), "Startup · Data (/)")
+        XCTAssertEqual(session.targetDisplayLabel(isEnglish: false), "启动盘 · 数据卷 (/)")
+        XCTAssertEqual(
+            BurstRadarMonitorSession.localizedFailureMessage("未找到可用的本地卷", isEnglish: true),
+            "No available local volume found"
+        )
+
+        let denylist = HardcodedDenylist(homeDirectory: "/Users/testuser")
+        if let hit = denylist.match(path: "/Users/testuser/.ssh", isDirectory: true) {
+            let enReason = hit.localizedReason(isEnglish: true)
+            XCTAssertFalse(enReason.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }, "英文 Denylist 原因不应含中文: \(enReason)")
+        } else {
+            XCTFail("期望命中 ~/.ssh Denylist")
+        }
+    }
 }

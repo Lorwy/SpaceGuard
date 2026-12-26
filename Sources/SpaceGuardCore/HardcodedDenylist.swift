@@ -8,14 +8,28 @@ public struct DenylistMatch: Sendable, Hashable {
     /// 规范化后的待检路径
     public let normalizedPath: String
 
-    /// 拦截原因说明
+    /// 拦截原因说明（中文）
     public let reason: String
 
+    /// 拦截原因说明（英文，默认为空时回退 `reason`）
+    public let englishReason: String?
+
+    /// 按当前语言返回本地化拦截原因。
+    public func localizedReason(isEnglish: Bool) -> String {
+        isEnglish ? (englishReason ?? reason) : reason
+    }
+
     /// 创建 Denylist 命中记录。
-    public init(matchedRule: String, normalizedPath: String, reason: String) {
+    public init(
+        matchedRule: String,
+        normalizedPath: String,
+        reason: String,
+        englishReason: String? = nil
+    ) {
         self.matchedRule = matchedRule
         self.normalizedPath = normalizedPath
         self.reason = reason
+        self.englishReason = englishReason
     }
 }
 
@@ -30,43 +44,43 @@ public struct HardcodedDenylist: Sendable, Hashable {
     }
 
     /// 仅保护精确路径本身、不阻断其合法非敏感子目录的规则列表
-    private static let exactRuleTemplates: [(rule: String, reason: String)] = [
-        ("/", "系统根目录不可删除"),
-        ("~", "用户主目录不可删除"),
-        ("/Users", "系统用户根目录不可删除"),
-        ("/Library", "系统级资源库根目录不可删除"),
-        ("~/Library", "用户资源库根目录不可删除"),
-        ("~/Library/Containers", "用户沙盒容器根目录可能包含敏感应用数据，不可整体删除"),
-        ("~/Library/Group Containers", "用户共享容器根目录可能包含敏感应用数据，不可整体删除"),
-        ("/Applications", "系统应用程序根目录不可删除"),
-        ("~/Applications", "用户应用程序根目录不可删除"),
-        ("~/.codex", "Codex 主目录不可整目录删除"),
-        ("~/.claude", "Claude 主目录不可整目录删除"),
-        ("~/.gemini", "Gemini 主目录不可整目录删除")
+    private static let exactRuleTemplates: [(rule: String, reason: String, englishReason: String)] = [
+        ("/", "系统根目录不可删除", "System root directory cannot be deleted"),
+        ("~", "用户主目录不可删除", "User home directory cannot be deleted"),
+        ("/Users", "系统用户根目录不可删除", "System Users directory cannot be deleted"),
+        ("/Library", "系统级资源库根目录不可删除", "System Library root cannot be deleted"),
+        ("~/Library", "用户资源库根目录不可删除", "User Library root cannot be deleted"),
+        ("~/Library/Containers", "用户沙盒容器根目录可能包含敏感应用数据，不可整体删除", "User Containers root may hold sensitive app data and cannot be deleted as a whole"),
+        ("~/Library/Group Containers", "用户共享容器根目录可能包含敏感应用数据，不可整体删除", "User Group Containers root may hold sensitive app data and cannot be deleted as a whole"),
+        ("/Applications", "系统应用程序根目录不可删除", "System Applications directory cannot be deleted"),
+        ("~/Applications", "用户应用程序根目录不可删除", "User Applications directory cannot be deleted"),
+        ("~/.codex", "Codex 主目录不可整目录删除", "Codex home directory cannot be deleted as a whole"),
+        ("~/.claude", "Claude 主目录不可整目录删除", "Claude home directory cannot be deleted as a whole"),
+        ("~/.gemini", "Gemini 主目录不可整目录删除", "Gemini home directory cannot be deleted as a whole")
     ]
 
     /// 保护整棵子树（路径本身及其全部后代）的规则列表
-    private static let subtreeRuleTemplates: [(rule: String, reason: String)] = [
-        ("/System", "macOS 系统核心目录受保护"),
-        ("/usr", "macOS 系统 Unix 资源目录受保护"),
-        ("/bin", "macOS 系统核心二进制目录受保护"),
-        ("/sbin", "macOS 系统管理二进制目录受保护"),
-        ("/dev", "macOS 设备节点目录受保护"),
-        ("/etc", "macOS 系统配置目录受保护"),
-        ("/private/etc", "macOS 系统配置真实目录受保护"),
-        ("/var/db", "macOS 系统核心数据库目录受保护"),
-        ("/private/var/db", "macOS 系统核心数据库真实目录受保护"),
-        ("~/.ssh", "SSH 密钥与配置目录受保护"),
-        ("~/.gnupg", "GPG 密钥环目录受保护"),
-        ("~/.aws", "AWS 凭证与配置目录受保护"),
-        ("~/.kube", "Kubernetes 集群凭证目录受保护"),
-        ("~/Library/Keychains", "用户钥匙串数据库受保护"),
-        ("/Library/Keychains", "系统钥匙串数据库受保护"),
-        ("~/.codex/config.toml", "Codex 核心配置文件受保护"),
-        ("~/.codex/auth.json", "Codex 认证凭证文件受保护"),
-        ("~/.claude/projects", "Claude 项目上下文历史受保护"),
-        ("~/.claude/settings.json", "Claude 核心配置文件受保护"),
-        ("~/.claude.json", "Claude 全局状态配置文件受保护")
+    private static let subtreeRuleTemplates: [(rule: String, reason: String, englishReason: String)] = [
+        ("/System", "macOS 系统核心目录受保护", "macOS core system directory is protected"),
+        ("/usr", "macOS 系统 Unix 资源目录受保护", "macOS Unix system directory is protected"),
+        ("/bin", "macOS 系统核心二进制目录受保护", "macOS core binary directory is protected"),
+        ("/sbin", "macOS 系统管理二进制目录受保护", "macOS system admin binary directory is protected"),
+        ("/dev", "macOS 设备节点目录受保护", "macOS device nodes directory is protected"),
+        ("/etc", "macOS 系统配置目录受保护", "macOS system configuration directory is protected"),
+        ("/private/etc", "macOS 系统配置真实目录受保护", "macOS system configuration directory is protected"),
+        ("/var/db", "macOS 系统核心数据库目录受保护", "macOS core system database directory is protected"),
+        ("/private/var/db", "macOS 系统核心数据库真实目录受保护", "macOS core system database directory is protected"),
+        ("~/.ssh", "SSH 密钥与配置目录受保护", "SSH keys and configuration directory is protected"),
+        ("~/.gnupg", "GPG 密钥环目录受保护", "GPG keyring directory is protected"),
+        ("~/.aws", "AWS 凭证与配置目录受保护", "AWS credentials and configuration directory is protected"),
+        ("~/.kube", "Kubernetes 集群凭证目录受保护", "Kubernetes cluster credentials directory is protected"),
+        ("~/Library/Keychains", "用户钥匙串数据库受保护", "User Keychains database is protected"),
+        ("/Library/Keychains", "系统钥匙串数据库受保护", "System Keychains database is protected"),
+        ("~/.codex/config.toml", "Codex 核心配置文件受保护", "Codex core configuration file is protected"),
+        ("~/.codex/auth.json", "Codex 认证凭证文件受保护", "Codex authentication file is protected"),
+        ("~/.claude/projects", "Claude 项目上下文历史受保护", "Claude project history is protected"),
+        ("~/.claude/settings.json", "Claude 核心配置文件受保护", "Claude core settings file is protected"),
+        ("~/.claude.json", "Claude 全局状态配置文件受保护", "Claude global state file is protected")
     ]
 
     /// 微信聊天数据库子路径特征（保护 `Message` 及未明确进入安全缓存分支的容器目录，放行独立 `Caches` / `tmp`）
@@ -129,7 +143,8 @@ public struct HardcodedDenylist: Sendable, Hashable {
             return DenylistMatch(
                 matchedRule: Self.invalidHomeRuleLabel,
                 normalizedPath: path,
-                reason: "Denylist 主目录配置无效，已触发 Fail-Closed 关闸"
+                reason: "Denylist 主目录配置无效，已触发 Fail-Closed 关闸",
+                englishReason: "Invalid home directory configuration; blocked (Fail-Closed)"
             )
         }
         guard let normalized = normalizePath(path) else {
@@ -146,7 +161,8 @@ public struct HardcodedDenylist: Sendable, Hashable {
                 return DenylistMatch(
                     matchedRule: entry.rule,
                     normalizedPath: normalized,
-                    reason: entry.reason
+                    reason: entry.reason,
+                    englishReason: entry.englishReason
                 )
             }
         }
@@ -161,7 +177,8 @@ public struct HardcodedDenylist: Sendable, Hashable {
                 return DenylistMatch(
                     matchedRule: entry.rule,
                     normalizedPath: normalized,
-                    reason: entry.reason
+                    reason: entry.reason,
+                    englishReason: entry.englishReason
                 )
             }
         }
@@ -171,7 +188,8 @@ public struct HardcodedDenylist: Sendable, Hashable {
             return DenylistMatch(
                 matchedRule: Self.weChatRuleLabel,
                 normalizedPath: normalized,
-                reason: "微信聊天数据目录或包含该数据的容器目录受保护"
+                reason: "微信聊天数据目录或包含该数据的容器目录受保护",
+                englishReason: "WeChat chat database or container directory is protected"
             )
         }
 
