@@ -676,15 +676,19 @@ struct SpaceReclaimPage: View {
         if result.hasTruncatedHeavyDirectories {
             segments.append(localization.text("reclaim.coverage.heavy_dirs_capped"))
         }
-        return FreshCard(padding: 9, cornerRadius: 11, tint: SpaceGuardTheme.warmAmber) {
+        // 仅当存在权限受限目录时使用琥珀色提醒；纯性能/安全分批保护使用柔和信息提示，避免让用户误以为发生异常。
+        let hasPermissionGap = result.skippedDirectoryCount > 0
+        let accentColor = hasPermissionGap ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.brandTeal
+        let iconName = hasPermissionGap ? "exclamationmark.triangle.fill" : "info.circle.fill"
+        return FreshCard(padding: 9, cornerRadius: 11, tint: accentColor) {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: iconName)
                     .font(.caption)
-                    .foregroundStyle(SpaceGuardTheme.warmAmber)
+                    .foregroundStyle(accentColor)
                 Text(verbatim: segments.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 0)
             }
         }
     }
