@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import SpaceGuardCore
 
 /// 应用界面语言偏好（三态：跟随系统 / 简体中文 / English）。
 enum AppLanguagePreference: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
@@ -179,18 +178,12 @@ struct LocalizedCatalog: Sendable {
         } else {
             template = fallback ?? key
         }
-        return LocalizedMessage(key: key, arguments: arguments, fallback: fallback ?? key)
-            .render(template: template)
-    }
-
-    /// 解析来自底层模块的 `LocalizedMessage`。
-    func resolve(_ message: LocalizedMessage, localeIdentifier: String) -> String {
-        format(
-            key: message.key,
-            arguments: message.arguments,
-            localeIdentifier: localeIdentifier,
-            fallback: message.fallback.isEmpty ? message.key : message.fallback
-        )
+        guard !arguments.isEmpty else { return template }
+        var rendered = template
+        for (index, value) in arguments.enumerated() {
+            rendered = rendered.replacingOccurrences(of: "{\(index)}", with: value)
+        }
+        return rendered
     }
 
     /// 检查给定 Locale 集合是否完整覆盖所有词条。
@@ -228,7 +221,7 @@ private struct XCStringUnit: Decodable {
 @Observable
 final class LocalizationController {
     private let store: any LanguagePreferenceStore
-    private let catalog: LocalizedCatalog
+    let catalog: LocalizedCatalog
     private let systemLanguagesProvider: @Sendable () -> [String]
 
     /// 当前用户选择的语言偏好（跟随系统 / 简体中文 / English）。
@@ -269,11 +262,6 @@ final class LocalizationController {
     /// 获取当前有效语言下的本地化文本并按 `{0}`、`{1}`… 安全替换动态参数。
     func text(_ key: String, _ arguments: String...) -> String {
         catalog.format(key: key, arguments: arguments, localeIdentifier: effectiveLocaleIdentifier)
-    }
-
-    /// 解析来自底层模块的 `LocalizedMessage`。
-    func resolve(_ message: LocalizedMessage) -> String {
-        catalog.resolve(message, localeIdentifier: effectiveLocaleIdentifier)
     }
 
     /// 获取底层词典中所有可用 Key。
