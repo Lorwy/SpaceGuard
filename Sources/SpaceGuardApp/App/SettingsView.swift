@@ -24,8 +24,7 @@ struct SettingsView: View {
                 Button(localization.text("settings.action.close")) {
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(SpaceGuardTheme.brandTeal)
+                .buttonStyle(.fresh(.primary, size: .compact))
                 .keyboardShortcut(.defaultAction)
             }
 
@@ -94,9 +93,10 @@ struct SettingsView: View {
                                 shellState.radarPreferences.burstThresholdMB = mb
                                 shellState.burstRadar.refreshThresholdClassification()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .tint(shellState.radarPreferences.burstThresholdMB == mb ? SpaceGuardTheme.brandTeal : nil)
+                            .buttonStyle(.fresh(
+                                shellState.radarPreferences.burstThresholdMB == mb ? .tinted(SpaceGuardTheme.brandTeal) : .secondary,
+                                size: .mini
+                            ))
                         }
                     }
                 }

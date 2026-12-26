@@ -43,9 +43,11 @@ final class SpaceReclaimScannerTests: XCTestCase {
         let tmpScratch = fakeTmp.appendingPathComponent("scratch-build", isDirectory: true)
         try writeBytes(32_768, to: tmpScratch.appendingPathComponent("temp.bin"))
 
-        // 4. 日志目录（收录）
+        // 4. 日志目录与崩溃报告分别归类
         let logDir = fakeHome.appendingPathComponent("Library/Logs/MyDaemon", isDirectory: true)
         try writeBytes(32_768, to: logDir.appendingPathComponent("daemon.log"))
+        let diagDir = fakeHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        try writeBytes(32_768, to: diagDir.appendingPathComponent("App-2026.ips"))
 
         // 5. 下载安装包（需核对）
         let dmgFile = fakeHome.appendingPathComponent("Downloads/Installer-1.0.dmg")
@@ -65,11 +67,12 @@ final class SpaceReclaimScannerTests: XCTestCase {
         XCTAssertEqual(byPath[archiveEntry.path]?.category, .buildAndDevCache)
         XCTAssertEqual(byPath[archiveEntry.path]?.safety, .reviewRequired)
 
-        XCTAssertEqual(byPath[thirdPartyCache.path]?.category, .appAndTempCache)
+        XCTAssertEqual(byPath[thirdPartyCache.path]?.category, .appCaches)
         XCTAssertNil(byPath[appleCache.path], "com.apple.* 系统缓存不应列入清理候选")
 
-        XCTAssertEqual(byPath[tmpScratch.path]?.category, .appAndTempCache)
-        XCTAssertEqual(byPath[logDir.path]?.category, .logsAndDiagnostics)
+        XCTAssertEqual(byPath[tmpScratch.path]?.category, .systemTemp)
+        XCTAssertEqual(byPath[logDir.path]?.category, .appLogs)
+        XCTAssertEqual(byPath[diagDir.path]?.category, .crashReports)
 
         XCTAssertEqual(byPath[dmgFile.path]?.category, .downloadsInstallers)
         XCTAssertEqual(byPath[dmgFile.path]?.safety, .reviewRequired)
@@ -142,11 +145,15 @@ final class SpaceReclaimScannerTests: XCTestCase {
         XCTAssertTrue(clipsItem.isLeafDirectory)
         XCTAssertEqual(clipsItem.directFileCount, 3)
         XCTAssertEqual(clipsItem.directFileRatio, 1.0, accuracy: 0.01)
+        XCTAssertEqual(clipsItem.directFiles.count, 3)
+        XCTAssertFalse(clipsItem.directFilesTruncated)
+        XCTAssertEqual(Set(clipsItem.directFiles.map(\.name)), ["clip-1.mov", "clip-2.mov", "clip-3.mov"])
 
         let mixedItem = try XCTUnwrap(heavyByPath[mixedDir.path])
         XCTAssertFalse(mixedItem.isLeafDirectory)
         XCTAssertEqual(mixedItem.subdirectoryCount, 1)
         XCTAssertEqual(mixedItem.directFileCount, 3)
+        XCTAssertEqual(mixedItem.directFiles.count, 3)
         XCTAssertGreaterThanOrEqual(mixedItem.directFileRatio, 0.70)
 
         XCTAssertNil(heavyByPath[projectsDir.path], "仅含子目录的壳父目录不应入选密集大目录")

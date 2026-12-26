@@ -6,10 +6,14 @@ import SpaceGuardCore
 public enum ReclaimCategory: String, CaseIterable, Sendable, Hashable, Identifiable {
     /// Xcode 派生数据、模拟器缓存、包管理器与开发构建缓存
     case buildAndDevCache
-    /// 第三方应用缓存与系统临时目录
-    case appAndTempCache
-    /// 应用日志与系统崩溃诊断报告
-    case logsAndDiagnostics
+    /// 第三方应用缓存（`~/Library/Caches`）
+    case appCaches
+    /// 用户级临时目录与暂存文件（`/private/tmp`）
+    case systemTemp
+    /// 应用运行日志（`~/Library/Logs`）
+    case appLogs
+    /// 系统与应用崩溃诊断报告（`DiagnosticReports`）
+    case crashReports
     /// 下载目录中残留的安装包与磁盘镜像（.dmg / .pkg / .iso 等）
     case downloadsInstallers
 
@@ -103,6 +107,28 @@ public struct LargeFileItem: Identifiable, Sendable, Equatable {
     }
 }
 
+/// 大目录扫描阶段冻结的单条直属普通文件快照（确保清理严格限定在用户确认时的物理对象，绝不误删扫描后新增文件）。
+public struct DirectFileSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let path: String
+    public let identity: FileIdentity
+    public let allocatedBytes: Int64
+
+    public init(
+        name: String,
+        path: String,
+        identity: FileIdentity,
+        allocatedBytes: Int64
+    ) {
+        self.id = path
+        self.name = name
+        self.path = path
+        self.identity = identity
+        self.allocatedBytes = allocatedBytes
+    }
+}
+
 /// 直属非目录普通文件合计占比高的大目录条目：
 /// 专门捕捉“单文件未必很大，但直属零散普通文件合起来占用巨大”的目录，避免把只装子目录的顶层壳目录排在前面。
 public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
@@ -121,6 +147,10 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
     /// 直属文件占该目录总物理大小的比例（`0.0 ... 1.0`）
     public let directFileRatio: Double
     public let modifiedAt: Date?
+    /// 扫描确认时冻结的直属普通文件清单（含精确路径、卷号与 inode，清理时只允许操作此清单内的对象）
+    public let directFiles: [DirectFileSnapshot]
+    /// 若单目录直属普通文件超过快照记录上限则标记为 `true`，清理器将禁止整目录移除并仅处理清单中已确认文件
+    public let directFilesTruncated: Bool
 
     public var isLeafDirectory: Bool {
         subdirectoryCount == 0
@@ -136,7 +166,9 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
         subdirectoryCount: Int,
         totalSubtreeBytes: Int64,
         directFileRatio: Double,
-        modifiedAt: Date?
+        modifiedAt: Date?,
+        directFiles: [DirectFileSnapshot] = [],
+        directFilesTruncated: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -148,6 +180,8 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
         self.totalSubtreeBytes = totalSubtreeBytes
         self.directFileRatio = directFileRatio
         self.modifiedAt = modifiedAt
+        self.directFiles = directFiles
+        self.directFilesTruncated = directFilesTruncated
     }
 }
 
@@ -227,6 +261,7 @@ public struct SpaceReclaimScanner: Sendable {
     private static let maxHardlinkEntries = 16_384
     private static let maxTraversalDepth = 24
     private static let maxVisitedEntries = 450_000
+    private static let maxDirectFileSnapshotsPerDir = 4_096
 
     private static let installerExtensions: Set<String> = [
         "dmg", "pkg", "mpkg", "iso", "xip", "ipsw"
@@ -652,7 +687,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: childName,
                         displayNameMessage: .literal(childName),
-                        category: .appAndTempCache,
+                        category: .appCaches,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(key: "reclaim.reason.app_cache", fallback: fallbackReason),
@@ -679,7 +714,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: childName,
                         displayNameMessage: .literal(childName),
-                        category: .appAndTempCache,
+                        category: .systemTemp,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(
@@ -711,7 +746,7 @@ public struct SpaceReclaimScanner: Sendable {
                         path: childPath,
                         displayName: fallbackTitle,
                         displayNameMessage: titleMessage,
-                        category: .logsAndDiagnostics,
+                        category: isDiag ? .crashReports : .appLogs,
                         safety: .safeRecommended,
                         reason: fallbackReason,
                         reasonMessage: LocalizedMessage(key: reasonKey, fallback: fallbackReason),
@@ -825,6 +860,8 @@ public struct SpaceReclaimScanner: Sendable {
 
                 var directFileBytes: Int64 = 0
                 var directFileCount = 0
+                var directFileSnapshots: [DirectFileSnapshot] = []
+                var directFilesTruncated = false
                 var childDirs: [PendingChildDir] = []
                 var skippedSubdirCount = 0
 
@@ -852,9 +889,27 @@ public struct SpaceReclaimScanner: Sendable {
                         directFileCount += 1
                         directFileBytes = Self.saturatingAdd(directFileBytes, fileBytes)
 
-                        if fileBytes >= minKeptLargeFileBytes, let name = entry.decodeName() {
+                        if let name = entry.decodeName() {
                             let fullPath = dirPath == "/" ? "/" + name : dirPath + "/" + name
-                            if denylist.match(path: fullPath, isDirectory: false) == nil {
+                            let fileIdentity = FileIdentity(volumeID: rootVolumeID, fileID: entry.fileID)
+                            let isAllowed = denylist.match(path: fullPath, isDirectory: false) == nil
+
+                            if dirPath != homeDirectory.path && dirPath != "/" && isAllowed {
+                                if directFileSnapshots.count < Self.maxDirectFileSnapshotsPerDir {
+                                    directFileSnapshots.append(
+                                        DirectFileSnapshot(
+                                            name: name,
+                                            path: fullPath,
+                                            identity: fileIdentity,
+                                            allocatedBytes: fileBytes
+                                        )
+                                    )
+                                } else {
+                                    directFilesTruncated = true
+                                }
+                            }
+
+                            if fileBytes >= minKeptLargeFileBytes && isAllowed {
                                 let ext = (name as NSString).pathExtension.lowercased()
                                 let modDate = entry.modSec > 0 ? Date(timeIntervalSince1970: TimeInterval(entry.modSec)) : nil
                                 collectedLargeFiles.append(
@@ -864,7 +919,7 @@ public struct SpaceReclaimScanner: Sendable {
                                         path: fullPath,
                                         parentDirectory: dirPath,
                                         fileExtension: ext,
-                                        identity: FileIdentity(volumeID: rootVolumeID, fileID: entry.fileID),
+                                        identity: fileIdentity,
                                         allocatedBytes: fileBytes,
                                         modifiedAt: modDate
                                     )
@@ -875,6 +930,8 @@ public struct SpaceReclaimScanner: Sendable {
                                     minKeptLargeFileBytes = max(effectiveThreshold, collectedLargeFiles.last?.allocatedBytes ?? effectiveThreshold)
                                 }
                             }
+                        } else {
+                            directFilesTruncated = true
                         }
                     } else if entry.objType == VDIR.rawValue, let name = entry.decodeName() {
                         if depth == 0 && skipLibraryAtRoot && name == "Library" {
@@ -959,7 +1016,9 @@ public struct SpaceReclaimScanner: Sendable {
                                 subdirectoryCount: totalSubdirs,
                                 totalSubtreeBytes: totalSubtreeBytes,
                                 directFileRatio: ratio,
-                                modifiedAt: modDate
+                                modifiedAt: modDate,
+                                directFiles: directFileSnapshots,
+                                directFilesTruncated: directFilesTruncated
                             )
                         )
                         if collectedHeavyDirs.count >= maxHeavyDirectories * 2 {

@@ -268,6 +268,70 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(cjkLeaks, [], "英文词典不应泄漏中文字符")
     }
 
+    func testLocalizedCatalogLoadsBothCompiledLprojStringsAndRawXCStringCatalogBundles() throws {
+        let sandbox = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("SG-L10nBundleTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        // 形态 A：模拟 M4 Xcode `.process("Resources")` 编译产出的 *.lproj/Localizable.strings（无 .xcstrings 文件）
+        let compiledBundleURL = sandbox.appendingPathComponent("CompiledLproj.bundle", isDirectory: true)
+        let zhDir = compiledBundleURL.appendingPathComponent("zh-Hans.lproj", isDirectory: true)
+        let enDir = compiledBundleURL.appendingPathComponent("en.lproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: zhDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: enDir, withIntermediateDirectories: true)
+        let zhPlist: [String: String] = [
+            "radar.title": "空间暴增雷达",
+            "sidebar.nav.uninstall": "软件卸载",
+            "reclaim.footer.selected_summary": "已选 {0} 项 · 预计移入废纸篓约 {1}"
+        ]
+        let enPlist: [String: String] = [
+            "radar.title": "Burst Radar",
+            "sidebar.nav.uninstall": "App Uninstaller",
+            "reclaim.footer.selected_summary": "{0} selected · ~{1} to Trash"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: zhPlist, format: .binary, options: 0)
+            .write(to: zhDir.appendingPathComponent("Localizable.strings"))
+        try PropertyListSerialization.data(fromPropertyList: enPlist, format: .binary, options: 0)
+            .write(to: enDir.appendingPathComponent("Localizable.strings"))
+
+        let compiledBundle = try XCTUnwrap(Bundle(url: compiledBundleURL))
+        let compiledCatalog = LocalizedCatalog.load(from: compiledBundle)
+        XCTAssertEqual(compiledCatalog.string(forKey: "radar.title", localeIdentifier: "zh-Hans"), "空间暴增雷达")
+        XCTAssertEqual(compiledCatalog.string(forKey: "radar.title", localeIdentifier: "en"), "Burst Radar")
+        XCTAssertEqual(compiledCatalog.string(forKey: "sidebar.nav.uninstall", localeIdentifier: "en"), "App Uninstaller")
+        XCTAssertEqual(
+            compiledCatalog.format(key: "reclaim.footer.selected_summary", arguments: ["3", "2.1 GB"], localeIdentifier: "en"),
+            "3 selected · ~2.1 GB to Trash"
+        )
+        XCTAssertEqual(compiledCatalog.missingKeys(for: "zh-Hans"), [])
+        XCTAssertEqual(compiledCatalog.missingKeys(for: "en"), [])
+
+        // 形态 B：模拟 SwiftPM 命令行原样复制的 Localizable.xcstrings（无 .lproj）
+        let rawBundleURL = sandbox.appendingPathComponent("RawXCString.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawBundleURL, withIntermediateDirectories: true)
+        let rawJSON = """
+        {
+          "sourceLanguage": "zh-Hans",
+          "strings": {
+            "radar.title": {
+              "localizations": {
+                "zh-Hans": { "stringUnit": { "state": "translated", "value": "空间暴增雷达" } },
+                "en": { "stringUnit": { "state": "translated", "value": "Burst Radar" } }
+              }
+            }
+          },
+          "version": "1.0"
+        }
+        """
+        try Data(rawJSON.utf8).write(to: rawBundleURL.appendingPathComponent("Localizable.xcstrings"))
+
+        let rawBundle = try XCTUnwrap(Bundle(url: rawBundleURL))
+        let rawCatalog = LocalizedCatalog.load(from: rawBundle)
+        XCTAssertEqual(rawCatalog.string(forKey: "radar.title", localeIdentifier: "zh-Hans"), "空间暴增雷达")
+        XCTAssertEqual(rawCatalog.string(forKey: "radar.title", localeIdentifier: "en"), "Burst Radar")
+    }
+
     @MainActor
     func testMainWindowAllSevenRoutesAndSettingsTabsMountReadOnlyInBothLanguages() {
         _ = NSApplication.shared
@@ -305,6 +369,7 @@ final class ShellTests: XCTestCase {
         let hosting = NSHostingView(rootView: MainWindowView(shellState: shellState))
         window.contentView = hosting
         defer {
+            shellState.spaceReclaim.cancelTasks()
             window.orderOut(nil)
             window.contentView = nil
             window.close()

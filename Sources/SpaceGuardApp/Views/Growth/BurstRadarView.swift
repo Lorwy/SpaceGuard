@@ -95,8 +95,7 @@ struct BurstRadarView: View {
                 } label: {
                     Label(localization.text("common.settings"), systemImage: "slider.horizontal.3")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.secondary, size: .compact))
             }
         }
     }
@@ -148,8 +147,7 @@ struct BurstRadarView: View {
                     } label: {
                         Label(localization.text("radar.action.start"), systemImage: "play.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.brandTeal)
+                    .buttonStyle(.fresh(.primary, size: .regular))
                     .disabled(session.target == nil)
                 } else {
                     if session.phase == .paused {
@@ -158,16 +156,14 @@ struct BurstRadarView: View {
                         } label: {
                             Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .regular))
                     } else {
                         Button {
                             session.rescanNow()
                         } label: {
                             Label(localization.text("radar.action.scan_now"), systemImage: "arrow.clockwise")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .regular))
                         .disabled(session.isBusyScanning)
 
                         Button {
@@ -175,13 +171,13 @@ struct BurstRadarView: View {
                         } label: {
                             Label(localization.text("radar.action.pause"), systemImage: "pause.fill")
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                     }
 
                     Button(localization.text("radar.action.stop")) {
                         session.stop()
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .regular))
                 }
 
                 Spacer()
@@ -196,9 +192,7 @@ struct BurstRadarView: View {
                     } label: {
                         Label(localization.text("radar.action.enable_fda"), systemImage: "lock.shield")
                     }
-                    .buttonStyle(.bordered)
-                    .tint(SpaceGuardTheme.warmAmber)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.tinted(SpaceGuardTheme.warmAmber), size: .compact))
                 }
             }
         }
@@ -215,9 +209,7 @@ struct BurstRadarView: View {
                 Button(localization.text("radar.action.rebuild_baseline")) {
                     session.restartWithUpdatedDepth()
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(SpaceGuardTheme.brandTeal)
+                .buttonStyle(.fresh(.primary, size: .compact))
             }
         }
     }
@@ -233,8 +225,7 @@ struct BurstRadarView: View {
                 Button(localization.text("radar.action.scan_anyway")) {
                     session.rescanNow()
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
+                .buttonStyle(.fresh(.secondary, size: .compact))
             }
         }
     }
@@ -369,8 +360,7 @@ struct BurstRadarView: View {
                     Button(localization.text("radar.ack.restore")) {
                         session.clearAcknowledgments()
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                     .help(localization.text("radar.ack.restore_help"))
                 }
             }
@@ -379,8 +369,7 @@ struct BurstRadarView: View {
                 Button(localization.text("radar.action.clear_alerts")) {
                     session.clearAlertTimeline()
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
+                .buttonStyle(.fresh(.secondary, size: .compact))
             }
         }
     }
@@ -558,22 +547,16 @@ struct BurstRadarView: View {
                 session.acknowledgeDirectory(relativePath: relativePath, kind: .known)
             } label: {
                 Label(localization.text("radar.ack.known"), systemImage: "checkmark.circle")
-                    .font(.caption2.weight(.medium))
             }
-            .buttonStyle(.bordered)
-            .tint(SpaceGuardTheme.brandTeal)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
             .help(localization.text("radar.ack.known_help"))
 
             Button {
                 session.acknowledgeDirectory(relativePath: relativePath, kind: .deleted)
             } label: {
                 Label(localization.text("radar.ack.deleted"), systemImage: "minus.circle")
-                    .font(.caption2.weight(.medium))
             }
-            .buttonStyle(.bordered)
-            .tint(SpaceGuardTheme.brandSky)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandSky), size: .mini))
             .help(localization.text("radar.ack.deleted_help"))
         }
     }
@@ -586,8 +569,7 @@ struct BurstRadarView: View {
                 Image(systemName: "folder")
                     .font(.caption)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(), size: .mini))
             .help(localization.text("common.reveal_in_finder"))
 
             Button {
@@ -597,8 +579,7 @@ struct BurstRadarView: View {
                 Image(systemName: "doc.on.doc")
                     .font(.caption)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(), size: .mini))
             .help(localization.text("common.copy_path"))
         }
     }

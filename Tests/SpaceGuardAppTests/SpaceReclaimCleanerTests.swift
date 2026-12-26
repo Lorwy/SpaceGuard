@@ -46,6 +46,15 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         )
     }
 
+    private func snapshot(for url: URL, bytes: Int64) throws -> DirectFileSnapshot {
+        DirectFileSnapshot(
+            name: url.lastPathComponent,
+            path: url.path,
+            identity: try identity(at: url.path),
+            allocatedBytes: bytes
+        )
+    }
+
     func testCleanerPreservesSubdirectoriesProtectedUserFoldersAndGuardsTOCTOURace() throws {
         let sandbox = try makeTempDir("SG-ReclaimClean")
         defer { try? FileManager.default.removeItem(at: sandbox) }
@@ -58,7 +67,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         let trashMover = MockTrashMover(trashDir: mockTrash)
         let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
 
-        // 用例 A：含子目录的密集目录 -> 仅清直属普通文件，保留子目录和父目录本身
+        // 用例 A：含子目录的密集目录 -> 仅清已确认直属普通文件，保留子目录和父目录本身
         let mixedDir = fakeHome.appendingPathComponent("Work/Mixed", isDirectory: true)
         let mixedFile1 = mixedDir.appendingPathComponent("a.bin")
         let mixedFile2 = mixedDir.appendingPathComponent("b.bin")
@@ -77,7 +86,11 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             subdirectoryCount: 1,
             totalSubtreeBytes: 40_960,
             directFileRatio: 0.8,
-            modifiedAt: nil
+            modifiedAt: nil,
+            directFiles: [
+                try snapshot(for: mixedFile1, bytes: 16_384),
+                try snapshot(for: mixedFile2, bytes: 16_384)
+            ]
         )
         XCTAssertEqual(cleaner.cleanMode(for: mixedItem), .directFilesOnly)
 
@@ -98,15 +111,21 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             subdirectoryCount: 0,
             totalSubtreeBytes: 32_768,
             directFileRatio: 1.0,
-            modifiedAt: nil
+            modifiedAt: nil,
+            directFiles: [
+                try snapshot(for: dlFile1, bytes: 16_384),
+                try snapshot(for: dlFile2, bytes: 16_384)
+            ]
         )
         XCTAssertTrue(SpaceReclaimCleaner.isProtectedContainerFolder(path: downloadsDir.path, homeDirectory: fakeHome))
         XCTAssertEqual(cleaner.cleanMode(for: downloadsItem), .directFilesOnly)
 
-        // 用例 C：普通纯叶目录 -> 整目录移入废纸篓
+        // 用例 C：普通纯叶目录（冻结清单完整且无新增） -> 整目录移入废纸篓
         let leafDir = fakeHome.appendingPathComponent("Exports/OldFrames", isDirectory: true)
-        try writeBytes(16_384, to: leafDir.appendingPathComponent("f1.png"))
-        try writeBytes(16_384, to: leafDir.appendingPathComponent("f2.png"))
+        let leafF1 = leafDir.appendingPathComponent("f1.png")
+        let leafF2 = leafDir.appendingPathComponent("f2.png")
+        try writeBytes(16_384, to: leafF1)
+        try writeBytes(16_384, to: leafF2)
 
         let leafItem = FileHeavyDirectoryItem(
             id: leafDir.path,
@@ -118,11 +137,15 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             subdirectoryCount: 0,
             totalSubtreeBytes: 32_768,
             directFileRatio: 1.0,
-            modifiedAt: nil
+            modifiedAt: nil,
+            directFiles: [
+                try snapshot(for: leafF1, bytes: 16_384),
+                try snapshot(for: leafF2, bytes: 16_384)
+            ]
         )
         XCTAssertEqual(cleaner.cleanMode(for: leafItem), .wholeDirectory)
 
-        // 用例 D：TOCTOU 竞态防护 —— 扫描时是纯叶目录，清理前并发出现新子目录，必须自动降级为仅清直属文件
+        // 用例 D：TOCTOU 竞态防护 —— 扫描时是纯叶目录，清理前并发出现新子目录，必须自动降级为仅清已确认直属文件
         let raceDir = fakeHome.appendingPathComponent("Exports/RaceLeaf", isDirectory: true)
         let raceDirectFile = raceDir.appendingPathComponent("old.bin")
         try writeBytes(16_384, to: raceDirectFile)
@@ -136,7 +159,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             subdirectoryCount: 0,
             totalSubtreeBytes: 16_384,
             directFileRatio: 1.0,
-            modifiedAt: nil
+            modifiedAt: nil,
+            directFiles: [try snapshot(for: raceDirectFile, bytes: 16_384)]
         )
         let lateSubFile = raceDir.appendingPathComponent("LateCreatedSub/fresh.txt")
         try writeBytes(4_096, to: lateSubFile)
@@ -147,7 +171,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         try writeBytes(4_096, to: sshKey)
         let deniedCandidate = ReclaimCandidateItem(
             id: sshDir.path,
-            category: .appAndTempCache,
+            category: .appCaches,
             safety: .reviewRequired,
             displayName: ".ssh",
             path: sshDir.path,
@@ -167,7 +191,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertEqual(report.movedCount, 4)
         XCTAssertEqual(report.failedCount, 1)
 
-        // 验证 Mixed：直属文件已移走，父目录和子目录完好保留
+        // 验证 Mixed：已确认直属文件已移走，父目录和子目录完好保留
         XCTAssertFalse(FileManager.default.fileExists(atPath: mixedFile1.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: mixedFile2.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: keepSubFile.path))
@@ -186,5 +210,264 @@ final class SpaceReclaimCleanerTests: XCTestCase {
 
         // 验证 ~/.ssh 完好未动
         XCTAssertTrue(FileManager.default.fileExists(atPath: sshKey.path))
+    }
+
+    /// P0-1 回归测试：扫描后、执行前新写入的直属文件与被替换（inode 变更）的文件绝不被误删。
+    func testCleanerStrictlyRespectsConfirmedManifestAndNeverDeletesLateAddedOrReplacedFiles() throws {
+        let sandbox = try makeTempDir("SG-ReclaimManifest")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        let trashMover = MockTrashMover(trashDir: mockTrash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
+
+        // 场景 1：原本可整目录删除的纯叶目录，在扫描确认后新写入一个直属文件 -> 自动降级，目录与新文件完好保留
+        let leafDir = fakeHome.appendingPathComponent("Exports/LeafWithLateFile", isDirectory: true)
+        let confirmedOld = leafDir.appendingPathComponent("old-confirmed.bin")
+        let replacedTarget = leafDir.appendingPathComponent("replaced.bin")
+        try writeBytes(16_384, to: confirmedOld)
+        try writeBytes(16_384, to: replacedTarget)
+
+        let leafItem = FileHeavyDirectoryItem(
+            id: leafDir.path,
+            name: "LeafWithLateFile",
+            path: leafDir.path,
+            identity: try identity(at: leafDir.path),
+            directFileBytes: 32_768,
+            directFileCount: 2,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 32_768,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [
+                try snapshot(for: confirmedOld, bytes: 16_384),
+                try snapshot(for: replacedTarget, bytes: 16_384)
+            ]
+        )
+        XCTAssertEqual(cleaner.cleanMode(for: leafItem), .wholeDirectory)
+
+        // 模拟扫描确认之后：1) 写入全新文件；2) 原 replaced.bin 被删并重新创建一个不同 inode 的同名文件
+        let lateAddedFile = leafDir.appendingPathComponent("brand-new-unsaved.txt")
+        try writeBytes(4_096, to: lateAddedFile)
+        try FileManager.default.removeItem(at: replacedTarget)
+        try writeBytes(8_192, to: replacedTarget)
+
+        // 场景 2：标准 ~/Downloads 目录在确认后新增下载文件 -> 仅移除旧确认文件，保留新下载文件
+        let downloadsDir = fakeHome.appendingPathComponent("Downloads", isDirectory: true)
+        let oldDownload = downloadsDir.appendingPathComponent("old.dmg")
+        try writeBytes(16_384, to: oldDownload)
+        let downloadsItem = FileHeavyDirectoryItem(
+            id: downloadsDir.path,
+            name: "Downloads",
+            path: downloadsDir.path,
+            identity: try identity(at: downloadsDir.path),
+            directFileBytes: 16_384,
+            directFileCount: 1,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 16_384,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [try snapshot(for: oldDownload, bytes: 16_384)]
+        )
+        let lateDownload = downloadsDir.appendingPathComponent("just-downloaded.pdf")
+        try writeBytes(4_096, to: lateDownload)
+
+        // 场景 3：缺少冻结清单的大目录 -> 直接拒绝，绝不现扫现删
+        let unfrozenDir = fakeHome.appendingPathComponent("Exports/Unfrozen", isDirectory: true)
+        let unfrozenFile = unfrozenDir.appendingPathComponent("keep.bin")
+        try writeBytes(8_192, to: unfrozenFile)
+        let unfrozenItem = FileHeavyDirectoryItem(
+            id: unfrozenDir.path,
+            name: "Unfrozen",
+            path: unfrozenDir.path,
+            identity: try identity(at: unfrozenDir.path),
+            directFileBytes: 8_192,
+            directFileCount: 1,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 8_192,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: []
+        )
+
+        let report = cleaner.remove(
+            reclaimItems: [],
+            largeFiles: [],
+            heavyDirectories: [leafItem, downloadsItem, unfrozenItem]
+        )
+
+        XCTAssertEqual(report.movedCount, 2)
+        XCTAssertEqual(report.failedCount, 1)
+        XCTAssertEqual(report.results.last?.message.key, "reclaim.error.unfrozen_manifest")
+
+        // 场景 1 断言：已确认旧文件移走；目录、后建新文件、以及 inode 已变的同名新文件全部完好保留
+        XCTAssertFalse(FileManager.default.fileExists(atPath: confirmedOld.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leafDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lateAddedFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: replacedTarget.path))
+
+        // 场景 2 断言：旧下载已移走，后建新下载完好保留
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldDownload.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lateDownload.path))
+
+        // 场景 3 断言：未冻结清单目录完好未动
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unfrozenFile.path))
+    }
+
+    /// P0-2 回归测试：拦截父目录符号链接逃逸，且取消状态下枚举绝不允许放行整目录删除。
+    func testCleanerBlocksParentSymlinkEscapeAndCancelledInspection() async throws {
+        let sandbox = try makeTempDir("SG-ReclaimParentEscape")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        try writeBytes(4_096, to: sshKey)
+        let sshKeyID = try identity(at: sshKey.path)
+
+        let fakeParent = fakeHome.appendingPathComponent("Work/SymlinkParent")
+        try FileManager.default.createDirectory(at: fakeParent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: fakeParent, withDestinationURL: sshDir)
+
+        let escapedPath = fakeParent.appendingPathComponent("id_ed25519").path
+        let escapedFile = LargeFileItem(
+            id: escapedPath,
+            name: "id_ed25519",
+            path: escapedPath,
+            parentDirectory: fakeParent.path,
+            fileExtension: "",
+            identity: sshKeyID,
+            allocatedBytes: 4_096,
+            modifiedAt: nil
+        )
+
+        let trashMover = MockTrashMover(trashDir: mockTrash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
+        let report = cleaner.remove(reclaimItems: [], largeFiles: [escapedFile], heavyDirectories: [])
+
+        XCTAssertEqual(report.movedCount, 0)
+        XCTAssertEqual(report.failedCount, 1)
+        XCTAssertEqual(report.results.first?.message.key, "cleaner.error.parent_symlink_blocked")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sshKey.path), "父目录符号链接逃逸绝不能删除目标文件")
+
+        // 验证取消状态下 inspectDirectoryExactMatch 必然返回不完整且 wasCancelled == true
+        let normalDir = fakeHome.appendingPathComponent("Exports/CancelCheck", isDirectory: true)
+        let normalFile = normalDir.appendingPathComponent("a.bin")
+        try writeBytes(4_096, to: normalFile)
+        let snap = try snapshot(for: normalFile, bytes: 4_096)
+
+        let cancelledTask = Task { () -> SpaceReclaimCleaner.DirectoryExactMatchInspection in
+            withUnsafeCurrentTask { $0?.cancel() }
+            let fd = Darwin.open(normalDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            defer { if fd >= 0 { _ = Darwin.close(fd) } }
+            return SpaceReclaimCleaner.inspectDirectoryExactMatch(dirFD: fd, expectedDirectFiles: [snap])
+        }
+        let inspection = await cancelledTask.value
+        XCTAssertFalse(inspection.isComplete)
+        XCTAssertTrue(inspection.wasCancelled)
+    }
+
+    /// P1-4 回归测试：同时勾选目录与其内部大文件时不重复计数、不重复移动。
+    func testDeduplicatedSelectionPreventsDoubleCountingAndDoubleRemoval() throws {
+        let sandbox = try makeTempDir("SG-ReclaimDedup")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        // 1. 分类目录及其内部大文件同时被勾选
+        let cacheDir = fakeHome.appendingPathComponent("Library/Caches/HeavyCache", isDirectory: true)
+        let cacheBlob = cacheDir.appendingPathComponent("huge.blob")
+        try writeBytes(65_536, to: cacheBlob)
+
+        let reclaimDir = ReclaimCandidateItem(
+            id: cacheDir.path,
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "HeavyCache",
+            path: cacheDir.path,
+            reason: "cache",
+            identity: try identity(at: cacheDir.path),
+            isDirectory: true,
+            allocatedBytes: 65_536,
+            modifiedAt: nil
+        )
+        let nestedLarge = LargeFileItem(
+            id: cacheBlob.path,
+            name: "huge.blob",
+            path: cacheBlob.path,
+            parentDirectory: cacheDir.path,
+            fileExtension: "blob",
+            identity: try identity(at: cacheBlob.path),
+            allocatedBytes: 65_536,
+            modifiedAt: nil
+        )
+
+        // 2. 大目录（仅清直属文件）及其直属大文件同时被勾选
+        let downloadsDir = fakeHome.appendingPathComponent("Downloads", isDirectory: true)
+        let bigIso = downloadsDir.appendingPathComponent("os.iso")
+        let otherZip = downloadsDir.appendingPathComponent("other.zip")
+        try writeBytes(65_536, to: bigIso)
+        try writeBytes(16_384, to: otherZip)
+
+        let downloadsHeavy = FileHeavyDirectoryItem(
+            id: downloadsDir.path,
+            name: "Downloads",
+            path: downloadsDir.path,
+            identity: try identity(at: downloadsDir.path),
+            directFileBytes: 81_920,
+            directFileCount: 2,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 81_920,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [
+                try snapshot(for: bigIso, bytes: 65_536),
+                try snapshot(for: otherZip, bytes: 16_384)
+            ]
+        )
+        let downloadsLarge = LargeFileItem(
+            id: bigIso.path,
+            name: "os.iso",
+            path: bigIso.path,
+            parentDirectory: downloadsDir.path,
+            fileExtension: "iso",
+            identity: try identity(at: bigIso.path),
+            allocatedBytes: 65_536,
+            modifiedAt: nil
+        )
+
+        let trashMover = MockTrashMover(trashDir: mockTrash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
+
+        let dedup = cleaner.deduplicatedSelection(
+            reclaimItems: [reclaimDir],
+            largeFiles: [nestedLarge, downloadsLarge],
+            heavyDirectories: [downloadsHeavy]
+        )
+        XCTAssertEqual(dedup.reclaimItems.count, 1)
+        XCTAssertEqual(dedup.heavyDirectories.count, 1)
+        XCTAssertEqual(dedup.largeFiles.count, 0, "已被已选目录覆盖的两个大文件不应重复计数")
+        XCTAssertEqual(dedup.omittedDuplicateCount, 2)
+        XCTAssertEqual(dedup.estimatedTrashBytes, 65_536 + 81_920)
+
+        let report = cleaner.remove(
+            reclaimItems: [reclaimDir],
+            largeFiles: [nestedLarge, downloadsLarge],
+            heavyDirectories: [downloadsHeavy]
+        )
+        XCTAssertEqual(report.movedCount, 2)
+        XCTAssertEqual(report.failedCount, 0, "去重后不应出现第二次删除报错")
+        XCTAssertEqual(report.movedToTrashBytes, 65_536 + 81_920)
     }
 }

@@ -65,6 +65,7 @@ final class SpaceReclaimController {
     var selectedReclaimIDs: Set<String> = []
     var selectedLargeFileIDs: Set<String> = []
     var selectedHeavyDirIDs: Set<String> = []
+    var collapsedCategories: Set<ReclaimCategory> = []
 
     let scanner: SpaceReclaimScanner
     let cleaner: SpaceReclaimCleaner
@@ -81,8 +82,24 @@ final class SpaceReclaimController {
     }
 
     func loadIfNeeded() {
-        guard phase == .idle else { return }
+        guard phase == .idle, scanResult == nil else { return }
         scan()
+    }
+
+    func toggleCategoryCollapsed(_ category: ReclaimCategory) {
+        if collapsedCategories.contains(category) {
+            collapsedCategories.remove(category)
+        } else {
+            collapsedCategories.insert(category)
+        }
+    }
+
+    func setAllCategoriesCollapsed(_ collapsed: Bool, visibleCategories: [ReclaimCategory]) {
+        if collapsed {
+            collapsedCategories.formUnion(visibleCategories)
+        } else {
+            collapsedCategories.subtract(visibleCategories)
+        }
     }
 
     func updateThreshold(_ preset: ThresholdPreset) {
@@ -133,6 +150,8 @@ final class SpaceReclaimController {
             self.selectedHeavyDirIDs.removeAll()
             self.phase = .ready
             self.activeTask = nil
+            // 扫描完成后立即回收扫描过程产生的临时堆页，仅保留轻量结果快照
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -187,10 +206,8 @@ final class SpaceReclaimController {
 
     func confirmCleanSelected() {
         guard phase == .confirming else { return }
-        let reclaimItems = selectedReclaimItems
-        let largeFiles = selectedLargeFiles
-        let heavyDirs = selectedHeavyDirectories
-        guard !reclaimItems.isEmpty || !largeFiles.isEmpty || !heavyDirs.isEmpty else {
+        let selection = deduplicatedSelection
+        guard selection.effectiveItemCount > 0 else {
             phase = .ready
             return
         }
@@ -199,13 +216,14 @@ final class SpaceReclaimController {
         generation = token
         phase = .cleaning
         let cleaner = self.cleaner
+        let coveredLargeFileIDs = Set(selectedLargeFiles.map(\.id)).subtracting(selection.largeFiles.map(\.id))
 
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
                 cleaner.remove(
-                    reclaimItems: reclaimItems,
-                    largeFiles: largeFiles,
-                    heavyDirectories: heavyDirs
+                    reclaimItems: selection.reclaimItems,
+                    largeFiles: selection.largeFiles,
+                    heavyDirectories: selection.heavyDirectories
                 )
             }
             let executionReport = await withTaskCancellationHandler {
@@ -216,14 +234,15 @@ final class SpaceReclaimController {
             guard let self, self.generation == token else { return }
             self.report = executionReport
             let succeededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
+            let removedLargeIDs = succeededIDs.union(executionReport.movedCount > 0 ? coveredLargeFileIDs : [])
             self.selectedReclaimIDs.subtract(succeededIDs)
-            self.selectedLargeFileIDs.subtract(succeededIDs)
+            self.selectedLargeFileIDs.subtract(removedLargeIDs)
             self.selectedHeavyDirIDs.subtract(succeededIDs)
 
             if let current = self.scanResult {
                 self.scanResult = SpaceReclaimScanResult(
                     reclaimItems: current.reclaimItems.filter { !succeededIDs.contains($0.id) },
-                    largeFiles: current.largeFiles.filter { !succeededIDs.contains($0.id) },
+                    largeFiles: current.largeFiles.filter { !removedLargeIDs.contains($0.id) },
                     heavyDirectories: current.heavyDirectories.filter { !succeededIDs.contains($0.id) },
                     scannedRootPath: current.scannedRootPath,
                     thresholdBytes: current.thresholdBytes,
@@ -233,6 +252,7 @@ final class SpaceReclaimController {
             }
             self.phase = .finished
             self.activeTask = nil
+            MemoryFootprintRelief.releaseUnusedHeapPages()
         }
     }
 
@@ -261,24 +281,20 @@ final class SpaceReclaimController {
         scanResult?.heavyDirectories.filter { selectedHeavyDirIDs.contains($0.id) } ?? []
     }
 
+    var deduplicatedSelection: SpaceReclaimDeduplicatedSelection {
+        cleaner.deduplicatedSelection(
+            reclaimItems: selectedReclaimItems,
+            largeFiles: selectedLargeFiles,
+            heavyDirectories: selectedHeavyDirectories
+        )
+    }
+
     var totalSelectedCount: Int {
-        selectedReclaimItems.count + selectedLargeFiles.count + selectedHeavyDirectories.count
+        deduplicatedSelection.effectiveItemCount
     }
 
     var estimatedSelectedBytes: Int64 {
-        var total: Int64 = 0
-        func add(_ bytes: Int64) {
-            guard bytes > 0 else { return }
-            let (next, overflow) = total.addingReportingOverflow(bytes)
-            total = overflow ? Int64.max : next
-        }
-        for item in selectedReclaimItems { add(item.allocatedBytes) }
-        for file in selectedLargeFiles { add(file.allocatedBytes) }
-        for dir in selectedHeavyDirectories {
-            let mode = cleaner.cleanMode(for: dir)
-            add(mode == .wholeDirectory ? dir.totalSubtreeBytes : dir.directFileBytes)
-        }
-        return total
+        deduplicatedSelection.estimatedTrashBytes
     }
 
     func filteredReclaimCategories(using localization: LocalizationController) -> [(category: ReclaimCategory, items: [ReclaimCandidateItem])] {
@@ -332,9 +348,17 @@ final class SpaceReclaimController {
 /// SpaceGuard 1.0「空间释放」主页面：
 /// 梳理历史存量中的分类缓存/构建产物、单一大文件与直属文件密集大目录，勾选即可安全移入废纸篓释放空间。
 struct SpaceReclaimPage: View {
+    @Bindable var controller: SpaceReclaimController
     let localization: LocalizationController
-    @State private var controller = SpaceReclaimController()
     @State private var folderPanel: NSOpenPanel?
+
+    init(
+        controller: SpaceReclaimController = SpaceReclaimController(),
+        localization: LocalizationController
+    ) {
+        self.controller = controller
+        self.localization = localization
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -359,11 +383,14 @@ struct SpaceReclaimPage: View {
             controller.loadIfNeeded()
         }
         .onDisappear {
-            controller.cancelTasks()
+            // 离开页面时允许正在进行的扫描在后台自然跑完（切回来无需重扫），扫描结束后会自动回收扫描临时资源；
+            // 此处仅关闭未完成的选目录面板，并在非扫描/清理阶段顺手释放空闲堆页。
             let active = folderPanel
             folderPanel = nil
             active?.cancel(nil)
-            MemoryFootprintRelief.releaseUnusedHeapPages()
+            if controller.phase != .scanning && controller.phase != .cleaning {
+                MemoryFootprintRelief.releaseUnusedHeapPages()
+            }
         }
     }
 
@@ -386,6 +413,11 @@ struct SpaceReclaimPage: View {
                             title: localization.text("reclaim.pill.reclaimable", ByteFormatters.formatBytes(result.totalReclaimableBytes)),
                             color: SpaceGuardTheme.brandTeal
                         )
+                        FreshPillBadge(
+                            title: localization.text("reclaim.pill.last_scanned", formattedScanTime(result.scannedAt)),
+                            color: .secondary,
+                            systemImage: "clock"
+                        )
                     }
                 }
                 Text(localization.text("reclaim.subtitle"))
@@ -398,10 +430,16 @@ struct SpaceReclaimPage: View {
             } label: {
                 Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
+            .buttonStyle(.fresh(.primary, size: .regular))
             .disabled(controller.phase == .scanning || controller.phase == .cleaning)
         }
+    }
+
+    private func formattedScanTime(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .standard)
+        }
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
 
     private var summaryTiles: some View {
@@ -410,6 +448,7 @@ struct SpaceReclaimPage: View {
             selectableSummaryTile(
                 tab: .categorized,
                 title: localization.text("reclaim.tile.categorized"),
+                subtitle: localization.text("reclaim.tile.categorized_desc"),
                 value: result.map { ByteFormatters.formatBytes($0.totalReclaimableBytes) } ?? "—",
                 detail: result.map { localization.text("reclaim.tile.items_count", "\($0.reclaimItems.count)") } ?? "",
                 accent: SpaceGuardTheme.brandTeal,
@@ -418,6 +457,7 @@ struct SpaceReclaimPage: View {
             selectableSummaryTile(
                 tab: .largeFiles,
                 title: localization.text("reclaim.tile.large_files", controller.thresholdPreset.label),
+                subtitle: localization.text("reclaim.tile.large_files_desc"),
                 value: result.map { ByteFormatters.formatBytes($0.totalLargeFilesBytes) } ?? "—",
                 detail: result.map { localization.text("reclaim.tile.files_count", "\($0.largeFiles.count)") } ?? "",
                 accent: SpaceGuardTheme.warmAmber,
@@ -426,6 +466,7 @@ struct SpaceReclaimPage: View {
             selectableSummaryTile(
                 tab: .heavyDirectories,
                 title: localization.text("reclaim.tile.heavy_dirs"),
+                subtitle: localization.text("reclaim.tile.heavy_dirs_desc"),
                 value: result.map { ByteFormatters.formatBytes($0.totalHeavyDirectoriesBytes) } ?? "—",
                 detail: result.map { localization.text("reclaim.tile.dirs_count", "\($0.heavyDirectories.count)") } ?? "",
                 accent: SpaceGuardTheme.brandSky,
@@ -437,6 +478,7 @@ struct SpaceReclaimPage: View {
     private func selectableSummaryTile(
         tab: SpaceReclaimController.SectionTab,
         title: String,
+        subtitle: String,
         value: String,
         detail: String,
         accent: Color,
@@ -446,31 +488,34 @@ struct SpaceReclaimPage: View {
         return Button {
             controller.activeTab = tab
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
                     Image(systemName: symbol)
-                        .font(.caption2)
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(accent)
                     Text(verbatim: title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.callout.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
                         .lineLimit(1)
                     Spacer()
-                }
-                HStack(alignment: .firstTextBaseline) {
-                    Text(verbatim: value)
-                        .font(.system(.title3, design: .rounded, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(isSelected ? accent : .primary)
-                    Spacer()
                     if !detail.isEmpty {
-                        Text(verbatim: detail)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        FreshPillBadge(title: detail, color: isSelected ? accent : .secondary)
                     }
                 }
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: value)
+                        .font(.system(.title3, design: .rounded, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? accent : .primary)
+                    Spacer(minLength: 4)
+                    Text(verbatim: subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 13)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -481,9 +526,17 @@ struct SpaceReclaimPage: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(
                         isSelected ? SpaceGuardTheme.selectedRowBorder : SpaceGuardTheme.hairlineBorder,
-                        lineWidth: isSelected ? 1.2 : 1
+                        lineWidth: isSelected ? 1.3 : 1
                     )
             )
+            .overlay(alignment: .bottom) {
+                if isSelected {
+                    Capsule()
+                        .fill(accent)
+                        .frame(width: 44, height: 3)
+                        .padding(.bottom, 3)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -491,18 +544,12 @@ struct SpaceReclaimPage: View {
     // MARK: - 筛选与控制栏
 
     private var controlsBar: some View {
-        FreshCard(padding: 10, cornerRadius: 12) {
+        let visibleCategories = controller.filteredReclaimCategories(using: localization).map(\.category)
+        let allCollapsed = !visibleCategories.isEmpty && visibleCategories.allSatisfy { controller.collapsedCategories.contains($0) }
+
+        return FreshCard(padding: 10, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    Picker("", selection: $controller.activeTab) {
-                        Text(localization.text("reclaim.tab.categorized")).tag(SpaceReclaimController.SectionTab.categorized)
-                        Text(localization.text("reclaim.tab.large_files")).tag(SpaceReclaimController.SectionTab.largeFiles)
-                        Text(localization.text("reclaim.tab.heavy_dirs")).tag(SpaceReclaimController.SectionTab.heavyDirectories)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 320)
-
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)
@@ -521,23 +568,34 @@ struct SpaceReclaimPage: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(SpaceGuardTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .frame(minWidth: 160, maxWidth: 280)
+                    .frame(minWidth: 220, maxWidth: 360)
 
                     Spacer()
 
                     if controller.activeTab == .categorized {
+                        if !visibleCategories.isEmpty && controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    controller.setAllCategoriesCollapsed(!allCollapsed, visibleCategories: visibleCategories)
+                                }
+                            } label: {
+                                Label(
+                                    localization.text(allCollapsed ? "common.expand_all" : "common.collapse_all"),
+                                    systemImage: allCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
+                                )
+                            }
+                            .buttonStyle(.fresh(.secondary, size: .compact))
+                        }
                         if controller.phase == .ready {
                             Button(localization.text("reclaim.action.select_recommended")) {
                                 controller.selectRecommendedOnly()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.fresh(.secondary, size: .compact))
 
                             Button(localization.text("reclaim.action.clear_selection")) {
                                 controller.clearAllSelection()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.fresh(.secondary, size: .compact))
                         }
                     } else {
                         Picker("", selection: Binding(
@@ -578,16 +636,14 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("reclaim.action.choose_folder")) {
                             presentFolderPicker()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.fresh(.secondary, size: .mini))
                         .disabled(controller.phase == .scanning || controller.phase == .cleaning)
 
                         if controller.customLargeScanRoot != nil {
                             Button(localization.text("reclaim.action.reset_home")) {
                                 controller.chooseCustomScanRoot(nil)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.fresh(.secondary, size: .mini))
                         }
                     }
                 }
@@ -663,97 +719,121 @@ struct SpaceReclaimPage: View {
     }
 
     private func reclaimCategoryCard(category: ReclaimCategory, items: [ReclaimCandidateItem]) -> some View {
-        let allChecked = !items.isEmpty && items.allSatisfy { controller.selectedReclaimIDs.contains($0.id) }
+        let selectedCount = items.filter { controller.selectedReclaimIDs.contains($0.id) }.count
+        let allChecked = !items.isEmpty && selectedCount == items.count
+        let isSearching = !controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isExpanded = isSearching || !controller.collapsedCategories.contains(category)
         let totalBytes = items.reduce(Int64(0)) { partial, item in
             let (next, overflow) = partial.addingReportingOverflow(item.allocatedBytes)
             return overflow ? Int64.max : next
         }
         return FreshCard(padding: 14, cornerRadius: 13) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: isExpanded ? 10 : 0) {
                 HStack(spacing: 9) {
-                    FreshIconBadge(
-                        systemName: categoryIcon(category),
-                        color: categoryColor(category),
-                        size: 30,
-                        iconSize: 14
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(localization.text(category.titleKey))
-                                .font(.callout.weight(.semibold))
-                            FreshPillBadge(
-                                title: "\(items.count)",
-                                color: categoryColor(category)
-                            )
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            controller.toggleCategoryCollapsed(category)
                         }
-                        Text(localization.text("reclaim.category.total", ByteFormatters.formatBytes(totalBytes)))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 14)
+                            FreshIconBadge(
+                                systemName: categoryIcon(category),
+                                color: categoryColor(category),
+                                size: 30,
+                                iconSize: 14
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(localization.text(category.titleKey))
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    FreshPillBadge(
+                                        title: "\(items.count)",
+                                        color: categoryColor(category)
+                                    )
+                                    if selectedCount > 0 {
+                                        FreshPillBadge(
+                                            title: localization.text("common.selected_ratio", "\(selectedCount)", "\(items.count)"),
+                                            color: SpaceGuardTheme.brandTeal
+                                        )
+                                    }
+                                }
+                                Text(localization.text("reclaim.category.total", ByteFormatters.formatBytes(totalBytes)))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
+                    .buttonStyle(.plain)
+
                     if controller.phase == .ready {
                         Button(localization.text(allChecked ? "reclaim.action.uncheck_category" : "reclaim.action.check_category")) {
                             controller.setCategorySelected(category, isSelected: !allChecked)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
                     }
                 }
 
-                Divider().opacity(0.45)
+                if isExpanded {
+                    Divider().opacity(0.45)
 
-                ForEach(items) { item in
-                    HStack(alignment: .top, spacing: 9) {
-                        Toggle(isOn: Binding(
-                            get: { controller.selectedReclaimIDs.contains(item.id) },
-                            set: { controller.setReclaimSelected(item.id, isSelected: $0) }
-                        )) {
-                            EmptyView()
-                        }
-                        .toggleStyle(.checkbox)
-                        .labelsHidden()
-                        .disabled(controller.phase != .ready)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(verbatim: localization.resolve(item.displayNameMessage))
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                FreshPillBadge(
-                                    title: localization.text(item.safety == .safeRecommended ? "reclaim.safety.safe" : "reclaim.safety.review"),
-                                    color: item.safety == .safeRecommended
-                                        ? SpaceGuardTheme.healthyGreen
-                                        : SpaceGuardTheme.warmAmber
-                                )
-                                Spacer()
-                                Text(verbatim: ByteFormatters.formatBytes(item.allocatedBytes))
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(.primary)
+                    ForEach(items) { item in
+                        HStack(alignment: .top, spacing: 9) {
+                            Toggle(isOn: Binding(
+                                get: { controller.selectedReclaimIDs.contains(item.id) },
+                                set: { controller.setReclaimSelected(item.id, isSelected: $0) }
+                            )) {
+                                EmptyView()
                             }
-                            Text(verbatim: item.path)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(item.path)
-                            Text(verbatim: localization.resolve(item.reasonMessage))
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+                            .disabled(controller.phase != .ready)
 
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.caption)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: localization.resolve(item.displayNameMessage))
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    FreshPillBadge(
+                                        title: localization.text(item.safety == .safeRecommended ? "reclaim.safety.safe" : "reclaim.safety.review"),
+                                        color: item.safety == .safeRecommended
+                                            ? SpaceGuardTheme.healthyGreen
+                                            : SpaceGuardTheme.warmAmber
+                                    )
+                                    Spacer()
+                                    Text(verbatim: ByteFormatters.formatBytes(item.allocatedBytes))
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                Text(verbatim: item.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.path)
+                                Text(verbatim: localization.resolve(item.reasonMessage))
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.fresh(.subtle(), size: .mini))
+                            .help(localization.text("common.reveal_in_finder"))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help(localization.text("common.reveal_in_finder"))
-                    }
-                    if item.id != items.last?.id {
-                        Divider().opacity(0.28)
+                        if item.id != items.last?.id {
+                            Divider().opacity(0.28)
+                        }
                     }
                 }
             }
@@ -822,8 +902,7 @@ struct SpaceReclaimPage: View {
                             Image(systemName: "folder")
                                 .font(.caption)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.fresh(.subtle(), size: .mini))
                         .help(localization.text("common.reveal_in_finder"))
                     }
                     .padding(.vertical, 4)
@@ -929,8 +1008,7 @@ struct SpaceReclaimPage: View {
                     Image(systemName: "folder")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.fresh(.subtle(), size: .mini))
                 .help(localization.text("common.reveal_in_finder"))
             }
         }
@@ -939,8 +1017,9 @@ struct SpaceReclaimPage: View {
     // MARK: - 底部确认与清理报告
 
     private var pinnedFooterBar: some View {
-        let count = controller.totalSelectedCount
-        let bytes = controller.estimatedSelectedBytes
+        let selection = controller.deduplicatedSelection
+        let count = selection.effectiveItemCount
+        let bytes = selection.estimatedTrashBytes
         return FreshCard(
             padding: 13,
             cornerRadius: 14,
@@ -957,13 +1036,12 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("common.cancel")) {
                             controller.cancelConfirmation()
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                         Spacer()
                         Button(localization.text("common.confirm_move_to_trash"), role: .destructive) {
                             controller.confirmCleanSelected()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.alertCoral)
+                        .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
             } else {
@@ -972,9 +1050,15 @@ struct SpaceReclaimPage: View {
                         Text(localization.text("reclaim.footer.selected_summary", "\(count)", ByteFormatters.formatBytes(bytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        Text(localization.text("reclaim.footer.selection_hint"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if selection.omittedDuplicateCount > 0 {
+                            Text(localization.text("reclaim.footer.dedup_notice", "\(selection.omittedDuplicateCount)"))
+                                .font(.caption2)
+                                .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        } else {
+                            Text(localization.text("reclaim.footer.selection_hint"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     Button(role: .destructive) {
@@ -982,8 +1066,7 @@ struct SpaceReclaimPage: View {
                     } label: {
                         Label(localization.text("common.move_to_trash"), systemImage: "trash")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
+                    .buttonStyle(.fresh(.destructive, size: .regular))
                     .disabled(count == 0)
                 }
             }
@@ -1016,8 +1099,7 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("common.back_to_list")) {
                             controller.dismissReport()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .regular))
                     }
                 }
 
@@ -1083,8 +1165,10 @@ struct SpaceReclaimPage: View {
     private func categoryIcon(_ category: ReclaimCategory) -> String {
         switch category {
         case .buildAndDevCache: return "hammer.fill"
-        case .appAndTempCache: return "tray.full.fill"
-        case .logsAndDiagnostics: return "doc.text.fill"
+        case .appCaches: return "tray.full.fill"
+        case .systemTemp: return "clock.arrow.circlepath"
+        case .appLogs: return "doc.text.fill"
+        case .crashReports: return "exclamationmark.bubble.fill"
         case .downloadsInstallers: return "opticaldiscdrive.fill"
         }
     }
@@ -1092,9 +1176,11 @@ struct SpaceReclaimPage: View {
     private func categoryColor(_ category: ReclaimCategory) -> Color {
         switch category {
         case .buildAndDevCache: return SpaceGuardTheme.brandTeal
-        case .appAndTempCache: return SpaceGuardTheme.brandSky
-        case .logsAndDiagnostics: return SpaceGuardTheme.softIndigo
-        case .downloadsInstallers: return SpaceGuardTheme.warmAmber
+        case .appCaches: return SpaceGuardTheme.brandSky
+        case .systemTemp: return SpaceGuardTheme.warmAmber
+        case .appLogs: return SpaceGuardTheme.softIndigo
+        case .crashReports: return SpaceGuardTheme.alertCoral
+        case .downloadsInstallers: return SpaceGuardTheme.healthyGreen
         }
     }
 }

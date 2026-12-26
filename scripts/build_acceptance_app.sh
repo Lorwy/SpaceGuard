@@ -82,9 +82,16 @@ bundle_name = "SpaceGuard_SpaceGuardApp.bundle"
 original_resources = binary / bundle_name
 accessor = binary / "SpaceGuardApp.build/DerivedSources/resource_bundle_accessor.swift"
 manifest = build / "release.yaml"
-if not all(item.is_file() for item in (
-    original_resources / "Localizable.xcstrings", original_resources / "Info.plist", accessor, manifest
-)):
+has_localization = (
+    (original_resources / "Localizable.xcstrings").is_file()
+    or (
+        (original_resources / "zh-Hans.lproj/Localizable.strings").is_file()
+        and (original_resources / "en.lproj/Localizable.strings").is_file()
+    )
+)
+if not (has_localization and all(item.is_file() for item in (
+    original_resources / "Info.plist", accessor, manifest
+))):
     raise SystemExit("当前 SwiftPM 未生成预期资源、访问器或编译描述，未生成可分发包。")
 if not accessor.resolve().is_relative_to(build.resolve()):
     raise SystemExit("资源访问器不在独立构建目录。")

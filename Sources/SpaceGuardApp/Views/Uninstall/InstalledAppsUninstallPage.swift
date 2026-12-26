@@ -860,11 +860,11 @@ struct InstalledAppsUninstallPage: View {
             } label: {
                 Label(t("uninstall.action.refresh_list"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.fresh(.secondary, size: .compact))
             .disabled(catalogController.phase == .loading || completeSession.isBusy)
 
             Button(t("uninstall.action.choose_other"), action: pickCustomApp)
-                .buttonStyle(.bordered)
+                .buttonStyle(.fresh(.secondary, size: .compact))
                 .disabled(panel != nil || completeSession.isBusy)
         }
     }
@@ -900,7 +900,7 @@ struct InstalledAppsUninstallPage: View {
                         Button(t("uninstall.action.clear_copy_filter")) {
                             catalogController.duplicateFocusBundleID = nil
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.tinted(SpaceGuardTheme.warmAmber), size: .compact))
                     }
                 }
 
@@ -1289,8 +1289,7 @@ struct InstalledAppsUninstallPage: View {
                         } label: {
                             Label(t("uninstall.action.finder"), systemImage: "folder")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.secondary, size: .compact))
                     }
 
                     HStack(spacing: 10) {
@@ -1334,8 +1333,7 @@ struct InstalledAppsUninstallPage: View {
                         Button(t("uninstall.action.show_copies")) {
                             catalogController.duplicateFocusBundleID = item.entry.info.bundleID
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.tinted(SpaceGuardTheme.warmAmber), size: .compact))
                     }
                 }
             }
@@ -1407,13 +1405,11 @@ struct InstalledAppsUninstallPage: View {
                     Button(t("uninstall.action.select_all")) {
                         completeSession.setAllSelectable(true)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                     Button(t("uninstall.action.select_none")) {
                         completeSession.setAllSelectable(false)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
             }
 
@@ -1459,9 +1455,7 @@ struct InstalledAppsUninstallPage: View {
                         Button(allSelected ? t("uninstall.action.uncheck_group") : t("uninstall.action.check_group")) {
                             completeSession.setCategorySelected(category, isSelected: !allSelected)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
                     }
                 }
 
@@ -1574,13 +1568,12 @@ struct InstalledAppsUninstallPage: View {
                             completeSession.cancelConfirmation()
                         }
                         .keyboardShortcut(.cancelAction)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                         Spacer()
                         Button(t("uninstall.confirm.button"), role: .destructive) {
                             completeSession.confirmAndUninstall(isRunning: item.isRunning)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.alertCoral)
+                        .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
             } else {
@@ -1604,9 +1597,7 @@ struct InstalledAppsUninstallPage: View {
                             systemImage: "trash.fill"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
-                    .controlSize(.large)
+                    .buttonStyle(.fresh(.destructive, size: .large))
                 }
             }
         }
@@ -1636,8 +1627,7 @@ struct InstalledAppsUninstallPage: View {
                         completeSession.reset()
                         catalogController.reload()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
             }
 
@@ -1675,8 +1665,7 @@ struct InstalledAppsUninstallPage: View {
                                 Button(t("common.reveal_in_finder")) {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .buttonStyle(.fresh(.subtle(), size: .mini))
                             }
                         }
                         if item.id != report.itemResults.last?.id {

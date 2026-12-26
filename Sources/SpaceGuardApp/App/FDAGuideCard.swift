@@ -47,8 +47,7 @@ struct FDAGuideCard: View {
                     } label: {
                         Label(localization.text("fda.action.recheck"), systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
 
                 if !isAuthorizationGranted {
@@ -60,9 +59,7 @@ struct FDAGuideCard: View {
                                     systemImage: "hand.draw.fill"
                                 )
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(SpaceGuardTheme.brandTeal)
-                            .controlSize(.regular)
+                            .buttonStyle(.fresh(.primary, size: .regular))
                         }
 
                         Button {
@@ -73,8 +70,7 @@ struct FDAGuideCard: View {
                                 systemImage: "gearshape"
                             )
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                     }
                 }
             }

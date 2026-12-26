@@ -210,8 +210,7 @@ struct FDAFloatingGuideContentView: View {
             HStack {
                 Spacer()
                 Button(localization.text("fda.floating.action_start"), action: onDismiss)
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.brandTeal)
+                    .buttonStyle(.fresh(.primary, size: .regular))
             }
         }
     }
@@ -279,21 +278,16 @@ struct FDAFloatingGuideContentView: View {
                     Text(localization.text("fda.floating.action_open_settings"))
                         .fontWeight(.semibold)
                 }
-                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
-            .controlSize(.large)
+            .buttonStyle(.fresh(.primary, size: .large, fullWidth: true))
 
             HStack(spacing: 8) {
                 Button(localization.text("fda.floating.action_reveal"), action: onRevealInFinder)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
 
                 if appURL.pathExtension == "app" {
                     Button(localization.text("fda.floating.action_relaunch"), action: onRelaunchApp)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.tinted(SpaceGuardTheme.brandTeal), size: .compact))
                 }
 
                 Spacer()

@@ -87,30 +87,22 @@ struct DevEnvironmentRemover: Sendable {
             }
 
         case .moveToTrash:
-            guard let normalized = denylist.normalizePath(item.path) else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.invalid_path", fallback: "路径非法，已拒绝操作")
-                )
-            }
-            if let denied = denylist.match(path: normalized, isDirectory: item.isDirectory) {
-                return Outcome(succeeded: false, message: denied.message)
-            }
-            var st = stat()
-            guard Darwin.lstat(normalized, &st) == 0 else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.not_found", fallback: "目标已不存在")
-                )
-            }
-            guard (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                return Outcome(
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.cloud_placeholder", fallback: "目标为云占位文件，已跳过")
-                )
+            let verification = SafeTrashPathVerifier.verify(
+                path: item.path,
+                expectedIdentity: nil,
+                expectDirectory: item.isDirectory,
+                denylist: denylist,
+                allowLeafSymlink: !item.isDirectory
+            )
+            let verified: SafeTrashPathVerifier.VerifiedTarget
+            switch verification {
+            case let .verified(target):
+                verified = target
+            case let .blocked(message):
+                return Outcome(succeeded: false, message: message)
             }
             do {
-                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: normalized, isDirectory: item.isDirectory))
+                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: item.isDirectory))
                 return Outcome(
                     succeeded: true,
                     message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")
@@ -420,8 +412,7 @@ struct DevEnvironmentManagerPage: View {
             } label: {
                 Label(localization.text("dev.action.rescan"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
+            .buttonStyle(.fresh(.primary, size: .regular))
             .disabled(controller.phase == .scanning)
         }
     }
@@ -506,13 +497,12 @@ struct DevEnvironmentManagerPage: View {
                     Button(localization.text("common.cancel")) {
                         controller.pendingConfirmItem = nil
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .regular))
                     Spacer()
                     Button(localization.text("dev.confirm.button"), role: .destructive) {
                         controller.confirmRemove(item)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
+                    .buttonStyle(.fresh(.destructive, size: .regular))
                 }
             }
         }
@@ -619,8 +609,7 @@ struct DevEnvironmentManagerPage: View {
                 Image(systemName: "folder")
                     .font(.caption)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(), size: .mini))
             .help(localization.text("common.reveal_in_finder"))
 
             switch item.removalKind {
@@ -641,31 +630,25 @@ struct DevEnvironmentManagerPage: View {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.fresh(.subtle(), size: .mini))
                 .help(localization.text("dev.action.copy_command", displayCommand))
 
                 Button(localization.text("dev.action.uninstall"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
-                .buttonStyle(.bordered)
-                .tint(SpaceGuardTheme.alertCoral)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.softDestructive, size: .compact))
 
             case .moveToTrash:
                 Button(localization.text("common.move_to_trash"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
-                .buttonStyle(.bordered)
-                .tint(SpaceGuardTheme.alertCoral)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.softDestructive, size: .compact))
 
             case let .managedByApp(appPath):
                 Button(localization.text("dev.action.show_app")) {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: appPath)])
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.secondary, size: .compact))
 
             case .readOnlyNotice:
                 EmptyView()
