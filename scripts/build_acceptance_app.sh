@@ -101,19 +101,25 @@ exe.parent.mkdir(parents=True)
 resources = contents / "Resources"
 resources.mkdir()
 shutil.copytree(original_resources, resources / bundle_name)
+app_icon_src = original_resources / "AppIcon.icns"
+if app_icon_src.is_file():
+    shutil.copy2(app_icon_src, resources / "AppIcon.icns")
+info_plist = {
+    "CFBundleIdentifier": "local.spaceguard.acceptance",
+    "CFBundleName": "SpaceGuard",
+    "CFBundleDisplayName": "SpaceGuard",
+    "CFBundleExecutable": "SpaceGuard",
+    "CFBundleVersion": "1",
+    "CFBundleShortVersionString": "1.0",
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundlePackageType": "APPL",
+    "LSMinimumSystemVersion": "14.0",
+    "SpaceGuardGitCommit": commit,
+}
+if (resources / "AppIcon.icns").is_file():
+    info_plist["CFBundleIconFile"] = "AppIcon"
 with (contents / "Info.plist").open("wb") as handle:
-    plistlib.dump({
-        "CFBundleIdentifier": "local.spaceguard.acceptance",
-        "CFBundleName": "SpaceGuard",
-        "CFBundleDisplayName": "SpaceGuard",
-        "CFBundleExecutable": "SpaceGuard",
-        "CFBundleVersion": "1",
-        "CFBundleShortVersionString": "1.0",
-        "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundlePackageType": "APPL",
-        "LSMinimumSystemVersion": "14.0",
-        "SpaceGuardGitCommit": commit,
-    }, handle)
+    plistlib.dump(info_plist, handle)
 
 commands = []
 try:

@@ -1,8 +1,12 @@
-# SpaceGuard · 空间守卫
+<p align="center">
+  <img src="docs/assets/SG_LOGO.jpeg" alt="SpaceGuard Logo" width="840" />
+</p>
+
+<h1 align="center">SpaceGuard · 空间守卫</h1>
 
 <p align="center">
-  <strong>轻量、克制、原生 Swift 6 打造的 macOS 空间守护与彻底卸载工具</strong><br/>
-  Apple Silicon (<code>arm64</code>) · macOS 14.0+ · Swift 6 Strict Concurrency · SwiftUI + AppKit · 零第三方依赖
+  <strong>轻量、克制、原生 Swift 6 打造的 macOS 空间守护、存量释放与彻底卸载工具</strong><br/>
+  Apple Silicon (<code>arm64</code>) · macOS 14.0+ · Swift 6 Strict Concurrency · SwiftUI + AppKit · 简体中文 / English · 零第三方依赖
 </p>
 
 ---
@@ -27,27 +31,33 @@
 - 支持 **浅色（白天） / 深色（黑夜） / 跟随系统** 外观模式切换，右上角一键秒切。
 
 ### 2. 暴增目录雷达（默认根目录下沉 ≤ 5 层）
-- 基于 Darwin `getattrlistbulk` + `FSEvents` 局部增量分支复扫，毫秒级定位正在异常增长的目录；
+- 基于 Darwin `getattrlistbulk` + `FSEvents` 局部增量分支复扫，毫秒级定位正在异常增长的目录，并按最深根因目录去重，避免上层祖先链刷屏；
+- 支持将暴增/增长目录一键标记为 **「已知」或「已删」**，自动下调低水位基线，后续再次增长时立刻复现告警；
 - 扫描深度（1–8 层，默认 5 层）与暴增告警阈值（默认 100 MB）均可在设置页自由调整，超出深度的变化自动归并到最末层目录；
 - **系统 CPU 负载感知与自动错峰**：直接读取 Mach 内核 `HOST_CPU_LOAD_INFO` 与热节流状态；当其他程序占用较高（全机 CPU ≥ 55%）或设备发热时自动推迟复扫，待回落至 < 45% 再于 Apple Silicon 能效核（`.background` QoS + `IOPOL_THROTTLE`）平滑复扫，不抢前台性能。
 
-### 3. 软件彻底卸载（三类清晰归属）
+### 3. 存量空间释放（分类清理 · 大文件 · 直属文件密集大目录）
+- **六大精细分类**：开发构建与包管理缓存（Xcode DerivedData/DeviceSupport/Archives、CocoaPods、SwiftPM、Homebrew、npm、Gradle、Cargo 等）、应用缓存、临时目录、应用日志、崩溃诊断报告、下载目录安装包，支持按类折叠展开；
+- **单一大文件与文件密集大目录**：单次高速扫描同时定位超过阈值的大文件，以及“单个不大但直属零散普通文件合起来占比很高”的大目录；对含子目录或标准用户目录（桌面/下载/文稿等）严格仅清理确认快照中的直属普通文件，绝不误删子目录与扫描后新增文件；
+- 扫描结果跨页保留并标注上次扫描时间，跨标签勾选自动去重计数。
+
+### 4. 软件彻底卸载（三类清晰归属）
 - **应用程序目录**：自动扫描 `/Applications`、`~/Applications`（含一级子目录）；
 - **便携 / 其他**：通过原生 Spotlight `MDQuery` 全局检索 + 运行中进程，发现散落在任意自定义目录、下载目录或外接盘的独立 `.app`；
 - **临时 / 构建产物**：单独归集 `/private/tmp`、`/var/folders`、`DerivedData`、`.build`、`Caskroom` 中的临时/编译 `.app`，方便放心清理（精准区分同 Bundle ID 旧版本与正在运行的自身，运行中自身受保护不可自删）；
 - 选中任意应用即深度扫描其关联 `Caches`、`Logs`、`Preferences`、`Application Support`、`Containers`、`Group Containers`、`LaunchAgents`，支持一键优雅退出并连同本体与全部勾选缓存移入系统废纸篓。
 
-### 4. 软件残留清理（含 `~/.xxx` 隐藏目录）
+### 5. 软件残留清理（含 `~/.xxx` 隐藏目录）
 - 交叉比对全部已安装应用、运行中进程与 `~/.Trash` 废纸篓，专门揪出直接把 `.app` 拖进废纸篓后残留在 `~/Library`、`~/.xxx` 隐藏目录、`~/.config`、`~/.cache`、`~/.local/share`、`Group Containers` 中的孤儿文件；
 - 按原软件归组并区分 **「高置信残留」**（如废纸篓发现同 Bundle ID 应用）与 **「疑似残留（需核对）」**，提供「隐藏目录 (`.xxx`)」快捷筛选与持久化忽略名单；
 - 自动排除系统核心服务、`.ssh` / `.gnupg` 密钥配置、单文件 dotfiles 与开发工具链。
 
-### 5. 开发环境与独立 CLI 管理
+### 6. 开发环境与独立 CLI 管理
 - **Homebrew 软件包**：直接只读扫描 `Cellar` 与 `Caskroom`（毫秒级，不拉起缓慢的 `brew list` 子进程），支持复制或一键执行固定参数 `brew uninstall`；
 - **独立命令行工具（非 Brew）**：扫描 `/usr/local/bin`、`~/.local/bin`、`~/bin`、`~/.cargo/bin`、`~/go/bin` 及 `PATH` 非系统目录，自动去重 Homebrew 软链，清晰列出手动安装的独立二进制（如 `ffmpeg`）与 App 内置 CLI；
 - **开发运行时与高体积缓存**：统一展示 Rustup/Cargo、NVM/FNM/Volta/npm/pnpm/Yarn/Bun/Deno、pyenv/Conda/pip/uv/pipx、Go、Gradle、Maven、CocoaPods、Flutter Pub、Java JDK、Android SDK、Playwright/Puppeteer、Ollama/LM Studio/HuggingFace、Xcode DerivedData/CoreSimulator。
 
-### 6. 完全磁盘访问权限（FDA）丝滑引导
+### 7. 完全磁盘访问权限（FDA）丝滑引导
 - 真实探测受 TCC 保护路径，未授权时自动呼出置顶悬浮引导窗，支持直接拖拽 SpaceGuard 图标进入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，授权后回到应用自动识别并关闭引导。
 
 ---

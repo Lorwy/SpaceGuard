@@ -16,6 +16,7 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyBundledAppIconIfNeeded()
         shellState.fdaChecker.refresh()
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -51,5 +52,13 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
         shellState.fdaGuideController.close()
         shellState.burstRadar.stop()
         return .terminateNow
+    }
+
+    /// 优先将打包内置的 `AppIcon.icns` 应用为进程图标（兼容 `swift run` 开发态与 `.app` 正式态）。
+    private func applyBundledAppIconIfNeeded() {
+        if let iconURL = Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
+           let iconImage = NSImage(contentsOf: iconURL) {
+            NSApp?.applicationIconImage = iconImage
+        }
     }
 }
