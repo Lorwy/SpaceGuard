@@ -170,6 +170,38 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(summary.items.first?.isBurstAlert, true)
     }
 
+    func testSystemLoadDeferralHysteresisAndThermalBackoff() {
+        // 正常低载（30%）不推迟
+        let calm = SystemLoadSnapshot(cpuUsageRatio: 0.30, thermalState: .nominal, isLowPowerMode: false)
+        XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: calm, currentlyDeferred: false))
+        XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: calm, currentlyDeferred: true))
+        XCTAssertEqual(calm.recommendedPacingMicroseconds, 1_000)
+
+        // CPU 吃紧（≥55%）触发自动错峰推迟
+        let busy = SystemLoadSnapshot(cpuUsageRatio: 0.68, thermalState: .nominal, isLowPowerMode: false)
+        XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: busy, currentlyDeferred: false))
+        XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: busy, currentlyDeferred: true))
+        XCTAssertGreaterThanOrEqual(busy.recommendedPacingMicroseconds, 3_000)
+
+        // 迟滞区间（50%，介于 45% 和 55% 之间）：尚未推迟时可扫，已经推迟时继续等待直到 <45%
+        let hysteresis = SystemLoadSnapshot(cpuUsageRatio: 0.50, thermalState: .nominal, isLowPowerMode: false)
+        XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hysteresis, currentlyDeferred: false))
+        XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hysteresis, currentlyDeferred: true))
+
+        // 严重过热时即便 CPU 只有 20% 也必须推迟错峰
+        let hot = SystemLoadSnapshot(cpuUsageRatio: 0.20, thermalState: .serious, isLowPowerMode: false)
+        XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hot, currentlyDeferred: false))
+        XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hot, currentlyDeferred: true))
+        XCTAssertEqual(hot.recommendedPacingMicroseconds, 8_000)
+
+        // 真实内核采样器不应崩溃，返回合法区间
+        let live = SystemLoadMonitor().sample()
+        if let ratio = live.cpuUsageRatio {
+            XCTAssertGreaterThanOrEqual(ratio, 0.0)
+            XCTAssertLessThanOrEqual(ratio, 1.0)
+        }
+    }
+
     private func makeRow(_ relativePath: String, id: UInt64, bytes: Int64) -> VolumeScanRow {
         var row = VolumeScanRow(
             relativePath: relativePath,

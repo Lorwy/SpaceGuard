@@ -52,16 +52,37 @@ public enum IncrementalVolumeScanOutcome: Sendable, Equatable {
 /// - 超过 `maxDepth` 层后不分配任何路径字符串，仅在栈上累加字节并归并至第 `maxDepth` 层祖先目录；
 /// - 严格遵循 Apple TN3150 防云占位实体化（`SF_DATALESS`）、`O_NOFOLLOW` 防符号链接越界、同卷边界与硬链接去重。
 public enum BurstVolumeScanner {
-    /// 单工作线程复用缓冲大小（64 KiB），避免深目录递归反复 malloc/free。
-    private static let bufferSize = 64 * 1024
+    /// 单工作线程复用缓冲大小（32 KiB），兼顾批量吞吐与极低常驻内存。
+    private static let bufferSize = 32 * 1024
     /// 防止极端目录树栈溢出的递归深度保护上限。
     private static let maxHardRecursionDepth = 48
+    /// 单分支硬链接去重表上限（防止极端 pnpm/git 仓库撑爆内存）。
+    private static let maxBranchHardlinks = 32_768
+    /// 跨分支硬链接汇总表上限。
+    private static let maxMergedHardlinks = 65_536
 
-    /// 高速扫描本地卷根下沉最多 `depth` 层目录的物理占用（并发扫描一级/二级子目录分支）。
+    /// 在当前扫描线程启用 macOS 磁盘 I/O 降权（`IOPOL_THROTTLE`），礼让前台应用磁盘与 CPU 资源。
+    @inline(__always)
+    private static func applyThrottledDiskIOPolicy() {
+        _ = Darwin.setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+    }
+
+    /// 后台温和限流微让步：根据系统当前负载短暂让出 CPU 时间片，防止扫盘打满整机。
+    @inline(__always)
+    private static func yieldForGentlePacing(throttled: Bool) {
+        guard throttled, !Task.isCancelled else { return }
+        let usec = SystemLoadMonitor.shared.sample().recommendedPacingMicroseconds
+        if usec > 0 {
+            Darwin.usleep(usec)
+        }
+    }
+
+    /// 高速扫描本地卷根下沉最多 `depth` 层目录的物理占用（默认 2 路低优先级能效核并发，低 CPU 占用）。
     public static func capture(
         _ target: VolumeScanTarget,
         depth: Int,
-        maxConcurrency: Int = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)),
+        maxConcurrency: Int = 2,
+        throttled: Bool = true,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) async throws -> CompactVolumeSnapshot {
         guard VolumeScan.depths.contains(depth) else {
@@ -196,9 +217,9 @@ public enum BurstVolumeScanner {
 
         let workerLimit = max(1, min(maxConcurrency, workQueue.count))
         var allDirectoryBytes: [String: Int64] = [:]
-        allDirectoryBytes.reserveCapacity(4096)
+        allDirectoryBytes.reserveCapacity(1024)
 
-        for parent in expandedParentDirs {
+        for parent in expandedParentDirs where parent.directFileBytes > 0 {
             allDirectoryBytes[parent.relativePath] = parent.directFileBytes
         }
 
@@ -211,8 +232,11 @@ public enum BurstVolumeScanner {
                 guard nextIndex < workQueue.count else { return }
                 let item = workQueue[nextIndex]
                 nextIndex += 1
-                group.addTask {
+                group.addTask(priority: .background) {
                     try Task.checkCancellation()
+                    if throttled {
+                        applyThrottledDiskIOPolicy()
+                    }
                     return try DatalessPolicyGuard.withMaterializationDisabled {
                         let fd = Darwin.open(item.fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                         guard fd >= 0 else { return nil }
@@ -229,6 +253,7 @@ public enum BurstVolumeScanner {
                             rootVolumeID: target.rootIdentity.volumeID,
                             maxDepth: depth,
                             exclusions: exclusions,
+                            throttled: throttled,
                             progressCounter: totalVisited,
                             progressCallback: progress
                         )
@@ -259,18 +284,18 @@ public enum BurstVolumeScanner {
                     if mergedHardlinks[inode] != nil {
                         // 跨分支重复硬链接：仅扣减重复计入，避免卷根双计
                         branchNetBytes = max(0, branchNetBytes - bytes)
-                    } else {
+                    } else if mergedHardlinks.count < maxMergedHardlinks {
                         mergedHardlinks[inode] = bytes
                     }
                 }
                 rootTotalBytes = saturatingAdd(rootTotalBytes, branchNetBytes)
-                for (path, bytes) in result.directoryBytes {
+                for (path, bytes) in result.directoryBytes where bytes > 0 {
                     allDirectoryBytes[path] = saturatingAdd(allDirectoryBytes[path] ?? 0, bytes)
                 }
                 // 如果是展开自一级目录的二级分支，把二级分支体积向上汇入一级目录
                 if let slashIndex = result.rootRelativePath.firstIndex(of: "/") {
                     let topName = String(result.rootRelativePath[..<slashIndex])
-                    if allDirectoryBytes[topName] != nil {
+                    if branchNetBytes > 0 {
                         allDirectoryBytes[topName] = saturatingAdd(allDirectoryBytes[topName] ?? 0, branchNetBytes)
                     }
                 }
@@ -335,7 +360,8 @@ public enum BurstVolumeScanner {
         _ target: VolumeScanTarget,
         previous: CompactVolumeSnapshot,
         dirtyBranches: Set<String>,
-        maxConcurrency: Int = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)),
+        maxConcurrency: Int = 2,
+        throttled: Bool = true,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) async throws -> IncrementalVolumeScanOutcome {
         let depth = previous.depth
@@ -402,8 +428,11 @@ public enum BurstVolumeScanner {
                 guard nextIndex < pruned.count else { return }
                 let branchPath = pruned[nextIndex]
                 nextIndex += 1
-                group.addTask {
+                group.addTask(priority: .background) {
                     try Task.checkCancellation()
+                    if throttled {
+                        applyThrottledDiskIOPolicy()
+                    }
                     return try DatalessPolicyGuard.withMaterializationDisabled {
                         let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
                         var st = stat()
@@ -437,6 +466,7 @@ public enum BurstVolumeScanner {
                             rootVolumeID: target.rootIdentity.volumeID,
                             maxDepth: depth,
                             exclusions: exclusions,
+                            throttled: throttled,
                             progressCounter: totalVisited,
                             progressCallback: progress
                         )
@@ -552,13 +582,17 @@ public enum BurstVolumeScanner {
     }
 
     /// 使用复用缓冲 `getattrlistbulk` 高速计算单个目录或文件的物理占用（`st_blocks * 512` / `ATTR_FILE_ALLOCSIZE`）。
-    /// 相比 `readdir + fstatat` 在含数万文件的应用包或缓存目录上提速 5–10 倍。
+    /// 默认启用线程级磁盘 I/O 降权与微让步，避免后台批量算体积打满 CPU。
     public static func fastAllocatedBytes(
         atPath path: String,
         maxDepth: Int = 24,
-        maxEntries: Int = 60_000
+        maxEntries: Int = 60_000,
+        throttled: Bool = true
     ) -> Int64? {
-        try? DatalessPolicyGuard.withMaterializationDisabled {
+        if throttled {
+            applyThrottledDiskIOPolicy()
+        }
+        return try? DatalessPolicyGuard.withMaterializationDisabled {
             var rootStat = stat()
             guard Darwin.lstat(path, &rootStat) == 0 else { return nil }
             guard (rootStat.st_flags & UInt32(SF_DATALESS)) == 0 else { return nil }
@@ -581,6 +615,7 @@ public enum BurstVolumeScanner {
 
             var seenHardlinks = Set<UInt64>()
             var visited = 0
+            var nextYieldAt = 4096
             var total: Int64 = 0
             let device = rootStat.st_dev
 
@@ -590,11 +625,17 @@ public enum BurstVolumeScanner {
                 do {
                     try enumerateBulk(fd: fd, buffer: buffer) { entry in
                         visited += 1
+                        if throttled && visited >= nextYieldAt {
+                            nextYieldAt = visited + 4096
+                            yieldForGentlePacing(throttled: true)
+                        }
                         guard entry.device == device,
                               (entry.flags & UInt32(SF_DATALESS)) == 0 else { return }
                         if entry.objType == VREG.rawValue {
                             if entry.linkCount > 1 {
-                                guard seenHardlinks.insert(entry.fileID).inserted else { return }
+                                if seenHardlinks.count < maxBranchHardlinks {
+                                    guard seenHardlinks.insert(entry.fileID).inserted else { return }
+                                }
                             }
                             total = saturatingAdd(total, entry.allocSize)
                         } else if entry.objType == VDIR.rawValue,
@@ -850,12 +891,14 @@ public enum BurstVolumeScanner {
         let rootVolumeID: UInt64
         let maxDepth: Int
         let exclusions: Set<FileIdentity>
+        let throttled: Bool
         let progressCounter: OSAllocatedUnfairLock<Int>
         let progressCallback: @Sendable (Int) -> Void
 
         var directoryBytes: [String: Int64] = [:]
         var hardlinks: [UInt64: Int64] = [:]
         private var localVisited = 0
+        private var pacingCounter = 0
         private let buffer: UnsafeMutableRawBufferPointer
 
         init(
@@ -863,6 +906,7 @@ public enum BurstVolumeScanner {
             rootVolumeID: UInt64,
             maxDepth: Int,
             exclusions: Set<FileIdentity>,
+            throttled: Bool,
             progressCounter: OSAllocatedUnfairLock<Int>,
             progressCallback: @escaping @Sendable (Int) -> Void
         ) {
@@ -870,6 +914,7 @@ public enum BurstVolumeScanner {
             self.rootVolumeID = rootVolumeID
             self.maxDepth = maxDepth
             self.exclusions = exclusions
+            self.throttled = throttled
             self.progressCounter = progressCounter
             self.progressCallback = progressCallback
             self.buffer = UnsafeMutableRawBufferPointer.allocate(
@@ -889,6 +934,11 @@ public enum BurstVolumeScanner {
 
             try BurstVolumeScanner.enumerateBulk(fd: fd, buffer: buffer) { entry in
                 localVisited += 1
+                pacingCounter += 1
+                if throttled && pacingCounter >= 4096 {
+                    pacingCounter = 0
+                    BurstVolumeScanner.yieldForGentlePacing(throttled: true)
+                }
                 if localVisited >= 8192 {
                     let count = localVisited
                     localVisited = 0
@@ -906,7 +956,9 @@ public enum BurstVolumeScanner {
                 if entry.objType == VREG.rawValue {
                     if entry.linkCount > 1 {
                         if hardlinks[entry.fileID] == nil {
-                            hardlinks[entry.fileID] = entry.allocSize
+                            if hardlinks.count < BurstVolumeScanner.maxBranchHardlinks {
+                                hardlinks[entry.fileID] = entry.allocSize
+                            }
                             directBytes = BurstVolumeScanner.saturatingAdd(directBytes, entry.allocSize)
                         }
                     } else {
@@ -944,7 +996,8 @@ public enum BurstVolumeScanner {
                 totalBytes = BurstVolumeScanner.saturatingAdd(totalBytes, subBytes)
             }
 
-            if let relativePath, level <= maxDepth {
+            // 仅存储非空目录（totalBytes > 0），大幅缩减快照字典的常驻内存
+            if let relativePath, level <= maxDepth, totalBytes > 0 {
                 directoryBytes[relativePath] = totalBytes
             }
             if localVisited > 0, level <= 2 {

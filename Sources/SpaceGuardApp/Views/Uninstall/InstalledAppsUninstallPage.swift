@@ -64,17 +64,29 @@ struct InstalledAppListItem: Sendable, Equatable, Identifiable {
     }
 }
 
-/// 仅限主线程的有界应用图标缓存（避免 `LazyVStack` 滚动复用时反复触发 `NSWorkspace.shared.icon(forFile:)`）。
+/// 仅限主线程的有界应用图标缓存：统一将 1024px 系统大图标下采样为 64×64（32pt @2x），总内存封顶 4 MB。
 @MainActor
 private enum InstalledAppIconCache {
     static let storage: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 256
+        cache.countLimit = 128
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
     static func cacheKey(for entry: LocalInstalledAppCatalog.Entry) -> NSString {
         "\(entry.installation.volumeID)-\(entry.installation.fileID)-\(entry.path)" as NSString
+    }
+
+    /// 把系统返回的多分辨率巨型 `NSImage` 缩为紧凑 32pt 位图，单张内存从 ~1 MB 骤降至 ~16 KB。
+    static func downsample(_ image: NSImage, targetPointSize: CGFloat = 32) -> NSImage {
+        let target = NSSize(width: targetPointSize, height: targetPointSize)
+        let small = NSImage(size: target)
+        small.lockFocus()
+        defer { small.unlockFocus() }
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
+        return small
     }
 }
 
@@ -104,8 +116,9 @@ struct InstalledAppRowIcon: View {
                 if let cached = InstalledAppIconCache.storage.object(forKey: key) {
                     icon = cached
                 } else if let loaded = Self.loadIcon(for: entry) {
-                    InstalledAppIconCache.storage.setObject(loaded, forKey: key)
-                    icon = loaded
+                    let compact = InstalledAppIconCache.downsample(loaded)
+                    InstalledAppIconCache.storage.setObject(compact, forKey: key, cost: 16 * 1024)
+                    icon = compact
                 }
             }
         }

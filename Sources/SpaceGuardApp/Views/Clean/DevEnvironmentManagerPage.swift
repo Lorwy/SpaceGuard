@@ -162,15 +162,15 @@ final class DevEnvironmentManagerController {
 
             self.isCalculatingSizes = true
             self.sizingTask = Task { [weak self] in
-                let sizeWorker = Task.detached(priority: .utility) { () -> [String: Int64?] in
+                let sizeWorker = Task.detached(priority: .background) { () -> [String: Int64?] in
                     await withTaskGroup(of: (String, Int64?).self) { group in
                         var nextIndex = 0
-                        let concurrency = min(4, pendingDirs.count)
+                        let concurrency = min(2, pendingDirs.count)
                         func enqueueNext() {
                             guard nextIndex < pendingDirs.count, !Task.isCancelled else { return }
                             let target = pendingDirs[nextIndex]
                             nextIndex += 1
-                            group.addTask {
+                            group.addTask(priority: .background) {
                                 guard !Task.isCancelled else { return (target.id, nil) }
                                 let bytes = BurstVolumeScanner.fastAllocatedBytes(
                                     atPath: target.path,

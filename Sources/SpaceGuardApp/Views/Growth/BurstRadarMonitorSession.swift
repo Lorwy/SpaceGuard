@@ -129,13 +129,19 @@ final class BurstRadarMonitorSession {
     private(set) var eventGapOccurred: Bool = false
     private(set) var lastScanMode: ScanMode?
     private(set) var lastScanElapsedMilliseconds: Int?
+    /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，绝不与其他前台重负载程序抢 CPU。
+    private(set) var deferredDueToHighLoad: Bool = false
+    private(set) var lastSystemCPUPercent: Int?
+    private(set) var deferReason: String?
 
     @ObservationIgnored private let supportURL: URL?
     @ObservationIgnored private let captureScan: CompactScanCapture
     @ObservationIgnored private let captureIncrementalScan: IncrementalScanCapture
+    @ObservationIgnored private let systemLoadMonitor: any SystemLoadSampling
     @ObservationIgnored private let debounceSeconds: Duration
     @ObservationIgnored private let minIncrementalCooldownSeconds: Duration
     @ObservationIgnored private let minFullRescanCooldownSeconds: Duration
+    @ObservationIgnored private let highLoadRetryInterval: Duration
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var signals: VolumeRootSignals?
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -144,6 +150,7 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var firstDirtyAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastDirtyAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanFinishedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastHighLoadCheckAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanDuration: Duration = .zero
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
@@ -151,14 +158,16 @@ final class BurstRadarMonitorSession {
     init(
         preferences: RadarPreferences = RadarPreferences(),
         supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-        debounceSeconds: Duration = .seconds(4),
-        minIncrementalCooldownSeconds: Duration = .seconds(5),
-        minFullRescanCooldownSeconds: Duration = .seconds(30),
+        debounceSeconds: Duration = .seconds(6),
+        minIncrementalCooldownSeconds: Duration = .seconds(10),
+        minFullRescanCooldownSeconds: Duration = .seconds(60),
+        highLoadRetryInterval: Duration = .seconds(6),
+        systemLoadMonitor: any SystemLoadSampling = SystemLoadMonitor.shared,
         captureScan: @escaping CompactScanCapture = { target, depth, progress in
-            try await BurstVolumeScanner.capture(target, depth: depth, progress: progress)
+            try await BurstVolumeScanner.capture(target, depth: depth, maxConcurrency: 2, throttled: true, progress: progress)
         },
         captureIncrementalScan: @escaping IncrementalScanCapture = { target, previous, branches, progress in
-            try await BurstVolumeScanner.captureIncremental(target, previous: previous, dirtyBranches: branches, progress: progress)
+            try await BurstVolumeScanner.captureIncremental(target, previous: previous, dirtyBranches: branches, maxConcurrency: 2, throttled: true, progress: progress)
         }
     ) {
         self.preferences = preferences
@@ -167,6 +176,8 @@ final class BurstRadarMonitorSession {
         self.debounceSeconds = debounceSeconds
         self.minIncrementalCooldownSeconds = minIncrementalCooldownSeconds
         self.minFullRescanCooldownSeconds = minFullRescanCooldownSeconds
+        self.highLoadRetryInterval = highLoadRetryInterval
+        self.systemLoadMonitor = systemLoadMonitor
         self.captureScan = captureScan
         self.captureIncrementalScan = captureIncrementalScan
     }
@@ -238,9 +249,11 @@ final class BurstRadarMonitorSession {
         triggerFullScan(isBaseline: true)
     }
 
-    /// 立即执行一次复扫（若已有脏分支且无事件丢失则优先毫秒级局部增量复扫，否则执行整卷复扫）。
+    /// 立即执行一次复扫（用户主动点击时绕过错峰等待；若已有脏分支且无事件丢失则优先局部增量复扫）。
     func rescanNow() {
         guard isRunning, !isBusyScanning, phase != .paused else { return }
+        deferredDueToHighLoad = false
+        deferReason = nil
         if baselineSnapshot == nil {
             triggerFullScan(isBaseline: true)
         } else if !eventGapOccurred, !pendingDirtyBranches.isEmpty, let previous = latestSnapshot {
@@ -467,8 +480,11 @@ final class BurstRadarMonitorSession {
         scanTask?.cancel()
         scanTask = nil
         pendingChangeDetected = false
+        deferredDueToHighLoad = false
+        deferReason = nil
         firstDirtyAt = nil
         lastDirtyAt = nil
+        lastHighLoadCheckAt = nil
         pendingDirtyBranches.removeAll(keepingCapacity: true)
         visitedEntries = 0
         if resetData {
@@ -507,12 +523,14 @@ final class BurstRadarMonitorSession {
         detachSignals()
         guard let supportURL else { return }
         signals = try? VolumeRootSignals(target: target, support: supportURL, maxDepth: depth)
+        // 启动时先预热一次内核 CPU 基准滴答，避免后续首次自动复扫缺少差分数据
+        _ = systemLoadMonitor.sample()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 self?.tick()
                 do {
-                    // 2 秒节拍兼顾即时性与低空闲唤醒功耗
-                    try await Task.sleep(for: .seconds(2))
+                    // 3 秒节拍兼顾即时性与极低空闲功耗
+                    try await Task.sleep(for: .seconds(3))
                 } catch {
                     break
                 }
@@ -584,6 +602,32 @@ final class BurstRadarMonitorSession {
             return
         }
 
+        // 高负载错峰门禁：若其他程序正在吃紧 CPU（≥55%）或设备热节流，保留脏分支并自动延期等待空闲
+        if deferredDueToHighLoad,
+           let lastCheck = lastHighLoadCheckAt,
+           (now - lastCheck) < highLoadRetryInterval {
+            return
+        }
+        lastHighLoadCheckAt = now
+        let load = systemLoadMonitor.sample()
+        lastSystemCPUPercent = load.cpuUsagePercent
+        let mustDefer = deferredDueToHighLoad
+            ? !load.shouldResumeDeferredRescan()
+            : load.shouldDeferBackgroundRescan()
+        if mustDefer {
+            deferredDueToHighLoad = true
+            if load.thermalState == .serious || load.thermalState == .critical {
+                deferReason = "设备散热负载较高，已自动错峰等待降温后再复扫"
+            } else if let pct = load.cpuUsagePercent {
+                deferReason = "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫"
+            } else {
+                deferReason = "当前系统较忙，已自动错峰等待空闲后再复扫"
+            }
+            return
+        }
+
+        deferredDueToHighLoad = false
+        deferReason = nil
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
@@ -631,7 +675,12 @@ final class BurstRadarMonitorSession {
             .map { $0 }
     }
 
-    /// 毫秒级局部增量复扫：仅重扫 `FSEvents` 捕获的脏目录分支；若条件不满足则无缝回退整卷复扫。
+    /// 判断给定系统负载下是否允许自动复扫（供单元测试直接验证错峰与迟滞恢复逻辑）。
+    static func shouldDeferAutoRescan(load: SystemLoadSnapshot, currentlyDeferred: Bool) -> Bool {
+        currentlyDeferred ? !load.shouldResumeDeferredRescan() : load.shouldDeferBackgroundRescan()
+    }
+
+    /// 局部增量复扫（在 `.background` 能效核上温和运行）：仅重扫 `FSEvents` 捕获的脏目录分支。
     private func triggerIncrementalScan(previous: CompactVolumeSnapshot, dirtyBranches: Set<String>) {
         guard let target else { return }
         let token = UUID()
@@ -643,7 +692,7 @@ final class BurstRadarMonitorSession {
 
         scanTask?.cancel()
         scanTask = Task { [weak self] in
-            let worker = Task.detached(priority: .utility) { [weak self] in
+            let worker = Task.detached(priority: .background) { [weak self] in
                 try await runIncremental(target, previous, dirtyBranches) { [weak self] count in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == token, self.isBusyScanning else { return }
@@ -696,7 +745,7 @@ final class BurstRadarMonitorSession {
 
         scanTask?.cancel()
         scanTask = Task { [weak self] in
-            let worker = Task.detached(priority: .utility) { [weak self] in
+            let worker = Task.detached(priority: .background) { [weak self] in
                 try await capture(target, depth) { [weak self] count in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == token, self.isBusyScanning else { return }

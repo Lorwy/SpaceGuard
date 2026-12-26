@@ -418,14 +418,14 @@ final class AppCompleteUninstallSession {
             self.isCalculatingSizes = true
 
             self.sizingTask = Task { [weak self] in
-                let sizeWorker = Task.detached(priority: .utility) { () -> (Int64?, [String: Int64?]) in
+                let sizeWorker = Task.detached(priority: .background) { () -> (Int64?, [String: Int64?]) in
                     await withTaskGroup(of: (String, Int64?).self) { group in
                         let appKey = "__APP_BUNDLE__"
                         var queue: [(String, String)] = [(appKey, appPath)]
                         queue.append(contentsOf: pendingArtifactPaths)
 
                         var nextIndex = 0
-                        let concurrency = min(4, queue.count)
+                        let concurrency = min(2, queue.count)
                         func enqueueNext() {
                             guard nextIndex < queue.count, !Task.isCancelled else { return }
                             let pair = queue[nextIndex]

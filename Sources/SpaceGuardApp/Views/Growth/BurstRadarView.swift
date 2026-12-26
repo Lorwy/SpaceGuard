@@ -32,6 +32,9 @@ struct BurstRadarView: View {
             if session.hasPendingDepthChange {
                 pendingDepthChangeBanner
             }
+            if session.deferredDueToHighLoad {
+                highLoadDeferredBanner
+            }
             if case let .failed(message) = session.phase {
                 FreshCard(padding: 12, cornerRadius: 12, tint: SpaceGuardTheme.warmAmber) {
                     HStack(spacing: 8) {
@@ -111,6 +114,9 @@ struct BurstRadarView: View {
             case .buildingBaseline:
                 return (word("建立基线中", "Baselining"), SpaceGuardTheme.brandSky)
             case .monitoring:
+                if session.deferredDueToHighLoad {
+                    return (word("错峰等待空闲", "Waiting for Idle CPU"), SpaceGuardTheme.warmAmber)
+                }
                 return (word("监控中", "Monitoring"), SpaceGuardTheme.healthyGreen)
             case .scanningDelta:
                 return (word("复扫对比中", "Scanning"), SpaceGuardTheme.brandSky)
@@ -218,6 +224,25 @@ struct BurstRadarView: View {
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
                 .tint(SpaceGuardTheme.brandTeal)
+            }
+        }
+    }
+
+    private var highLoadDeferredBanner: some View {
+        FreshCard(padding: 11, cornerRadius: 12, tint: SpaceGuardTheme.warmAmber) {
+            HStack(spacing: 10) {
+                Image(systemName: "cpu")
+                    .foregroundStyle(SpaceGuardTheme.warmAmber)
+                Text(verbatim: isEnglish
+                     ? "System CPU is busy\(session.lastSystemCPUPercent.map { " (\($0)%)" } ?? "") · rescan deferred automatically until idle."
+                     : (session.deferReason ?? "当前系统 CPU 较忙，已自动错峰等待空闲后再复扫"))
+                    .font(.caption)
+                Spacer()
+                Button(word("仍立即复扫", "Scan Anyway")) {
+                    session.rescanNow()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
             }
         }
     }
