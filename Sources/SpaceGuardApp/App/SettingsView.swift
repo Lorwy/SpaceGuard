@@ -44,13 +44,21 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
+            HStack(spacing: 10) {
+                FreshIconBadge(
+                    systemName: "slider.horizontal.3",
+                    color: SpaceGuardTheme.brandTeal,
+                    size: 34,
+                    iconSize: 16
+                )
                 Text(localization.text("settings.title"))
-                    .font(.title2.bold())
+                    .font(.system(.title2, design: .rounded, weight: .bold))
                 Spacer()
                 Button(localization.text("settings.action.close")) {
                     dismiss()
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(SpaceGuardTheme.brandTeal)
                 .keyboardShortcut(.defaultAction)
             }
 

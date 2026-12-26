@@ -150,7 +150,7 @@ struct FDAFloatingGuideContentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 15) {
             headerSection
 
             if isGranted {
@@ -161,27 +161,43 @@ struct FDAFloatingGuideContentView: View {
                 actionButtonsSection
             }
         }
-        .padding(20)
-        .frame(width: 400)
-        .background(.regularMaterial)
+        .padding(22)
+        .frame(width: 416)
+        .background(
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                LinearGradient(
+                    colors: [
+                        (isGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.brandTeal).opacity(0.08),
+                        SpaceGuardTheme.brandSky.opacity(0.04),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        )
     }
 
     private var headerSection: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: isGranted ? "checkmark.shield.fill" : "lock.shield.fill")
-                .font(.title)
-                .foregroundStyle(isGranted ? .green : .accentColor)
+        HStack(alignment: .center, spacing: 12) {
+            FreshIconBadge(
+                systemName: isGranted ? "checkmark.shield.fill" : "lock.shield.fill",
+                color: isGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.brandTeal,
+                size: 42,
+                iconSize: 20
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(isGranted
                      ? word("已获得完全磁盘访问权限", "Full Disk Access Granted")
                      : word("开启「完全磁盘访问权限」", "Enable Full Disk Access"))
-                    .font(.headline)
+                    .font(.system(.headline, design: .rounded, weight: .bold))
                 Text(isGranted
                      ? word("SpaceGuard 现在可以完整扫描磁盘暴增目录与应用缓存。",
                             "SpaceGuard can now scan growing folders and app caches with full coverage.")
-                     : word("授权后才能扫描受保护目录、精准定位暴增文件夹并彻底清理应用缓存。",
-                            "Required to monitor protected folders, detect space bursts accurately, and clean all app caches."))
+                     : word("授权后即可完整扫描受保护目录、精准捕获暴增文件夹并彻底清理缓存。",
+                            "Required to monitor protected folders, catch space bursts, and clean all app caches."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -192,72 +208,73 @@ struct FDAFloatingGuideContentView: View {
 
     private var grantedSuccessView: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text(word("系统授权已生效，即将自动关闭此引导窗…", "Permission is active. Closing automatically…"))
-                    .font(.callout.weight(.medium))
+            FreshCard(padding: 13, cornerRadius: 12, tint: SpaceGuardTheme.healthyGreen) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(SpaceGuardTheme.healthyGreen)
+                    Text(word("系统授权已生效，即将自动关闭此引导窗…", "Permission is active. Closing automatically…"))
+                        .font(.callout.weight(.medium))
+                }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity)
-            .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
 
             HStack {
                 Spacer()
                 Button(word("开始使用 SpaceGuard", "Start Using SpaceGuard"), action: onDismiss)
                     .buttonStyle(.borderedProminent)
+                    .tint(SpaceGuardTheme.brandTeal)
             }
         }
     }
 
     private var draggableCardSection: some View {
-        HStack(spacing: 14) {
-            DraggableAppBundleIconView(appURL: appURL, iconSize: 58)
-                .frame(width: 58, height: 58)
-                .padding(8)
-                .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
-                        .foregroundStyle(Color.accentColor.opacity(0.65))
-                )
-                .help(word("按住图标直接拖入系统设置窗口", "Drag this icon directly into System Settings"))
+        FreshCard(padding: 14, cornerRadius: 14, tint: SpaceGuardTheme.brandTeal) {
+            HStack(spacing: 14) {
+                DraggableAppBundleIconView(appURL: appURL, iconSize: 56)
+                    .frame(width: 56, height: 56)
+                    .padding(9)
+                    .background(SpaceGuardTheme.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                            .foregroundStyle(SpaceGuardTheme.brandTeal.opacity(0.65))
+                    )
+                    .shadow(color: SpaceGuardTheme.brandTeal.opacity(0.14), radius: 6, x: 0, y: 2)
+                    .help(word("按住图标直接拖入系统设置窗口", "Drag this icon directly into System Settings"))
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Image(systemName: "hand.draw.fill")
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "hand.draw.fill")
+                            .font(.caption)
+                            .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        Text(word("按住左侧图标，拖入系统设置", "Drag icon into System Settings"))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text(word("点击下方打开系统设置后，本窗会保持置顶。直接拖进右侧列表即可；若列表中已有 SpaceGuard，直接打开开关。",
+                              "This panel floats on top when System Settings opens. Drag the icon into the list, or toggle SpaceGuard on."))
                         .font(.caption)
-                        .foregroundStyle(.tint)
-                    Text(word("按住左侧图标，直接拖进系统设置", "Drag this icon into System Settings"))
-                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(word("点击下方打开系统设置后，本窗口会保持置顶。直接把图标拖进右侧列表即可；若列表里已有 SpaceGuard，直接打开开关。",
-                          "This panel stays on top when System Settings opens. Drag the icon into the list, or toggle SpaceGuard on if it's already listed."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var stepsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            stepRow("1", word("点击「打开系统设置」直达完全磁盘访问权限", "Click \"Open System Settings\" to jump to Full Disk Access"))
+        VStack(alignment: .leading, spacing: 7) {
+            stepRow("1", word("点击「打开系统设置」直达完全磁盘访问权限", "Click \"Open Full Disk Access Settings\" below"))
             stepRow("2", word("将上方 SpaceGuard 图标拖入列表（或直接拨开开关）", "Drag the SpaceGuard icon into the list (or toggle it ON)"))
-            stepRow("3", word("若系统弹窗提示「退出并重新打开」，点击同意即可自动生效", "If macOS prompts \"Quit & Reopen\", accept to apply immediately"))
+            stepRow("3", word("若系统弹窗提示「退出并重新打开」，点击同意即可生效", "If macOS prompts \"Quit & Reopen\", accept to apply"))
         }
+        .padding(.horizontal, 2)
     }
 
     private func stepRow(_ number: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 9) {
             Text(number)
                 .font(.caption2.bold().monospacedDigit())
-                .frame(width: 18, height: 18)
-                .background(Color.accentColor.opacity(0.16), in: Circle())
-                .foregroundStyle(.tint)
+                .frame(width: 19, height: 19)
+                .background(SpaceGuardTheme.brandTeal.opacity(0.15), in: Circle())
+                .foregroundStyle(SpaceGuardTheme.brandTeal)
             Text(verbatim: text)
                 .font(.caption)
                 .foregroundStyle(.primary)
@@ -268,13 +285,15 @@ struct FDAFloatingGuideContentView: View {
     private var actionButtonsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button(action: onOpenSettings) {
-                HStack {
+                HStack(spacing: 6) {
                     Image(systemName: "gearshape.fill")
                     Text(word("打开系统设置（完全磁盘访问权限）", "Open Full Disk Access Settings"))
+                        .fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .tint(SpaceGuardTheme.brandTeal)
             .controlSize(.large)
 
             HStack(spacing: 8) {

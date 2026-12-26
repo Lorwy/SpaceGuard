@@ -1,0 +1,183 @@
+import SwiftUI
+
+/// SpaceGuard 1.0 清新视觉设计系统（原生 macOS 清透质感，自适应浅色/深色模式）。
+enum SpaceGuardTheme {
+    /// 主品牌清新薄荷青
+    static let brandTeal = Color(red: 0.06, green: 0.62, blue: 0.58)
+    /// 辅助晴空蓝
+    static let brandSky = Color(red: 0.14, green: 0.52, blue: 0.90)
+    /// 健康翠绿
+    static let healthyGreen = Color(red: 0.12, green: 0.68, blue: 0.45)
+    /// 提醒琥珀橙
+    static let warmAmber = Color(red: 0.92, green: 0.56, blue: 0.14)
+    /// 告警珊瑚红
+    static let alertCoral = Color(red: 0.88, green: 0.28, blue: 0.28)
+
+    /// 品牌渐变（用于主徽标、健康容量条与主按钮点缀）
+    static let brandGradient = LinearGradient(
+        colors: [brandTeal, brandSky],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    /// 低空间 / 告警渐变
+    static let warningGradient = LinearGradient(
+        colors: [warmAmber, alertCoral],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+
+    /// 清新页面底色：浅色模式下带极淡的云雾薄荷天光，深色模式保持沉静干净。
+    static var canvasBackground: some View {
+        ZStack {
+            Color(nsColor: .windowBackgroundColor)
+            LinearGradient(
+                colors: [
+                    brandTeal.opacity(0.055),
+                    brandSky.opacity(0.03),
+                    Color.clear
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    /// 卡片表面填充色
+    static let cardFill = Color(nsColor: .controlBackgroundColor)
+
+    /// 细腻描边
+    static let hairlineBorder = Color.primary.opacity(0.08)
+}
+
+/// 清新圆角悬浮卡片容器（替代生硬的原生 GroupBox）。
+struct FreshCard<Content: View>: View {
+    var padding: CGFloat = 16
+    var cornerRadius: CGFloat = 14
+    var tint: Color? = nil
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(SpaceGuardTheme.cardFill)
+                    if let tint {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(tint.opacity(0.055))
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(
+                        tint?.opacity(0.28) ?? SpaceGuardTheme.hairlineBorder,
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.035), radius: 8, x: 0, y: 2)
+    }
+}
+
+/// 柔和方圆形图标徽章（Squircle Icon Badge）。
+struct FreshIconBadge: View {
+    let systemName: String
+    var color: Color = SpaceGuardTheme.brandTeal
+    var size: CGFloat = 34
+    var iconSize: CGFloat = 16
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(
+                color.opacity(0.13),
+                in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            )
+    }
+}
+
+/// 胶囊状态标签。
+struct FreshPillBadge: View {
+    let title: String
+    var color: Color = SpaceGuardTheme.brandTeal
+    var systemImage: String? = nil
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            Text(verbatim: title)
+                .font(.caption2.weight(.semibold))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.13), in: Capsule())
+        .foregroundStyle(color)
+    }
+}
+
+/// 清新渐变容量进度条（支持健康青蓝与低空间珊瑚橙自动切换）。
+struct FreshCapacityBar: View {
+    let ratio: Double
+    let isWarning: Bool
+    var height: CGFloat = 10
+
+    private var clampedRatio: Double {
+        min(max(ratio, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.07))
+                Capsule()
+                    .fill(isWarning ? SpaceGuardTheme.warningGradient : SpaceGuardTheme.brandGradient)
+                    .frame(width: max(clampedRatio > 0 ? height : 0, proxy.size.width * clampedRatio))
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// 清新数字指标小卡片。
+struct FreshMetricTile: View {
+    let title: String
+    let value: String
+    var accent: Color = .primary
+    var systemImage: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(verbatim: title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(verbatim: value)
+                .font(.system(.title3, design: .rounded, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.primary.opacity(0.03),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+    }
+}

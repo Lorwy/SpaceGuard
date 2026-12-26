@@ -64,13 +64,15 @@ struct MainWindowView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(SpaceGuardTheme.canvasBackground)
         }
+        .tint(SpaceGuardTheme.brandTeal)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     shellState.isShowingSettings = true
                 } label: {
-                    Label(localization.text("settings.button.open"), systemImage: "gearshape")
+                    Label(localization.text("settings.button.open"), systemImage: "slider.horizontal.3")
                 }
             }
         }

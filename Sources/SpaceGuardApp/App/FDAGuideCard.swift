@@ -1,7 +1,7 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// Full Disk Access 透明引导卡片：支持实时状态检测、一键呼出置顶可拖拽浮窗及直达系统设置。
+/// Full Disk Access 透明引导卡片：未授权时提供清晰置顶引导入口，已授权后收敛为清爽的翠绿单行徽章卡。
 struct FDAGuideCard: View {
     let fdaChecker: FDAChecker
     let localization: LocalizationController
@@ -16,78 +16,78 @@ struct FDAGuideCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: isAuthorizationGranted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    .font(.title3)
-                    .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
+        FreshCard(
+            padding: 15,
+            cornerRadius: 14,
+            tint: isAuthorizationGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 11) {
+                    FreshIconBadge(
+                        systemName: isAuthorizationGranted ? "checkmark.shield.fill" : "lock.shield.fill",
+                        color: isAuthorizationGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber,
+                        size: 36,
+                        iconSize: 17
+                    )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(localization.text("fda.guide.title"))
-                        .font(.headline)
-
-                    HStack(spacing: 6) {
-                        Text("\(localization.text("fda.status.label")):")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(localization.text(fdaChecker.statusTitleKey))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(isAuthorizationGranted ? Color.green : Color.orange)
-                    }
-                }
-
-                Spacer()
-
-                Button(localization.text("fda.action.recheck")) {
-                    fdaChecker.refresh()
-                }
-                .buttonStyle(.bordered)
-            }
-
-            if isAuthorizationGranted {
-                Text(isEnglish
-                     ? "Full Disk Access is active. SpaceGuard can scan protected system/user directories for burst radar and deep cache cleanup."
-                     : "已获得系统完全磁盘访问权限。暴增雷达与软件彻底卸载均可完整扫描受保护目录与缓存。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(isEnglish
-                     ? "Without Full Disk Access, macOS hides protected app caches and system folders. Open the floating guide to drag SpaceGuard directly into System Settings."
-                     : "未开启完全磁盘访问权限时，macOS 会拦截部分应用缓存与目录扫描。点击下方弹出置顶引导窗，直接把 SpaceGuard 图标拖进系统设置即可。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 10) {
-                    if let onPresentFloatingGuide {
-                        Button(action: onPresentFloatingGuide) {
-                            Label(
-                                isEnglish ? "Open Floating Guide (Drag Icon)…" : "弹出悬浮引导（支持拖图标）…",
-                                systemImage: "hand.draw.fill"
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text(localization.text("fda.guide.title"))
+                                .font(.headline)
+                            FreshPillBadge(
+                                title: localization.text(fdaChecker.statusTitleKey),
+                                color: isAuthorizationGranted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
                             )
                         }
-                        .buttonStyle(.borderedProminent)
+                        Text(isAuthorizationGranted
+                             ? (isEnglish
+                                ? "Full access active for burst radar and deep app cache cleanup."
+                                : "已完整解锁磁盘暴增扫描与应用深层缓存清理。")
+                             : (isEnglish
+                                ? "Open the floating guide and drag SpaceGuard into System Settings."
+                                : "未授权时部分应用缓存与目录不可见，可呼出悬浮窗直接拖入图标授权。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
+                    Spacer()
+
                     Button {
-                        fdaChecker.openSystemSettings()
+                        fdaChecker.refresh()
                     } label: {
-                        Label(
-                            localization.text("fda.action.open_settings"),
-                            systemImage: "gearshape.fill"
-                        )
+                        Label(localization.text("fda.action.recheck"), systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if !isAuthorizationGranted {
+                    HStack(spacing: 10) {
+                        if let onPresentFloatingGuide {
+                            Button(action: onPresentFloatingGuide) {
+                                Label(
+                                    isEnglish ? "Open Floating Guide (Drag Icon)…" : "弹出悬浮引导（支持拖图标）…",
+                                    systemImage: "hand.draw.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(SpaceGuardTheme.brandTeal)
+                            .controlSize(.regular)
+                        }
+
+                        Button {
+                            fdaChecker.openSystemSettings()
+                        } label: {
+                            Label(
+                                localization.text("fda.action.open_settings"),
+                                systemImage: "gearshape"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                    }
                 }
             }
         }
-        .padding(16)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(
-                    isAuthorizationGranted ? Color.green.opacity(0.4) : Color.orange.opacity(0.45),
-                    lineWidth: 1
-                )
-        )
     }
 }

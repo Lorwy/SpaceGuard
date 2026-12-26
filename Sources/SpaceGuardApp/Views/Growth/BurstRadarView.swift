@@ -33,16 +33,15 @@ struct BurstRadarView: View {
                 pendingDepthChangeBanner
             }
             if case let .failed(message) = session.phase {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(verbatim: message)
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                FreshCard(padding: 12, cornerRadius: 12, tint: SpaceGuardTheme.warmAmber) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                        Text(verbatim: message)
+                            .font(.callout)
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                    }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
             statusOverviewCard
             if !session.hotDirectories.isEmpty, session.isRunning {
@@ -51,7 +50,7 @@ struct BurstRadarView: View {
             sectionPicker
             listContent
         }
-        .padding(18)
+        .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             session.ensureDefaultVolumeSelected()
@@ -64,25 +63,42 @@ struct BurstRadarView: View {
     }
 
     private var headerSection: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 12) {
+            FreshIconBadge(
+                systemName: "waveform.path.ecg",
+                color: SpaceGuardTheme.brandSky,
+                size: 38,
+                iconSize: 18
+            )
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(word("暴增目录雷达监控", "Burst Directory Radar"))
-                        .font(.title2.bold())
+                        .font(.system(.title2, design: .rounded, weight: .bold))
                     statusBadge
                 }
-                Text(word("持续监控本地卷根目录下沉最多 \(session.preferences.maxDepth) 层的空间暴增目录（超出层级的增长自动归并到第 \(session.preferences.maxDepth) 层）。",
+                Text(word("持续监控本地卷根目录下沉最多 \(session.preferences.maxDepth) 层的空间暴增目录（更深层变化自动归并至第 \(session.preferences.maxDepth) 层）。",
                           "Continuously tracks rapidly growing folders up to \(session.preferences.maxDepth) levels deep from the volume root."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             Spacer()
             HStack(spacing: 6) {
-                infoPill(word("最大深度：\(session.preferences.maxDepth) 层", "Depth: \(session.preferences.maxDepth)"))
-                infoPill(word("暴增阈值：\(session.preferences.burstThresholdMB) MB", "Threshold: \(session.preferences.burstThresholdMB) MB"))
-                Button(word("修改设置…", "Settings…"), action: onOpenSettings)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                FreshPillBadge(
+                    title: word("深度 ≤\(session.preferences.maxDepth) 层", "Depth ≤\(session.preferences.maxDepth)"),
+                    color: SpaceGuardTheme.brandTeal
+                )
+                FreshPillBadge(
+                    title: word("阈值 \(session.preferences.burstThresholdMB) MB", "Alert \(session.preferences.burstThresholdMB) MB"),
+                    color: SpaceGuardTheme.brandSky
+                )
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Label(word("设置", "Settings"), systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
     }
@@ -93,115 +109,123 @@ struct BurstRadarView: View {
             case .idle:
                 return (word("未启动", "Idle"), .secondary)
             case .buildingBaseline:
-                return (word("建立基线中", "Baselining"), .blue)
+                return (word("建立基线中", "Baselining"), SpaceGuardTheme.brandSky)
             case .monitoring:
-                return (word("监控中", "Monitoring"), .green)
+                return (word("监控中", "Monitoring"), SpaceGuardTheme.healthyGreen)
             case .scanningDelta:
-                return (word("复扫对比中", "Scanning"), .blue)
+                return (word("复扫对比中", "Scanning"), SpaceGuardTheme.brandSky)
             case .paused:
-                return (word("已暂停", "Paused"), .orange)
+                return (word("已暂停", "Paused"), SpaceGuardTheme.warmAmber)
             case .failed:
-                return (word("异常", "Error"), .red)
+                return (word("异常", "Error"), SpaceGuardTheme.alertCoral)
             }
         }()
-        return Text(verbatim: title)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.16), in: Capsule())
-            .foregroundStyle(color)
-    }
-
-    private func infoPill(_ title: String) -> some View {
-        Text(verbatim: title)
-            .font(.caption.monospacedDigit())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.4), in: Capsule())
+        return FreshPillBadge(title: title, color: color)
     }
 
     private var controlBar: some View {
-        HStack(spacing: 10) {
-            Menu {
-                Button(word("启动盘 · 数据卷 (/)", "Startup · Data (/)")) {
-                    session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+        FreshCard(padding: 12, cornerRadius: 12) {
+            HStack(spacing: 10) {
+                Menu {
+                    Button(word("启动盘 · 数据卷 (/)", "Startup · Data (/)")) {
+                        session.chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+                    }
+                    Button(word("选择其他已挂载卷…", "Choose Another Volume…")) {
+                        selectVolumeRoot()
+                    }
+                } label: {
+                    Label(session.targetDisplayLabel, systemImage: "internaldrive.fill")
+                        .lineLimit(1)
                 }
-                Button(word("选择其他已挂载卷…", "Choose Another Volume…")) {
-                    selectVolumeRoot()
-                }
-            } label: {
-                Label(session.targetDisplayLabel, systemImage: "internaldrive")
-                    .lineLimit(1)
-            }
-            .disabled(session.isRunning || openPanel != nil)
+                .menuStyle(.borderedButton)
+                .disabled(session.isRunning || openPanel != nil)
 
-            if !session.isRunning {
-                Button(word("开始雷达监控", "Start Radar")) {
-                    fdaChecker.refresh()
-                    session.start()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(session.target == nil)
-            } else {
-                if session.phase == .paused {
-                    Button(word("继续监控", "Resume")) {
-                        session.resume()
+                if !session.isRunning {
+                    Button {
+                        fdaChecker.refresh()
+                        session.start()
+                    } label: {
+                        Label(word("开始雷达监控", "Start Radar"), systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(SpaceGuardTheme.brandTeal)
+                    .disabled(session.target == nil)
                 } else {
-                    Button(word("立即复扫", "Scan Now")) {
-                        session.rescanNow()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(session.isBusyScanning)
-
-                    Button(word("暂停", "Pause")) {
-                        session.pause()
-                    }
-                }
-
-                Button(word("停止监控", "Stop")) {
-                    session.stop()
-                }
-            }
-
-            Spacer()
-
-            if fdaChecker.status != .granted {
-                Button(word("开启完全磁盘访问权限…", "Enable Full Disk Access…")) {
-                    if let onPresentFDAGuide {
-                        onPresentFDAGuide()
+                    if session.phase == .paused {
+                        Button {
+                            session.resume()
+                        } label: {
+                            Label(word("继续监控", "Resume"), systemImage: "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
                     } else {
-                        fdaChecker.openSystemSettings()
+                        Button {
+                            session.rescanNow()
+                        } label: {
+                            Label(word("立即复扫", "Scan Now"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
+                        .disabled(session.isBusyScanning)
+
+                        Button {
+                            session.pause()
+                        } label: {
+                            Label(word("暂停", "Pause"), systemImage: "pause.fill")
+                        }
+                        .buttonStyle(.bordered)
                     }
+
+                    Button(word("停止监控", "Stop")) {
+                        session.stop()
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .controlSize(.small)
+
+                Spacer()
+
+                if fdaChecker.status != .granted {
+                    Button {
+                        if let onPresentFDAGuide {
+                            onPresentFDAGuide()
+                        } else {
+                            fdaChecker.openSystemSettings()
+                        }
+                    } label: {
+                        Label(word("开启完全磁盘访问权限…", "Enable Full Disk Access…"), systemImage: "lock.shield")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SpaceGuardTheme.warmAmber)
+                    .controlSize(.small)
+                }
             }
         }
     }
 
     private var pendingDepthChangeBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .foregroundStyle(.orange)
-            Text(word("设置中的监控深度已修改为 \(session.preferences.maxDepth) 层（当前基线为 \(session.activeDepth) 层）。",
-                      "Max depth changed to \(session.preferences.maxDepth) in Settings (active baseline is \(session.activeDepth))."))
-                .font(.caption)
-            Spacer()
-            Button(word("按新层级重建基线", "Rebuild Baseline")) {
-                session.restartWithUpdatedDepth()
+        FreshCard(padding: 11, cornerRadius: 12, tint: SpaceGuardTheme.warmAmber) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(SpaceGuardTheme.warmAmber)
+                Text(word("设置中的监控深度已修改为 \(session.preferences.maxDepth) 层（当前基线为 \(session.activeDepth) 层）。",
+                          "Max depth changed to \(session.preferences.maxDepth) in Settings (active baseline is \(session.activeDepth))."))
+                    .font(.caption)
+                Spacer()
+                Button(word("按新层级重建基线", "Rebuild Baseline")) {
+                    session.restartWithUpdatedDepth()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(SpaceGuardTheme.brandTeal)
             }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
         }
-        .padding(10)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var statusOverviewCard: some View {
-        HStack(spacing: 18) {
+        FreshCard(padding: 13, cornerRadius: 13) {
             if session.isBusyScanning {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(session.phase == .buildingBaseline
@@ -212,62 +236,62 @@ struct BurstRadarView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
                 }
             } else if let summary = session.summary {
-                metricBlock(
-                    title: word("卷根净变化", "Volume Net Delta"),
-                    value: formatDelta(summary.rootNetBytes),
-                    tint: summary.rootNetBytes >= session.preferences.burstThresholdBytes ? .red : .primary
-                )
-                Divider().frame(height: 30)
-                metricBlock(
-                    title: word("暴增告警目录", "Burst Alerts"),
-                    value: "\(summary.burstAlerts.count)",
-                    tint: summary.burstAlerts.isEmpty ? .primary : .red
-                )
-                Divider().frame(height: 30)
-                metricBlock(
-                    title: word("增长/新增目录", "Growing / New"),
-                    value: "\(summary.items.count)",
-                    tint: .primary
-                )
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(word("基线：\(summary.baselineAt.formatted(date: .omitted, time: .standard))",
-                              "Baseline: \(summary.baselineAt.formatted(date: .omitted, time: .standard))"))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text(word("最近复扫：\(summary.latestAt.formatted(date: .omitted, time: .standard))",
-                              "Latest: \(summary.latestAt.formatted(date: .omitted, time: .standard))"))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    if session.pendingChangeDetected {
-                        Text(word("检测到磁盘写入，即将自动复扫…", "Disk writes detected; rescan queued…"))
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        FreshMetricTile(
+                            title: word("卷根净变化", "Volume Net Delta"),
+                            value: formatDelta(summary.rootNetBytes),
+                            accent: summary.rootNetBytes >= session.preferences.burstThresholdBytes
+                                ? SpaceGuardTheme.alertCoral
+                                : .primary
+                        )
+                        FreshMetricTile(
+                            title: word("暴增告警目录", "Burst Alerts"),
+                            value: "\(summary.burstAlerts.count)",
+                            accent: summary.burstAlerts.isEmpty ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral
+                        )
+                        FreshMetricTile(
+                            title: word("增长 / 新增目录", "Growing / New"),
+                            value: "\(summary.items.count)",
+                            accent: SpaceGuardTheme.brandSky
+                        )
                     }
+                    HStack(spacing: 14) {
+                        Label(
+                            word("基线 \(summary.baselineAt.formatted(date: .omitted, time: .standard))",
+                                 "Baseline \(summary.baselineAt.formatted(date: .omitted, time: .standard))"),
+                            systemImage: "clock"
+                        )
+                        Label(
+                            word("最近复扫 \(summary.latestAt.formatted(date: .omitted, time: .standard))",
+                                 "Latest \(summary.latestAt.formatted(date: .omitted, time: .standard))"),
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                        Spacer()
+                        if session.pendingChangeDetected {
+                            FreshPillBadge(
+                                title: word("检测到写入，即将自动复扫…", "Writes detected; rescan queued…"),
+                                color: SpaceGuardTheme.warmAmber
+                            )
+                        }
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 }
             } else {
-                Text(word("点击「开始雷达监控」建立前 \(session.preferences.maxDepth) 层空间基线，随后自动捕获暴增目录。",
-                          "Click Start Radar to capture a \(session.preferences.maxDepth)-level baseline and detect rapidly growing folders."))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Spacer()
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                    Text(word("点击「开始雷达监控」建立前 \(session.preferences.maxDepth) 层空间基线，随后自动捕获暴增目录。",
+                              "Click Start Radar to capture a \(session.preferences.maxDepth)-level baseline and detect rapidly growing folders."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
             }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.26), in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func metricBlock(title: String, value: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(verbatim: value)
-                .font(.title3.bold().monospacedDigit())
-                .foregroundStyle(tint)
         }
     }
 
@@ -282,7 +306,7 @@ struct BurstRadarView: View {
                     ForEach(session.hotDirectories.prefix(6)) { hot in
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(Color.orange)
+                                .fill(SpaceGuardTheme.warmAmber)
                                 .frame(width: 6, height: 6)
                             Text(verbatim: hot.displayPath)
                                 .font(.caption.monospaced())
@@ -291,9 +315,10 @@ struct BurstRadarView: View {
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.1), in: Capsule())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SpaceGuardTheme.warmAmber.opacity(0.11), in: Capsule())
+                        .overlay(Capsule().stroke(SpaceGuardTheme.warmAmber.opacity(0.24), lineWidth: 1))
                         .help(hot.displayPath)
                     }
                 }
@@ -318,20 +343,24 @@ struct BurstRadarView: View {
                     session.clearAlertTimeline()
                 }
                 .controlSize(.small)
+                .buttonStyle(.bordered)
             }
         }
     }
 
     @ViewBuilder
     private var listContent: some View {
-        switch selectedSection {
-        case .growth:
-            growthListView
-        case .alerts:
-            alertsTimelineView
-        case .topUsage:
-            topUsageListView
+        FreshCard(padding: 0, cornerRadius: 14) {
+            switch selectedSection {
+            case .growth:
+                growthListView
+            case .alerts:
+                alertsTimelineView
+            case .topUsage:
+                topUsageListView
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder
@@ -339,18 +368,22 @@ struct BurstRadarView: View {
         if let summary = session.summary {
             if summary.items.isEmpty {
                 emptyListView(
+                    icon: "checkmark.circle",
                     title: word("暂未发现净增长或新出现的目录", "No growing or new directories detected yet"),
                     subtitle: word("写入文件后雷达会在防抖结束自动复扫对比，你也可以点击「立即复扫」。",
                                    "Changes will be compared automatically after writes settle, or click Scan Now.")
                 )
             } else {
                 List(summary.items) { item in
-                    HStack(spacing: 10) {
-                        Image(systemName: item.isBurstAlert ? "flame.fill" : (item.isDirectory ? "folder.fill" : "doc.fill"))
-                            .foregroundStyle(item.isBurstAlert ? .red : .accentColor)
-                            .frame(width: 18)
+                    HStack(spacing: 11) {
+                        FreshIconBadge(
+                            systemName: item.isBurstAlert ? "flame.fill" : (item.isDirectory ? "folder.fill" : "doc.fill"),
+                            color: item.isBurstAlert ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky,
+                            size: 30,
+                            iconSize: 13
+                        )
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(verbatim: item.displayPath)
                                     .font(.callout.monospaced())
@@ -359,20 +392,10 @@ struct BurstRadarView: View {
                                     .help(item.displayPath)
                                 depthTag(item.depth)
                                 if item.isBurstAlert {
-                                    Text(word("暴增", "BURST"))
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.red.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.red)
+                                    FreshPillBadge(title: word("暴增", "BURST"), color: SpaceGuardTheme.alertCoral)
                                 }
                                 if item.isNewDirectory {
-                                    Text(word("新出现", "NEW"))
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.blue.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(.blue)
+                                    FreshPillBadge(title: word("新出现", "NEW"), color: SpaceGuardTheme.brandSky)
                                 }
                             }
                             Text(word("当前占用：\(formatBytes(item.currentBytes))", "Current: \(formatBytes(item.currentBytes))"))
@@ -383,17 +406,20 @@ struct BurstRadarView: View {
                         Spacer()
 
                         Text(verbatim: item.isNewDirectory ? formatBytes(item.deltaBytes) : formatDelta(item.deltaBytes))
-                            .font(.callout.bold().monospacedDigit())
-                            .foregroundStyle(item.isBurstAlert ? .red : .primary)
+                            .font(.system(.callout, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : .primary)
 
                         rowUtilityButtons(displayPath: item.displayPath)
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: true))
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
         } else {
             emptyListView(
+                icon: "waveform.path.ecg",
                 title: word("雷达尚未启动", "Radar is not running"),
                 subtitle: word("点击上方「开始雷达监控」后，这里将按增长量降序实时展示前 \(session.preferences.maxDepth) 层的暴增目录。",
                                "Click Start Radar above to monitor growing folders up to \(session.preferences.maxDepth) levels deep.")
@@ -405,15 +431,20 @@ struct BurstRadarView: View {
     private var alertsTimelineView: some View {
         if session.alertTimeline.isEmpty {
             emptyListView(
+                icon: "bell.slash",
                 title: word("本次监控尚未触发暴增告警", "No burst alerts triggered in this session"),
                 subtitle: word("当任意 ≤\(session.preferences.maxDepth) 层目录净增长达到 \(session.preferences.burstThresholdMB) MB 时会自动记录在此。",
                                "Any folder within \(session.preferences.maxDepth) levels growing by at least \(session.preferences.burstThresholdMB) MB will be logged here.")
             )
         } else {
             List(session.alertTimeline) { record in
-                HStack(spacing: 10) {
-                    Image(systemName: "flame.fill")
-                        .foregroundStyle(.red)
+                HStack(spacing: 11) {
+                    FreshIconBadge(
+                        systemName: "flame.fill",
+                        color: SpaceGuardTheme.alertCoral,
+                        size: 30,
+                        iconSize: 13
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: record.displayPath)
@@ -429,12 +460,15 @@ struct BurstRadarView: View {
                     }
                     Spacer()
                     Text(verbatim: record.isNewDirectory ? formatBytes(record.deltaBytes) : formatDelta(record.deltaBytes))
-                        .font(.callout.bold().monospacedDigit())
-                        .foregroundStyle(.red)
+                        .font(.system(.callout, design: .rounded, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(SpaceGuardTheme.alertCoral)
                     rowUtilityButtons(displayPath: record.displayPath)
                 }
+                .padding(.vertical, 4)
             }
-            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
         }
     }
 
@@ -442,9 +476,13 @@ struct BurstRadarView: View {
     private var topUsageListView: some View {
         if let summary = session.summary, !summary.topUsage.isEmpty {
             List(summary.topUsage) { row in
-                HStack(spacing: 10) {
-                    Image(systemName: row.isDirectory ? "folder" : "doc")
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 11) {
+                    FreshIconBadge(
+                        systemName: row.isDirectory ? "folder.fill" : "doc.fill",
+                        color: SpaceGuardTheme.brandTeal,
+                        size: 28,
+                        iconSize: 12
+                    )
                     Text(verbatim: row.displayPath)
                         .font(.callout.monospaced())
                         .lineLimit(1)
@@ -453,13 +491,16 @@ struct BurstRadarView: View {
                     depthTag(row.depth)
                     Spacer()
                     Text(verbatim: formatBytes(row.observedBytes))
-                        .font(.callout.monospacedDigit())
+                        .font(.callout.monospacedDigit().weight(.medium))
                     rowUtilityButtons(displayPath: row.displayPath)
                 }
+                .padding(.vertical, 3)
             }
-            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
         } else {
             emptyListView(
+                icon: "folder.badge.questionmark",
                 title: word("暂无目录占用快照", "No directory usage snapshot yet"),
                 subtitle: word("启动雷达监控后，将展示根目录下沉最多 \(session.preferences.maxDepth) 层的大目录排行。",
                                "Start radar monitoring to view top directories up to \(session.preferences.maxDepth) levels deep.")
@@ -469,21 +510,23 @@ struct BurstRadarView: View {
 
     private func depthTag(_ depth: Int) -> some View {
         Text("L\(depth)")
-            .font(.caption2.monospacedDigit())
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .foregroundStyle(.secondary)
     }
 
     private func rowUtilityButtons(displayPath: String) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: displayPath)])
             } label: {
                 Image(systemName: "folder")
+                    .font(.caption)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
             .help(word("在访达中显示", "Reveal in Finder"))
 
             Button {
@@ -491,24 +534,33 @@ struct BurstRadarView: View {
                 NSPasteboard.general.setString(displayPath, forType: .string)
             } label: {
                 Image(systemName: "doc.on.doc")
+                    .font(.caption)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
             .help(word("复制路径", "Copy Path"))
         }
     }
 
-    private func emptyListView(title: String, subtitle: String) -> some View {
-        VStack(alignment: .center, spacing: 6) {
+    private func emptyListView(icon: String, title: String, subtitle: String) -> some View {
+        VStack(alignment: .center, spacing: 10) {
             Spacer()
+            FreshIconBadge(
+                systemName: icon,
+                color: SpaceGuardTheme.brandTeal,
+                size: 46,
+                iconSize: 22
+            )
             Text(verbatim: title)
                 .font(.headline)
             Text(verbatim: subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 420)
             Spacer()
         }
+        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 

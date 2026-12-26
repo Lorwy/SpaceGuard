@@ -152,7 +152,7 @@ struct OverviewPage: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 16) {
                     headerSection
                     volumeCapacityCard
                     if let burstRadar {
@@ -164,7 +164,7 @@ struct OverviewPage: View {
                         onPresentFloatingGuide: onPresentFDAGuide
                     )
                 }
-                .padding(20)
+                .padding(22)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
@@ -177,12 +177,18 @@ struct OverviewPage: View {
 
     private var headerSection: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(isEnglish ? "SpaceGuard 1.0 Overview" : "SpaceGuard 1.0 总览")
-                    .font(.title2.bold())
+            FreshIconBadge(
+                systemName: "sparkles",
+                color: SpaceGuardTheme.brandTeal,
+                size: 40,
+                iconSize: 19
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isEnglish ? "SpaceGuard Overview" : "SpaceGuard 总览")
+                    .font(.system(.title2, design: .rounded, weight: .bold))
                 Text(isEnglish
-                     ? "Real-time disk capacity, 5-level burst directory radar, and complete app uninstaller."
-                     : "本机实时磁盘容量、根目录 ≤5 层暴增目录雷达与软件彻底卸载。")
+                     ? "Real-time disk capacity, 5-level burst radar, and complete app uninstaller."
+                     : "本机实时磁盘容量、根目录 ≤5 层暴增雷达与软件彻底卸载。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -191,136 +197,187 @@ struct OverviewPage: View {
     }
 
     private func burstRadarOverviewCard(_ radar: BurstRadarMonitorSession) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label(
-                        isEnglish ? "Burst Directory Radar" : "暴增目录雷达监控",
-                        systemImage: "waveform.path.ecg"
+        let hasAlerts = !(radar.summary?.burstAlerts.isEmpty ?? true)
+        return FreshCard(
+            padding: 16,
+            cornerRadius: 14,
+            tint: hasAlerts ? SpaceGuardTheme.alertCoral : (radar.isRunning ? SpaceGuardTheme.brandTeal : nil)
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    FreshIconBadge(
+                        systemName: "waveform.path.ecg",
+                        color: hasAlerts ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky,
+                        size: 34,
+                        iconSize: 16
                     )
-                    .font(.headline)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Burst Directory Radar" : "暴增目录雷达监控")
+                            .font(.headline)
+                        Text(isEnglish
+                             ? "Up to \(radar.preferences.maxDepth) levels · Alert ≥ \(radar.preferences.burstThresholdMB) MB"
+                             : "根目录最多 \(radar.preferences.maxDepth) 层 · 暴增阈值 \(radar.preferences.burstThresholdMB) MB")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Text(isEnglish
-                         ? "Depth ≤\(radar.preferences.maxDepth) · Alert ≥\(radar.preferences.burstThresholdMB) MB"
-                         : "最多 \(radar.preferences.maxDepth) 层 · 阈值 \(radar.preferences.burstThresholdMB) MB")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    FreshPillBadge(
+                        title: radar.isRunning
+                            ? (radar.phase == .paused ? (isEnglish ? "Paused" : "已暂停") : (isEnglish ? "Active" : "运行中"))
+                            : (isEnglish ? "Idle" : "未启动"),
+                        color: radar.isRunning
+                            ? (radar.phase == .paused ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.healthyGreen)
+                            : .secondary
+                    )
                 }
 
                 if radar.isRunning, let summary = radar.summary {
-                    HStack(spacing: 16) {
-                        Text(isEnglish
-                             ? "Volume net delta: \(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))"
-                             : "卷根净变化：\(GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes))")
-                            .font(.callout.bold().monospacedDigit())
-                        if !summary.burstAlerts.isEmpty {
-                            Text(isEnglish ? "\(summary.burstAlerts.count) burst alert(s)" : "\(summary.burstAlerts.count) 个暴增告警")
-                                .font(.caption.bold())
-                                .foregroundStyle(.red)
-                        }
+                    HStack(spacing: 10) {
+                        FreshMetricTile(
+                            title: isEnglish ? "Volume Net Delta" : "卷根净变化",
+                            value: GrowthDiffViewModel.formatDeltaBytes(summary.rootNetBytes),
+                            accent: summary.rootNetBytes >= radar.preferences.burstThresholdBytes ? SpaceGuardTheme.alertCoral : .primary
+                        )
+                        FreshMetricTile(
+                            title: isEnglish ? "Burst Alerts" : "暴增告警",
+                            value: "\(summary.burstAlerts.count)",
+                            accent: summary.burstAlerts.isEmpty ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral
+                        )
                     }
 
                     if !summary.topThreeGrowing.isEmpty {
-                        ForEach(summary.topThreeGrowing) { item in
-                            HStack {
-                                Image(systemName: item.isBurstAlert ? "flame.fill" : "folder")
-                                    .foregroundStyle(item.isBurstAlert ? .red : .secondary)
-                                Text(verbatim: item.displayPath)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
-                                    .font(.caption.monospacedDigit().bold())
-                                    .foregroundStyle(item.isBurstAlert ? .red : .primary)
+                        VStack(spacing: 6) {
+                            ForEach(summary.topThreeGrowing) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.isBurstAlert ? "flame.fill" : "folder.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandSky)
+                                    Text(verbatim: item.displayPath)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Text(verbatim: GrowthDiffViewModel.formatDeltaBytes(item.deltaBytes))
+                                        .font(.caption.monospacedDigit().bold())
+                                        .foregroundStyle(item.isBurstAlert ? SpaceGuardTheme.alertCoral : .primary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Color.primary.opacity(0.03),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
                             }
                         }
                     }
                 } else {
                     Text(isEnglish
-                         ? "Radar is idle. Start monitoring to detect rapidly growing folders up to \(radar.preferences.maxDepth) levels deep."
-                         : "雷达尚未启动。开启监控后将实时追踪根目录下沉最多 \(radar.preferences.maxDepth) 层的暴增目录。")
-                        .font(.caption)
+                         ? "Start monitoring to continuously catch rapidly growing folders up to \(radar.preferences.maxDepth) levels deep."
+                         : "一键开启即可实时监测根目录下沉最多 \(radar.preferences.maxDepth) 层的空间暴增目录。")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 8) {
                     if !radar.isRunning {
-                        Button(isEnglish ? "Start Radar" : "开始雷达监控") {
+                        Button {
                             radar.start()
+                        } label: {
+                            Label(isEnglish ? "Start Radar" : "开始雷达监控", systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
                         .controlSize(.small)
                     } else if radar.phase == .paused {
-                        Button(isEnglish ? "Resume" : "继续监控") {
+                        Button {
                             radar.resume()
+                        } label: {
+                            Label(isEnglish ? "Resume" : "继续监控", systemImage: "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(SpaceGuardTheme.brandTeal)
                         .controlSize(.small)
                     } else {
-                        Button(isEnglish ? "Pause" : "暂停") {
+                        Button {
                             radar.pause()
+                        } label: {
+                            Label(isEnglish ? "Pause" : "暂停", systemImage: "pause.fill")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    Button(isEnglish ? "Open Burst Radar" : "打开暴增雷达") {
+                    Button(isEnglish ? "Open Burst Radar" : "进入暴增雷达") {
                         onGuideNavigate(.growth)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
-            .padding(6)
         }
     }
 
     private var volumeCapacityCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label(
-                        isEnglish ? "Local System Volume (/)" : "本机系统卷实时容量 (/)",
-                        systemImage: "internaldrive"
+        FreshCard(padding: 16, cornerRadius: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    FreshIconBadge(
+                        systemName: "internaldrive.fill",
+                        color: (capacitySummary?.isLowSpaceWarning ?? false) ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.brandTeal,
+                        size: 34,
+                        iconSize: 16
                     )
-                    .font(.headline)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isEnglish ? "Local System Volume (/)" : "本机系统卷实时容量")
+                            .font(.headline)
+                        if let capacity = capacitySummary {
+                            let pct = Int((capacity.usedRatio * 100).rounded())
+                            Text(isEnglish ? "\(pct)% used on startup disk" : "启动盘已使用 \(pct)%")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
-                    Button(isEnglish ? "Refresh Volume" : "刷新卷容量") {
+                    Button {
                         onUpdateCapacitySummary(readVolumeCapacity())
+                    } label: {
+                        Label(isEnglish ? "Refresh" : "刷新", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
                 if let capacity = capacitySummary {
-                    ProgressView(value: capacity.usedRatio)
-                        .tint(capacity.isLowSpaceWarning ? .orange : .accentColor)
+                    FreshCapacityBar(
+                        ratio: capacity.usedRatio,
+                        isWarning: capacity.isLowSpaceWarning,
+                        height: 11
+                    )
 
-                    HStack(spacing: 20) {
-                        capacityMetric(
+                    HStack(spacing: 10) {
+                        FreshMetricTile(
                             title: isEnglish ? "Total" : "总容量",
-                            bytes: capacity.totalBytes
+                            value: ByteCountFormatter.string(fromByteCount: Int64(clamping: capacity.totalBytes), countStyle: .file)
                         )
-                        capacityMetric(
+                        FreshMetricTile(
                             title: isEnglish ? "Used" : "已用空间",
-                            bytes: capacity.usedBytes
+                            value: ByteCountFormatter.string(fromByteCount: Int64(clamping: capacity.usedBytes), countStyle: .file)
                         )
-                        capacityMetric(
-                            title: isEnglish ? "Available" : "可用空间",
-                            bytes: capacity.availableBytes
+                        FreshMetricTile(
+                            title: isEnglish ? "Available" : "剩余可用",
+                            value: ByteCountFormatter.string(fromByteCount: Int64(clamping: capacity.availableBytes), countStyle: .file),
+                            accent: capacity.isLowSpaceWarning ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.healthyGreen
                         )
                     }
                 } else {
                     Text(
                         isEnglish
-                            ? "System volume capacity has not been loaded yet. Click Refresh Volume to read real disk usage."
-                            : "尚未读取本机系统卷容量，点击「刷新卷容量」获取真实磁盘占用。"
+                            ? "Click Refresh to read real local disk capacity."
+                            : "点击「刷新」获取本机真实磁盘容量。"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
             }
-            .padding(6)
         }
     }
 

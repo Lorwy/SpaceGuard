@@ -57,18 +57,27 @@ struct MenuBarSentinelView: View {
     }
 
     private var headerSection: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(SpaceGuardTheme.brandGradient)
+                    .frame(width: 28, height: 28)
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 1) {
                 Text(localization.text("menubar.title"))
-                    .font(.headline)
-                Text(localization.text("app.readonly.badge"))
+                    .font(.system(.headline, design: .rounded))
+                Text(localization.effectiveLocaleIdentifier.hasPrefix("en") ? "Disk Radar & Uninstaller" : "暴增雷达与彻底卸载")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Text(shellState.sentinelState.menuBarLabelText(using: localization))
-                .font(.title3.bold().monospacedDigit())
-                .foregroundStyle(shellState.sentinelState.isLowSpaceWarning ? Color.orange : Color.primary)
+                .font(.system(.title3, design: .rounded, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(shellState.sentinelState.isLowSpaceWarning ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
         }
     }
 
@@ -79,13 +88,16 @@ struct MenuBarSentinelView: View {
                 .foregroundStyle(.secondary)
 
             if let summary = shellState.sentinelState.capacitySummary {
-                ProgressView(value: summary.usedRatio)
-                    .tint(summary.isLowSpaceWarning ? .orange : .accentColor)
+                FreshCapacityBar(
+                    ratio: summary.usedRatio,
+                    isWarning: summary.isLowSpaceWarning,
+                    height: 8
+                )
 
                 if summary.isLowSpaceWarning {
                     Label(localization.text("menubar.warning.low_space"), systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SpaceGuardTheme.alertCoral)
                 }
             } else {
                 Text(localization.text("menubar.distribution.empty"))

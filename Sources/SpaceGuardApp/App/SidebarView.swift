@@ -1,7 +1,7 @@
 import SwiftUI
 import SpaceGuardCore
 
-/// 主窗口左侧边栏：7 个固定导航视图 + 底部全盘空间状态条与 FDA 权限指示器。
+/// SpaceGuard 1.0 左侧边栏：品牌区 + 3 个精简成品导航入口 + 底部空间与权限状态卡。
 struct SidebarView: View {
     @Bindable var shellState: AppShellState
 
@@ -9,9 +9,14 @@ struct SidebarView: View {
         shellState.localization
     }
 
+    private var isEnglish: Bool {
+        localization.effectiveLocaleIdentifier.hasPrefix("en")
+    }
+
     var body: some View {
-        let isEnglish = localization.effectiveLocaleIdentifier.hasPrefix("en")
         VStack(spacing: 0) {
+            brandHeader
+
             List(AppDestination.v1SidebarDestinations, selection: Binding(
                 get: { shellState.selectedDestination },
                 set: { destination in
@@ -20,73 +25,153 @@ struct SidebarView: View {
                     }
                 }
             )) { destination in
-                Label(destination.v1DisplayTitle(isEnglish: isEnglish), systemImage: destination.symbolName)
-                    .tag(destination)
+                HStack(spacing: 9) {
+                    Image(systemName: destination.symbolName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(
+                            shellState.selectedDestination == destination
+                                ? SpaceGuardTheme.brandTeal
+                                : .secondary
+                        )
+                        .frame(width: 20)
+                    Text(destination.v1DisplayTitle(isEnglish: isEnglish))
+                        .font(.system(size: 13.5, weight: shellState.selectedDestination == destination ? .semibold : .regular))
+                }
+                .padding(.vertical, 3)
+                .tag(destination)
             }
             .listStyle(.sidebar)
-
-            Divider()
 
             VStack(alignment: .leading, spacing: 10) {
                 diskStatusFooter
                 fdaStatusFooter
             }
             .padding(12)
-            .background(.regularMaterial)
         }
     }
 
+    private var brandHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(SpaceGuardTheme.brandGradient)
+                    .frame(width: 30, height: 30)
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text("SpaceGuard")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    Text("1.0")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(SpaceGuardTheme.brandTeal.opacity(0.14), in: Capsule())
+                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                }
+                Text(isEnglish ? "macOS Disk Insight" : "磁盘雷达与彻底卸载")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
     private var diskStatusFooter: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Image(systemName: "internaldrive")
-                    .foregroundStyle(shellState.sentinelState.isLowSpaceWarning ? Color.orange : Color.secondary)
+                Image(systemName: "internaldrive.fill")
+                    .font(.caption)
+                    .foregroundStyle(
+                        shellState.sentinelState.isLowSpaceWarning
+                            ? SpaceGuardTheme.warmAmber
+                            : SpaceGuardTheme.brandTeal
+                    )
                 Text(localization.text("sidebar.footer.space_label"))
                     .font(.caption.weight(.semibold))
                 Spacer()
                 Text(shellState.sentinelState.menuBarLabelText(using: localization))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(shellState.sentinelState.isLowSpaceWarning ? Color.orange : Color.secondary)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(
+                        shellState.sentinelState.isLowSpaceWarning
+                            ? SpaceGuardTheme.alertCoral
+                            : .primary
+                    )
             }
 
             if let summary = shellState.sentinelState.capacitySummary {
-                ProgressView(value: summary.usedRatio)
-                    .tint(summary.isLowSpaceWarning ? .orange : .accentColor)
+                FreshCapacityBar(
+                    ratio: summary.usedRatio,
+                    isWarning: summary.isLowSpaceWarning,
+                    height: 6
+                )
             } else {
                 Text(localization.text("sidebar.footer.space_empty"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
+        .padding(10)
+        .background(
+            SpaceGuardTheme.cardFill.opacity(0.85),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(SpaceGuardTheme.hairlineBorder, lineWidth: 1)
+        )
     }
 
     private var fdaStatusFooter: some View {
-        Button {
+        let granted = shellState.fdaChecker.status == .granted
+        return Button {
             shellState.fdaChecker.refresh()
-            if shellState.fdaChecker.status != .granted {
+            if !granted {
                 shellState.presentFDAGuide(openSettingsImmediately: true)
             } else {
                 shellState.fdaChecker.openSystemSettings()
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(
-                    systemName: shellState.fdaChecker.status == .granted
-                        ? "checkmark.seal.fill"
-                        : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(shellState.fdaChecker.status == .granted ? Color.green : Color.orange)
+            HStack(spacing: 8) {
+                Image(systemName: granted ? "checkmark.seal.fill" : "lock.shield.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(granted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(localization.text("sidebar.footer.fda_label"))
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
                     Text(localization.text(shellState.fdaChecker.statusTitleKey))
-                        .font(.caption2)
-                        .foregroundStyle(shellState.fdaChecker.status == .granted ? Color.green : Color.orange)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(granted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
                 }
 
                 Spacer()
+
+                if !granted {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
             }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                (granted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber).opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(
+                        (granted ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber).opacity(0.22),
+                        lineWidth: 1
+                    )
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
