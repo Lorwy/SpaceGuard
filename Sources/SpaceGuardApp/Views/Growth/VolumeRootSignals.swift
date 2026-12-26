@@ -3,7 +3,6 @@ import Darwin
 import Foundation
 import SpaceGuardCore
 import SpaceGuardScanner
-import SpaceGuardStorage
 
 /// 每卷一个槽。回调不保留路径，不读事件指向的文件；丢失优先于普通变化。
 final class VolumeRootSignals {
@@ -125,7 +124,7 @@ final class VolumeRootSignals {
         guard let id = UInt32(exactly: target.rootIdentity.volumeID), target.volumeUUID != nil, id != 0 else { throw error }
         self.target = target
         device = dev_t(bitPattern: id)
-        let roots = [DiskDepthHistory.directoryName, "SpaceGuard-GrowthHistory"].compactMap {
+        let roots = ["SpaceGuard-DiskDepthHistory", "SpaceGuard-GrowthHistory"].compactMap {
             PrivateRoot(support.appendingPathComponent($0, isDirectory: true), target: target)
         }
         inbox = Inbox(roots, rootPath: target.rootPath, maxDepth: maxDepth)

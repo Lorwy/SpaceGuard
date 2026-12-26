@@ -40,7 +40,10 @@ struct SelectedAppSpotlightReader: Sendable {
         lookup: (@Sendable (URL) -> Record?)? = nil
     ) {
         self.usesCustomObserver = (observe != nil)
-        self.observe = observe ?? { try PosixScopedSignalRoot.observeSelectedLocalApp(at: $0) }
+        self.observe = observe ?? {
+            let observed = try PosixScopedSignalRoot.observeSelectedLocalApp(at: $0)
+            return (observed.info, observed.installation)
+        }
         self.lookup = lookup ?? { url in
             // 只查所选 URL。批量路径不一致时才向同一个索引项单取路径，不枚举索引。
             let fields = [kMDItemPath as String, kMDItemCFBundleIdentifier as String, kMDItemLastUsedDate as String] as CFArray

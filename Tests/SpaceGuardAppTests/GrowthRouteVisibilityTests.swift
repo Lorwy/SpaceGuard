@@ -23,8 +23,6 @@ final class GrowthRouteVisibilityTests: XCTestCase {
         for language in [AppLanguagePreference.zhHans, .en] {
             let probe = Probe()
             let shell = AppShellState(
-                directoryMonitor: SelectedDirectoryMonitor(support: nil, gate: GrowthHistoryCommitGate()),
-                volumeGrowth: VolumeGrowthSession(support: nil),
                 localization: LocalizationController(
                     store: InMemoryLanguagePreferenceStore(initial: language), catalog: LocalizedCatalog.load()
                 ),

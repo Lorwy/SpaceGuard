@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// App 级主窗口启动视图：包装 `MainWindowView` 并挂载一次性续跑恢复任务。
+/// App 级主窗口启动视图：包装 `MainWindowView` 并在出现时同步外观偏好。
 struct SpaceGuardLaunchSceneView: View {
     @Bindable var shellState: AppShellState
 
@@ -9,9 +9,6 @@ struct SpaceGuardLaunchSceneView: View {
         MainWindowView(shellState: shellState)
             .onAppear {
                 shellState.applyCurrentAppearanceToApplication()
-            }
-            .task {
-                await shellState.performLaunchResumeIfNeeded()
             }
     }
 }
@@ -62,9 +59,6 @@ struct SpaceGuardApp: App {
         MenuBarExtra {
             MenuBarSentinelView(shellState: shellState)
                 .preferredColorScheme(shellState.appearancePreference.colorScheme)
-                .task {
-                    await shellState.performLaunchResumeIfNeeded()
-                }
         } label: {
             MenuBarLabelView(shellState: shellState)
         }

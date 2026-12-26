@@ -61,42 +61,38 @@ final class BurstRadarMonitorTests: XCTestCase {
         let t1 = Date(timeIntervalSince1970: 1_765_000_000)
         let t2 = t1.addingTimeInterval(30)
 
-        let baseline = VolumeScanReport(
+        let baseline = CompactVolumeSnapshot(
             volumeUUID: volUUID,
             rootIdentity: rootID,
             rootPath: VolumeScanTarget.startupData,
             depth: 5,
             startedAt: t1,
             finishedAt: t1,
-            rows: [
-                makeRow("", id: 2, bytes: 500_000_000),
-                makeRow("Users/lorwy/Library/Caches/BigApp", id: 10, bytes: 100_000_000),
-                makeRow("Users/lorwy/Library/Logs/SmallApp", id: 11, bytes: 10_000_000)
+            rootObservedBytes: 500_000_000,
+            directoryBytes: [
+                "Users/lorwy/Library/Caches/BigApp": 100_000_000,
+                "Users/lorwy/Library/Logs/SmallApp": 10_000_000
             ],
-            visited: 100,
-            boundaries: [:],
-            hasTruncatedDetails: false
+            visitedEntries: 100
         )
 
-        let current = VolumeScanReport(
+        let current = CompactVolumeSnapshot(
             volumeUUID: volUUID,
             rootIdentity: rootID,
             rootPath: VolumeScanTarget.startupData,
             depth: 5,
             startedAt: t2,
             finishedAt: t2,
-            rows: [
-                makeRow("", id: 2, bytes: 760_000_000),
-                makeRow("Users/lorwy/Library/Caches/BigApp", id: 10, bytes: 280_000_000),   // +180 MB（暴增）
-                makeRow("Users/lorwy/Library/Logs/SmallApp", id: 11, bytes: 30_000_000),     // +20 MB（普通增长）
-                makeRow("Users/lorwy/Downloads/NewModel", id: 12, bytes: 60_000_000)         // 新出现 60 MB
+            rootObservedBytes: 760_000_000,
+            directoryBytes: [
+                "Users/lorwy/Library/Caches/BigApp": 280_000_000,   // +180 MB（暴增）
+                "Users/lorwy/Library/Logs/SmallApp": 30_000_000,    // +20 MB（普通增长）
+                "Users/lorwy/Downloads/NewModel": 60_000_000        // 新出现 60 MB
             ],
-            visited: 120,
-            boundaries: [:],
-            hasTruncatedDetails: false
+            visitedEntries: 120
         )
 
-        let summary100 = BurstRadarMonitorSession.evaluateChanges(
+        let summary100 = BurstRadarMonitorSession.evaluateCompactChanges(
             current: current,
             baseline: baseline,
             thresholdBytes: 100_000_000,
@@ -111,7 +107,7 @@ final class BurstRadarMonitorTests: XCTestCase {
         XCTAssertEqual(summary100.items.first?.isBurstAlert, true)
 
         // 把阈值调低到 50 MB 后，新出现的 60 MB 目录也应命中暴增告警
-        let summary50 = BurstRadarMonitorSession.evaluateChanges(
+        let summary50 = BurstRadarMonitorSession.evaluateCompactChanges(
             current: current,
             baseline: baseline,
             thresholdBytes: 50_000_000,
@@ -200,16 +196,5 @@ final class BurstRadarMonitorTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(ratio, 0.0)
             XCTAssertLessThanOrEqual(ratio, 1.0)
         }
-    }
-
-    private func makeRow(_ relativePath: String, id: UInt64, bytes: Int64) -> VolumeScanRow {
-        var row = VolumeScanRow(
-            relativePath: relativePath,
-            identity: FileIdentity(volumeID: 1, fileID: id),
-            kind: .directory,
-            allocatedBytes: bytes
-        )
-        row.observedBytes = bytes
-        return row
     }
 }

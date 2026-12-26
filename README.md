@@ -1,107 +1,111 @@
-# SpaceGuard
+# SpaceGuard · 空间守卫
 
-面向 AI Coding Agent 与软件工程时代的 **macOS 磁盘洞察与可解释清理台**（Apple Silicon `arm64` · macOS 14.0+ · Swift 6 + SwiftUI/AppKit）。
-
-项目坚持先回答“**空间在哪里、文件属于谁、为什么出现、能不能删、删了怎么恢复**”，再在门禁、实时身份复核与可撤销事务的前提下推进安全操作。
-
-> [!NOTE]
-> 当前主线提供的是面向内部验收的**只读能力与预演链路**，尚未开放对真实用户文件的清理、卸载、撤销、常驻后台全盘监控或线上规则热更。各阶段规划与实时状态见 [GitHub Issues](https://github.com/Lorwy/SpaceGuard/issues)。
+<p align="center">
+  <strong>轻量、克制、原生 Swift 6 打造的 macOS 空间守护与彻底卸载工具</strong><br/>
+  Apple Silicon (<code>arm64</code>) · macOS 14.0+ · Swift 6 Strict Concurrency · SwiftUI + AppKit · 零第三方依赖
+</p>
 
 ---
 
-## 当前主线内部验收包已可验证能力（只读）
+## 为什么做 SpaceGuard？
 
-以下能力可在用户显式选择目录或单个应用后，在当前主线内部验收包中进行只读验证：
+日常在 macOS 上开发与使用电脑，最常遇到四个痛点：
+1. **磁盘莫名其妙被吃满**：缓存、日志、模型或构建产物在后台疯狂膨胀，等系统弹窗报警时早已不知从哪长出来的；
+2. **拖进废纸篓卸不干净**：直接从 `/Applications` 删除应用后，`~/Library`、`~/.xxx` 隐藏目录与 `~/.config` 里留下一堆不知该不该删的孤儿文件；
+3. **非标准目录与构建产物难打理**：放在 `~/Downloads`、自建目录的便携软件，以及 `/private/tmp`、`DerivedData`、`.build` 里的测试/编译 `.app` 散落各处；
+4. **开发工具链与独立 CLI 分散难管**：通过 Homebrew 安装的包、手动放到 `/usr/local/bin` 或 `~/.local/bin` 的独立二进制（如手动安装的 `ffmpeg`），以及 Rust/Node/Python/Gradle/Ollama 等隐藏大目录缺乏统一视图。
 
-- **手选目录空间地图**：显式选择本地目录后执行只读扫描、空间地图（Treemap）与目录树查看，支持 `(volumeID, fileID)` 硬链接物理块去重与 Apple TN3150 防云占位实体化（不自动全盘扫描）。
-- **手选目录历史快照与变化（含总览「已存目录摘要」）**：将显式采集的快照仅写入应用自身的本机私有历史库（不修改用户源目录）；其中**增长页历史模式**支持跨时间窗口只读回看净变化、目录排行与存在变化，**总览页「已存目录摘要」**支持手选目录后只读查看已存用量、观测时间与可比较目录增长前五（不含存在变化）。
-- **手选目录只读查重**：在用户显式选择的目录内执行精确重复文件只读分析与保留策略预览（不删除、不改写文件）。
-- **单 App 元数据预览与受限缓存名称检查**：对单个用户确认的 `.app` 执行只读元数据查看，并在用户显式限定的缓存目录内进行只读名称线索预览。**该功能仅展示名称线索，不构成应用归属证明，也不执行卸载或清理。**
-- **只读示例与预演页面**：主窗口中总览/增长的示例模式、清理预演与离线事务示例均基于合成示例或纯预演状态运行，不对真实用户文件产生副作用。
-
----
-
-## 尚未开放为生产能力 / 内部实现与规划说明
-
-以下能力目前仅在内部模块、离线/合成夹具或规划阶段存在，**尚未**在主窗口向真实用户数据开放，也不应被视为正式生产功能：
-
-| 能力方向 | 关联任务 | 当前边界说明 |
-| :--- | :--- | :--- |
-| **后台全盘写入雷达（`FSEvents` + `libproc`）** | `#10` | 已有内部模块与合成夹具测试，主窗口尚未开启常驻后台全盘监控。 |
-| **真实清理、废纸篓执行与不覆盖撤销** | `#11` / `#21` | 预检、执行器与撤销逻辑仅在离线/合成夹具及预演链路验证，默认适配器关闭，主窗口未开放对真实文件的删除或恢复。 |
-| **软件完整卸载、应用归属图与残留治理** | `#12` / `#13` / `#14` | 归属图与残留分类为内部实现与受限夹具验证，未开放真实卸载、全盘残留扫描或归属清理；受限缓存名称检查仅展示名称线索，不等同于归属判定。 |
-| **线上签名策略 OTA 热更与切换** | `#9` | 离线 Ed25519 验签、冲突拦截、回滚与传输门禁已在内部及离线夹具验收，线上生产规则分发与热更切换尚未开放。 |
-| **PhotoHarbor 双向联动** | `#23` | 编解码与只读提示在内部模块和注入测试中验证，未注册系统 URL Scheme，未开放生产双向跳转。 |
-| **可选端内 AI 解释 / 自然语言只读查询与只读 XPC** | `#16` / `#18` / `#24` | 内部模块与离线/脱敏夹具验证，不自动联网、不默认开启后台辅助服务。 |
+**SpaceGuard** 坚持原生轻量、透明可控、安全优先——**不塞臃肿功能、不抢前台 CPU、零第三方依赖、全部清理均经安全核验后移入系统废纸篓**。
 
 ---
 
-## 本机内部离线验收包
+## 核心功能（v1.0）
 
-仓库提供本地离线打包脚本（Refs `#125`），仅用于构建面向 **Apple Silicon、macOS 14+** 的**内部离线验收包**：
+### 1. 总览与顶部状态栏
+- 实时读取启动盘容量、已用比例与剩余可用空间，低空间自动高亮提醒；
+- 极简顶部状态栏菜单：一眼查看剩余空间与暴增雷达状态，点击「打开主窗口」单实例唤起已有窗口，绝不重复多开；
+- 支持 **浅色（白天） / 深色（黑夜） / 跟随系统** 外观模式切换，右上角一键秒切。
 
-- 不安装、不上传、不公证、不对外发布，也不注册系统 URL Scheme；
-- 临时 ad-hoc 签名仅作本机验收使用，不作为对外分发签名；
-- 详细步骤与限制见 **[本机离线验收包说明 (`scripts/acceptance_build.md`)](./scripts/acceptance_build.md)**。
+### 2. 暴增目录雷达（默认根目录下沉 ≤ 5 层）
+- 基于 Darwin `getattrlistbulk` + `FSEvents` 局部增量分支复扫，毫秒级定位正在异常增长的目录；
+- 扫描深度（1–8 层，默认 5 层）与暴增告警阈值（默认 100 MB）均可在设置页自由调整，超出深度的变化自动归并到最末层目录；
+- **系统 CPU 负载感知与自动错峰**：直接读取 Mach 内核 `HOST_CPU_LOAD_INFO` 与热节流状态；当其他程序占用较高（全机 CPU ≥ 55%）或设备发热时自动推迟复扫，待回落至 < 45% 再于 Apple Silicon 能效核（`.background` QoS + `IOPOL_THROTTLE`）平滑复扫，不抢前台性能。
+
+### 3. 软件彻底卸载（三类清晰归属）
+- **应用程序目录**：自动扫描 `/Applications`、`~/Applications`（含一级子目录）；
+- **便携 / 其他**：通过原生 Spotlight `MDQuery` 全局检索 + 运行中进程，发现散落在任意自定义目录、下载目录或外接盘的独立 `.app`；
+- **临时 / 构建产物**：单独归集 `/private/tmp`、`/var/folders`、`DerivedData`、`.build`、`Caskroom` 中的临时/编译 `.app`，方便放心清理（精准区分同 Bundle ID 旧版本与正在运行的自身，运行中自身受保护不可自删）；
+- 选中任意应用即深度扫描其关联 `Caches`、`Logs`、`Preferences`、`Application Support`、`Containers`、`Group Containers`、`LaunchAgents`，支持一键优雅退出并连同本体与全部勾选缓存移入系统废纸篓。
+
+### 4. 软件残留清理（含 `~/.xxx` 隐藏目录）
+- 交叉比对全部已安装应用、运行中进程与 `~/.Trash` 废纸篓，专门揪出直接把 `.app` 拖进废纸篓后残留在 `~/Library`、`~/.xxx` 隐藏目录、`~/.config`、`~/.cache`、`~/.local/share`、`Group Containers` 中的孤儿文件；
+- 按原软件归组并区分 **「高置信残留」**（如废纸篓发现同 Bundle ID 应用）与 **「疑似残留（需核对）」**，提供「隐藏目录 (`.xxx`)」快捷筛选与持久化忽略名单；
+- 自动排除系统核心服务、`.ssh` / `.gnupg` 密钥配置、单文件 dotfiles 与开发工具链。
+
+### 5. 开发环境与独立 CLI 管理
+- **Homebrew 软件包**：直接只读扫描 `Cellar` 与 `Caskroom`（毫秒级，不拉起缓慢的 `brew list` 子进程），支持复制或一键执行固定参数 `brew uninstall`；
+- **独立命令行工具（非 Brew）**：扫描 `/usr/local/bin`、`~/.local/bin`、`~/bin`、`~/.cargo/bin`、`~/go/bin` 及 `PATH` 非系统目录，自动去重 Homebrew 软链，清晰列出手动安装的独立二进制（如 `ffmpeg`）与 App 内置 CLI；
+- **开发运行时与高体积缓存**：统一展示 Rustup/Cargo、NVM/FNM/Volta/npm/pnpm/Yarn/Bun/Deno、pyenv/Conda/pip/uv/pipx、Go、Gradle、Maven、CocoaPods、Flutter Pub、Java JDK、Android SDK、Playwright/Puppeteer、Ollama/LM Studio/HuggingFace、Xcode DerivedData/CoreSimulator。
+
+### 6. 完全磁盘访问权限（FDA）丝滑引导
+- 真实探测受 TCC 保护路径，未授权时自动呼出置顶悬浮引导窗，支持直接拖拽 SpaceGuard 图标进入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，授权后回到应用自动识别并关闭引导。
 
 ---
 
-## 核心工程文档导航（Single Source of Truth）
+## 安全护栏
 
-- **[文档总览索引 (`docs/README.md`)](./docs/README.md)**
-  1. **[01 — 产品与技术立项方案 (`01-SpaceGuard-立项方案.md`)](./docs/01-SpaceGuard-立项方案.md)**：痛点分析、竞品取舍、双端交互、七大核心算法、PhotoHarbor 联动、OTA 热更与 AI Protocol v1。
-  2. **[02 — Swift 6 工程架构与模块契约 (`02-architecture-and-contracts.md`)](./docs/02-architecture-and-contracts.md)**：模块依赖拓扑、严格并发与零强解包规范、核心数据结构与安全契约。
-  3. **[03 — 工程拆分计划与 GitHub Issue 清单 (`03-implementation-plan-and-issues.md`)](./docs/03-implementation-plan-and-issues.md)**：工程任务卡片、依赖 DAG、`Owned Paths` 与硬性验收标准。
-- **高保真交互原型**：**[prototype/index.html](./prototype/index.html)**（零后端、`file://` 直开体验）
-- **研发协作规范**：**[AGENTS.md](./AGENTS.md)** ｜ **[CONTRIBUTING.md](./CONTRIBUTING.md)**
-- **离线验收打包说明**：**[scripts/acceptance_build.md](./scripts/acceptance_build.md)**
+- **硬编码红线保护（`HardcodedDenylist`）**：永久拒绝触碰 `/System`、`/usr`、`/bin`、`/Library/Keychains`、`~/Library/Keychains`、`~/.ssh`、`~/.gnupg`、微信/企业微信聊天数据库、Apple Photos/Mail/Messages 等核心数据；
+- **TOCTOU 实时复核**：所有移入废纸篓操作前重新 `lstat` 核验 `(volumeID, fileID)` 物理身份，拒绝符号链接（`O_NOFOLLOW`）与中途替换；
+- **Apple TN3150 防云占位下载**：扫描全程关闭 iCloud / FileProvider 自动实体化，跳过 `SF_DATALESS` 云文件；
+- **Swift 6 零强解包**：全仓生产代码禁用 `!`、`try!`、`as!`、`fatalError()`，严格开启 `-strict-concurrency=complete` 与 `-warnings-as-errors`；
+- **本地离线、零遥测**：不上传任何文件清单或用户数据，无第三方依赖包。
 
 ---
 
-## 仓库目录结构（Monorepo Layout）
+## 模块架构
 
 ```text
 SpaceGuard/
-├── Package.swift                       # Swift 6.0 Package 清单 (macOS 14+)
-├── Rules/                              # 出厂内置声明式多语言规则包 (built-in-rules.json)
+├── Package.swift                       # Swift 6.0 Package 清单（macOS 14+，零外部依赖）
 ├── Sources/
-│   ├── SpaceGuardCore/                 # 公共契约模型、R0–R4 风险分级、HardcodedDenylist
-│   ├── SpaceGuardStorage/              # SQLite WAL 持久化 Actor 与扫描/功能账本
-│   ├── SpaceGuardScanner/              # 只读扫盘、APFS 物理块/硬链接去重、TN3150 防护
-│   ├── SpaceGuardRadar/                # FSEvents / 增长窗口与恢复日志（内部模块，未开常驻监控）
-│   ├── SpaceGuardRules/                # 声明式规则引擎、工程发现与离线 OTA 验签/回滚（内部模块）
-│   ├── SpaceGuardDeletion/             # 预检、废纸篓执行与不覆盖撤销契约（默认适配器关闭）
-│   ├── SpaceGuardUninstaller/          # 归属图与受限缓存名称线索观察（内部模块，未开卸载）
-│   ├── SpaceGuardDedupe/               # 精确重复四级只读流水线与保留策略预览
-│   ├── SpaceGuardAI/                   # 可选端内 AI Protocol v1 与只读筛选（内部模块）
-│   ├── SpaceGuardXPC/                  # 默认关闭的最小只读辅助入口与权限模型（内部模块）
-│   └── SpaceGuardApp/                  # SwiftUI + AppKit 主窗口与菜单栏界面
-├── Tests/                              # 单元测试与合成文件系统安全夹具
-├── docs/                               # 立项、架构契约与拆卡规范
-├── prototype/                          # 零依赖交互原型
-└── scripts/                            # 离线验收打包脚本与代码重复率棘轮门禁
+│   ├── SpaceGuardCore/                 # 公共契约模型、FileIdentity、HardcodedDenylist、SpaceGuardError
+│   ├── SpaceGuardScanner/              # getattrlistbulk 低负载并发扫描、TN3150 防护、Mach CPU 错峰监测
+│   ├── SpaceGuardUninstaller/          # 应用发现（标准/Spotlight/临时构建）、彻底卸载、孤儿残留、开发环境扫描
+│   └── SpaceGuardApp/                  # SwiftUI + AppKit 主窗口、状态栏、浅色/深色主题与悬浮 FDA 引导
+├── Tests/                              # 全隔离临时目录单元测试（严禁触碰真实用户文件）
+└── scripts/
+    ├── build_acceptance_app.sh         # 本地离线构建签名 arm64 Release SpaceGuard.app 与 ZIP
+    └── check_duplication.sh            # 代码重复率门禁检查
 ```
 
 ---
 
-## 研发进度
+## 本地构建与打包
 
-各阶段（Phase 0 – Phase 4）拆卡规划与依赖关系见 **[工程拆分计划 (`docs/03-implementation-plan-and-issues.md`)](./docs/03-implementation-plan-and-issues.md)**；**实时认领、审查与合入进度一律以 [GitHub Issues](https://github.com/Lorwy/SpaceGuard/issues) 为准**。
+### 环境要求
+- Apple Silicon Mac (`arm64`)
+- macOS 14.0 (Sonoma) 或更高版本
+- Xcode 16+ / Swift 6.0+
 
----
-
-## 快速验证（Development Quick Check）
-
-在 macOS 14.0+（Xcode 16 / Swift 6.0+）环境下运行本地门禁：
-
+### 编译与测试
 ```bash
-swift build
+# 严格并发模式编译
+swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
+
+# 运行全部单元测试（完全在临时目录隔离执行）
 swift test
-scripts/check_duplication.sh
 ```
+
+### 打包独立 Release `.app`
+```bash
+./scripts/build_acceptance_app.sh --output-dir "/private/tmp/SpaceGuard-Release"
+open /private/tmp/SpaceGuard-Release/SpaceGuard.app
+```
+
+> **提示**：脚本会使用本地临时 ad-hoc 签名打包 `arm64` Release 版 `SpaceGuard.app`。如需给其他 Mac 正式分发，可使用自己的 Apple Developer ID 进行签名与公证。
 
 ---
 
-## 参与贡献
+## 开源协议
 
-本仓库采用 **多 AI Agent 并行研发 + 异构交叉审查** 协作模式：所有改动须在 `.worktrees/` 独立工作区的特性分支完成，禁止直推 `main` 与自审；经 **`chatgpt-dot`** 或 **`antigravity`** 独立异构审查通过（`APPROVED`）、本机适用门禁全绿且仓库保护条件满足后，仅以**普通合并提交（merge commit）**合入 `main`（保留贡献者原始提交、作者与 SHA，不得改用 Squash 或 Rebase 改写历史）。Commit 采用「Conventional Commits 英文类型前缀 + 中文描述」，完整规则见 [AGENTS.md](./AGENTS.md) 与 [CONTRIBUTING.md](./CONTRIBUTING.md#普通合并与核验)。
+本项目基于 [MIT License](./LICENSE) 开源，欢迎提交 Issue 与 Pull Request。

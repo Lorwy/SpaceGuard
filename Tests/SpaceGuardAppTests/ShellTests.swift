@@ -10,25 +10,19 @@ final class ShellTests: XCTestCase {
     func testAppDestinationCompletenessAndOrder() {
         let expectedOrder: [AppDestination] = [
             .overview,
-            .radar,
             .growth,
-            .clean,
             .uninstall,
             .leftovers,
-            .operations
+            .clean
         ]
 
         XCTAssertEqual(AppDestination.allCases, expectedOrder)
-        XCTAssertEqual(AppDestination.allCases.count, 7)
+        XCTAssertEqual(AppDestination.allCases.count, 5)
 
         let catalog = LocalizedCatalog.load()
         for destination in AppDestination.allCases {
             XCTAssertFalse(catalog.string(forKey: destination.titleKey, localeIdentifier: "zh-Hans").isEmpty)
             XCTAssertFalse(catalog.string(forKey: destination.titleKey, localeIdentifier: "en").isEmpty)
-            XCTAssertFalse(catalog.string(forKey: destination.subtitleKey, localeIdentifier: "zh-Hans").isEmpty)
-            XCTAssertFalse(catalog.string(forKey: destination.subtitleKey, localeIdentifier: "en").isEmpty)
-            XCTAssertFalse(catalog.string(forKey: destination.placeholderKey, localeIdentifier: "zh-Hans").isEmpty)
-            XCTAssertFalse(catalog.string(forKey: destination.placeholderKey, localeIdentifier: "en").isEmpty)
         }
     }
 
@@ -213,10 +207,6 @@ final class ShellTests: XCTestCase {
         // 空态验证
         XCTAssertFalse(shellState.sentinelState.isLowSpaceWarning)
         XCTAssertEqual(shellState.sentinelState.menuBarLabelText(using: localization), "--")
-        XCTAssertFalse(shellState.sentinelState.isRadarPaused)
-
-        shellState.toggleRadarPaused()
-        XCTAssertTrue(shellState.sentinelState.isRadarPaused)
 
         // 注入正常容量（可用 50 GB，阈值 20 GB）
         shellState.updateCapacitySummary(
@@ -240,39 +230,6 @@ final class ShellTests: XCTestCase {
             )
         )
         XCTAssertTrue(shellState.sentinelState.isLowSpaceWarning)
-    }
-
-    @MainActor
-    func testMenuRadarShowsDisabledForEitherLegacyValueAndBothLanguages() {
-        let localization = LocalizationController(
-            store: InMemoryLanguagePreferenceStore(initial: .zhHans),
-            catalog: LocalizedCatalog.load()
-        )
-        for legacyPause in [false, true] {
-            let shell = AppShellState(
-                sentinelState: MenuBarSentinelState(isRadarPaused: legacyPause),
-                localization: localization,
-                fdaChecker: FDAChecker(probe: StaticFDAProbe(outcome: .unknown))
-            )
-            let menu = MenuBarSentinelView(shellState: shell)
-            localization.setPreference(.zhHans)
-            let chinese = menu.radarControls
-            XCTAssertEqual(chinese.statusText, "后台写入雷达：未启用")
-            XCTAssertEqual(chinese.pauseTitle, "暂停后台雷达")
-            XCTAssertFalse(chinese.canPause)
-            XCTAssertFalse(chinese.isPaused.wrappedValue)
-
-            // 即使直接向控件绑定写入，也不该翻转旧的占位状态。
-            chinese.isPaused.wrappedValue = true
-            XCTAssertEqual(shell.sentinelState.isRadarPaused, legacyPause)
-            XCTAssertFalse(chinese.isPaused.wrappedValue)
-
-            localization.setPreference(.en)
-            let english = menu.radarControls
-            XCTAssertEqual(english.statusText, "Background Write Radar: Not enabled")
-            XCTAssertEqual(english.pauseTitle, "Pause Radar")
-            XCTAssertFalse(english.canPause)
-        }
     }
 
     func testLocalizableXcstringsCompletenessAndValidity() {
@@ -346,15 +303,13 @@ final class ShellTests: XCTestCase {
                 }
             }
 
-            // 设置页 3 个选项卡离屏只读挂载
-            for tab in SettingsTab.allCases {
-                let settingsHost = NSHostingView(rootView: SettingsView(shellState: shellState, initialTab: tab))
-                settingsHost.frame = NSRect(x: 0, y: 0, width: 720, height: 520)
-                settingsHost.layoutSubtreeIfNeeded()
-                XCTAssertGreaterThan(settingsHost.bounds.width, 0)
-                XCTAssertGreaterThan(settingsHost.bounds.height, 0)
-                XCTAssertEqual(probe.callCount, baselineProbeCalls)
-            }
+            // 设置页离屏只读挂载
+            let settingsHost = NSHostingView(rootView: SettingsView(shellState: shellState))
+            settingsHost.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+            settingsHost.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(settingsHost.bounds.width, 0)
+            XCTAssertGreaterThan(settingsHost.bounds.height, 0)
+            XCTAssertEqual(probe.callCount, baselineProbeCalls)
 
             // 菜单栏哨兵离屏只读挂载
             let menuHost = NSHostingView(rootView: MenuBarSentinelView(shellState: shellState))

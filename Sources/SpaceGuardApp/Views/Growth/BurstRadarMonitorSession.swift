@@ -424,53 +424,6 @@ final class BurstRadarMonitorSession {
         )
     }
 
-    /// 兼容传统 `VolumeScanReport` 的确定性对比入口（供单元测试复用）。
-    static func evaluateChanges(
-        current: VolumeScanReport,
-        baseline: VolumeScanReport,
-        thresholdBytes: Int64,
-        rootPath: String
-    ) -> BurstRadarComparisonSummary {
-        var baselineDirs: [String: Int64] = [:]
-        baselineDirs.reserveCapacity(baseline.rows.count)
-        for row in baseline.rows where !row.relativePath.isEmpty {
-            baselineDirs[row.relativePath] = row.observedBytes
-        }
-        var currentDirs: [String: Int64] = [:]
-        currentDirs.reserveCapacity(current.rows.count)
-        for row in current.rows where !row.relativePath.isEmpty {
-            currentDirs[row.relativePath] = row.observedBytes
-        }
-        let compactBaseline = CompactVolumeSnapshot(
-            volumeUUID: baseline.volumeUUID,
-            rootIdentity: baseline.rootIdentity,
-            rootPath: baseline.rootPath,
-            depth: baseline.depth,
-            startedAt: baseline.startedAt,
-            finishedAt: baseline.finishedAt,
-            rootObservedBytes: baseline.rows.first?.observedBytes ?? 0,
-            directoryBytes: baselineDirs,
-            visitedEntries: baseline.visited
-        )
-        let compactCurrent = CompactVolumeSnapshot(
-            volumeUUID: current.volumeUUID,
-            rootIdentity: current.rootIdentity,
-            rootPath: current.rootPath,
-            depth: current.depth,
-            startedAt: current.startedAt,
-            finishedAt: current.finishedAt,
-            rootObservedBytes: current.rows.first?.observedBytes ?? 0,
-            directoryBytes: currentDirs,
-            visitedEntries: current.visited
-        )
-        return evaluateCompactChanges(
-            current: compactCurrent,
-            baseline: compactBaseline,
-            thresholdBytes: thresholdBytes,
-            rootPath: rootPath
-        )
-    }
-
     // MARK: - 内部生命周期与调度
 
     private func stopInternal(resetData: Bool) {

@@ -1,7 +1,7 @@
-import SwiftUI
 import SpaceGuardCore
+import SwiftUI
 
-/// SpaceGuard 1.0 主窗口：精简为总览、暴增雷达（≤5 层，可在设置页调整）与软件彻底卸载。
+/// SpaceGuard 1.0 主窗口：总览、暴增雷达、软件卸载、残留清理与开发环境。
 struct MainWindowView: View {
     @Bindable var shellState: AppShellState
     @Environment(\.colorScheme) private var colorScheme
@@ -12,18 +12,14 @@ struct MainWindowView: View {
 
     var overviewPage: OverviewPage {
         OverviewPage(
-            monitor: shellState.directoryMonitor,
-            volumeGrowth: shellState.volumeGrowth,
             burstRadar: shellState.burstRadar,
             fdaChecker: shellState.fdaChecker,
             localization: localization,
             capacitySummary: shellState.sentinelState.capacitySummary,
             onUpdateCapacitySummary: { shellState.updateCapacitySummary($0) },
-            onOpenUninstall: { shellState.navigate(to: .uninstall) },
-            onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: false) }
-        ) { destination in
-            shellState.navigate(to: destination.appDestination)
-        }
+            onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: false) },
+            onNavigate: { shellState.navigate(to: $0) }
+        )
     }
 
     var body: some View {
@@ -35,8 +31,6 @@ struct MainWindowView: View {
                 switch shellState.selectedDestination {
                 case .overview:
                     overviewPage
-                case .radar:
-                    SpaceRadarMapView(localization: localization, mode: .selectedDirectory)
                 case .growth:
                     BurstRadarView(
                         session: shellState.burstRadar,
@@ -45,17 +39,12 @@ struct MainWindowView: View {
                         onOpenSettings: { shellState.isShowingSettings = true },
                         onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) }
                     )
-                case .clean:
-                    DevEnvironmentManagerPage(localization: localization)
                 case .uninstall:
                     InstalledAppsUninstallPage()
                 case .leftovers:
                     AppLeftoverCleanupPage(localization: localization)
-                case .operations:
-                    OpsReadOnlyHostPage(
-                        fdaChecker: shellState.fdaChecker,
-                        localization: localization
-                    )
+                case .clean:
+                    DevEnvironmentManagerPage(localization: localization)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -96,10 +85,5 @@ struct MainWindowView: View {
         .preferredColorScheme(shellState.appearancePreference.colorScheme)
         .environment(\.locale, localization.locale)
         .frame(minWidth: 840, minHeight: 560)
-    }
-
-    /// 按原主窗口规则判定是否需要展示本机 FDA 权限引导卡片（总览始终显示，其余页面在存在覆盖缺口时显示）。
-    static func shouldShowFDAGuide(for destination: AppDestination, fdaChecker: FDAChecker) -> Bool {
-        destination == .overview || fdaChecker.hasCoverageGap
     }
 }
