@@ -156,7 +156,12 @@ verify_app() {
         die '应用提交标记与仓库不一致。'
     codesign --verify --deep --strict "$bundle"
 }
-codesign --force --sign - "$app" >> "$out/package.log" 2>&1
+codesign_target="$app"
+if [[ -d "$app/Contents/MacOS/SpaceGuard.dSYM" ]]; then
+    mv -- "$app/Contents/MacOS/SpaceGuard.dSYM" "$out/SpaceGuard.dSYM"
+fi
+strip -x "$app/Contents/MacOS/SpaceGuard" >> "$out/package.log" 2>&1
+codesign --force --sign - "$codesign_target" >> "$out/package.log" 2>&1
 verify_app "$app" >> "$out/package.log" 2>&1
 archive="$scratch/stage/SpaceGuard-acceptance-arm64-${head:0:7}.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
