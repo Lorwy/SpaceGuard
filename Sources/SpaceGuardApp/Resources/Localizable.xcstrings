@@ -7078,13 +7078,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "部分大目录超过单目录 4096 项快照上限，仅清理已冻结项"
+            "value": "超大目录为防误删分批处理，单次最多清理前 4,096 个直属文件（其余保留无影响，可复扫继续）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Some heavy folders exceeded the 4,096-file snapshot cap; only frozen items will be moved"
+            "value": "Very large folders clean up to 4,096 direct files per pass for safety (remaining files stay untouched and can be rescanned)"
           }
         }
       }
@@ -7094,13 +7094,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "有 {0} 个目录因权限受限未扫描"
+            "value": "已跳过 {0} 个系统权限受限目录（不影响其余项目正常清理）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "{0} directory(s) skipped due to restricted permissions"
+            "value": "Skipped {0} permission-restricted folder(s) (other listed items are unaffected)"
           }
         }
       }
@@ -7110,13 +7110,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本次扫描已触达条目或层级上限（部分深层/超量目录未纳入）"
+            "value": "文件较多，本次已优先扫描前 45 万项（深层或超量目录未纳入，不影响已列出项的正常清理）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scan reached entry or depth limit (some deeply nested items were not scanned)"
+            "value": "Large disk detected — scanned the first 450k items for speed (deeply nested folders skipped; listed items are safe to clean)"
           }
         }
       }
