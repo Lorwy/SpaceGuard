@@ -159,4 +159,24 @@ final class SpaceReclaimScannerTests: XCTestCase {
         XCTAssertNil(heavyByPath[projectsDir.path], "仅含子目录的壳父目录不应入选密集大目录")
         XCTAssertNil(heavyByPath[fakeHome.appendingPathComponent("Videos").path])
     }
+
+    func testScanReportsRestrictedSkippedDirectoriesInCoverageNotice() throws {
+        let sandbox = try makeTempDir("SG-ReclaimPerm")
+        let lockedDir = sandbox.appendingPathComponent("Home/NoReadDir", isDirectory: true)
+        defer {
+            _ = Darwin.chmod(lockedDir.path, 0o755)
+            try? FileManager.default.removeItem(at: sandbox)
+        }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        try writeBytes(16_384, to: lockedDir.appendingPathComponent("secret.bin"))
+        XCTAssertEqual(Darwin.chmod(lockedDir.path, 0o000), 0)
+
+        let scanner = SpaceReclaimScanner(homeDirectory: fakeHome, throttled: false)
+        let result = scanner.scanAll(largeScanRoot: fakeHome, thresholdBytes: 8_192, minCategoryItemBytes: 8_192)
+        if geteuid() != 0 {
+            XCTAssertGreaterThanOrEqual(result.skippedDirectoryCount, 1)
+            XCTAssertTrue(result.hasCoverageNotice)
+        }
+    }
 }

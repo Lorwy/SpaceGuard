@@ -120,7 +120,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertTrue(SpaceReclaimCleaner.isProtectedContainerFolder(path: downloadsDir.path, homeDirectory: fakeHome))
         XCTAssertEqual(cleaner.cleanMode(for: downloadsItem), .directFilesOnly)
 
-        // 用例 C：普通纯叶目录（冻结清单完整且无新增） -> 整目录移入废纸篓
+        // 用例 C：普通纯叶目录 -> 同样统一只按冻结清单逐项移走直属文件，目录本身安全保留（零整目录 TOCTOU 窗口）
         let leafDir = fakeHome.appendingPathComponent("Exports/OldFrames", isDirectory: true)
         let leafF1 = leafDir.appendingPathComponent("f1.png")
         let leafF2 = leafDir.appendingPathComponent("f2.png")
@@ -143,7 +143,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
                 try snapshot(for: leafF2, bytes: 16_384)
             ]
         )
-        XCTAssertEqual(cleaner.cleanMode(for: leafItem), .wholeDirectory)
+        XCTAssertEqual(cleaner.cleanMode(for: leafItem), .directFilesOnly)
 
         // 用例 D：TOCTOU 竞态防护 —— 扫描时是纯叶目录，清理前并发出现新子目录，必须自动降级为仅清已确认直属文件
         let raceDir = fakeHome.appendingPathComponent("Exports/RaceLeaf", isDirectory: true)
@@ -201,8 +201,10 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dlFile1.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dlFile2.path))
 
-        // 验证纯叶目录 OldFrames：整目录已移走
-        XCTAssertFalse(FileManager.default.fileExists(atPath: leafDir.path))
+        // 验证纯叶目录 OldFrames：冻结直属文件已移走，目录本身安全保留（无整目录 TOCTOU 风险）
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leafDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leafF1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leafF2.path))
 
         // 验证 TOCTOU 降级：RaceLeaf 旧直属文件已移走，后建子目录完好保留
         XCTAssertFalse(FileManager.default.fileExists(atPath: raceDirectFile.path))
@@ -248,7 +250,7 @@ final class SpaceReclaimCleanerTests: XCTestCase {
                 try snapshot(for: replacedTarget, bytes: 16_384)
             ]
         )
-        XCTAssertEqual(cleaner.cleanMode(for: leafItem), .wholeDirectory)
+        XCTAssertEqual(cleaner.cleanMode(for: leafItem), .directFilesOnly)
 
         // 模拟扫描确认之后：1) 写入全新文件；2) 原 replaced.bin 被删并重新创建一个不同 inode 的同名文件
         let lateAddedFile = leafDir.appendingPathComponent("brand-new-unsaved.txt")
@@ -358,21 +360,111 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertEqual(report.results.first?.message.key, "cleaner.error.parent_symlink_blocked")
         XCTAssertTrue(FileManager.default.fileExists(atPath: sshKey.path), "父目录符号链接逃逸绝不能删除目标文件")
 
-        // 验证取消状态下 inspectDirectoryExactMatch 必然返回不完整且 wasCancelled == true
+        // 验证取消状态下清理大目录不会移走任何文件
         let normalDir = fakeHome.appendingPathComponent("Exports/CancelCheck", isDirectory: true)
         let normalFile = normalDir.appendingPathComponent("a.bin")
         try writeBytes(4_096, to: normalFile)
         let snap = try snapshot(for: normalFile, bytes: 4_096)
+        let cancelItem = FileHeavyDirectoryItem(
+            id: normalDir.path,
+            name: "CancelCheck",
+            path: normalDir.path,
+            identity: try identity(at: normalDir.path),
+            directFileBytes: 4_096,
+            directFileCount: 1,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 4_096,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [snap]
+        )
 
-        let cancelledTask = Task { () -> SpaceReclaimCleaner.DirectoryExactMatchInspection in
+        let cancelledTask = Task { () -> SpaceReclaimRemovalReport in
             withUnsafeCurrentTask { $0?.cancel() }
-            let fd = Darwin.open(normalDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            defer { if fd >= 0 { _ = Darwin.close(fd) } }
-            return SpaceReclaimCleaner.inspectDirectoryExactMatch(dirFD: fd, expectedDirectFiles: [snap])
+            return cleaner.remove(reclaimItems: [], largeFiles: [], heavyDirectories: [cancelItem])
         }
-        let inspection = await cancelledTask.value
-        XCTAssertFalse(inspection.isComplete)
-        XCTAssertTrue(inspection.wasCancelled)
+        let cancelledReport = await cancelledTask.value
+        XCTAssertEqual(cancelledReport.movedCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: normalFile.path))
+    }
+
+    /// P1-2 回归测试：当 A 目录清理成功但 B 目录清理失败时，绝不能把 B 底下未被移除的大文件判定为已移除。
+    func testPartialSuccessReportDoesNotMarkLargeFilesUnderFailedDirectoryAsRemoved() throws {
+        let sandbox = try makeTempDir("SG-ReclaimPartial")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        // 目录 A（合法且可清理）及其内部大文件
+        let okDir = fakeHome.appendingPathComponent("Library/Caches/OkCache", isDirectory: true)
+        let okBlob = okDir.appendingPathComponent("ok.blob")
+        try writeBytes(32_768, to: okBlob)
+        let okReclaim = ReclaimCandidateItem(
+            id: okDir.path,
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "OkCache",
+            path: okDir.path,
+            reason: "cache",
+            identity: try identity(at: okDir.path),
+            isDirectory: true,
+            allocatedBytes: 32_768,
+            modifiedAt: nil
+        )
+        let okLarge = LargeFileItem(
+            id: okBlob.path,
+            name: "ok.blob",
+            path: okBlob.path,
+            parentDirectory: okDir.path,
+            fileExtension: "blob",
+            identity: try identity(at: okBlob.path),
+            allocatedBytes: 32_768,
+            modifiedAt: nil
+        )
+
+        // 目录 B（故意传入过期 identity 导致清理失败）及其内部大文件
+        let failDir = fakeHome.appendingPathComponent("Library/Caches/FailCache", isDirectory: true)
+        let failBlob = failDir.appendingPathComponent("keep-still-there.blob")
+        try writeBytes(32_768, to: failBlob)
+        let failReclaim = ReclaimCandidateItem(
+            id: failDir.path,
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "FailCache",
+            path: failDir.path,
+            reason: "cache",
+            identity: FileIdentity(volumeID: 999, fileID: 999_999),
+            isDirectory: true,
+            allocatedBytes: 32_768,
+            modifiedAt: nil
+        )
+        let failLarge = LargeFileItem(
+            id: failBlob.path,
+            name: "keep-still-there.blob",
+            path: failBlob.path,
+            parentDirectory: failDir.path,
+            fileExtension: "blob",
+            identity: try identity(at: failBlob.path),
+            allocatedBytes: 32_768,
+            modifiedAt: nil
+        )
+
+        let trashMover = MockTrashMover(trashDir: mockTrash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
+        let report = cleaner.remove(
+            reclaimItems: [okReclaim, failReclaim],
+            largeFiles: [okLarge, failLarge],
+            heavyDirectories: []
+        )
+
+        XCTAssertEqual(report.movedCount, 1)
+        XCTAssertEqual(report.failedCount, 1)
+        XCTAssertTrue(report.didRemove(largeFile: okLarge, denylist: cleaner.denylist))
+        XCTAssertFalse(report.didRemove(largeFile: failLarge, denylist: cleaner.denylist), "失败目录底下的大文件仍存在磁盘上，绝不能被 UI 隐藏")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: failBlob.path))
     }
 
     /// P1-4 回归测试：同时勾选目录与其内部大文件时不重复计数、不重复移动。

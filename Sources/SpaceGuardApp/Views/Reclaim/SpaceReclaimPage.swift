@@ -216,7 +216,6 @@ final class SpaceReclaimController {
         generation = token
         phase = .cleaning
         let cleaner = self.cleaner
-        let coveredLargeFileIDs = Set(selectedLargeFiles.map(\.id)).subtracting(selection.largeFiles.map(\.id))
 
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
@@ -234,19 +233,28 @@ final class SpaceReclaimController {
             guard let self, self.generation == token else { return }
             self.report = executionReport
             let succeededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
-            let removedLargeIDs = succeededIDs.union(executionReport.movedCount > 0 ? coveredLargeFileIDs : [])
+            let actuallyRemovedLargeFileIDs: Set<String> = {
+                guard let current = self.scanResult else { return succeededIDs }
+                return Set(
+                    current.largeFiles
+                        .filter { executionReport.didRemove(largeFile: $0, denylist: cleaner.denylist) }
+                        .map(\.id)
+                )
+            }()
             self.selectedReclaimIDs.subtract(succeededIDs)
-            self.selectedLargeFileIDs.subtract(removedLargeIDs)
+            self.selectedLargeFileIDs.subtract(actuallyRemovedLargeFileIDs)
             self.selectedHeavyDirIDs.subtract(succeededIDs)
 
             if let current = self.scanResult {
                 self.scanResult = SpaceReclaimScanResult(
                     reclaimItems: current.reclaimItems.filter { !succeededIDs.contains($0.id) },
-                    largeFiles: current.largeFiles.filter { !removedLargeIDs.contains($0.id) },
+                    largeFiles: current.largeFiles.filter { !actuallyRemovedLargeFileIDs.contains($0.id) },
                     heavyDirectories: current.heavyDirectories.filter { !succeededIDs.contains($0.id) },
                     scannedRootPath: current.scannedRootPath,
                     thresholdBytes: current.thresholdBytes,
                     visitedEntries: current.visitedEntries,
+                    wasTruncated: current.wasTruncated,
+                    skippedDirectoryCount: current.skippedDirectoryCount,
                     scannedAt: current.scannedAt
                 )
             }
@@ -365,6 +373,12 @@ struct SpaceReclaimPage: View {
             headerBar
             summaryTiles
             controlsBar
+
+            if (controller.phase == .ready || controller.phase == .confirming),
+               let result = controller.scanResult,
+               result.hasCoverageNotice {
+                coverageNoticeBanner(for: result)
+            }
 
             if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)
@@ -647,6 +661,30 @@ struct SpaceReclaimPage: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func coverageNoticeBanner(for result: SpaceReclaimScanResult) -> some View {
+        var segments: [String] = []
+        if result.wasTruncated {
+            segments.append(localization.text("reclaim.coverage.truncated"))
+        }
+        if result.skippedDirectoryCount > 0 {
+            segments.append(localization.text("reclaim.coverage.skipped_dirs", "\(result.skippedDirectoryCount)"))
+        }
+        if result.hasTruncatedHeavyDirectories {
+            segments.append(localization.text("reclaim.coverage.heavy_dirs_capped"))
+        }
+        return FreshCard(padding: 9, cornerRadius: 11, tint: SpaceGuardTheme.warmAmber) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(SpaceGuardTheme.warmAmber)
+                Text(verbatim: segments.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
         }
     }
@@ -950,8 +988,8 @@ struct SpaceReclaimPage: View {
     }
 
     private func heavyDirectoryRow(_ dir: FileHeavyDirectoryItem) -> some View {
-        let mode = controller.cleaner.cleanMode(for: dir)
         let ratioPct = Int((dir.directFileRatio * 100).rounded())
+        let displayBytes = dir.directFiles.isEmpty ? dir.directFileBytes : dir.frozenDirectFileBytes
         return FreshCard(padding: 13, cornerRadius: 12) {
             HStack(alignment: .top, spacing: 10) {
                 Toggle(isOn: Binding(
@@ -974,11 +1012,17 @@ struct SpaceReclaimPage: View {
                             color: SpaceGuardTheme.brandSky
                         )
                         FreshPillBadge(
-                            title: localization.text(mode == .directFilesOnly ? "reclaim.heavy_dirs.mode_direct" : "reclaim.heavy_dirs.mode_whole"),
-                            color: mode == .directFilesOnly ? SpaceGuardTheme.softIndigo : SpaceGuardTheme.brandTeal
+                            title: localization.text("reclaim.heavy_dirs.mode_direct"),
+                            color: SpaceGuardTheme.softIndigo
                         )
+                        if dir.directFilesTruncated {
+                            FreshPillBadge(
+                                title: localization.text("reclaim.heavy_dirs.truncated_pill", "\(dir.directFiles.count)"),
+                                color: SpaceGuardTheme.warmAmber
+                            )
+                        }
                         Spacer()
-                        Text(verbatim: ByteFormatters.formatBytes(dir.directFileBytes))
+                        Text(verbatim: ByteFormatters.formatBytes(displayBytes))
                             .font(.callout.monospacedDigit().weight(.bold))
                             .foregroundStyle(SpaceGuardTheme.brandSky)
                     }

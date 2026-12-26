@@ -5,10 +5,8 @@ import SpaceGuardScanner
 
 /// 直属文件密集大目录的安全清理策略。
 enum HeavyDirectoryCleanMode: Sendable, Equatable {
-    /// 仅将该目录冻结清单中已确认的直属普通文件移入废纸篓，目录本身、子目录及扫描后新增文件完好保留
+    /// 始终仅将该目录冻结清单中已确认的直属普通文件逐项移入废纸篓，目录本身、子目录及任何扫描后新增文件完好保留
     case directFilesOnly
-    /// 纯叶目录、非系统标准容器且冻结清单完整未截断时，执行前再次核对无新增项后可将整个目录移入废纸篓
-    case wholeDirectory
 }
 
 /// 选中清理项去重后的有效范围（用于预览大小汇总与实际执行保持 100% 一致，杜绝父目录与内部大文件重复计数/重复移动）。
@@ -16,7 +14,7 @@ struct SpaceReclaimDeduplicatedSelection: Sendable, Equatable {
     let reclaimItems: [ReclaimCandidateItem]
     let largeFiles: [LargeFileItem]
     let heavyDirectories: [FileHeavyDirectoryItem]
-    /// 去重后预计移入废纸篓的合计字节数（注意：移入废纸篓本身不会立即增加卷可用空间）
+    /// 去重后预计移入废纸篓的合计字节数（仅计已冻结可移走的对象；移入废纸篓本身不会立即增加卷可用空间）
     let estimatedTrashBytes: Int64
     /// 因已被已勾选父目录覆盖而自动去重的重复条目数
     let omittedDuplicateCount: Int
@@ -26,7 +24,7 @@ struct SpaceReclaimDeduplicatedSelection: Sendable, Equatable {
     }
 }
 
-/// 单条「空间释放」清理结果。
+/// 单条「空间释放」清理结果（附带实际成功移走的文件身份与目录路径，供 UI 精确同步，绝不隐藏失败项底下的文件）。
 struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
     let id: String
     let path: String
@@ -34,6 +32,30 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
     let bytes: Int64
     let succeeded: Bool
     let message: LocalizedMessage
+    /// 本条执行中实际成功移入废纸篓的精确物理文件身份集合
+    let movedFileIdentities: Set<FileIdentity>
+    /// 若本条成功将整个分类目录移入废纸篓，记录该目录的规范化真实路径
+    let removedDirectoryPath: String?
+
+    init(
+        id: String,
+        path: String,
+        displayNameMessage: LocalizedMessage,
+        bytes: Int64,
+        succeeded: Bool,
+        message: LocalizedMessage,
+        movedFileIdentities: Set<FileIdentity> = [],
+        removedDirectoryPath: String? = nil
+    ) {
+        self.id = id
+        self.path = path
+        self.displayNameMessage = displayNameMessage
+        self.bytes = bytes
+        self.succeeded = succeeded
+        self.message = message
+        self.movedFileIdentities = movedFileIdentities
+        self.removedDirectoryPath = removedDirectoryPath
+    }
 }
 
 /// 一次「空间释放」批量清理执行汇总报告。
@@ -55,13 +77,29 @@ struct SpaceReclaimRemovalReport: Sendable, Equatable {
 
     /// 兼容既有属性名，语义等同于 `movedToTrashBytes`。
     var cleanedBytes: Int64 { movedToTrashBytes }
+
+    /// 精确判断某个大文件是否在本次清理中实际被移入废纸篓（仅依据真实成功结果，失败目录底下的大文件返回 `false`）。
+    func didRemove(largeFile: LargeFileItem, denylist: HardcodedDenylist = HardcodedDenylist()) -> Bool {
+        let normalizedFilePath = denylist.normalizePath(largeFile.path) ?? largeFile.path
+        for outcome in results where outcome.succeeded {
+            if outcome.id == largeFile.id || outcome.movedFileIdentities.contains(largeFile.identity) {
+                return true
+            }
+            if let removedDir = outcome.removedDirectoryPath {
+                let prefix = removedDir == "/" ? "/" : removedDir + "/"
+                if normalizedFilePath == removedDir || normalizedFilePath.hasPrefix(prefix) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 /// 「空间释放」安全清理执行器：
 /// - 每一项执行前均通过 `SafeTrashPathVerifier` 复核词法路径、内核真实父路径（防父目录符号链接逃逸）、`HardcodedDenylist`、`fstatat(AT_SYMLINK_NOFOLLOW)`、非云占位与 `(volumeID, fileID)` 物理身份；
 /// - 统一移入系统废纸篓（可在系统废纸篓中找回）；
-/// - 严格固定清理范围在用户确认时的冻结清单：大目录仅允许清理 `FileHeavyDirectoryItem.directFiles` 中已确认的对象，绝不现扫现删扫描后新增文件；
-/// - 仅当整目录实时完整枚举无错误、无取消、无子目录且当前内容与冻结清单完全一致时才整目录移动，否则安全降级为按冻结清单逐项清理。
+/// - 对「直属文件密集大目录」始终严格按扫描确认时冻结的 `FileHeavyDirectoryItem.directFiles` 逐项验证 `(volumeID, fileID)` 后移入废纸篓，从根源消除关闭目录句柄后整体移动导致的并发新增文件误删窗口。
 struct SpaceReclaimCleaner: Sendable {
     let homeDirectory: URL
     let denylist: HardcodedDenylist
@@ -107,15 +145,10 @@ struct SpaceReclaimCleaner: Sendable {
         return protectedUserFolderNames.contains(remainder)
     }
 
-    /// 计算给定直属文件密集目录应采用的安全清理策略。
+    /// 返回给定直属文件密集目录采用的安全清理策略（统一仅按冻结清单逐项移走直属普通文件）。
     func cleanMode(for item: FileHeavyDirectoryItem) -> HeavyDirectoryCleanMode {
-        guard item.isLeafDirectory,
-              !item.directFilesTruncated,
-              !item.directFiles.isEmpty,
-              !Self.isProtectedContainerFolder(path: item.path, homeDirectory: homeDirectory) else {
-            return .directFilesOnly
-        }
-        return .wholeDirectory
+        _ = item
+        return .directFilesOnly
     }
 
     /// 对用户跨标签页勾选的分类项、大文件与大目录进行统一去重，避免父目录与内部大文件重复计数或重复移入废纸篓。
@@ -148,7 +181,6 @@ struct SpaceReclaimCleaner: Sendable {
         var uniqueHeavyDirs: [FileHeavyDirectoryItem] = []
         var coveredDirectFileIDs = Set<FileIdentity>()
         var coveredDirectFilePaths = Set<String>()
-        var directOnlyDirPaths = Set<String>()
 
         for dir in heavyDirectories {
             let normDirPath = denylist.normalizePath(dir.path) ?? dir.path
@@ -161,12 +193,6 @@ struct SpaceReclaimCleaner: Sendable {
                 continue
             }
             uniqueHeavyDirs.append(dir)
-            let mode = cleanMode(for: dir)
-            if mode == .wholeDirectory {
-                wholeDirRoots.append(normDirPath)
-            } else {
-                directOnlyDirPaths.insert(normDirPath)
-            }
             for snapshot in dir.directFiles {
                 coveredDirectFileIDs.insert(snapshot.identity)
                 coveredDirectFilePaths.insert(denylist.normalizePath(snapshot.path) ?? snapshot.path)
@@ -176,12 +202,10 @@ struct SpaceReclaimCleaner: Sendable {
         var uniqueLargeFiles: [LargeFileItem] = []
         for file in largeFiles {
             let normFilePath = denylist.normalizePath(file.path) ?? file.path
-            let normParentPath = denylist.normalizePath(file.parentDirectory) ?? file.parentDirectory
             if seenIdentities.contains(file.identity)
                 || coveredDirectFileIDs.contains(file.identity)
                 || coveredDirectFilePaths.contains(normFilePath)
-                || Self.isPathCoveredByRoots(normFilePath, roots: wholeDirRoots)
-                || (directOnlyDirPaths.contains(normParentPath) && coveredDirectFileIDs.isEmpty) {
+                || Self.isPathCoveredByRoots(normFilePath, roots: wholeDirRoots) {
                 omitted += 1
                 continue
             }
@@ -197,16 +221,7 @@ struct SpaceReclaimCleaner: Sendable {
         }
         for item in uniqueReclaim { addBytes(item.allocatedBytes) }
         for file in uniqueLargeFiles { addBytes(file.allocatedBytes) }
-        for dir in uniqueHeavyDirs {
-            let mode = cleanMode(for: dir)
-            if mode == .wholeDirectory {
-                addBytes(dir.totalSubtreeBytes)
-            } else if !dir.directFiles.isEmpty {
-                for snap in dir.directFiles { addBytes(snap.allocatedBytes) }
-            } else {
-                addBytes(dir.directFileBytes)
-            }
-        }
+        for dir in uniqueHeavyDirs { addBytes(dir.frozenDirectFileBytes) }
 
         return SpaceReclaimDeduplicatedSelection(
             reclaimItems: uniqueReclaim,
@@ -266,10 +281,9 @@ struct SpaceReclaimCleaner: Sendable {
 
         for dir in selection.heavyDirectories {
             if Task.isCancelled { break }
-            let mode = cleanMode(for: dir)
             outcomes.append(
                 autoreleasepool {
-                    cleanHeavyDirectory(dir, preferredMode: mode)
+                    cleanHeavyDirectoryDirectFiles(dir)
                 }
             )
         }
@@ -324,7 +338,9 @@ struct SpaceReclaimCleaner: Sendable {
                 displayNameMessage: displayNameMessage,
                 bytes: expectedBytes,
                 succeeded: true,
-                message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓")
+                message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
+                movedFileIdentities: expectDirectory ? [] : [verified.identity],
+                removedDirectoryPath: expectDirectory ? verified.realPath : nil
             )
         } catch {
             return SpaceReclaimRemovalOutcome(
@@ -338,10 +354,8 @@ struct SpaceReclaimCleaner: Sendable {
         }
     }
 
-    private func cleanHeavyDirectory(
-        _ item: FileHeavyDirectoryItem,
-        preferredMode: HeavyDirectoryCleanMode
-    ) -> SpaceReclaimRemovalOutcome {
+    /// 严格按扫描确认时冻结的 `item.directFiles` 逐项验证 `(volumeID, fileID)` 后移入废纸篓，绝不整体移动目录，彻底消除并发新增文件误删窗口。
+    private func cleanHeavyDirectoryDirectFiles(_ item: FileHeavyDirectoryItem) -> SpaceReclaimRemovalOutcome {
         let dirTitle = LocalizedMessage.literal(item.name)
 
         // 1. 复核目录本身与父目录链（防父路径符号链接替换与 Denylist 绕过）
@@ -360,7 +374,7 @@ struct SpaceReclaimCleaner: Sendable {
                 id: item.id,
                 path: item.path,
                 displayNameMessage: dirTitle,
-                bytes: item.directFileBytes,
+                bytes: item.frozenDirectFileBytes,
                 succeeded: false,
                 message: message
             )
@@ -392,91 +406,11 @@ struct SpaceReclaimCleaner: Sendable {
             )
         }
 
-        // 3. 整目录移动前置复核：必须完整枚举成功、无取消、非标准容器、清单未截断、无子目录、且目录内没有任何新增/未知条目
-        let canConsiderWholeDirectory = preferredMode == .wholeDirectory
-            && !item.directFilesTruncated
-            && !Self.isProtectedContainerFolder(path: verifiedDir.realPath, homeDirectory: homeDirectory)
-
-        if canConsiderWholeDirectory {
-            let dirFD = Darwin.open(verifiedDir.realPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard dirFD >= 0 else {
-                let msg = errno == ENOENT
-                    ? LocalizedMessage(key: "reclaim.error.dir_not_found", fallback: "目录已不存在")
-                    : LocalizedMessage(key: "reclaim.error.dir_unopenable", fallback: "无法打开目录进行安全复核")
-                return SpaceReclaimRemovalOutcome(
-                    id: item.id,
-                    path: verifiedDir.realPath,
-                    displayNameMessage: dirTitle,
-                    bytes: item.directFileBytes,
-                    succeeded: false,
-                    message: msg
-                )
-            }
-
-            var st = stat()
-            let realOpenPath = SafeTrashPathVerifier.resolveRealPath(forFD: dirFD)
-            guard Darwin.fstat(dirFD, &st) == 0,
-                  realOpenPath == verifiedDir.realPath,
-                  (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                _ = Darwin.close(dirFD)
-                return SpaceReclaimRemovalOutcome(
-                    id: item.id,
-                    path: verifiedDir.realPath,
-                    displayNameMessage: dirTitle,
-                    bytes: item.directFileBytes,
-                    succeeded: false,
-                    message: LocalizedMessage(key: "reclaim.error.dir_dataless", fallback: "目录为云占位或不可读，已阻断")
-                )
-            }
-            let liveID = FileIdentity(
-                volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
-                fileID: UInt64(st.st_ino)
-            )
-            guard liveID == item.identity else {
-                _ = Darwin.close(dirFD)
-                return SpaceReclaimRemovalOutcome(
-                    id: item.id,
-                    path: verifiedDir.realPath,
-                    displayNameMessage: dirTitle,
-                    bytes: item.directFileBytes,
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.toctou", fallback: "目录身份已变更（TOCTOU），已跳过")
-                )
-            }
-
-            let inspection = Self.inspectDirectoryExactMatch(dirFD: dirFD, expectedDirectFiles: item.directFiles)
-            _ = Darwin.close(dirFD)
-
-            if inspection.wasCancelled {
-                return SpaceReclaimRemovalOutcome(
-                    id: item.id,
-                    path: verifiedDir.realPath,
-                    displayNameMessage: dirTitle,
-                    bytes: 0,
-                    succeeded: false,
-                    message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消")
-                )
-            }
-
-            if inspection.isComplete
-                && !inspection.hasSubdirectory
-                && !inspection.hasUnexpectedOrNewEntry {
-                return trashVerifiedItem(
-                    id: item.id,
-                    path: verifiedDir.realPath,
-                    displayNameMessage: dirTitle,
-                    expectedIdentity: item.identity,
-                    expectDirectory: true,
-                    expectedBytes: item.totalSubtreeBytes
-                )
-            }
-            // 否则（枚举失败/出现后建子目录/出现扫描后新增文件/出现软链接等）自动降级为仅按冻结清单逐项移走已确认文件
-        }
-
-        // 4. 安全模式：严格遍历冻结清单 `item.directFiles`，绝不触碰扫描后新增文件与任何子目录
+        // 3. 逐项验证冻结清单并移入废纸篓，精确记录每个实际成功移走的文件身份
         var movedFiles = 0
         var skippedOrFailedFiles = 0
         var movedBytes: Int64 = 0
+        var movedIdentities = Set<FileIdentity>()
 
         for snapshot in item.directFiles {
             if Task.isCancelled { break }
@@ -490,16 +424,15 @@ struct SpaceReclaimCleaner: Sendable {
                 skippedOrFailedFiles += 1
                 continue
             }
-            // 二次确认该文件确实位于当前目标目录直属层级，防止构造异常路径越目录
-            let expectedParent = verifiedDir.realPath
             let fileParent = (verifiedFile.realPath as NSString).deletingLastPathComponent
-            guard fileParent == expectedParent else {
+            guard fileParent == verifiedDir.realPath else {
                 skippedOrFailedFiles += 1
                 continue
             }
             do {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedFile.realPath, isDirectory: false))
                 movedFiles += 1
+                movedIdentities.insert(verifiedFile.identity)
                 let (next, overflow) = movedBytes.addingReportingOverflow(snapshot.allocatedBytes)
                 movedBytes = overflow ? Int64.max : next
             } catch {
@@ -525,7 +458,9 @@ struct SpaceReclaimCleaner: Sendable {
                 displayNameMessage: dirTitle,
                 bytes: movedBytes,
                 succeeded: true,
-                message: msg
+                message: msg,
+                movedFileIdentities: movedIdentities,
+                removedDirectoryPath: nil
             )
         }
 
@@ -538,110 +473,6 @@ struct SpaceReclaimCleaner: Sendable {
             message: skippedOrFailedFiles > 0
                 ? LocalizedMessage(key: "reclaim.error.direct_files_failed", fallback: "已确认直属文件均已变更、受保护或移入废纸篓失败")
                 : LocalizedMessage(key: "reclaim.error.direct_files_empty", fallback: "未找到可清理的已确认直属普通文件")
-        )
-    }
-
-    struct DirectoryExactMatchInspection: Sendable, Equatable {
-        let isComplete: Bool
-        let wasCancelled: Bool
-        let hasSubdirectory: Bool
-        let hasUnexpectedOrNewEntry: Bool
-    }
-
-    /// 完整核对打开目录内的当前全部条目是否严格包含在冻结确认清单内（遇取消、`readdir` 错误、子目录、软链接或任何新增文件均拒绝整目录删除）。
-    static func inspectDirectoryExactMatch(
-        dirFD: Int32,
-        expectedDirectFiles: [DirectFileSnapshot]
-    ) -> DirectoryExactMatchInspection {
-        let dupFD = Darwin.dup(dirFD)
-        guard dupFD >= 0 else {
-            return DirectoryExactMatchInspection(
-                isComplete: false,
-                wasCancelled: Task.isCancelled,
-                hasSubdirectory: false,
-                hasUnexpectedOrNewEntry: true
-            )
-        }
-        guard let stream = Darwin.fdopendir(dupFD) else {
-            _ = Darwin.close(dupFD)
-            return DirectoryExactMatchInspection(
-                isComplete: false,
-                wasCancelled: Task.isCancelled,
-                hasSubdirectory: false,
-                hasUnexpectedOrNewEntry: true
-            )
-        }
-        defer { _ = Darwin.closedir(stream) }
-
-        var expectedByName: [String: FileIdentity] = [:]
-        expectedByName.reserveCapacity(expectedDirectFiles.count)
-        for snap in expectedDirectFiles {
-            expectedByName[snap.name] = snap.identity
-        }
-
-        var hasSubdirectory = false
-        var hasUnexpectedOrNewEntry = false
-
-        while true {
-            if Task.isCancelled {
-                return DirectoryExactMatchInspection(
-                    isComplete: false,
-                    wasCancelled: true,
-                    hasSubdirectory: hasSubdirectory,
-                    hasUnexpectedOrNewEntry: true
-                )
-            }
-            errno = 0
-            guard let entry = Darwin.readdir(stream) else {
-                let readErr = errno
-                if readErr != 0 {
-                    return DirectoryExactMatchInspection(
-                        isComplete: false,
-                        wasCancelled: false,
-                        hasSubdirectory: hasSubdirectory,
-                        hasUnexpectedOrNewEntry: true
-                    )
-                }
-                break
-            }
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                    String(cString: $0)
-                }
-            }
-            if name == "." || name == ".." { continue }
-
-            var st = stat()
-            guard Darwin.fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                hasUnexpectedOrNewEntry = true
-                continue
-            }
-            let kind = st.st_mode & S_IFMT
-            if kind == S_IFDIR {
-                hasSubdirectory = true
-                hasUnexpectedOrNewEntry = true
-                continue
-            }
-            guard kind == S_IFREG, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                hasUnexpectedOrNewEntry = true
-                continue
-            }
-            let liveIdentity = FileIdentity(
-                volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
-                fileID: UInt64(st.st_ino)
-            )
-            guard expectedByName[name] == liveIdentity else {
-                // 发现扫描后新增的直属文件，或同名文件已被替换（inode/volume 变化）
-                hasUnexpectedOrNewEntry = true
-                continue
-            }
-        }
-
-        return DirectoryExactMatchInspection(
-            isComplete: true,
-            wasCancelled: false,
-            hasSubdirectory: hasSubdirectory,
-            hasUnexpectedOrNewEntry: hasUnexpectedOrNewEntry
         )
     }
 
