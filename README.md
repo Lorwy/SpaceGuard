@@ -8,6 +8,7 @@
 
 Lightweight · Zero Dependencies · Real-Time Burst Radar · Stock Space Reclaim · Clean App & Dev Toolchain Removal
 
+[![Release](https://img.shields.io/github/v/release/Lorwy/SpaceGuard?color=0F998F)](https://github.com/Lorwy/SpaceGuard/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14.0%2B%20(Apple%20Silicon)-0F998F?logo=apple&logoColor=white)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-6.0%20Strict%20Concurrency-F05138?logo=swift&logoColor=white)](https://swift.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-2E9E6E)](#safety-first-architecture)
@@ -16,7 +17,7 @@ Lightweight · Zero Dependencies · Real-Time Burst Radar · Stock Space Reclaim
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Why SpaceGuard?](#why-spaceguard-in-the-ai-agent-era) · [Screenshots](#screenshots) · [Core Features](#core-features) · [Safety](#safety-first-architecture) · [Build & Run](#build--run)
+[Why SpaceGuard?](#why-spaceguard-in-the-ai-agent-era) · [Screenshots](#screenshots) · [Core Features](#core-features) · [Safety](#safety-first-architecture) · [Download](#download--install) · [Build & Run](#build--run)
 
 </div>
 
@@ -136,6 +137,18 @@ Check free space and active Burst Radar alerts directly from the macOS menu bar 
 
 ---
 
+## Download & Install
+
+Grab the latest Apple Silicon `.dmg` or `.zip` from [GitHub Releases](https://github.com/Lorwy/SpaceGuard/releases/latest), open the `.dmg`, and drag **SpaceGuard.app** into `/Applications`.
+
+> **First launch tip (unsigned / ad-hoc builds)**: If macOS Gatekeeper warns about an unverified developer, go to **System Settings → Privacy & Security → Open Anyway**, or run:
+> ```bash
+> xattr -cr /Applications/SpaceGuard.app
+> open /Applications/SpaceGuard.app
+> ```
+
+---
+
 ## Build & Run
 
 ### Requirements
@@ -155,13 +168,13 @@ swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
 swift test
 ```
 
-### Package a Standalone Release `.app`
+### Package a Standalone Release (`.dmg` + `.zip` + `SHA256SUMS.txt`)
 ```bash
-./scripts/build_acceptance_app.sh --output-dir "/private/tmp/SpaceGuard-Release"
-open /private/tmp/SpaceGuard-Release/SpaceGuard.app
+./scripts/build_release.sh --version 1.0.0 --output-dir "/private/tmp/SpaceGuard-Release-1.0.0"
+open /private/tmp/SpaceGuard-Release-1.0.0/SpaceGuard.app
 ```
 
-> **Note**: The local build script ad-hoc signs an `arm64` Release `SpaceGuard.app` bundle for personal testing. For public distribution, sign and notarize with your Apple Developer ID.
+> **Note**: `./scripts/build_release.sh` produces an ad-hoc signed `arm64` Release bundle, `.dmg` installer, `.zip` archive, and `SHA256SUMS.txt` out of the box. When `APPLE_SIGN_IDENTITY` (and optional notarization credentials) are set—either locally or via GitHub Actions Secrets on tag push (`v*.*.*`)—it automatically signs and notarizes the release.
 
 ---
 
