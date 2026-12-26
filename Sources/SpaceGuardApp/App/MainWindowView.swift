@@ -1,8 +1,46 @@
+import AppKit
 import SpaceGuardCore
 import SwiftUI
 
-/// SpaceGuard 1.0 主窗口：总览、暴增雷达、软件卸载、残留清理与开发环境。
+/// 强制同步底层 `NSWindow` 的最小内容尺寸（1150×830），并修正历史持久化恢复的过小窗口尺寸。
+private struct MainWindowMinSizeEnforcer: NSViewRepresentable {
+    let minSize: NSSize
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            apply(to: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        apply(to: nsView.window)
+    }
+
+    @MainActor
+    private func apply(to window: NSWindow?) {
+        guard let window else { return }
+        if window.contentMinSize != minSize {
+            window.contentMinSize = minSize
+        }
+        let currentContentSize = window.contentRect(forFrameRect: window.frame).size
+        if currentContentSize.width < minSize.width || currentContentSize.height < minSize.height {
+            window.setContentSize(
+                NSSize(
+                    width: max(currentContentSize.width, minSize.width),
+                    height: max(currentContentSize.height, minSize.height)
+                )
+            )
+        }
+    }
+}
+
+/// SpaceGuard 1.0 主窗口：总览、暴增雷达、空间释放、软件卸载、残留清理与开发环境。
 struct MainWindowView: View {
+    static let defaultWindowWidth: CGFloat = 1150
+    static let defaultWindowHeight: CGFloat = 830
+
     @Bindable var shellState: AppShellState
     @Environment(\.colorScheme) private var colorScheme
 
@@ -86,6 +124,11 @@ struct MainWindowView: View {
         }
         .preferredColorScheme(shellState.appearancePreference.colorScheme)
         .environment(\.locale, localization.locale)
-        .frame(minWidth: 840, minHeight: 560)
+        .frame(minWidth: Self.defaultWindowWidth, minHeight: Self.defaultWindowHeight)
+        .background(
+            MainWindowMinSizeEnforcer(
+                minSize: NSSize(width: Self.defaultWindowWidth, height: Self.defaultWindowHeight)
+            )
+        )
     }
 }

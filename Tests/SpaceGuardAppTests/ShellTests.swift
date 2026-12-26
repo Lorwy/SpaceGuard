@@ -265,7 +265,12 @@ final class ShellTests: XCTestCase {
         )
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: MainWindowView.defaultWindowWidth,
+                height: MainWindowView.defaultWindowHeight
+            ),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -284,7 +289,14 @@ final class ShellTests: XCTestCase {
         XCTAssertFalse(window.isKeyWindow, "冒烟窗口不得抢占键盘焦点")
 
         let languages: [AppLanguagePreference] = [.zhHans, .en]
-        let sizes: [NSSize] = [NSSize(width: 1100, height: 760), NSSize(width: 840, height: 560)]
+        let sizes: [NSSize] = [
+            NSSize(width: MainWindowView.defaultWindowWidth, height: MainWindowView.defaultWindowHeight),
+            NSSize(width: 1360, height: 920)
+        ]
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(window.contentMinSize.width, MainWindowView.defaultWindowWidth)
+        XCTAssertEqual(window.contentMinSize.height, MainWindowView.defaultWindowHeight)
 
         for language in languages {
             localization.setPreference(language)
