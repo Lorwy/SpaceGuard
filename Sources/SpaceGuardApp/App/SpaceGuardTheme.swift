@@ -64,18 +64,45 @@ struct UserDefaultsAppearanceStore: AppearancePreferenceStore {
     }
 }
 
-/// SpaceGuard 1.0 清新视觉设计系统（原生 macOS 清透质感，自适应浅色/深色模式）。
+/// SpaceGuard 1.0 清新视觉设计系统（原生 macOS 清透质感，针对白天与暗黑模式分别精调色阶与层次）。
 enum SpaceGuardTheme {
-    /// 主品牌清新薄荷青
-    static let brandTeal = Color(red: 0.06, green: 0.62, blue: 0.58)
+    private static func adaptiveColor(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? dark : light
+        })
+    }
+
+    /// 主品牌清新薄荷青（暗黑模式下适度提亮柔化，通透不刺眼）
+    static let brandTeal = adaptiveColor(
+        light: NSColor(srgbRed: 0.06, green: 0.60, blue: 0.56, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.28, green: 0.78, blue: 0.74, alpha: 1.0)
+    )
     /// 辅助晴空蓝
-    static let brandSky = Color(red: 0.14, green: 0.52, blue: 0.90)
+    static let brandSky = adaptiveColor(
+        light: NSColor(srgbRed: 0.14, green: 0.50, blue: 0.88, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.42, green: 0.70, blue: 0.96, alpha: 1.0)
+    )
+    /// 柔和靛蓝（用于便携应用、偏好设置等次级标识，暗黑模式下清晰不发暗）
+    static let softIndigo = adaptiveColor(
+        light: NSColor(srgbRed: 0.36, green: 0.38, blue: 0.82, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.60, green: 0.64, blue: 0.96, alpha: 1.0)
+    )
     /// 健康翠绿
-    static let healthyGreen = Color(red: 0.12, green: 0.68, blue: 0.45)
+    static let healthyGreen = adaptiveColor(
+        light: NSColor(srgbRed: 0.12, green: 0.65, blue: 0.43, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.34, green: 0.80, blue: 0.58, alpha: 1.0)
+    )
     /// 提醒琥珀橙
-    static let warmAmber = Color(red: 0.92, green: 0.56, blue: 0.14)
+    static let warmAmber = adaptiveColor(
+        light: NSColor(srgbRed: 0.88, green: 0.52, blue: 0.12, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.95, green: 0.68, blue: 0.32, alpha: 1.0)
+    )
     /// 告警珊瑚红
-    static let alertCoral = Color(red: 0.88, green: 0.28, blue: 0.28)
+    static let alertCoral = adaptiveColor(
+        light: NSColor(srgbRed: 0.86, green: 0.28, blue: 0.28, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.94, green: 0.46, blue: 0.46, alpha: 1.0)
+    )
 
     /// 品牌渐变（用于主徽标、健康容量条与主按钮点缀）
     static let brandGradient = LinearGradient(
@@ -91,16 +118,42 @@ enum SpaceGuardTheme {
         endPoint: .trailing
     )
 
-    /// 清新页面底色：浅色模式下带极淡的云雾薄荷天光，深色模式下呈现沉静深邃的石墨微光。
+    /// 清新页面底色：浅色模式下带极淡的云雾薄荷天光，暗黑模式下呈现沉静细腻的石墨夜空。
     static var canvasBackground: some View {
         FreshCanvasBackground()
     }
 
-    /// 卡片表面填充色
-    static let cardFill = Color(nsColor: .controlBackgroundColor)
+    /// 卡片与列表行表面填充色：
+    /// - 浅色模式：柔白悬浮卡片；
+    /// - 暗黑模式：比窗口背景轻轻抬升的柔和石墨灰（彻底避免 `.controlBackgroundColor` 造成的死黑块）。
+    static let cardFill = adaptiveColor(
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92),
+        dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.048)
+    )
+
+    /// 列表项选中态填充色（柔和低饱和薄荷雾底，避免深暗背景与高对比边框割裂）。
+    static let selectedRowFill = adaptiveColor(
+        light: NSColor(srgbRed: 0.06, green: 0.60, blue: 0.56, alpha: 0.10),
+        dark: NSColor(srgbRed: 0.28, green: 0.78, blue: 0.74, alpha: 0.14)
+    )
+
+    /// 列表项选中态边框色（温和柔光描边）。
+    static let selectedRowBorder = adaptiveColor(
+        light: NSColor(srgbRed: 0.06, green: 0.60, blue: 0.56, alpha: 0.42),
+        dark: NSColor(srgbRed: 0.28, green: 0.78, blue: 0.74, alpha: 0.36)
+    )
 
     /// 细腻描边
-    static let hairlineBorder = Color.primary.opacity(0.08)
+    static let hairlineBorder = adaptiveColor(
+        light: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.075),
+        dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.085)
+    )
+
+    /// 次级内嵌块底色（用于指标小卡、搜索框等）
+    static let subtleSurface = adaptiveColor(
+        light: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.032),
+        dark: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.045)
+    )
 }
 
 private struct FreshCanvasBackground: View {
@@ -112,8 +165,8 @@ private struct FreshCanvasBackground: View {
             LinearGradient(
                 colors: colorScheme == .dark
                     ? [
-                        SpaceGuardTheme.brandTeal.opacity(0.09),
-                        SpaceGuardTheme.brandSky.opacity(0.05),
+                        SpaceGuardTheme.brandTeal.opacity(0.045),
+                        SpaceGuardTheme.brandSky.opacity(0.025),
                         Color.clear
                     ]
                     : [
@@ -129,7 +182,7 @@ private struct FreshCanvasBackground: View {
     }
 }
 
-/// 清新圆角悬浮卡片容器（自适应白天/黑夜模式的表面层次与描边）。
+/// 清新圆角悬浮卡片容器（自适应白天/黑夜模式的柔和表面层次与描边）。
 struct FreshCard<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     var padding: CGFloat = 16
@@ -145,22 +198,21 @@ struct FreshCard<Content: View>: View {
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(isDark ? Color.white.opacity(0.055) : SpaceGuardTheme.cardFill)
+                        .fill(SpaceGuardTheme.cardFill)
                     if let tint {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(tint.opacity(isDark ? 0.11 : 0.055))
+                            .fill(tint.opacity(isDark ? 0.08 : 0.055))
                     }
                 }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(
-                        tint?.opacity(isDark ? 0.36 : 0.28)
-                            ?? (isDark ? Color.white.opacity(0.11) : SpaceGuardTheme.hairlineBorder),
+                        tint?.opacity(isDark ? 0.28 : 0.26) ?? SpaceGuardTheme.hairlineBorder,
                         lineWidth: 1
                     )
             )
-            .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.035), radius: isDark ? 10 : 8, x: 0, y: 2)
+            .shadow(color: Color.black.opacity(isDark ? 0.14 : 0.035), radius: isDark ? 6 : 8, x: 0, y: 2)
     }
 }
 
@@ -257,7 +309,7 @@ struct FreshMetricTile: View {
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color.primary.opacity(0.03),
+            SpaceGuardTheme.subtleSurface,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
     }

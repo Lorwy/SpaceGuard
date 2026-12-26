@@ -1197,14 +1197,14 @@ struct InstalledAppsUninstallPage: View {
             .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isSelected ? SpaceGuardTheme.brandTeal.opacity(0.11) : SpaceGuardTheme.cardFill,
+                isSelected ? SpaceGuardTheme.selectedRowFill : SpaceGuardTheme.cardFill,
                 in: RoundedRectangle(cornerRadius: 11, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .stroke(
-                        isSelected ? SpaceGuardTheme.brandTeal.opacity(0.55) : SpaceGuardTheme.hairlineBorder,
-                        lineWidth: isSelected ? 1.2 : 1
+                        isSelected ? SpaceGuardTheme.selectedRowBorder : SpaceGuardTheme.hairlineBorder,
+                        lineWidth: isSelected ? 1.1 : 1
                     )
             )
         }
@@ -1223,7 +1223,7 @@ struct InstalledAppsUninstallPage: View {
                 badge(word("运行中", "Running"), color: SpaceGuardTheme.healthyGreen)
             }
             if item.locationGroup == .externalLocation {
-                badge(word("便携/其他", "Portable"), color: .indigo)
+                badge(word("便携/其他", "Portable"), color: SpaceGuardTheme.softIndigo)
             } else if item.locationGroup == .temporaryOrBuild {
                 badge(word("临时/构建", "Temp/Build"), color: SpaceGuardTheme.warmAmber)
             }
@@ -1504,7 +1504,7 @@ struct InstalledAppsUninstallPage: View {
         switch category {
         case .caches: return ("sparkles.rectangle.stack.fill", SpaceGuardTheme.brandSky)
         case .logs: return ("doc.text.fill", SpaceGuardTheme.brandTeal)
-        case .preferences: return ("slider.horizontal.3", .indigo)
+        case .preferences: return ("slider.horizontal.3", SpaceGuardTheme.softIndigo)
         case .applicationSupport: return ("shippingbox.fill", .blue)
         case .containers: return ("cube.box.fill", SpaceGuardTheme.healthyGreen)
         case .groupContainers: return ("square.stack.3d.up.fill", .purple)

@@ -118,7 +118,7 @@ struct SidebarView: View {
         }
         .padding(10)
         .background(
-            SpaceGuardTheme.cardFill.opacity(0.85),
+            SpaceGuardTheme.cardFill,
             in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
         .overlay(
