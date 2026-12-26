@@ -39,6 +39,7 @@ public struct DevEnvironmentItem: Identifiable, Sendable, Equatable, Hashable {
     public let sourceBadgeMessage: LocalizedMessage
     public let path: String
     public let resolvedPath: String?
+    public let identity: FileIdentity?
     public let isDirectory: Bool
     public let allocatedBytes: Int64?
     public let description: String
@@ -56,6 +57,7 @@ public struct DevEnvironmentItem: Identifiable, Sendable, Equatable, Hashable {
         sourceBadgeMessage: LocalizedMessage? = nil,
         path: String,
         resolvedPath: String?,
+        identity: FileIdentity? = nil,
         isDirectory: Bool,
         allocatedBytes: Int64?,
         description: String,
@@ -72,6 +74,7 @@ public struct DevEnvironmentItem: Identifiable, Sendable, Equatable, Hashable {
         self.sourceBadgeMessage = sourceBadgeMessage ?? .literal(sourceBadge)
         self.path = path
         self.resolvedPath = resolvedPath
+        self.identity = identity
         self.isDirectory = isDirectory
         self.allocatedBytes = allocatedBytes
         self.description = description
@@ -104,6 +107,7 @@ public struct DevEnvironmentScanResult: Sendable, Equatable {
                 sourceBadgeMessage: item.sourceBadgeMessage,
                 path: item.path,
                 resolvedPath: item.resolvedPath,
+                identity: item.identity,
                 isDirectory: item.isDirectory,
                 allocatedBytes: resolved,
                 description: item.description,
@@ -285,6 +289,10 @@ public struct DevEnvironmentScanner: Sendable {
                     size = nil
                 }
 
+                let itemIdentity = FileIdentity(
+                    volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
+                    fileID: UInt64(st.st_ino)
+                )
                 items.append(
                     DevEnvironmentItem(
                         id: id,
@@ -295,6 +303,7 @@ public struct DevEnvironmentScanner: Sendable {
                         sourceBadgeMessage: classified.badgeMessage,
                         path: fullPath,
                         resolvedPath: resolvedTarget,
+                        identity: itemIdentity,
                         isDirectory: false,
                         allocatedBytes: size,
                         description: classified.description,
@@ -339,6 +348,10 @@ public struct DevEnvironmentScanner: Sendable {
             let descMsg: LocalizedMessage = runtimeID.map {
                 LocalizedMessage(key: "dev.runtime.\($0).desc", fallback: loc.description)
             } ?? .literal(loc.description)
+            let runtimeIdentity = FileIdentity(
+                volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
+                fileID: UInt64(st.st_ino)
+            )
             items.append(
                 DevEnvironmentItem(
                     id: id,
@@ -349,6 +362,7 @@ public struct DevEnvironmentScanner: Sendable {
                     sourceBadge: loc.source,
                     path: loc.path,
                     resolvedPath: nil,
+                    identity: runtimeIdentity,
                     isDirectory: isDir,
                     allocatedBytes: size,
                     description: loc.description,
@@ -371,6 +385,13 @@ public struct DevEnvironmentScanner: Sendable {
                 guard seenIDs.insert(id).inserted else { return }
                 let size = includeSizes ? BurstVolumeScanner.fastAllocatedBytes(atPath: fullPath) : nil
                 let isUserOwned = fullPath.hasPrefix(homeDirectory.path)
+                var jdkStat = stat()
+                let jdkIdentity: FileIdentity? = Darwin.lstat(fullPath, &jdkStat) == 0
+                    ? FileIdentity(
+                        volumeID: UInt64(UInt32(bitPattern: jdkStat.st_dev)),
+                        fileID: UInt64(jdkStat.st_ino)
+                    )
+                    : nil
                 let jdkReadOnly = "系统级 JDK 目录，建议按需在访达中管理员删除"
                 items.append(
                     DevEnvironmentItem(
@@ -381,6 +402,7 @@ public struct DevEnvironmentScanner: Sendable {
                         sourceBadge: "Java JDK",
                         path: fullPath,
                         resolvedPath: nil,
+                        identity: jdkIdentity,
                         isDirectory: true,
                         allocatedBytes: size,
                         description: "Java 开发工具包 (JDK)",

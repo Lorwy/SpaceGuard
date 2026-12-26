@@ -224,6 +224,38 @@ struct FreshCard<Content: View>: View {
     }
 }
 
+/// 共享的 SpaceGuard 应用品牌图标视图（使用打包内置的 128×128 `AppIconMark.png`，失败时优雅回退渐变盾牌）。
+struct FreshAppIconMark: View {
+    @MainActor
+    private static let cachedImage: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "AppIconMark", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+
+    var size: CGFloat = 32
+
+    var body: some View {
+        if let image = Self.cachedImage {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: size, height: size)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(SpaceGuardTheme.brandGradient)
+                    .frame(width: size, height: size)
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+    }
+}
+
 /// 柔和方圆形图标徽章（Squircle Icon Badge）。
 struct FreshIconBadge: View {
     let systemName: String

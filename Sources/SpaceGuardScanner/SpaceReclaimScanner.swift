@@ -149,8 +149,18 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable {
     public let modifiedAt: Date?
     /// 扫描确认时冻结的直属普通文件清单（含精确路径、卷号与 inode，清理时只允许操作此清单内的对象）
     public let directFiles: [DirectFileSnapshot]
-    /// 若单目录直属普通文件超过快照记录上限则标记为 `true`，清理器将禁止整目录移除并仅处理清单中已确认文件
+    /// 若单目录直属普通文件超过快照记录上限则标记为 `true`，清理时仅移除清单中已冻结的前 4096 项
     public let directFilesTruncated: Bool
+
+    /// 冻结清单中实际允许移入废纸篓的直属文件总字节数（截断时与目录总直属大小区分显示）。
+    public var frozenDirectFileBytes: Int64 {
+        guard !directFiles.isEmpty else { return 0 }
+        return directFiles.reduce(0) { partial, item in
+            guard item.allocatedBytes > 0 else { return partial }
+            let (next, overflow) = partial.addingReportingOverflow(item.allocatedBytes)
+            return overflow ? Int64.max : next
+        }
+    }
 
     public var isLeafDirectory: Bool {
         subdirectoryCount == 0
@@ -193,6 +203,10 @@ public struct SpaceReclaimScanResult: Sendable, Equatable {
     public let scannedRootPath: String
     public let thresholdBytes: Int64
     public let visitedEntries: Int
+    /// 遍历是否命中条目上限（450,000）或目录深度上限（24），用于向用户诚实提示覆盖边界
+    public let wasTruncated: Bool
+    /// 遍历过程中因权限不足或无法打开而跳过的目录数量
+    public let skippedDirectoryCount: Int
     public let scannedAt: Date
 
     public init(
@@ -202,6 +216,8 @@ public struct SpaceReclaimScanResult: Sendable, Equatable {
         scannedRootPath: String,
         thresholdBytes: Int64,
         visitedEntries: Int,
+        wasTruncated: Bool = false,
+        skippedDirectoryCount: Int = 0,
         scannedAt: Date
     ) {
         self.reclaimItems = reclaimItems
@@ -210,7 +226,19 @@ public struct SpaceReclaimScanResult: Sendable, Equatable {
         self.scannedRootPath = scannedRootPath
         self.thresholdBytes = thresholdBytes
         self.visitedEntries = visitedEntries
+        self.wasTruncated = wasTruncated
+        self.skippedDirectoryCount = skippedDirectoryCount
         self.scannedAt = scannedAt
+    }
+
+    /// 是否存在任一因超 4096 冻结上限而部分覆盖的大目录。
+    public var hasTruncatedHeavyDirectories: Bool {
+        heavyDirectories.contains(where: \.directFilesTruncated)
+    }
+
+    /// 是否有任何截断或受限跳过需要向用户诚实提示。
+    public var hasCoverageNotice: Bool {
+        wasTruncated || skippedDirectoryCount > 0 || hasTruncatedHeavyDirectories
     }
 
     /// 默认预勾选的可放心清理项 ID（仅包含 `.safeRecommended`）。
@@ -329,8 +357,8 @@ public struct SpaceReclaimScanner: Sendable {
         let reclaimItems = autoreleasepool {
             scanCategorizedReclaimables(minItemBytes: max(1, minCategoryItemBytes))
         }
-        let (largeFiles, heavyDirs, visited) = autoreleasepool {
-            scanLargeFilesAndHeavyDirectories(
+        let (largeFiles, heavyDirs, visited, wasTruncated, skippedDirs) = autoreleasepool {
+            scanLargeFilesAndHeavyDirectoriesDetailed(
                 rootURL: targetRoot,
                 thresholdBytes: max(1, thresholdBytes),
                 maxLargeFiles: max(1, maxLargeFiles),
@@ -345,6 +373,8 @@ public struct SpaceReclaimScanner: Sendable {
             scannedRootPath: targetRoot.path,
             thresholdBytes: max(1, thresholdBytes),
             visitedEntries: visited,
+            wasTruncated: wasTruncated,
+            skippedDirectoryCount: skippedDirs,
             scannedAt: Date()
         )
     }
@@ -801,6 +831,30 @@ public struct SpaceReclaimScanner: Sendable {
         maxHeavyDirectories: Int = 120,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) -> (largeFiles: [LargeFileItem], heavyDirectories: [FileHeavyDirectoryItem], visitedEntries: Int) {
+        let detailed = scanLargeFilesAndHeavyDirectoriesDetailed(
+            rootURL: rootURL,
+            thresholdBytes: thresholdBytes,
+            maxLargeFiles: maxLargeFiles,
+            maxHeavyDirectories: maxHeavyDirectories,
+            progress: progress
+        )
+        return (detailed.largeFiles, detailed.heavyDirectories, detailed.visitedEntries)
+    }
+
+    /// 单次遍历返回大文件、直属文件密集大目录及覆盖度观测统计（截断与受限跳过目录数）。
+    public func scanLargeFilesAndHeavyDirectoriesDetailed(
+        rootURL: URL,
+        thresholdBytes: Int64 = 100_000_000,
+        maxLargeFiles: Int = 200,
+        maxHeavyDirectories: Int = 120,
+        progress: @escaping @Sendable (Int) -> Void = { _ in }
+    ) -> (
+        largeFiles: [LargeFileItem],
+        heavyDirectories: [FileHeavyDirectoryItem],
+        visitedEntries: Int,
+        wasTruncated: Bool,
+        skippedDirectoryCount: Int
+    ) {
         let canonicalRoot = Self.canonicalizeURL(rootURL)
         let rootPath = canonicalRoot.path
         let skipLibraryAtRoot = (rootPath == homeDirectory.path)
@@ -825,10 +879,17 @@ public struct SpaceReclaimScanner: Sendable {
         }
 
         var visitedEntries = 0
+        var wasTruncated = false
+        var skippedDirectoryCount = 0
 
         _ = try? DatalessPolicyGuard.withMaterializationDisabled {
             let rootFD = Darwin.open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard rootFD >= 0 else { return }
+            guard rootFD >= 0 else {
+                if errno == EACCES || errno == EPERM {
+                    skippedDirectoryCount += 1
+                }
+                return
+            }
             defer { _ = Darwin.close(rootFD) }
 
             var rootStat = stat()
@@ -854,7 +915,9 @@ public struct SpaceReclaimScanner: Sendable {
             }
 
             func walk(fd: Int32, dirPath: String, dirIdentity: FileIdentity, dirModSec: Int, depth: Int) -> Int64 {
-                guard !Task.isCancelled, depth <= Self.maxTraversalDepth, visitedEntries < Self.maxVisitedEntries else {
+                guard !Task.isCancelled else { return 0 }
+                if depth > Self.maxTraversalDepth || visitedEntries >= Self.maxVisitedEntries {
+                    wasTruncated = true
                     return 0
                 }
 
@@ -865,7 +928,8 @@ public struct SpaceReclaimScanner: Sendable {
                 var childDirs: [PendingChildDir] = []
                 var skippedSubdirCount = 0
 
-                try? BurstVolumeScanner.enumerateBulk(fd: fd, buffer: buffer, includeModTime: true) { entry in
+                do {
+                    try BurstVolumeScanner.enumerateBulk(fd: fd, buffer: buffer, includeModTime: true) { entry in
                     visitedEntries += 1
                     if visitedEntries >= nextProgressAt {
                         nextProgressAt = visitedEntries + 4096
@@ -955,16 +1019,29 @@ public struct SpaceReclaimScanner: Sendable {
                         if depth < Self.maxTraversalDepth && visitedEntries < Self.maxVisitedEntries {
                             childDirs.append(PendingChildDir(name: name, expectedInode: entry.fileID, modSec: entry.modSec))
                         } else {
+                            wasTruncated = true
                             skippedSubdirCount += 1
                         }
                     }
                 }
+                } catch {
+                    skippedDirectoryCount += 1
+                }
 
                 var childrenTotalBytes: Int64 = 0
                 for child in childDirs {
-                    guard !Task.isCancelled, visitedEntries < Self.maxVisitedEntries else { break }
+                    guard !Task.isCancelled else { break }
+                    if visitedEntries >= Self.maxVisitedEntries {
+                        wasTruncated = true
+                        break
+                    }
                     let childFD = Darwin.openat(fd, child.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                    guard childFD >= 0 else { continue }
+                    guard childFD >= 0 else {
+                        if errno == EACCES || errno == EPERM {
+                            skippedDirectoryCount += 1
+                        }
+                        continue
+                    }
                     defer { _ = Darwin.close(childFD) }
                     var st = stat()
                     guard Darwin.fstat(childFD, &st) == 0,
@@ -1054,7 +1131,7 @@ public struct SpaceReclaimScanner: Sendable {
             collectedHeavyDirs.removeSubrange(maxHeavyDirectories...)
         }
 
-        return (collectedLargeFiles, collectedHeavyDirs, visitedEntries)
+        return (collectedLargeFiles, collectedHeavyDirs, visitedEntries, wasTruncated, skippedDirectoryCount)
     }
 
     // MARK: - 底层 POSIX 辅助

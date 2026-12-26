@@ -1,7 +1,7 @@
-import SwiftUI
 import SpaceGuardCore
+import SwiftUI
 
-/// SpaceGuard 1.0 左侧边栏：品牌区 + 3 个精简成品导航入口 + 底部空间与权限状态卡。
+/// SpaceGuard 1.0 左侧边栏：品牌区 + 核心导航入口 + 底部空间与权限状态卡。
 struct SidebarView: View {
     @Bindable var shellState: AppShellState
 
@@ -48,14 +48,7 @@ struct SidebarView: View {
 
     private var brandHeader: some View {
         HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(SpaceGuardTheme.brandGradient)
-                    .frame(width: 30, height: 30)
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+            FreshAppIconMark(size: 34)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text("SpaceGuard")

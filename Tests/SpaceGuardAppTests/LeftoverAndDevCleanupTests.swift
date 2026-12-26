@@ -84,6 +84,7 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         let binURL = rootURL.appendingPathComponent("ffmpeg")
         try Data("#!/bin/sh\n".utf8).write(to: binURL)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+        let binIdentity = try readIdentity(of: binURL.path)
 
         let standalone = DevEnvironmentItem(
             id: "cli:\(binURL.path)",
@@ -93,6 +94,7 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
             sourceBadge: "独立安装 (非 Brew)",
             path: binURL.path,
             resolvedPath: nil,
+            identity: binIdentity,
             isDirectory: false,
             allocatedBytes: 4096,
             description: "测试独立二进制",
@@ -112,6 +114,41 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
             removalKind: .managedByApp(appPath: "/Applications/VSCode.app")
         )
 
+        // 模拟扫描后文件被替换为不同 inode（TOCTOU）以及缺少 identity 快照的情况
+        let swappedURL = rootURL.appendingPathComponent("swapped-cli")
+        try Data("#!/bin/sh\n".utf8).write(to: swappedURL)
+        let oldSwappedID = try readIdentity(of: swappedURL.path)
+        try FileManager.default.removeItem(at: swappedURL)
+        try Data("#!/bin/sh\necho replaced\n".utf8).write(to: swappedURL)
+        let swappedItem = DevEnvironmentItem(
+            id: "cli:\(swappedURL.path)",
+            name: "swapped-cli",
+            version: nil,
+            category: .standaloneCLI,
+            sourceBadge: "独立安装",
+            path: swappedURL.path,
+            resolvedPath: nil,
+            identity: oldSwappedID,
+            isDirectory: false,
+            allocatedBytes: 4096,
+            description: "测试替换拦截",
+            removalKind: .moveToTrash
+        )
+        let missingIDItem = DevEnvironmentItem(
+            id: "cli:missing-id",
+            name: "swapped-cli",
+            version: nil,
+            category: .standaloneCLI,
+            sourceBadge: "独立安装",
+            path: swappedURL.path,
+            resolvedPath: nil,
+            identity: nil,
+            isDirectory: false,
+            allocatedBytes: 4096,
+            description: "测试缺身份拦截",
+            removalKind: .moveToTrash
+        )
+
         let remover = DevEnvironmentRemover(
             denylist: HardcodedDenylist(homeDirectory: rootURL.path),
             trashMover: LocalMockTrashMover(trashDirectory: trashURL)
@@ -123,6 +160,16 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
 
         let blockedOutcome = remover.remove(managed)
         XCTAssertFalse(blockedOutcome.succeeded)
+
+        let swappedOutcome = remover.remove(swappedItem)
+        XCTAssertFalse(swappedOutcome.succeeded)
+        XCTAssertEqual(swappedOutcome.message.key, "cleaner.error.toctou")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: swappedURL.path))
+
+        let missingIDOutcome = remover.remove(missingIDItem)
+        XCTAssertFalse(missingIDOutcome.succeeded)
+        XCTAssertEqual(missingIDOutcome.message.key, "cleaner.error.missing_identity")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: swappedURL.path))
     }
 
     private func readIdentity(of path: String) throws -> FileIdentity {

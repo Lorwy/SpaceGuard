@@ -87,9 +87,18 @@ struct DevEnvironmentRemover: Sendable {
             }
 
         case .moveToTrash:
+            guard let expectedIdentity = item.identity else {
+                return Outcome(
+                    succeeded: false,
+                    message: LocalizedMessage(
+                        key: "cleaner.error.missing_identity",
+                        fallback: "缺少扫描期物理身份快照，已按安全原则跳过"
+                    )
+                )
+            }
             let verification = SafeTrashPathVerifier.verify(
                 path: item.path,
-                expectedIdentity: nil,
+                expectedIdentity: expectedIdentity,
                 expectDirectory: item.isDirectory,
                 denylist: denylist,
                 allowLeafSymlink: !item.isDirectory
