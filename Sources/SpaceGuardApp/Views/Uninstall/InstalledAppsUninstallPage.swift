@@ -1006,21 +1006,12 @@ struct InstalledAppsUninstallPage: View {
     }
 
     private var contentArea: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 16) {
-                appListPanel
-                    .frame(minWidth: 320, idealWidth: 390, maxWidth: 460, maxHeight: .infinity, alignment: .topLeading)
-                Divider()
-                detailPanel
-                    .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                appListPanel
-                    .frame(maxWidth: .infinity, minHeight: 220, maxHeight: 320, alignment: .topLeading)
-                Divider()
-                detailPanel
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
+        HStack(alignment: .top, spacing: 14) {
+            appListPanel
+                .frame(minWidth: 295, idealWidth: 330, maxWidth: 360, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            detailPanel
+                .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -1133,28 +1124,29 @@ struct InstalledAppsUninstallPage: View {
         return Button {
             selectApp(item)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 InstalledAppRowIcon(entry: item.entry)
                     .id(item.entry.installation)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
                         Text(verbatim: item.entry.info.name)
-                            .font(.headline)
+                            .font(.callout.weight(.semibold))
                             .lineLimit(1)
                         if let version = item.entry.info.version {
                             Text(verbatim: version)
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                         statusBadges(for: item)
                     }
                     Text(verbatim: item.entry.info.bundleID)
-                        .font(.caption.monospaced())
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
+                        .truncationMode(.middle)
+                    HStack(spacing: 5) {
                         Text(verbatim: compactRootLabel(item.entry.rootPath))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1168,7 +1160,8 @@ struct InstalledAppsUninstallPage: View {
                     }
                 }
             }
-            .padding(11)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? SpaceGuardTheme.selectedRowFill : SpaceGuardTheme.cardFill,

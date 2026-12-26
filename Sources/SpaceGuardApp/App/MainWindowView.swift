@@ -2,7 +2,7 @@ import AppKit
 import SpaceGuardCore
 import SwiftUI
 
-/// 强制同步底层 `NSWindow` 的最小内容尺寸（1150×830），并修正历史持久化恢复的过小窗口尺寸。
+/// 强制同步底层 `NSWindow` 的最小内容尺寸（1180×700），并修正历史持久化恢复的过小窗口尺寸。
 private struct MainWindowMinSizeEnforcer: NSViewRepresentable {
     let minSize: NSSize
 
@@ -37,9 +37,10 @@ private struct MainWindowMinSizeEnforcer: NSViewRepresentable {
 }
 
 /// SpaceGuard 1.0 主窗口：总览、暴增雷达、空间释放、软件卸载、残留清理与开发环境。
+/// 默认与最小尺寸按 13 寸 MacBook Air（1440×900 / 1470×956）可用屏幕区域精调为 1180×700，支持自由拉大、禁止缩小过小。
 struct MainWindowView: View {
-    static let defaultWindowWidth: CGFloat = 1150
-    static let defaultWindowHeight: CGFloat = 830
+    static let defaultWindowWidth: CGFloat = 1180
+    static let defaultWindowHeight: CGFloat = 700
 
     @Bindable var shellState: AppShellState
     @Environment(\.colorScheme) private var colorScheme
@@ -63,7 +64,7 @@ struct MainWindowView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(shellState: shellState)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 260)
+                .navigationSplitViewColumnWidth(min: 184, ideal: 196, max: 224)
         } detail: {
             Group {
                 switch shellState.selectedDestination {
