@@ -159,6 +159,7 @@ final class AppLeftoverCleanupController {
     enum ConfidenceFilter: String, CaseIterable, Identifiable {
         case all
         case highOnly
+        case hiddenOnly
         case reviewOnly
 
         var id: String { rawValue }
@@ -389,6 +390,11 @@ final class AppLeftoverCleanupController {
             switch filter {
             case .all: break
             case .highOnly: guard group.confidence == .high else { return false }
+            case .hiddenOnly:
+                let hasHidden = group.items.contains {
+                    $0.displayName.hasPrefix(".") || $0.locationLabel.hasPrefix("~")
+                }
+                guard hasHidden else { return false }
             case .reviewOnly: guard group.confidence == .reviewNeeded else { return false }
             }
             if !query.isEmpty {
@@ -479,8 +485,8 @@ struct AppLeftoverCleanupPage: View {
                         ProgressView().controlSize(.mini)
                     }
                 }
-                Text(word("专门扫描直接把应用拖入废纸篓后残留在 ~/Library 的孤儿缓存、配置与容器（自动排除系统服务与 CLI 开发工具链）。",
-                          "Finds orphaned caches, preferences, and containers left in ~/Library after dragging apps to Trash."))
+                Text(word("专门扫描 ~/Library、~/.xxx 隐藏目录及 ~/.config / ~/.cache 中已卸载软件的孤儿残留（自动排除系统服务、密钥配置与 CLI 工具链）。",
+                          "Finds orphaned leftovers in ~/Library, ~/.xxx hidden folders, and ~/.config / ~/.cache (auto-excludes system, credentials, and CLI toolchains)."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -533,12 +539,13 @@ struct AppLeftoverCleanupPage: View {
 
                 Picker("", selection: $controller.filter) {
                     Text(word("全部", "All")).tag(AppLeftoverCleanupController.ConfidenceFilter.all)
-                    Text(word("高置信（推荐）", "High Confidence")).tag(AppLeftoverCleanupController.ConfidenceFilter.highOnly)
-                    Text(word("疑似（需核对）", "Needs Review")).tag(AppLeftoverCleanupController.ConfidenceFilter.reviewOnly)
+                    Text(word("高置信", "High")).tag(AppLeftoverCleanupController.ConfidenceFilter.highOnly)
+                    Text(word("隐藏目录 (.xxx)", "Hidden (.xxx)")).tag(AppLeftoverCleanupController.ConfidenceFilter.hiddenOnly)
+                    Text(word("疑似需核对", "Review")).tag(AppLeftoverCleanupController.ConfidenceFilter.reviewOnly)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 320)
+                .frame(maxWidth: 420)
 
                 Spacer()
 
@@ -567,8 +574,8 @@ struct AppLeftoverCleanupPage: View {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(word("正在交叉比对本机应用、废纸篓与 ~/Library 目录…",
-                                  "Cross-checking installed apps, Trash, and ~/Library…"))
+                        Text(word("正在交叉比对本机应用、废纸篓、~/Library 与 ~/.xxx 隐藏目录…",
+                                  "Cross-checking installed apps, Trash, ~/Library, and ~/.xxx hidden folders…"))
                             .font(.callout.weight(.medium))
                         Text(word("自动跳过 macOS 系统组件与 Homebrew / Rust / Node / Python 等 CLI 工具链。",
                                   "Automatically skips macOS system services and CLI developer toolchains."))

@@ -178,25 +178,28 @@ public struct LocalLeftoverScanner: Sendable {
         // Apple / macOS 系统与框架服务
         "apple", "addressbook", "animoji", "appstore", "assistant", "biome", "bird",
         "bluetooth", "callhistorydb", "callhistorytransactions", "cloudkit", "clouddocs",
-        "coreservices", "coredata", "crashreporter", "dock", "familycircle", "fileprovider",
-        "finder", "geoservices", "icloud", "icdd", "imessage", "itunes", "keychains",
-        "knowledge", "launchpad", "mail", "mediaanalysis", "messages", "metadata",
+        "coreservices", "coredata", "crashreporter", "cups", "dock", "familycircle", "fileprovider",
+        "finder", "fontconfig", "geoservices", "icloud", "icdd", "imessage", "itunes", "keychains",
+        "knowledge", "launchpad", "localized", "mail", "mediaanalysis", "messages", "metadata",
         "mobiledevice", "mobilesync", "passkit", "photos", "podcasts", "preferences",
         "preview", "quicklook", "safari", "screensaver", "security", "siri", "spotlight",
-        "syncservices", "system", "timemachine", "trial", "ubiquity", "webkit", "windowserver",
-        // 常见 CLI / 开发工具链 / AI Agent
-        "homebrew", "brew", "cargo", "rustup", "rust", "node", "nodejs", "npm", "pnpm", "yarn",
+        "syncservices", "system", "timemachine", "trash", "trial", "ubiquity", "webkit", "windowserver",
+        // 常见 CLI / 开发工具链 / 凭据 / Shell / AI Agent（由「开发环境」统一管理或属于核心配置）
+        "homebrew", "brew", "cargo", "rustup", "rust", "node", "nodejs", "npm", "pnpm", "pnpm-store", "yarn",
         "bun", "deno", "nvm", "fnm", "volta", "python", "pip", "pipx", "uv", "poetry", "conda",
-        "miniconda", "anaconda", "pyenv", "jupyter", "ipython", "go", "golang", "ruby", "rbenv",
-        "gem", "cocoapods", "gradle", "maven", "m2", "sbt", "ivy2", "java", "jdk", "sdkman",
+        "miniconda", "anaconda", "pyenv", "virtualenvs", "jupyter", "ipython", "matplotlib",
+        "go", "golang", "gvm", "ruby", "rbenv", "rvm", "gem", "cocoapods", "pub-cache", "dartserver", "flutter",
+        "gradle", "maven", "m2", "sbt", "ivy2", "java", "jdk", "jenv", "sdkman", "asdf", "mise", "android",
         "git", "github", "gh", "ssh", "gnupg", "gpg", "aws", "gcloud", "azure", "kube", "kubectl",
-        "helm", "terraform", "docker", "orbstack", "colima", "lima", "podman", "vagrant",
+        "helm", "terraform", "terraform.d", "docker", "orbstack", "colima", "lima", "podman", "vagrant", "vagrant.d",
         "ffmpeg", "imagemagick", "sqlite", "postgres", "postgresql", "mysql", "redis", "mongodb",
-        "ollama", "huggingface", "modelscope", "pytorch", "torch", "tensorflow", "whisper",
-        "codex", "claude", "gemini", "openai", "anthropic", "antigravity", "spaceguard",
-        "xcode", "developer", "swift", "swiftpm", "clang", "llvm", "cmake", "ninja", "bazel",
-        "jetbrains", "vscode", "code", "cursor", "windsurf", "zed", "neovim", "nvim", "vim",
-        "tmux", "zsh", "oh-my-zsh", "starship", "iterm2", "ghostty", "alacritty", "kitty"
+        "ollama", "lmstudio", "huggingface", "modelscope", "pytorch", "torch", "keras", "tensorflow", "whisper",
+        "codex", "claude", "gemini", "openai", "anthropic", "antigravity", "spaceguard", "qoder", "trae",
+        "xcode", "developer", "swift", "swiftpm", "clang", "clangd", "llvm", "cmake", "ccache", "ninja", "bazel",
+        "jetbrains", "vscode", "vscode-insiders", "code", "cursor", "windsurf", "zed", "neovim", "nvim", "vim",
+        "tmux", "zsh", "oh-my-zsh", "zsh_sessions", "bash_sessions", "starship", "iterm2", "ghostty", "alacritty", "kitty",
+        "config", "cache", "local", "ds_store", "cfusertextencoding", "fseventsd", "spotlight-v100", "temporaryitems",
+        "ms-playwright", "puppeteer", "playwright", "lldb", "xauthority", "iceauthority"
     ]
 
     /// 常见合法反向域名前缀（用于识别高度明确的 macOS App Bundle ID）。
@@ -248,10 +251,11 @@ public struct LocalLeftoverScanner: Sendable {
         ignoredKeys: Set<String> = [],
         includeSizes: Bool = true
     ) -> LocalLeftoverScanResult {
-        // 1. 收集本机全部已安装应用的 Bundle ID 与名称集合
+        // 1. 收集本机全部已安装应用的 Bundle ID 与名称集合（同时记录去空格/去横线归一化名，防止误杀如 .clash-verge）
         let installedSnapshot = LocalInstalledAppCatalog(roots: applicationRoots).scan()
         var installedBundleIDs = Set<String>()
         var installedNames = Set<String>()
+        var installedCompactNames = Set<String>()
         for app in installedSnapshot.apps {
             let bid = app.info.bundleID.lowercased()
             if !bid.isEmpty {
@@ -260,10 +264,14 @@ public struct LocalLeftoverScanner: Sendable {
             let name = app.info.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if name.count >= 2 {
                 installedNames.insert(name)
+                let compact = Self.compactAlphaNumeric(name)
+                if compact.count >= 3 { installedCompactNames.insert(compact) }
             }
             let folderBase = URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent.lowercased()
             if folderBase.count >= 2 {
                 installedNames.insert(folderBase)
+                let compact = Self.compactAlphaNumeric(folderBase)
+                if compact.count >= 3 { installedCompactNames.insert(compact) }
             }
         }
         for bid in runningBundleIDs where !bid.isEmpty {
@@ -275,6 +283,7 @@ public struct LocalLeftoverScanner: Sendable {
         let trashedApps = LocalInstalledAppCatalog(roots: [trashURL]).scan().apps
         var trashedBundleIDs = Set<String>()
         var trashedNames = Set<String>()
+        var trashedCompactNames = Set<String>()
         for trashed in trashedApps {
             let bid = trashed.info.bundleID.lowercased()
             if !bid.isEmpty && !installedBundleIDs.contains(bid) {
@@ -283,6 +292,18 @@ public struct LocalLeftoverScanner: Sendable {
             let name = trashed.info.name.lowercased()
             if name.count >= 3 && !installedNames.contains(name) {
                 trashedNames.insert(name)
+                let compact = Self.compactAlphaNumeric(name)
+                if compact.count >= 3 && !installedCompactNames.contains(compact) {
+                    trashedCompactNames.insert(compact)
+                }
+            }
+            let folderBase = URL(fileURLWithPath: trashed.path).deletingPathExtension().lastPathComponent.lowercased()
+            if folderBase.count >= 3 && !installedNames.contains(folderBase) {
+                trashedNames.insert(folderBase)
+                let compact = Self.compactAlphaNumeric(folderBase)
+                if compact.count >= 3 && !installedCompactNames.contains(compact) {
+                    trashedCompactNames.insert(compact)
+                }
             }
         }
 
@@ -290,23 +311,34 @@ public struct LocalLeftoverScanner: Sendable {
         let libraryURL = homeDirectory.appendingPathComponent("Library", isDirectory: true)
 
         struct ScanLocation {
-            let subpath: String
+            let directoryURL: URL
             let label: String
             let onlyPlist: Bool
+            let onlyHiddenDirectories: Bool
+            let includeHidden: Bool
             let stripSuffix: String?
             let strongBundleLocation: Bool
+            let isGroupContainer: Bool
         }
 
         let locations: [ScanLocation] = [
-            ScanLocation(subpath: "Caches", label: "Caches", onlyPlist: false, stripSuffix: nil, strongBundleLocation: true),
-            ScanLocation(subpath: "HTTPStorages", label: "HTTPStorages", onlyPlist: false, stripSuffix: nil, strongBundleLocation: true),
-            ScanLocation(subpath: "WebKit", label: "WebKit", onlyPlist: false, stripSuffix: nil, strongBundleLocation: true),
-            ScanLocation(subpath: "Saved Application State", label: "Saved State", onlyPlist: false, stripSuffix: ".savedstate", strongBundleLocation: true),
-            ScanLocation(subpath: "Containers", label: "Containers", onlyPlist: false, stripSuffix: nil, strongBundleLocation: true),
-            ScanLocation(subpath: "Preferences", label: "Preferences", onlyPlist: true, stripSuffix: ".plist", strongBundleLocation: true),
-            ScanLocation(subpath: "Application Support", label: "Application Support", onlyPlist: false, stripSuffix: nil, strongBundleLocation: false),
-            ScanLocation(subpath: "Logs", label: "Logs", onlyPlist: false, stripSuffix: nil, strongBundleLocation: false),
-            ScanLocation(subpath: "LaunchAgents", label: "LaunchAgents", onlyPlist: true, stripSuffix: ".plist", strongBundleLocation: true)
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Caches", isDirectory: true), label: "Caches", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true), label: "HTTPStorages", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("WebKit", isDirectory: true), label: "WebKit", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true), label: "Saved State", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".savedstate", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Containers", isDirectory: true), label: "Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Group Containers", isDirectory: true), label: "Group Containers", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: true),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true), label: "App Scripts", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Preferences", isDirectory: true), label: "Preferences", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Support", isDirectory: true), label: "Application Support", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Logs", isDirectory: true), label: "Logs", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true), label: "LaunchAgents", onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
+            // 家目录顶层 .xxx 隐藏目录（常见跨平台/旧软件残留）
+            ScanLocation(directoryURL: homeDirectory, label: "~ 隐藏目录", onlyPlist: false, onlyHiddenDirectories: true, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            // XDG 隐藏配置/缓存目录（~/.config, ~/.cache, ~/.local/share）
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".config", isDirectory: true), label: "~/.config", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".cache", isDirectory: true), label: "~/.cache", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".local/share", isDirectory: true), label: "~/.local/share", onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false)
         ]
 
         var itemsByGroup: [String: [LocalLeftoverItem]] = [:]
@@ -314,52 +346,82 @@ public struct LocalLeftoverScanner: Sendable {
 
         for loc in locations {
             if Task.isCancelled { break }
-            let dirURL = libraryURL.appendingPathComponent(loc.subpath, isDirectory: true)
-            LeftoverDirectoryEnumerator.enumerateShallow(at: dirURL) { name, fullPath in
+            LeftoverDirectoryEnumerator.enumerateShallow(at: loc.directoryURL, includeHidden: loc.includeHidden) { name, fullPath in
                 if Task.isCancelled { return }
                 let loweredName = name.lowercased()
+                // 跳过 AppleDouble 元数据文件（._*）以及系统隐藏杂项
+                if loweredName.hasPrefix("._") || loweredName == ".ds_store" || loweredName == ".localized" {
+                    return
+                }
+                if loc.onlyHiddenDirectories && !name.hasPrefix(".") {
+                    return
+                }
                 if loc.onlyPlist && !loweredName.hasSuffix(".plist") { return }
 
-                // 去掉标准后缀得到基础标识符
-                let stem: String
+                // 去掉标准后缀与前导点/Group Container 前缀，得到用于比对的核心标识符
+                var stem: String
                 if let suffix = loc.stripSuffix, loweredName.hasSuffix(suffix) {
                     stem = String(name.dropLast(suffix.count))
                 } else {
                     stem = name
                 }
+                let isHiddenEntry = name.hasPrefix(".")
+                if isHiddenEntry {
+                    stem = String(stem.drop(while: { $0 == "." }))
+                }
+                if loc.isGroupContainer {
+                    stem = Self.stripGroupContainerPrefix(stem)
+                }
                 let loweredStem = stem.lowercased()
-                guard loweredStem.count >= 3 else { return }
+                guard loweredStem.count >= 2 else { return }
+                // 非隐藏目录保留 3 字符下限避免短名噪声；家目录 .xxx 隐藏目录允许 2 字符以上（如 .qq / .wx）
+                if !isHiddenEntry && loweredStem.count < 3 { return }
 
-                // 排除忽略名单
-                if normalizedIgnored.contains(loweredStem) || normalizedIgnored.contains(fullPath.lowercased()) {
+                // 排除忽略名单（同时支持原名与去点名）
+                if normalizedIgnored.contains(loweredStem)
+                    || normalizedIgnored.contains(loweredName)
+                    || normalizedIgnored.contains(fullPath.lowercased()) {
                     return
                 }
 
                 // 排除系统/开发工具链白名单
                 if Self.isProtectedOrSystem(loweredStem) { return }
 
-                // 核验是否命中硬编码 Denylist
+                // 核验是否命中硬编码 Denylist 与文件类型
                 var info = stat()
                 guard Darwin.lstat(fullPath, &info) == 0 else { return }
                 guard (info.st_flags & UInt32(SF_DATALESS)) == 0 else { return }
                 let kind = info.st_mode & S_IFMT
-                guard kind == S_IFDIR || kind == S_IFREG else { return }
+                if loc.onlyHiddenDirectories {
+                    // 家目录顶层只收隐藏目录（跳过 .zshrc / .gitconfig / .bash_history 等单文件 dotfiles）
+                    guard kind == S_IFDIR else { return }
+                } else {
+                    guard kind == S_IFDIR || kind == S_IFREG else { return }
+                }
                 let isDir = (kind == S_IFDIR)
                 guard denylist.match(path: fullPath, isDirectory: isDir) == nil else { return }
 
-                // 判断是否已匹配到本机仍已安装的应用（含精确匹配或 Bundle ID 子前缀如 com.foo.app.helper）
+                // 对 Group Containers 仅接受含明确反向域名或废纸篓匹配的目录，避免误伤无法识别的纯 TeamID 容器
+                let isReverseDNS = Self.looksLikeReverseDNS(loweredStem)
+                if loc.isGroupContainer && !isReverseDNS {
+                    return
+                }
+
+                // 判断是否已匹配到本机仍已安装的应用（含精确匹配、Bundle ID 子前缀或去符号归一化名）
                 if Self.matchesInstalledApp(
                     loweredStem: loweredStem,
                     installedBundleIDs: installedBundleIDs,
-                    installedNames: installedNames
+                    installedNames: installedNames,
+                    installedCompactNames: installedCompactNames
                 ) {
                     return
                 }
 
-                let isReverseDNS = Self.looksLikeReverseDNS(loweredStem)
+                let compactStem = Self.compactAlphaNumeric(loweredStem)
                 let matchedTrashed = trashedBundleIDs.contains(where: {
                     loweredStem == $0 || loweredStem.hasPrefix($0 + ".")
                 }) || trashedNames.contains(loweredStem)
+                    || (compactStem.count >= 3 && trashedCompactNames.contains(compactStem))
 
                 // 对 Preferences / LaunchAgents 仅接受明确反向域名，避免误伤通用 plist
                 if loc.onlyPlist && !isReverseDNS && !matchedTrashed {
@@ -380,13 +442,24 @@ public struct LocalLeftoverScanner: Sendable {
                 let reason: String
                 if matchedTrashed {
                     confidence = .high
-                    reason = "在废纸篓中发现了对应已删除应用，极可能为直接拖入废纸篓留下的残留"
+                    reason = loc.onlyHiddenDirectories
+                        ? "在废纸篓中发现了对应已删除应用，该家目录隐藏目录 (\(name)) 极可能为直接拖入废纸篓留下的残留"
+                        : "在废纸篓中发现了对应已删除应用，极可能为直接拖入废纸篓留下的残留"
                 } else if isReverseDNS && loc.strongBundleLocation {
                     confidence = .high
                     reason = "明确应用标识符 (\(stem))，但本机所有应用目录与运行进程均未找到对应软件"
                 } else if isReverseDNS {
                     confidence = .high
                     reason = "匹配反向域名应用目录 (\(stem))，本机已无对应安装副本"
+                } else if loc.onlyHiddenDirectories {
+                    confidence = .reviewNeeded
+                    reason = "家目录隐藏目录 (\(name))，未匹配本机已安装应用与常见工具链；请核对是否为旧软件残留，仍在使用的可点「忽略」"
+                } else if loc.label.hasPrefix("~/.") {
+                    confidence = .reviewNeeded
+                    reason = "位于 \(loc.label) 下的隐藏配置/缓存目录，未匹配本机已安装应用；请核对是否属于已卸载软件或命令行工具"
+                } else if isHiddenEntry {
+                    confidence = .reviewNeeded
+                    reason = "位于 \(loc.label) 下的隐藏目录 (\(name))，未匹配本机已安装应用；请核对是否为旧软件残留"
                 } else {
                     confidence = .reviewNeeded
                     reason = "未在本机应用列表中找到同名软件；请确认是否为独立工具、插件或旧软件残留"
@@ -406,12 +479,13 @@ public struct LocalLeftoverScanner: Sendable {
                     timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
                 )
 
+                let prettyFallback = loc.onlyHiddenDirectories ? name : stem
                 let item = LocalLeftoverItem(
                     path: fullPath,
                     displayName: name,
                     locationLabel: loc.label,
                     groupKey: groupKey,
-                    groupDisplayName: Self.prettyGroupName(for: groupKey, fallback: stem),
+                    groupDisplayName: Self.prettyGroupName(for: groupKey, fallback: prettyFallback),
                     isDirectory: isDir,
                     identity: identity,
                     allocatedBytes: allocatedBytes,
@@ -486,9 +560,14 @@ public struct LocalLeftoverScanner: Sendable {
     private static func matchesInstalledApp(
         loweredStem: String,
         installedBundleIDs: Set<String>,
-        installedNames: Set<String>
+        installedNames: Set<String>,
+        installedCompactNames: Set<String>
     ) -> Bool {
         if installedBundleIDs.contains(loweredStem) || installedNames.contains(loweredStem) {
+            return true
+        }
+        let compact = compactAlphaNumeric(loweredStem)
+        if compact.count >= 3 && installedCompactNames.contains(compact) {
             return true
         }
         // 检查是否为已安装应用的子组件/辅助进程（如 com.foo.app.ShipIt / com.foo.app.helper）
@@ -505,6 +584,24 @@ public struct LocalLeftoverScanner: Sendable {
             return true
         }
         return false
+    }
+
+    private static func compactAlphaNumeric(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private static func stripGroupContainerPrefix(_ raw: String) -> String {
+        if raw.lowercased().hasPrefix("group.") {
+            return String(raw.dropFirst(6))
+        }
+        // 典型 macOS App Group 目录形如 `ABCD1234EF.com.vendor.app`（10 位 TeamID + 点）
+        if let dotIdx = raw.firstIndex(of: ".") {
+            let prefix = raw[..<dotIdx]
+            if prefix.count == 10 && prefix.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) {
+                return String(raw[raw.index(after: dotIdx)...])
+            }
+        }
+        return raw
     }
 
     private static func looksLikeReverseDNS(_ lowered: String) -> Bool {
@@ -537,7 +634,11 @@ public struct LocalLeftoverScanner: Sendable {
 
 /// 供本模块只读浅层目录枚举复用的安全工具（O_NOFOLLOW + TN3150 防云占位实体化）。
 enum LeftoverDirectoryEnumerator {
-    static func enumerateShallow(at directoryURL: URL, visitor: (_ name: String, _ fullPath: String) -> Void) {
+    static func enumerateShallow(
+        at directoryURL: URL,
+        includeHidden: Bool = false,
+        visitor: (_ name: String, _ fullPath: String) -> Void
+    ) {
         let dirPath = directoryURL.path
         _ = try? DatalessPolicyGuard.withMaterializationDisabled {
             let fd = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -558,7 +659,8 @@ enum LeftoverDirectoryEnumerator {
                 let name = withUnsafeBytes(of: entry.pointee.d_name) {
                     String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
                 }
-                if name == "." || name == ".." || name.hasPrefix(".") { continue }
+                if name == "." || name == ".." { continue }
+                if !includeHidden && name.hasPrefix(".") { continue }
                 count += 1
                 visitor(name, dirPath + "/" + name)
             }

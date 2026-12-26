@@ -108,6 +108,72 @@ final class LocalLeftoverScannerTests: XCTestCase {
         XCTAssertFalse(afterIgnore.groups.contains(where: { $0.id == "com.oldvendor.ghost" }))
     }
 
+    func testDetectsHiddenDotDirectoriesAndXDGWhileProtectingCredentialsDotfilesAndInstalledApps() throws {
+        // 1. 已安装应用（含带空格名称 Clash Verge -> 不应误判 ~/.clash-verge）
+        try makeFakeApp(in: appsURL, name: "Clash Verge", bundleID: "io.github.clashverge")
+
+        // 2. 废纸篓中刚删除的应用：Old Note.app -> 家目录 ~/.old-note 应被识别为高置信残留
+        let trashURL = homeURL.appendingPathComponent(".Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trashURL, withIntermediateDirectories: true)
+        try makeFakeApp(in: trashURL, name: "Old Note", bundleID: "com.acme.oldnote")
+
+        // 3. 构造各类隐藏目录与保护对象
+        // 应该被扫出来的隐藏目录：
+        try writeFile(at: homeURL.appendingPathComponent(".old-note/db.sqlite"), size: 4096)
+        try writeFile(at: homeURL.appendingPathComponent(".legacyapp/state.dat"), size: 2048)
+        try writeFile(at: homeURL.appendingPathComponent(".config/forgotten-gui/settings.toml"), size: 1024)
+        try writeFile(at: homeURL.appendingPathComponent(".cache/forgotten-cache/blob.bin"), size: 2048)
+        try writeFile(at: homeURL.appendingPathComponent("Library/Application Support/.hidden-plugin/data.bin"), size: 1024)
+        try writeFile(at: homeURL.appendingPathComponent("Library/Group Containers/ABCD1234EF.com.deadapp.suite/store.db"), size: 2048)
+
+        // 绝对不能被误判为残留的隐藏项：
+        try writeFile(at: homeURL.appendingPathComponent(".clash-verge/config.yaml"), size: 1024) // 已安装应用
+        try writeFile(at: homeURL.appendingPathComponent(".ssh/id_ed25519"), size: 512)          // 凭据密钥
+        try writeFile(at: homeURL.appendingPathComponent(".gnupg/trustdb.gpg"), size: 512)       // 凭据密钥
+        try writeFile(at: homeURL.appendingPathComponent(".gradle/caches/a.jar"), size: 4096)    // 开发工具链（归属开发环境页）
+        try writeFile(at: homeURL.appendingPathComponent(".npm/_cacache/index"), size: 1024)     // 开发工具链
+        try writeFile(at: homeURL.appendingPathComponent(".zshrc"), size: 256)                   // 单文件 dotfile
+        try writeFile(at: homeURL.appendingPathComponent(".gitconfig"), size: 256)               // 单文件 dotfile
+
+        let scanner = LocalLeftoverScanner(
+            homeDirectory: homeURL,
+            applicationRoots: [appsURL],
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path)
+        )
+        let result = scanner.scan(includeSizes: true)
+
+        // 验证匹配废纸篓的 ~/.old-note 命中高置信
+        let oldNoteGroup = try XCTUnwrap(result.groups.first(where: { $0.id == "old-note" }))
+        XCTAssertTrue(oldNoteGroup.foundMatchingAppInTrash)
+        XCTAssertEqual(oldNoteGroup.confidence, .high)
+        XCTAssertEqual(oldNoteGroup.items.first?.locationLabel, "~ 隐藏目录")
+
+        // 验证普通家目录 ~/.legacyapp 被扫出，且标记为 reviewNeeded（默认不勾选）
+        let legacyGroup = try XCTUnwrap(result.groups.first(where: { $0.id == "legacyapp" }))
+        XCTAssertEqual(legacyGroup.confidence, .reviewNeeded)
+        XCTAssertFalse(legacyGroup.items.first?.defaultSelected ?? true)
+        XCTAssertEqual(legacyGroup.items.first?.locationLabel, "~ 隐藏目录")
+
+        // 验证 ~/.config、~/.cache、Library 内隐藏目录、Group Containers 均被扫出
+        XCTAssertTrue(result.groups.contains(where: { $0.id == "forgotten-gui" && $0.items.first?.locationLabel == "~/.config" }))
+        XCTAssertTrue(result.groups.contains(where: { $0.id == "forgotten-cache" && $0.items.first?.locationLabel == "~/.cache" }))
+        XCTAssertTrue(result.groups.contains(where: { $0.id == "hidden-plugin" && $0.items.first?.locationLabel == "Application Support" }))
+        let groupContainer = try XCTUnwrap(result.groups.first(where: { $0.id == "com.deadapp.suite" }))
+        XCTAssertEqual(groupContainer.confidence, .high)
+        XCTAssertEqual(groupContainer.items.first?.locationLabel, "Group Containers")
+
+        // 验证保护项全部排除
+        let allKeys = Set(result.groups.map(\.id))
+        XCTAssertFalse(allKeys.contains("clash-verge"))
+        XCTAssertFalse(allKeys.contains("ssh"))
+        XCTAssertFalse(allKeys.contains("gnupg"))
+        XCTAssertFalse(allKeys.contains("gradle"))
+        XCTAssertFalse(allKeys.contains("npm"))
+        XCTAssertFalse(allKeys.contains("zshrc"))
+        XCTAssertFalse(allKeys.contains("gitconfig"))
+        XCTAssertFalse(allKeys.contains("trash"))
+    }
+
     private func makeFakeApp(in dir: URL, name: String, bundleID: String) throws {
         let contents = dir.appendingPathComponent("\(name).app/Contents", isDirectory: true)
         let macOSDir = contents.appendingPathComponent("MacOS", isDirectory: true)
