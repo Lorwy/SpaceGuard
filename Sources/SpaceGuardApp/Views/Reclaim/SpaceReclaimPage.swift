@@ -433,8 +433,7 @@ struct SpaceReclaimPage: View {
             } label: {
                 Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
+            .buttonStyle(.fresh(.primary, size: .regular))
             .disabled(controller.phase == .scanning || controller.phase == .cleaning)
         }
     }
@@ -588,21 +587,18 @@ struct SpaceReclaimPage: View {
                                     systemImage: allCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
                                 )
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.fresh(.secondary, size: .compact))
                         }
                         if controller.phase == .ready {
                             Button(localization.text("reclaim.action.select_recommended")) {
                                 controller.selectRecommendedOnly()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.fresh(.secondary, size: .compact))
 
                             Button(localization.text("reclaim.action.clear_selection")) {
                                 controller.clearAllSelection()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.fresh(.secondary, size: .compact))
                         }
                     } else {
                         Picker("", selection: Binding(
@@ -643,16 +639,14 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("reclaim.action.choose_folder")) {
                             presentFolderPicker()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.fresh(.secondary, size: .mini))
                         .disabled(controller.phase == .scanning || controller.phase == .cleaning)
 
                         if controller.customLargeScanRoot != nil {
                             Button(localization.text("reclaim.action.reset_home")) {
                                 controller.chooseCustomScanRoot(nil)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.fresh(.secondary, size: .mini))
                         }
                     }
                 }
@@ -785,9 +779,7 @@ struct SpaceReclaimPage: View {
                         Button(localization.text(allChecked ? "reclaim.action.uncheck_category" : "reclaim.action.check_category")) {
                             controller.setCategorySelected(category, isSelected: !allChecked)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
                     }
                 }
 
@@ -839,8 +831,7 @@ struct SpaceReclaimPage: View {
                                 Image(systemName: "folder")
                                     .font(.caption)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.fresh(.subtle(), size: .mini))
                             .help(localization.text("common.reveal_in_finder"))
                         }
                         if item.id != items.last?.id {
@@ -914,8 +905,7 @@ struct SpaceReclaimPage: View {
                             Image(systemName: "folder")
                                 .font(.caption)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.fresh(.subtle(), size: .mini))
                         .help(localization.text("common.reveal_in_finder"))
                     }
                     .padding(.vertical, 4)
@@ -1021,8 +1011,7 @@ struct SpaceReclaimPage: View {
                     Image(systemName: "folder")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.fresh(.subtle(), size: .mini))
                 .help(localization.text("common.reveal_in_finder"))
             }
         }
@@ -1050,13 +1039,12 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("common.cancel")) {
                             controller.cancelConfirmation()
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                         Spacer()
                         Button(localization.text("common.confirm_move_to_trash"), role: .destructive) {
                             controller.confirmCleanSelected()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.alertCoral)
+                        .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
             } else {
@@ -1081,8 +1069,7 @@ struct SpaceReclaimPage: View {
                     } label: {
                         Label(localization.text("common.move_to_trash"), systemImage: "trash")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
+                    .buttonStyle(.fresh(.destructive, size: .regular))
                     .disabled(count == 0)
                 }
             }
@@ -1115,8 +1102,7 @@ struct SpaceReclaimPage: View {
                         Button(localization.text("common.back_to_list")) {
                             controller.dismissReport()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .regular))
                     }
                 }
 

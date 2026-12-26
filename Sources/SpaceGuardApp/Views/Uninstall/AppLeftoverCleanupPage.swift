@@ -493,16 +493,14 @@ struct AppLeftoverCleanupPage: View {
                     systemImage: "eye.slash"
                 )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.fresh(.secondary, size: .compact))
 
             Button {
                 controller.scan()
             } label: {
                 Label(localization.text("leftovers.action.rescan"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
+            .buttonStyle(.fresh(.primary, size: .regular))
             .disabled(controller.phase == .scanning || controller.phase == .cleaning)
         }
     }
@@ -557,22 +555,19 @@ struct AppLeftoverCleanupPage: View {
                             systemImage: allCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical"
                         )
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
 
                 if controller.phase == .ready {
                     Button(localization.text("leftovers.action.high_only")) {
                         controller.selectHighConfidenceOnly()
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
 
                     Button(localization.text("leftovers.action.clear_selection")) {
                         controller.clearSelection()
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
             }
         }
@@ -706,15 +701,12 @@ struct AppLeftoverCleanupPage: View {
                         Button(allSelected ? localization.text("uninstall.action.uncheck_group") : localization.text("uninstall.action.check_group")) {
                             controller.setGroupSelected(group, isSelected: !allSelected)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
 
                         Button(localization.text("leftovers.action.ignore")) {
                             controller.ignoreGroup(group)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.fresh(.secondary, size: .mini))
                     }
                 }
 
@@ -774,8 +766,7 @@ struct AppLeftoverCleanupPage: View {
                                 Image(systemName: "folder")
                                     .font(.caption)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.fresh(.subtle(), size: .mini))
                             .help(localization.text("common.reveal_in_finder"))
                         }
                         if item.id != group.items.last?.id {
@@ -806,13 +797,12 @@ struct AppLeftoverCleanupPage: View {
                         Button(localization.text("common.cancel")) {
                             controller.cancelConfirmation()
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .regular))
                         Spacer()
                         Button(localization.text("common.confirm_move_to_trash"), role: .destructive) {
                             controller.confirmCleanSelected()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.alertCoral)
+                        .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
             } else {
@@ -831,9 +821,7 @@ struct AppLeftoverCleanupPage: View {
                     } label: {
                         Label(localization.text("leftovers.action.clean_selected"), systemImage: "trash.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
-                    .controlSize(.large)
+                    .buttonStyle(.fresh(.destructive, size: .large))
                     .disabled(count == 0)
                 }
             }
@@ -862,8 +850,7 @@ struct AppLeftoverCleanupPage: View {
                     Button(localization.text("common.back_to_list")) {
                         controller.dismissReport()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.brandTeal)
+                    .buttonStyle(.fresh(.primary, size: .regular))
                 }
             }
 
@@ -905,13 +892,12 @@ struct AppLeftoverCleanupPage: View {
                         controller.ignoreStore.clearAll()
                         controller.scan()
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
                 Button(localization.text("leftovers.ignore_sheet.close")) {
                     showIgnoreSheet = false
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(SpaceGuardTheme.brandTeal)
+                .buttonStyle(.fresh(.primary, size: .compact))
             }
             if keys.isEmpty {
                 Text(localization.text("leftovers.ignore_sheet.empty"))
@@ -927,7 +913,7 @@ struct AppLeftoverCleanupPage: View {
                             controller.ignoreStore.remove(key)
                             controller.scan()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.secondary, size: .mini))
                     }
                 }
             }

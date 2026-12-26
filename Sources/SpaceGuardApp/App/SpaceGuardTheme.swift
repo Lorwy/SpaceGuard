@@ -99,6 +99,19 @@ enum SpaceGuardTheme {
         dark: NSColor(srgbRed: 0.94, green: 0.46, blue: 0.46, alpha: 1.0)
     )
 
+    /// 告警珊瑚红渐变（用于危险/清理确认按钮，温润醒目不刺眼）
+    static let destructiveGradient = LinearGradient(
+        colors: [
+            alertCoral,
+            adaptiveColor(
+                light: NSColor(srgbRed: 0.78, green: 0.21, blue: 0.25, alpha: 1.0),
+                dark: NSColor(srgbRed: 0.86, green: 0.34, blue: 0.38, alpha: 1.0)
+            )
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
     /// 品牌渐变（用于主徽标、健康容量条与主按钮点缀）
     static let brandGradient = LinearGradient(
         colors: [brandTeal, brandSky],
@@ -307,5 +320,272 @@ struct FreshMetricTile: View {
             SpaceGuardTheme.subtleSurface,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
+    }
+}
+
+/// SpaceGuard 方案 A「清透渐变胶囊」按钮设计系统：
+/// - `primary`：薄荷青→晴空蓝渐变胶囊 + 顶部微光内描边 + 轻度投影
+/// - `destructive`：温润珊瑚红渐变胶囊（用于确认清理/彻底卸载）
+/// - `softDestructive`：柔底珊瑚红胶囊（用于列表行内次级删除，克制不抢眼）
+/// - `secondary`：半透明柔白/石墨胶囊 + 细腻描边，悬停泛淡薄荷青光晕
+/// - `tinted`：语义色柔底胶囊（如开启权限提醒、重启生效等）
+/// - `subtle`：低存在感图标/行内工具按钮，悬停浮现胶囊底色
+struct FreshButtonStyle: ButtonStyle {
+    enum Variant {
+        case primary
+        case destructive
+        case softDestructive
+        case secondary
+        case tinted(Color)
+        case subtle(Color = .secondary)
+    }
+
+    enum Size {
+        case mini
+        case compact
+        case regular
+        case large
+
+        var horizontalPadding: CGFloat {
+            switch self {
+            case .mini: return 7
+            case .compact: return 11
+            case .regular: return 14
+            case .large: return 18
+            }
+        }
+
+        var verticalPadding: CGFloat {
+            switch self {
+            case .mini: return 4
+            case .compact: return 5
+            case .regular: return 6.5
+            case .large: return 9
+            }
+        }
+
+        var font: Font {
+            switch self {
+            case .mini: return .caption2.weight(.medium)
+            case .compact: return .caption.weight(.medium)
+            case .regular: return .callout.weight(.medium)
+            case .large: return .callout.weight(.semibold)
+            }
+        }
+    }
+
+    let variant: Variant
+    var size: Size = .regular
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        FreshButtonBody(
+            configuration: configuration,
+            variant: variant,
+            size: size,
+            fullWidth: fullWidth
+        )
+    }
+}
+
+private struct FreshButtonBody: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovering = false
+
+    let configuration: ButtonStyle.Configuration
+    let variant: FreshButtonStyle.Variant
+    let size: FreshButtonStyle.Size
+    let fullWidth: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let pressed = configuration.isPressed
+
+        configuration.label
+            .font(size.font)
+            .foregroundStyle(foregroundColor(isDark: isDark))
+            .padding(.horizontal, size.horizontalPadding)
+            .padding(.vertical, size.verticalPadding)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(backgroundView(isDark: isDark, pressed: pressed))
+            .overlay(borderView(isDark: isDark))
+            .shadow(
+                color: shadowColor(isDark: isDark),
+                radius: shadowRadius,
+                x: 0,
+                y: shadowYOffset
+            )
+            .opacity(isEnabled ? 1.0 : 0.46)
+            .scaleEffect(pressed && isEnabled ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: pressed)
+            .animation(.easeOut(duration: 0.14), value: isHovering)
+            .contentShape(Capsule())
+            .onHover { hovering in
+                isHovering = hovering
+            }
+    }
+
+    private func foregroundColor(isDark: Bool) -> Color {
+        switch variant {
+        case .primary, .destructive:
+            return .white
+        case .softDestructive:
+            return SpaceGuardTheme.alertCoral
+        case .secondary:
+            return isHovering && isEnabled ? SpaceGuardTheme.brandTeal : .primary
+        case let .tinted(color):
+            return color
+        case let .subtle(color):
+            return isHovering && isEnabled ? (color == .secondary ? .primary : color) : color
+        }
+    }
+
+    @ViewBuilder
+    private func backgroundView(isDark: Bool, pressed: Bool) -> some View {
+        switch variant {
+        case .primary:
+            ZStack {
+                Capsule().fill(SpaceGuardTheme.brandGradient)
+                if isHovering && isEnabled {
+                    Capsule().fill(Color.white.opacity(isDark ? 0.12 : 0.14))
+                }
+                if pressed && isEnabled {
+                    Capsule().fill(Color.black.opacity(0.08))
+                }
+            }
+
+        case .destructive:
+            ZStack {
+                Capsule().fill(SpaceGuardTheme.destructiveGradient)
+                if isHovering && isEnabled {
+                    Capsule().fill(Color.white.opacity(0.12))
+                }
+                if pressed && isEnabled {
+                    Capsule().fill(Color.black.opacity(0.08))
+                }
+            }
+
+        case .softDestructive:
+            Capsule().fill(
+                SpaceGuardTheme.alertCoral.opacity(
+                    pressed && isEnabled ? 0.24 : (isHovering && isEnabled ? 0.19 : (isDark ? 0.15 : 0.11))
+                )
+            )
+
+        case .secondary:
+            ZStack {
+                Capsule().fill(
+                    isDark
+                        ? Color.white.opacity(isHovering && isEnabled ? 0.105 : 0.065)
+                        : Color.white.opacity(isHovering && isEnabled ? 0.98 : 0.86)
+                )
+                if isHovering && isEnabled {
+                    Capsule().fill(SpaceGuardTheme.brandTeal.opacity(isDark ? 0.10 : 0.07))
+                }
+            }
+
+        case let .tinted(color):
+            Capsule().fill(
+                color.opacity(
+                    pressed && isEnabled ? 0.24 : (isHovering && isEnabled ? 0.19 : (isDark ? 0.15 : 0.11))
+                )
+            )
+
+        case let .subtle(color):
+            let activeTint = (color == .secondary ? SpaceGuardTheme.brandTeal : color)
+            Capsule().fill(
+                isHovering && isEnabled
+                    ? activeTint.opacity(isDark ? 0.18 : 0.12)
+                    : Color.primary.opacity(isDark ? 0.05 : 0.035)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func borderView(isDark: Bool) -> some View {
+        switch variant {
+        case .primary, .destructive:
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(isDark ? 0.28 : 0.38), Color.white.opacity(0.04)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+
+        case .softDestructive:
+            Capsule()
+                .strokeBorder(
+                    SpaceGuardTheme.alertCoral.opacity(isHovering && isEnabled ? 0.45 : 0.26),
+                    lineWidth: 0.9
+                )
+
+        case .secondary:
+            Capsule()
+                .strokeBorder(
+                    isHovering && isEnabled
+                        ? SpaceGuardTheme.brandTeal.opacity(isDark ? 0.42 : 0.36)
+                        : SpaceGuardTheme.hairlineBorder,
+                    lineWidth: 1
+                )
+
+        case let .tinted(color):
+            Capsule()
+                .strokeBorder(
+                    color.opacity(isHovering && isEnabled ? 0.44 : 0.25),
+                    lineWidth: 0.9
+                )
+
+        case let .subtle(color):
+            let activeTint = (color == .secondary ? SpaceGuardTheme.brandTeal : color)
+            Capsule()
+                .strokeBorder(
+                    isHovering && isEnabled ? activeTint.opacity(0.30) : Color.clear,
+                    lineWidth: 0.8
+                )
+        }
+    }
+
+    private func shadowColor(isDark: Bool) -> Color {
+        guard isEnabled else { return .clear }
+        switch variant {
+        case .primary:
+            return isDark ? Color.black.opacity(0.30) : SpaceGuardTheme.brandTeal.opacity(isHovering ? 0.32 : 0.22)
+        case .destructive:
+            return isDark ? Color.black.opacity(0.30) : SpaceGuardTheme.alertCoral.opacity(isHovering ? 0.30 : 0.22)
+        case .secondary:
+            return isDark ? Color.black.opacity(0.16) : Color.black.opacity(isHovering ? 0.06 : 0.035)
+        case .softDestructive, .tinted, .subtle:
+            return .clear
+        }
+    }
+
+    private var shadowRadius: CGFloat {
+        switch variant {
+        case .primary, .destructive: return isHovering ? 7 : 5
+        case .secondary: return 3
+        case .softDestructive, .tinted, .subtle: return 0
+        }
+    }
+
+    private var shadowYOffset: CGFloat {
+        switch variant {
+        case .primary, .destructive: return 2
+        case .secondary: return 1
+        case .softDestructive, .tinted, .subtle: return 0
+        }
+    }
+}
+
+extension ButtonStyle where Self == FreshButtonStyle {
+    static func fresh(
+        _ variant: FreshButtonStyle.Variant,
+        size: FreshButtonStyle.Size = .regular,
+        fullWidth: Bool = false
+    ) -> FreshButtonStyle {
+        FreshButtonStyle(variant: variant, size: size, fullWidth: fullWidth)
     }
 }

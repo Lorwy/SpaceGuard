@@ -412,8 +412,7 @@ struct DevEnvironmentManagerPage: View {
             } label: {
                 Label(localization.text("dev.action.rescan"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
+            .buttonStyle(.fresh(.primary, size: .regular))
             .disabled(controller.phase == .scanning)
         }
     }
@@ -498,13 +497,12 @@ struct DevEnvironmentManagerPage: View {
                     Button(localization.text("common.cancel")) {
                         controller.pendingConfirmItem = nil
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.fresh(.secondary, size: .regular))
                     Spacer()
                     Button(localization.text("dev.confirm.button"), role: .destructive) {
                         controller.confirmRemove(item)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(SpaceGuardTheme.alertCoral)
+                    .buttonStyle(.fresh(.destructive, size: .regular))
                 }
             }
         }
@@ -611,8 +609,7 @@ struct DevEnvironmentManagerPage: View {
                 Image(systemName: "folder")
                     .font(.caption)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            .buttonStyle(.fresh(.subtle(), size: .mini))
             .help(localization.text("common.reveal_in_finder"))
 
             switch item.removalKind {
@@ -633,31 +630,25 @@ struct DevEnvironmentManagerPage: View {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.fresh(.subtle(), size: .mini))
                 .help(localization.text("dev.action.copy_command", displayCommand))
 
                 Button(localization.text("dev.action.uninstall"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
-                .buttonStyle(.bordered)
-                .tint(SpaceGuardTheme.alertCoral)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.softDestructive, size: .compact))
 
             case .moveToTrash:
                 Button(localization.text("common.move_to_trash"), role: .destructive) {
                     controller.pendingConfirmItem = item
                 }
-                .buttonStyle(.bordered)
-                .tint(SpaceGuardTheme.alertCoral)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.softDestructive, size: .compact))
 
             case let .managedByApp(appPath):
                 Button(localization.text("dev.action.show_app")) {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: appPath)])
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.fresh(.secondary, size: .compact))
 
             case .readOnlyNotice:
                 EmptyView()

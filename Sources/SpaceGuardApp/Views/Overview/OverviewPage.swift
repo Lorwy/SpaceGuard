@@ -164,32 +164,26 @@ struct OverviewPage: View {
                         } label: {
                             Label(localization.text("radar.action.start"), systemImage: "play.fill")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.primary, size: .compact))
                     } else if radar.phase == .paused {
                         Button {
                             radar.resume()
                         } label: {
                             Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.primary, size: .compact))
                     } else {
                         Button {
                             radar.pause()
                         } label: {
                             Label(localization.text("radar.action.pause"), systemImage: "pause.fill")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.fresh(.secondary, size: .compact))
                     }
                     Button(localization.text("overview.radar.open")) {
                         onNavigate(.growth)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
             }
         }
@@ -221,17 +215,14 @@ struct OverviewPage: View {
                     } label: {
                         Label(localization.text("sidebar.nav.reclaim"), systemImage: "externaldrive.badge.minus")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint((capacitySummary?.isLowSpaceWarning ?? false) ? SpaceGuardTheme.alertCoral : SpaceGuardTheme.brandTeal)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh((capacitySummary?.isLowSpaceWarning ?? false) ? .destructive : .primary, size: .compact))
 
                     Button {
                         onUpdateCapacitySummary(readVolumeCapacity())
                     } label: {
                         Label(localization.text("common.refresh"), systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.fresh(.secondary, size: .compact))
                 }
 
                 if let capacity = capacitySummary {

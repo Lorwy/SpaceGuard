@@ -185,26 +185,21 @@ struct MenuBarSentinelView: View {
                         } label: {
                             Label(localization.text("menubar.radar.action_start"), systemImage: "play.fill")
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .compact))
                     } else if radar.phase == .paused {
                         Button {
                             radar.resume()
                         } label: {
                             Label(localization.text("radar.action.resume"), systemImage: "play.fill")
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                        .tint(SpaceGuardTheme.brandTeal)
+                        .buttonStyle(.fresh(.primary, size: .compact))
                     } else {
                         Button {
                             radar.pause()
                         } label: {
                             Label(localization.text("menubar.radar.action_pause"), systemImage: "pause.fill")
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fresh(.secondary, size: .compact))
                     }
                     Spacer()
                 }
@@ -219,9 +214,7 @@ struct MenuBarSentinelView: View {
             } label: {
                 Label(localization.text("menubar.action.open_main"), systemImage: "macwindow")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(SpaceGuardTheme.brandTeal)
-            .controlSize(.small)
+            .buttonStyle(.fresh(.primary, size: .compact))
 
             Spacer()
 
