@@ -41,6 +41,9 @@ private struct MainWindowMinSizeEnforcer: NSViewRepresentable {
 struct MainWindowView: View {
     static let defaultWindowWidth: CGFloat = 1180
     static let defaultWindowHeight: CGFloat = 700
+    static let sidebarMinWidth: CGFloat = 216
+    static let sidebarIdealWidth: CGFloat = 224
+    static let sidebarMaxWidth: CGFloat = 260
 
     @Bindable var shellState: AppShellState
     @Environment(\.colorScheme) private var colorScheme
@@ -64,7 +67,11 @@ struct MainWindowView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(shellState: shellState)
-                .navigationSplitViewColumnWidth(min: 184, ideal: 196, max: 224)
+                .navigationSplitViewColumnWidth(
+                    min: Self.sidebarMinWidth,
+                    ideal: Self.sidebarIdealWidth,
+                    max: Self.sidebarMaxWidth
+                )
         } detail: {
             Group {
                 switch shellState.selectedDestination {

@@ -388,6 +388,9 @@ final class ShellTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(window.contentMinSize.width, MainWindowView.defaultWindowWidth)
         XCTAssertEqual(window.contentMinSize.height, MainWindowView.defaultWindowHeight)
+        XCTAssertGreaterThanOrEqual(MainWindowView.sidebarMinWidth, 212, "侧栏最小宽度需确保 SpaceGuard 品牌标题单行不换行")
+        XCTAssertGreaterThanOrEqual(MainWindowView.sidebarIdealWidth, MainWindowView.sidebarMinWidth)
+        XCTAssertGreaterThanOrEqual(MainWindowView.sidebarMaxWidth, MainWindowView.sidebarIdealWidth)
 
         for language in languages {
             localization.setPreference(language)
