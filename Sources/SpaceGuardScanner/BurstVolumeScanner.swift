@@ -4,7 +4,7 @@ import os
 import SpaceGuardCore
 
 /// 紧凑的目录级卷快照（仅保留 `1...depth` 层目录占用，不保留普通文件行，内存占用降低约 10–20 倍）。
-public struct CompactVolumeSnapshot: Sendable, Equatable {
+public struct CompactVolumeSnapshot: Sendable, Equatable, Codable {
     public let volumeUUID: UUID?
     public let rootIdentity: FileIdentity
     public let rootPath: String
@@ -1052,7 +1052,7 @@ public enum BurstVolumeScanner {
               let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return result
         }
-        for name in ["SpaceGuard-GrowthHistory", "SpaceGuard-DiskDepthHistory"] {
+        for name in ["SpaceGuard", "SpaceGuard-GrowthHistory", "SpaceGuard-DiskDepthHistory"] {
             let path = support.appendingPathComponent(name, isDirectory: true).path
             let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
             if fd >= 0 {

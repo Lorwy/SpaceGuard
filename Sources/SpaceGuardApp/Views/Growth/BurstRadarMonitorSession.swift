@@ -19,7 +19,7 @@ struct BurstDirectoryItem: Identifiable, Sendable, Equatable {
 }
 
 /// 暴增雷达告警历史条目（超过用户设置的暴增阈值时自动记录）。
-struct BurstAlertRecord: Identifiable, Sendable, Equatable {
+struct BurstAlertRecord: Identifiable, Sendable, Equatable, Codable {
     let id: UUID
     let detectedAt: Date
     let relativePath: String
@@ -141,8 +141,11 @@ final class BurstRadarMonitorSession {
     private(set) var deferredDueToHighLoad: Bool = false
     private(set) var lastSystemCPUPercent: Int?
     private(set) var deferReasonMessage: LocalizedMessage?
+    /// 当前会话基线与历史记录是否来自本地落盘恢复。
+    private(set) var restoredFromPersistence: Bool = false
 
     @ObservationIgnored private let supportURL: URL?
+    @ObservationIgnored private let stateStore: any BurstRadarStateStoring
     @ObservationIgnored private let captureScan: CompactScanCapture
     @ObservationIgnored private let captureIncrementalScan: IncrementalScanCapture
     @ObservationIgnored private let systemLoadMonitor: any SystemLoadSampling
@@ -162,6 +165,8 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var lastScanDuration: Duration = .zero
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
+    @ObservationIgnored private var didPrepareTermination = false
+    @ObservationIgnored private var shouldAutoResumeMonitoring = false
 
     /// 雷达监控常驻快照追踪的深层（≥3 层）目录最小体积（32 KiB），裁掉海量微小空目录以降低常驻内存。
     private static let defaultMinTrackedDirectoryBytes: Int64 = 32_768
@@ -169,6 +174,7 @@ final class BurstRadarMonitorSession {
     init(
         preferences: RadarPreferences = RadarPreferences(),
         supportURL: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        stateStore: (any BurstRadarStateStoring)? = nil,
         debounceSeconds: Duration = .seconds(8),
         minIncrementalCooldownSeconds: Duration = .seconds(15),
         minFullRescanCooldownSeconds: Duration = .seconds(180),
@@ -199,6 +205,7 @@ final class BurstRadarMonitorSession {
         self.preferences = preferences
         self.activeDepth = preferences.maxDepth
         self.supportURL = supportURL
+        self.stateStore = stateStore ?? LocalStateStorageLayout.defaultBurstRadarStore(supportURL: supportURL)
         self.debounceSeconds = debounceSeconds
         self.minIncrementalCooldownSeconds = minIncrementalCooldownSeconds
         self.minFullRescanCooldownSeconds = minFullRescanCooldownSeconds
@@ -242,26 +249,84 @@ final class BurstRadarMonitorSession {
         return .literal(target.rootPath)
     }
 
-    /// 自动选择默认启动盘数据卷（若尚未选定目标卷）。
+    /// 自动选择默认启动盘数据卷（若尚未选定目标卷），并优先恢复本地已落盘的基线与历史记录。
     func ensureDefaultVolumeSelected() {
-        guard target == nil else { return }
-        chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+        if target == nil {
+            if restorePersistedStateIfAvailable() {
+                return
+            }
+            chooseVolume(URL(fileURLWithPath: VolumeScanTarget.startupData, isDirectory: true))
+        }
     }
 
-    /// 切换监控目标卷根（若正在监控则先停止）。
+    /// 应用启动时调用：优先从磁盘恢复上次基线与历史榜单；若退出前处于监控中，自动无缝续监并捕获重启期间变化。
+    func restoreOnLaunchAndAutoResumeIfNeeded() {
+        ensureDefaultVolumeSelected()
+        if shouldAutoResumeMonitoring, !isRunning, target != nil {
+            shouldAutoResumeMonitoring = false
+            start()
+        }
+    }
+
+    /// 尝试从本地落盘状态恢复目标卷、原始基线、最新快照、已确认低水位与告警时间线。
+    @discardableResult
+    func restorePersistedStateIfAvailable(matching expectedTarget: VolumeScanTarget? = nil) -> Bool {
+        guard let saved = stateStore.load() else { return false }
+        let resolvedTarget: VolumeScanTarget
+        if let expectedTarget {
+            resolvedTarget = expectedTarget
+        } else if let selected = try? VolumeScanTarget.select(URL(fileURLWithPath: saved.targetRootPath, isDirectory: true)) {
+            resolvedTarget = selected
+        } else {
+            return false
+        }
+
+        guard Self.matchesPersistedVolume(target: resolvedTarget, saved: saved),
+              VolumeScan.depths.contains(saved.activeDepth),
+              saved.baselineSnapshot.depth == saved.activeDepth,
+              saved.latestSnapshot.depth == saved.activeDepth else {
+            return false
+        }
+
+        target = resolvedTarget
+        activeDepth = saved.activeDepth
+        baselineSnapshot = saved.baselineSnapshot
+        latestSnapshot = saved.latestSnapshot
+        acknowledgedBaselineByPath = saved.acknowledgedBaselineByPath
+        alertTimeline = Array(saved.alertTimeline.prefix(100))
+        lastAlertDeltaByPath = saved.lastAlertDeltaByPath
+        visitedEntries = saved.latestSnapshot.visitedEntries
+        shouldAutoResumeMonitoring = saved.wasMonitoring
+        restoredFromPersistence = true
+        summary = Self.evaluateCompactChanges(
+            current: saved.latestSnapshot,
+            baseline: saved.baselineSnapshot,
+            thresholdBytes: preferences.burstThresholdBytes,
+            rootPath: resolvedTarget.rootPath,
+            acknowledgedBaselines: acknowledgedBaselineByPath
+        )
+        return true
+    }
+
+    /// 切换监控目标卷根（若正在监控则先停止；若该卷存在匹配的落盘基线则自动恢复）。
     func chooseVolume(_ url: URL) {
         if isRunning { stop() }
         do {
-            target = try VolumeScanTarget.select(url)
-            baselineSnapshot = nil
-            latestSnapshot = nil
-            summary = nil
-            alertTimeline.removeAll()
-            acknowledgedBaselineByPath.removeAll()
+            let selected = try VolumeScanTarget.select(url)
+            target = selected
             hotDirectories.removeAll()
-            lastAlertDeltaByPath.removeAll()
             eventGapOccurred = false
             phase = .idle
+            if !restorePersistedStateIfAvailable(matching: selected) {
+                baselineSnapshot = nil
+                latestSnapshot = nil
+                summary = nil
+                alertTimeline.removeAll()
+                acknowledgedBaselineByPath.removeAll()
+                lastAlertDeltaByPath.removeAll()
+                restoredFromPersistence = false
+                shouldAutoResumeMonitoring = false
+            }
         } catch {
             target = nil
             phase = .failed(
@@ -274,16 +339,49 @@ final class BurstRadarMonitorSession {
         }
     }
 
-    /// 开始暴增雷达监控（使用设置页当前配置的 `maxDepth`，默认 5 层）。
+    /// 开始暴增雷达监控：
+    /// - 若已有与当前卷和设定层级匹配的基线（含重启恢复的落盘基线），保留原基线不重置，直接续监并做一次增量对比；
+    /// - 若尚无基线或监控深度已变化，则建立全新基线并落盘。
     func start() {
         ensureDefaultVolumeSelected()
         guard let target else {
             phase = .failed(LocalizedMessage(key: "radar.error.no_local_volume", fallback: "未找到可用的本地卷"))
             return
         }
-        stopInternal(resetData: true)
+        didPrepareTermination = false
+        let canPreserveBaseline: Bool = {
+            guard let existing = baselineSnapshot else { return false }
+            return existing.rootPath == target.rootPath
+                && existing.rootIdentity == target.rootIdentity
+                && existing.depth == preferences.maxDepth
+                && activeDepth == preferences.maxDepth
+        }()
+
+        stopInternal(resetData: !canPreserveBaseline)
         activeDepth = preferences.maxDepth
         eventGapOccurred = false
+        observeSleepAndTermination()
+        attachSignals(for: target, depth: activeDepth)
+        if canPreserveBaseline {
+            persistCurrentState(synchronously: false, wasMonitoringOverride: true)
+            triggerFullScan(isBaseline: false)
+        } else {
+            restoredFromPersistence = false
+            triggerFullScan(isBaseline: true)
+        }
+    }
+
+    /// 显式重建基线：以当前磁盘实际占用作为全新基准起点，清空历史已确认标记与旧告警并覆盖落盘。
+    func resetBaseline() {
+        ensureDefaultVolumeSelected()
+        guard let target else { return }
+        didPrepareTermination = false
+        stopInternal(resetData: true)
+        restoredFromPersistence = false
+        shouldAutoResumeMonitoring = false
+        activeDepth = preferences.maxDepth
+        eventGapOccurred = false
+        stateStore.clear()
         observeSleepAndTermination()
         attachSignals(for: target, depth: activeDepth)
         triggerFullScan(isBaseline: true)
@@ -316,7 +414,7 @@ final class BurstRadarMonitorSession {
     /// 应用设置页最新修改的下沉层级并重建基线。
     func restartWithUpdatedDepth() {
         guard target != nil else { return }
-        start()
+        resetBaseline()
     }
 
     /// 响应设置页暴增阈值调整，实时重新标注当前暴增榜单。
@@ -402,6 +500,8 @@ final class BurstRadarMonitorSession {
             return true
         }
 
+        persistCurrentState(synchronously: false)
+
         // 标记为「已删」时，若雷达正在运行则立即触发该单分支的局部增量复扫，把水位精确下调至删除后的真实体积
         if kind == .deleted, isRunning, phase != .paused {
             if !isBusyScanning, let previous = latestSnapshot {
@@ -421,6 +521,7 @@ final class BurstRadarMonitorSession {
         guard !acknowledgedBaselineByPath.isEmpty else { return }
         acknowledgedBaselineByPath.removeAll()
         refreshThresholdClassification()
+        persistCurrentState(synchronously: false)
     }
 
     func pause() {
@@ -432,12 +533,14 @@ final class BurstRadarMonitorSession {
         firstDirtyAt = nil
         lastDirtyAt = nil
         phase = .paused
+        persistCurrentState(synchronously: false, wasMonitoringOverride: false)
     }
 
     func resume() {
         guard phase == .paused, let target else { return }
         attachSignals(for: target, depth: activeDepth)
         phase = .monitoring
+        persistCurrentState(synchronously: false, wasMonitoringOverride: true)
         if baselineSnapshot == nil {
             triggerFullScan(isBaseline: true)
         }
@@ -446,11 +549,23 @@ final class BurstRadarMonitorSession {
     func stop() {
         stopInternal(resetData: false)
         phase = .idle
+        persistCurrentState(synchronously: false, wasMonitoringOverride: false)
+    }
+
+    /// 应用退出前同步落盘：保留退出前的监控状态以便下次重启自动续监，随后安全停止监听。
+    func prepareForApplicationTermination() {
+        guard !didPrepareTermination else { return }
+        didPrepareTermination = true
+        let activeBeforeQuit = isRunning && phase != .paused
+        persistCurrentState(synchronously: true, wasMonitoringOverride: activeBeforeQuit)
+        stopInternal(resetData: false)
+        phase = .idle
     }
 
     func clearAlertTimeline() {
         alertTimeline.removeAll()
         lastAlertDeltaByPath.removeAll()
+        persistCurrentState(synchronously: false)
     }
 
     // MARK: - 纯确定性对比引擎（供单测直接调用）
@@ -700,7 +815,7 @@ final class BurstRadarMonitorSession {
             .store(in: &wakeSubscriptions)
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in self?.stop() }
+                Task { @MainActor in self?.prepareForApplicationTermination() }
             }
             .store(in: &wakeSubscriptions)
     }
@@ -989,6 +1104,7 @@ final class BurstRadarMonitorSession {
         if isBaseline || baselineSnapshot == nil {
             baselineSnapshot = snapshot
             acknowledgedBaselineByPath.removeAll()
+            restoredFromPersistence = false
             summary = Self.evaluateCompactChanges(
                 current: snapshot,
                 baseline: snapshot,
@@ -1008,6 +1124,42 @@ final class BurstRadarMonitorSession {
             summary = evaluated
             recordNewBurstAlerts(from: evaluated)
         }
+        persistCurrentState(synchronously: false)
+    }
+
+    private func persistCurrentState(synchronously: Bool, wasMonitoringOverride: Bool? = nil) {
+        guard let target, let baseline = baselineSnapshot, let latest = latestSnapshot else {
+            return
+        }
+        let monitoringFlag = wasMonitoringOverride ?? (isRunning && phase != .paused)
+        let payload = PersistedBurstRadarState(
+            targetRootPath: target.rootPath,
+            targetVolumeUUID: target.volumeUUID,
+            targetRootIdentity: target.rootIdentity,
+            activeDepth: activeDepth,
+            baselineSnapshot: baseline,
+            latestSnapshot: latest,
+            acknowledgedBaselineByPath: acknowledgedBaselineByPath,
+            alertTimeline: Array(alertTimeline.prefix(100)),
+            lastAlertDeltaByPath: lastAlertDeltaByPath,
+            wasMonitoring: monitoringFlag
+        )
+        if synchronously {
+            stateStore.saveSynchronously(payload)
+        } else {
+            stateStore.saveAsync(payload)
+        }
+    }
+
+    private static func matchesPersistedVolume(
+        target: VolumeScanTarget,
+        saved: PersistedBurstRadarState
+    ) -> Bool {
+        guard target.rootPath == saved.targetRootPath else { return false }
+        if let savedUUID = saved.targetVolumeUUID, let targetUUID = target.volumeUUID {
+            return savedUUID == targetUUID
+        }
+        return target.rootIdentity == saved.targetRootIdentity
     }
 
     private static func ancestorPaths(of relativePath: String) -> Set<String> {

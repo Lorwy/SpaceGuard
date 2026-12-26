@@ -28,7 +28,13 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // 仅在真实 .app 启动且尚未获得完全磁盘访问权限时自动浮出置顶引导窗，避免影响无头测试。
+        // 仅在非单元测试的真实运行态恢复本地持久化快照与续监，避免干扰无头单测。
+        if !LocalStateStorageLayout.isRunningUnderUnitTests {
+            shellState.burstRadar.restoreOnLaunchAndAutoResumeIfNeeded()
+            shellState.spaceReclaim.restorePersistedStateIfAvailable()
+        }
+
+        // 仅在真实 .app 启动且尚未获得完全磁盘访问权限时自动浮出置顶引导窗。
         guard Bundle.main.bundleURL.pathExtension == "app",
               shellState.fdaChecker.status != .granted else {
             return
@@ -50,7 +56,8 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
             self.activationObserver = nil
         }
         shellState.fdaGuideController.close()
-        shellState.burstRadar.stop()
+        shellState.burstRadar.prepareForApplicationTermination()
+        shellState.spaceReclaim.flushPersistenceForTermination()
         return .terminateNow
     }
 

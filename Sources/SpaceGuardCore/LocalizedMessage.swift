@@ -3,7 +3,7 @@ import Foundation
 /// 跨模块结构化国际化消息契约：
 /// 底层引擎（`SpaceGuardCore` / `SpaceGuardScanner` / `SpaceGuardUninstaller`）仅发射稳定语义 `key` 与动态参数，
 /// 不持有任何多语言文案分支；应用层统一通过 `Localizable.xcstrings` 查表渲染，便于社区无缝扩展任意语言。
-public struct LocalizedMessage: Sendable, Equatable, Hashable {
+public struct LocalizedMessage: Sendable, Equatable, Hashable, Codable {
     /// 对应 `Localizable.xcstrings` 中的词条键（如 `"uninstall.artifact.preferences"`）。
     public let key: String
     /// 按位置替换 `{0}`、`{1}`… 占位符的动态参数（例如目录名、数量、路径）。

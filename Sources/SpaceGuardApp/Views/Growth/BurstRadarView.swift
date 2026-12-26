@@ -180,6 +180,16 @@ struct BurstRadarView: View {
                     .buttonStyle(.fresh(.secondary, size: .regular))
                 }
 
+                if session.baselineSnapshot != nil {
+                    Button {
+                        session.resetBaseline()
+                    } label: {
+                        Label(localization.text("radar.action.rebuild_baseline"), systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.fresh(.secondary, size: .regular))
+                    .disabled(session.isBusyScanning)
+                }
+
                 Spacer()
 
                 if fdaChecker.status != .granted {
