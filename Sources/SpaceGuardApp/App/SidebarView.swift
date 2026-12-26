@@ -1,17 +1,8 @@
-import AppKit
 import SpaceGuardCore
 import SwiftUI
 
 /// SpaceGuard 1.0 左侧边栏：品牌区 + 核心导航入口 + 底部空间与权限状态卡。
 struct SidebarView: View {
-    @MainActor
-    private static let brandMarkImage: NSImage? = {
-        guard let url = Bundle.module.url(forResource: "AppIconMark", withExtension: "png") else {
-            return nil
-        }
-        return NSImage(contentsOf: url)
-    }()
-
     @Bindable var shellState: AppShellState
 
     private var localization: LocalizationController {
@@ -57,22 +48,7 @@ struct SidebarView: View {
 
     private var brandHeader: some View {
         HStack(spacing: 10) {
-            if let brandImage = Self.brandMarkImage {
-                Image(nsImage: brandImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(SpaceGuardTheme.brandGradient)
-                        .frame(width: 30, height: 30)
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-            }
+            FreshAppIconMark(size: 34)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text("SpaceGuard")

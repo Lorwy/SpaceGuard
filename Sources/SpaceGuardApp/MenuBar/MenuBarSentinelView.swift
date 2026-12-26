@@ -41,14 +41,7 @@ struct MenuBarSentinelView: View {
     private var headerSection: some View {
         let isLow = shellState.sentinelState.isLowSpaceWarning
         return HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(SpaceGuardTheme.brandGradient)
-                    .frame(width: 28, height: 28)
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+            FreshAppIconMark(size: 30)
             Text("SpaceGuard")
                 .font(.system(.headline, design: .rounded, weight: .bold))
             Spacer()
