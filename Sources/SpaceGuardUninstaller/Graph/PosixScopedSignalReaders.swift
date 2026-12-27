@@ -44,16 +44,7 @@ public enum PosixScopedSignalRoot {
                 throw SpaceGuardError.invalidPath(path: path, reason: "非本地实体应用目录")
             }
 
-            let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard contentsFD >= 0 else {
-                throw mapError(errno, operation: "openat(Contents)", path: path + "/Contents")
-            }
-            defer { _ = Darwin.close(contentsFD) }
-
-            let plistFD = Darwin.openat(contentsFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            guard plistFD >= 0 else {
-                throw mapError(errno, operation: "openat(Info.plist)", path: path + "/Contents/Info.plist")
-            }
+            let (plistFD, plistDisplayPath) = try openInfoPlistNoFollow(appFD: appFD, appPath: path)
             defer { _ = Darwin.close(plistFD) }
 
             var plistStat = stat()
@@ -62,10 +53,10 @@ public enum PosixScopedSignalRoot {
                   (plistStat.st_flags & UInt32(SF_DATALESS)) == 0,
                   plistStat.st_size > 0,
                   plistStat.st_size <= maxInfoPlistBytes else {
-                throw SpaceGuardError.invalidPath(path: path + "/Contents/Info.plist", reason: "Info.plist 不可用或体积超限")
+                throw SpaceGuardError.invalidPath(path: plistDisplayPath, reason: "Info.plist 不可用或体积超限")
             }
 
-            let data = try readAllBounded(fd: plistFD, expectedSize: Int(plistStat.st_size), path: path + "/Contents/Info.plist")
+            let data = try readAllBounded(fd: plistFD, expectedSize: Int(plistStat.st_size), path: plistDisplayPath)
             guard let dict = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
                   let rawBundleID = dict["CFBundleIdentifier"] as? String else {
                 throw SpaceGuardError.invalidPath(path: path, reason: "Info.plist 缺少 CFBundleIdentifier")
@@ -97,6 +88,61 @@ public enum PosixScopedSignalRoot {
                 info: SelectedLocalAppInfo(name: name, bundleID: bundleID, version: version)
             )
         }
+    }
+
+    /// 优先按标准 `Contents/Info.plist` 打开；若 `Contents` 不存在（`ENOENT`），兼容 Apple Silicon Mac App Store 的
+    /// iOS/iPadOS 包装结构 `Wrapper/<App>.app/Info.plist`（全程 `O_NOFOLLOW` 无跟随且有界枚举）。
+    private static func openInfoPlistNoFollow(appFD: Int32, appPath: String) throws -> (fd: Int32, displayPath: String) {
+        let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if contentsFD >= 0 {
+            defer { _ = Darwin.close(contentsFD) }
+            let plistPath = appPath + "/Contents/Info.plist"
+            let plistFD = Darwin.openat(contentsFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard plistFD >= 0 else {
+                throw mapError(errno, operation: "openat(Info.plist)", path: plistPath)
+            }
+            return (plistFD, plistPath)
+        }
+        let contentsErr = errno
+        guard contentsErr == ENOENT else {
+            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+        }
+
+        // 兼容 iOS/iPadOS App 包装目录：`<App>.app/Wrapper/<Inner>.app/Info.plist`
+        let wrapperFD = Darwin.openat(appFD, "Wrapper", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard wrapperFD >= 0 else {
+            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+        }
+        defer { _ = Darwin.close(wrapperFD) }
+
+        let dupFD = Darwin.dup(wrapperFD)
+        guard dupFD >= 0, let stream = Darwin.fdopendir(dupFD) else {
+            if dupFD >= 0 { _ = Darwin.close(dupFD) }
+            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+        }
+        defer { _ = Darwin.closedir(stream) }
+
+        var scanned = 0
+        while scanned < 16 {
+            errno = 0
+            guard let entry = Darwin.readdir(stream) else { break }
+            scanned += 1
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard name.count > 4, name.lowercased().hasSuffix(".app") else { continue }
+            let innerFD = Darwin.openat(wrapperFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard innerFD >= 0 else { continue }
+            defer { _ = Darwin.close(innerFD) }
+            let plistPath = appPath + "/Wrapper/" + name + "/Info.plist"
+            let plistFD = Darwin.openat(innerFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            if plistFD >= 0 {
+                return (plistFD, plistPath)
+            }
+        }
+        throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
     }
 
     private static func readAllBounded(fd: Int32, expectedSize: Int, path: String) throws -> Data {

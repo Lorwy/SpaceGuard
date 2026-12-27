@@ -268,6 +268,25 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: firstSafeDir.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondDir.path))
         XCTAssertEqual(midBatchReport.results[1].message.key, "leftovers.error.app_now_active")
+
+        // 场景 4：默认实时核验器在应用目录可读、仅含个别非标准/替身 .app 时不硬锁死手动清理；根目录本身不可读时才硬阻断
+        let canonicalRootPath: String = {
+            if let ptr = Darwin.realpath(rootURL.path, nil) {
+                defer { free(ptr) }
+                return String(cString: ptr)
+            }
+            return rootURL.path
+        }()
+        let appsRoot = URL(fileURLWithPath: canonicalRootPath, isDirectory: true).appendingPathComponent("Apps", isDirectory: true)
+        try FileManager.default.createDirectory(at: appsRoot, withIntermediateDirectories: true)
+        try Data("alias".utf8).write(to: appsRoot.appendingPathComponent("AliasOnly.app"))
+        let readablePresence = LocalLeftoverCleaner.defaultLiveAppPresence(roots: [appsRoot])
+        XCTAssertFalse(readablePresence.hasIncompleteCoverage, "个别非标准/替身 .app 不应把用户手动确认后的残留清理彻底锁死")
+
+        let invalidRoot = URL(fileURLWithPath: canonicalRootPath, isDirectory: true).appendingPathComponent("BrokenRoot")
+        try Data([1]).write(to: invalidRoot)
+        let brokenPresence = LocalLeftoverCleaner.defaultLiveAppPresence(roots: [invalidRoot])
+        XCTAssertTrue(brokenPresence.hasIncompleteCoverage, "应用安装根目录本身不可读时必须硬阻断残留清理")
     }
 
     /// P1-7 回归测试：子进程持续输出超过 256 KiB（远超管道 64 KB 缓冲区）时并发排空不死锁；超长阻塞按超时终止。

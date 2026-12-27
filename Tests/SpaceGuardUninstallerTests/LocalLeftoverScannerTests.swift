@@ -199,8 +199,64 @@ final class LocalLeftoverScannerTests: XCTestCase {
 
         XCTAssertTrue(result.hasIncompleteAppCoverage, "无效安装根必须标记为应用覆盖不完整")
         XCTAssertFalse(result.coverageIssues.isEmpty)
+        XCTAssertFalse(result.coverageIssueMessages.isEmpty, "应提供结构化多语言覆盖提示，而非仅暴露内部英文错误码")
+        XCTAssertTrue(result.coverageIssueMessages.contains { $0.key == "leftovers.coverage.root_issue" })
         XCTAssertTrue(result.defaultSelectedIDs.isEmpty, "覆盖不完整时绝不能默认勾选任何残留项")
         XCTAssertTrue(result.allItems.allSatisfy { $0.confidence == .reviewNeeded && !$0.defaultSelected })
+    }
+
+    /// 回归测试：兼容 Apple Silicon Mac App Store 的 iOS/iPadOS `Wrapper/<Inner>.app/Info.plist` 应用结构，
+    /// 并验证非目录 `.app` 替身不会误伤同名应用数据，同时未核验应用包会生成本地化提示消息而非裸调试码。
+    func testWrapperAppIsRecognizedAndAliasAppNameIsProtectedWithLocalizedCoverageNotice() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-LeftoverWrapperAlias-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let homeURL = root.appendingPathComponent("Home", isDirectory: true)
+        let appsRoot = root.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: appsRoot, withIntermediateDirectories: true)
+
+        // 1. 构造 iOS/iPadOS Wrapper 结构应用：FooMobile.app/Wrapper/FooMobile.app/Info.plist
+        let innerApp = appsRoot.appendingPathComponent("FooMobile.app/Wrapper/FooMobile.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: innerApp, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.foomobile",
+            "CFBundleDisplayName": "FooMobile",
+            "CFBundleShortVersionString": "2.0"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: innerApp.appendingPathComponent("Info.plist"))
+
+        // 2. 构造普通文件形式的 `.app` 替身（模拟非标准 Finder 替身文件）
+        let aliasApp = appsRoot.appendingPathComponent("MyAliasBrowser.app")
+        try Data("alias-placeholder".utf8).write(to: aliasApp)
+
+        // 分别创建 Wrapper 应用的数据、替身同名应用的数据以及真实孤儿数据
+        try writeFile(at: homeURL.appendingPathComponent("Library/Caches/com.example.foomobile/cache.bin"), size: 4096)
+        try writeFile(at: homeURL.appendingPathComponent("Library/Caches/MyAliasBrowser/cache.bin"), size: 4096)
+        try writeFile(at: homeURL.appendingPathComponent("Library/Caches/com.orphan.demo/old.bin"), size: 4096)
+
+        let scanner = LocalLeftoverScanner(
+            homeDirectory: homeURL,
+            applicationRoots: [appsRoot],
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path)
+        )
+        let result = scanner.scan(includeSizes: false)
+
+        // Wrapper 应用必须被正确识别，不能误判为残留
+        XCTAssertEqual(result.installedAppCount, 1)
+        let groupKeys = Set(result.groups.map(\.id))
+        XCTAssertFalse(groupKeys.contains("com.example.foomobile"), "Wrapper 结构的 iOS/iPadOS 应用数据绝不能判为残留")
+        XCTAssertFalse(groupKeys.contains("myaliasbrowser"), "普通文件形式的 .app 替身同名数据应被保守保护")
+        XCTAssertTrue(groupKeys.contains("com.orphan.demo"))
+
+        // 非标准替身触发 1 项未核验跳过：应提供本地化消息 key 且取消自动勾选
+        XCTAssertTrue(result.hasIncompleteAppCoverage)
+        XCTAssertEqual(result.coverageIssueMessages.map(\.key), ["leftovers.coverage.unverified_apps"])
+        XCTAssertEqual(result.coverageIssueMessages.first?.arguments, ["1"])
+        XCTAssertTrue(result.defaultSelectedIDs.isEmpty)
     }
 
     private func makeFakeApp(in dir: URL, name: String, bundleID: String) throws {

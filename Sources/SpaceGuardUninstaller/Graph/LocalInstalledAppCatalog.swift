@@ -76,7 +76,11 @@ package struct LocalInstalledAppCatalog: Sendable {
         package let apps: [Entry]
         package let skippedCount: Int
         package let skippedReferences: Set<SkippedReference>
-        package var hasUnverifiedSkips: Bool { skippedCount != skippedReferences.count }
+        /// 无法验证身份的跳过项数（扣除已核实的系统入口/Finder 替身引用）。
+        package var unverifiedSkippedCount: Int { max(0, skippedCount - skippedReferences.count) }
+        package var hasUnverifiedSkips: Bool { unverifiedSkippedCount > 0 }
+        /// 非目录 `.app` 替身文件的应用名（不含 `.app` 后缀），供残留扫描器保守保护同名应用数据。
+        package let skippedAliasNames: Set<String>
         package let rootIssues: [RootIssue]
         package let scannedRoots: [String]
         package let wasTruncated: Bool
@@ -85,6 +89,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             apps: [Entry],
             skippedCount: Int,
             skippedReferences: Set<SkippedReference> = [],
+            skippedAliasNames: Set<String> = [],
             rootIssues: [RootIssue],
             scannedRoots: [String],
             wasTruncated: Bool
@@ -92,6 +97,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             self.apps = apps
             self.skippedCount = skippedCount
             self.skippedReferences = skippedReferences
+            self.skippedAliasNames = skippedAliasNames
             self.rootIssues = rootIssues
             self.scannedRoots = scannedRoots
             self.wasTruncated = wasTruncated
@@ -341,6 +347,7 @@ package struct LocalInstalledAppCatalog: Sendable {
         var seenRootIdentities = Set<FileIdentity>()
         var skippedCount = 0
         var skippedReferences = Set<SkippedReference>()
+        var skippedAliasNames = Set<String>()
         var rootIssues: [RootIssue] = []
         var scannedRoots: [String] = []
         var wasTruncated = false
@@ -422,7 +429,8 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 seenPaths: &seenPaths,
                                 entries: &entries,
                                 skippedCount: &skippedCount,
-                                skippedReferences: &skippedReferences
+                                skippedReferences: &skippedReferences,
+                                skippedAliasNames: &skippedAliasNames
                             )
                         }
                         continue
@@ -480,7 +488,8 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 seenPaths: &seenPaths,
                                 entries: &entries,
                                 skippedCount: &skippedCount,
-                                skippedReferences: &skippedReferences
+                                skippedReferences: &skippedReferences,
+                                skippedAliasNames: &skippedAliasNames
                             )
                         }
                     }
@@ -503,6 +512,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                 apps: entries,
                 skippedCount: skippedCount,
                 skippedReferences: skippedReferences,
+                skippedAliasNames: skippedAliasNames,
                 rootIssues: rootIssues,
                 scannedRoots: scannedRoots,
                 wasTruncated: wasTruncated
@@ -604,7 +614,8 @@ package struct LocalInstalledAppCatalog: Sendable {
         seenPaths: inout Set<Data>,
         entries: inout [Entry],
         skippedCount: inout Int,
-        skippedReferences: inout Set<SkippedReference>
+        skippedReferences: inout Set<SkippedReference>,
+        skippedAliasNames: inout Set<String>
     ) {
         var initial = stat()
         guard fstatat(parentFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -612,6 +623,10 @@ package struct LocalInstalledAppCatalog: Sendable {
             return
         }
         guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
+            let stem = String(name.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stem.isEmpty {
+                skippedAliasNames.insert(stem)
+            }
             skippedCount += 1
             if parentPath == rootPath,
                let reference = Self.verifiedReference(parentFD: parentFD, parent: parentIdentity,
@@ -628,7 +643,18 @@ package struct LocalInstalledAppCatalog: Sendable {
         }
 
         let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
-        guard let observed = try? PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL) else {
+        let observed: SelectedLocalAppObservation
+        do {
+            observed = try PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL)
+        } catch let error as SpaceGuardError {
+            // /System/Library/CoreServices 下由 SIP（SF_RESTRICTED）保护、root 拥有且本身不含 Contents/Info.plist
+            // 的系统辅助进程目录（例如 macOS 15+ 的 liquiddetectiond.app）不是第三方应用，不计为未核验跳过。
+            if Self.isIgnorableSystemHelperBundle(rootPath: rootPath, initial: initial, error: error) {
+                return
+            }
+            skippedCount += 1
+            return
+        } catch {
             skippedCount += 1
             return
         }
@@ -649,6 +675,25 @@ package struct LocalInstalledAppCatalog: Sendable {
                 installation: observed.installation
             )
         )
+    }
+
+    /// 判断是否为 `/System/Library/CoreServices` 下受 SIP 保护且不含 `Contents/Info.plist` 的系统内置辅助目录（如 `liquiddetectiond.app`）。
+    private static func isIgnorableSystemHelperBundle(
+        rootPath: String,
+        initial: stat,
+        error: SpaceGuardError
+    ) -> Bool {
+        guard rootPath == "/System/Library/CoreServices",
+              initial.st_uid == 0,
+              (initial.st_flags & UInt32(SF_RESTRICTED)) != 0 else {
+            return false
+        }
+        if case let .systemCallFailed(operation, _, errnoCode) = error,
+           errnoCode == ENOENT,
+           (operation == "openat(Contents)" || operation == "openat(Info.plist)") {
+            return true
+        }
+        return false
     }
 
     private static func directDirectoryIdentity(_ info: stat) -> FileIdentity? {

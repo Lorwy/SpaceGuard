@@ -57,6 +57,38 @@ struct LocalLeftoverCleaner: Sendable {
     /// 执行前逐目标实时核验当前已安装与运行中应用状态（含目录覆盖完整性，覆盖受限时必须阻断而不能误判为未安装）。
     let liveAppPresenceProvider: @Sendable () -> LiveAppPresenceSnapshot
 
+    /// 按指定应用根目录与当前运行进程构造实时存在性快照：
+    /// 仅当应用安装根目录本身不可读、被截断或零有效根时标记 `hasIncompleteCoverage = true` 硬阻断清理；
+    /// 个别非标准或替身 `.app` 已在扫描阶段降级取消自动勾选，不再把用户手动确认后的残留清理彻底锁死。
+    static func defaultLiveAppPresence(
+        roots: [URL] = LocalInstalledAppCatalog.defaultApplicationRoots()
+    ) -> LiveAppPresenceSnapshot {
+        let snapshot = LocalInstalledAppCatalog(roots: roots).scan()
+        var active = Set<String>()
+        for app in snapshot.apps where !app.info.bundleID.isEmpty {
+            active.insert(app.info.bundleID.lowercased())
+        }
+        for running in NSWorkspace.shared.runningApplications {
+            if let bid = running.bundleIdentifier, !bid.isEmpty {
+                active.insert(bid.lowercased())
+            }
+        }
+        var issues: [String] = snapshot.rootIssues.map { issue in
+            "\(issue.rootPath) (\(issue.reason))"
+        }
+        if snapshot.wasTruncated {
+            issues.append("application-catalog-truncated")
+        }
+        if snapshot.scannedRoots.isEmpty {
+            issues.append("no-scanned-app-roots")
+        }
+        return LiveAppPresenceSnapshot(
+            activeBundleIDs: active,
+            hasIncompleteCoverage: !issues.isEmpty,
+            coverageIssues: issues
+        )
+    }
+
     init(
         denylist: HardcodedDenylist = HardcodedDenylist(),
         trashMover: any AppTrashMoving = SystemAppTrashMover(),
@@ -65,33 +97,7 @@ struct LocalLeftoverCleaner: Sendable {
         self.denylist = denylist
         self.trashMover = trashMover
         self.liveAppPresenceProvider = liveAppPresenceProvider ?? {
-            let snapshot = LocalInstalledAppCatalog().scan()
-            var active = Set<String>()
-            for app in snapshot.apps where !app.info.bundleID.isEmpty {
-                active.insert(app.info.bundleID.lowercased())
-            }
-            for running in NSWorkspace.shared.runningApplications {
-                if let bid = running.bundleIdentifier, !bid.isEmpty {
-                    active.insert(bid.lowercased())
-                }
-            }
-            var issues: [String] = snapshot.rootIssues.map { issue in
-                "\(issue.rootPath) (\(issue.reason))"
-            }
-            if snapshot.wasTruncated {
-                issues.append("application-catalog-truncated")
-            }
-            if snapshot.hasUnverifiedSkips {
-                issues.append("application-catalog-unverified-skips")
-            }
-            if snapshot.scannedRoots.isEmpty {
-                issues.append("no-scanned-app-roots")
-            }
-            return LiveAppPresenceSnapshot(
-                activeBundleIDs: active,
-                hasIncompleteCoverage: !issues.isEmpty,
-                coverageIssues: issues
-            )
+            Self.defaultLiveAppPresence()
         }
     }
 
@@ -449,6 +455,9 @@ final class AppLeftoverCleanupController {
                     groups: updatedGroups,
                     installedAppCount: current.installedAppCount,
                     trashedAppBundleIDs: current.trashedAppBundleIDs,
+                    hasIncompleteAppCoverage: current.hasIncompleteAppCoverage,
+                    coverageIssues: current.coverageIssues,
+                    coverageIssueMessages: current.coverageIssueMessages,
                     scannedAt: current.scannedAt
                 )
             }
@@ -533,7 +542,10 @@ struct AppLeftoverCleanupPage: View {
                             Text(localization.text("leftovers.coverage.incomplete_title"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SpaceGuardTheme.warmAmber)
-                            Text(verbatim: result.coverageIssues.joined(separator: " · "))
+                            let issueDetails = result.coverageIssueMessages.isEmpty
+                                ? result.coverageIssues
+                                : result.coverageIssueMessages.map { localization.resolve($0) }
+                            Text(verbatim: issueDetails.joined(separator: " · "))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)

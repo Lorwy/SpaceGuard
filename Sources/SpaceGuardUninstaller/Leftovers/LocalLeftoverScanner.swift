@@ -108,8 +108,10 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
     public let trashedAppBundleIDs: Set<String>
     /// 已安装应用根目录扫描是否发生读取失败、截断或零有效根（此时严禁默认勾选任何残留）。
     public let hasIncompleteAppCoverage: Bool
-    /// 缺失或读取失败的安装根目录描述，供界面透明提示覆盖缺口。
+    /// 缺失或读取失败的安装根目录技术摘要（兼容日志与测试断言）。
     public let coverageIssues: [String]
+    /// 供界面展示的结构化多语言覆盖提示消息列表。
+    public let coverageIssueMessages: [LocalizedMessage]
     public let scannedAt: Date
 
     public init(
@@ -118,6 +120,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         trashedAppBundleIDs: Set<String>,
         hasIncompleteAppCoverage: Bool = false,
         coverageIssues: [String] = [],
+        coverageIssueMessages: [LocalizedMessage] = [],
         scannedAt: Date
     ) {
         self.groups = groups
@@ -125,6 +128,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         self.trashedAppBundleIDs = trashedAppBundleIDs
         self.hasIncompleteAppCoverage = hasIncompleteAppCoverage
         self.coverageIssues = coverageIssues
+        self.coverageIssueMessages = coverageIssueMessages
         self.scannedAt = scannedAt
     }
 
@@ -172,6 +176,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
             trashedAppBundleIDs: trashedAppBundleIDs,
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
+            coverageIssueMessages: coverageIssueMessages,
             scannedAt: scannedAt
         )
     }
@@ -186,6 +191,10 @@ public struct LocalLeftoverScanner: Sendable {
     public static var allLocalizationKeys: [String] {
         LocalLeftoverConfidence.allCases.map(\.labelKey) + [
             "leftovers.location.home_hidden",
+            "leftovers.coverage.root_issue",
+            "leftovers.coverage.truncated",
+            "leftovers.coverage.unverified_apps",
+            "leftovers.coverage.no_roots",
             "leftovers.reason.incomplete_coverage",
             "leftovers.reason.trash_hidden",
             "leftovers.reason.trash_match",
@@ -281,23 +290,60 @@ public struct LocalLeftoverScanner: Sendable {
     ) -> LocalLeftoverScanResult {
         // 1. 收集本机全部已安装应用的 Bundle ID 与名称集合，同时严格评估应用目录覆盖完整度
         let installedSnapshot = LocalInstalledAppCatalog(roots: applicationRoots).scan()
-        var coverageIssues: [String] = installedSnapshot.rootIssues.map { issue in
-            "\(issue.rootPath) (\(issue.reason))"
+        var coverageIssues: [String] = []
+        var coverageIssueMessages: [LocalizedMessage] = []
+        for issue in installedSnapshot.rootIssues {
+            coverageIssues.append("\(issue.rootPath) (\(issue.reason))")
+            coverageIssueMessages.append(
+                LocalizedMessage(
+                    key: "leftovers.coverage.root_issue",
+                    arguments: [issue.rootPath],
+                    fallback: "目录 \(issue.rootPath) 无法完整读取"
+                )
+            )
         }
         if installedSnapshot.wasTruncated {
             coverageIssues.append("application-catalog-truncated")
+            coverageIssueMessages.append(
+                LocalizedMessage(
+                    key: "leftovers.coverage.truncated",
+                    fallback: "部分应用目录超过单目录扫描上限"
+                )
+            )
         }
         if installedSnapshot.hasUnverifiedSkips {
-            coverageIssues.append("application-catalog-unverified-skips:\(installedSnapshot.skippedCount)")
+            let unverified = installedSnapshot.unverifiedSkippedCount
+            coverageIssues.append("application-catalog-unverified-skips:\(unverified)")
+            coverageIssueMessages.append(
+                LocalizedMessage(
+                    key: "leftovers.coverage.unverified_apps",
+                    arguments: ["\(unverified)"],
+                    fallback: "有 \(unverified) 个非标准或无法读取的应用包未能核验身份，已取消自动勾选"
+                )
+            )
         }
         if installedSnapshot.scannedRoots.isEmpty {
             coverageIssues.append("no-valid-application-root")
+            coverageIssueMessages.append(
+                LocalizedMessage(
+                    key: "leftovers.coverage.no_roots",
+                    fallback: "未检测到可读取的应用程序安装目录"
+                )
+            )
         }
         let hasIncompleteAppCoverage = !coverageIssues.isEmpty
 
         var installedBundleIDs = Set<String>()
         var installedNames = Set<String>()
         var installedCompactNames = Set<String>()
+        for aliasName in installedSnapshot.skippedAliasNames {
+            let lowered = aliasName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered.count >= 2 {
+                installedNames.insert(lowered)
+                let compact = Self.compactAlphaNumeric(lowered)
+                if compact.count >= 3 { installedCompactNames.insert(compact) }
+            }
+        }
         for app in installedSnapshot.apps {
             let bid = app.info.bundleID.lowercased()
             if !bid.isEmpty {
@@ -626,6 +672,7 @@ public struct LocalLeftoverScanner: Sendable {
             trashedAppBundleIDs: trashedBundleIDs,
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
+            coverageIssueMessages: coverageIssueMessages,
             scannedAt: Date()
         )
     }
