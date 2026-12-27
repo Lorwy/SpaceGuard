@@ -37,9 +37,6 @@ jobs:
   build-and-release:
     name: 构建 Apple Silicon 发行包并发布 GitHub Release
     runs-on: macos-15
-    env:
-      SIGNING_KEYCHAIN_PATH: ${{ runner.temp }}/spaceguard-signing.keychain-db
-      SIGNING_CERT_PATH: ${{ runner.temp }}/developer-id.p12
 
     steps:
       - name: 检出完整仓库历史
@@ -89,14 +86,20 @@ jobs:
           /usr/bin/python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
       - name: 可选导入 Apple Developer ID 签名证书
-        if: ${{ env.HAS_CERT == 'true' }}
         shell: bash
         env:
-          HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+          SIGNING_KEYCHAIN_PATH: ${{ runner.temp }}/spaceguard-signing.keychain-db
+          SIGNING_CERT_PATH: ${{ runner.temp }}/developer-id.p12
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
+          if [[ -z "${MACOS_CERTIFICATE_P12}" || -z "${MACOS_CERTIFICATE_PASSWORD}" || -z "${MACOS_SIGN_IDENTITY}" ]]; then
+            echo "未配置 Apple Developer ID 签名证书，跳过证书导入，后续将构建 ad-hoc 自签版本。"
+            exit 0
+          fi
+
           umask 077
           trap 'rm -f "${SIGNING_CERT_PATH}"' EXIT
           KEYCHAIN_PASSWORD="$(uuidgen)"
@@ -107,7 +110,16 @@ jobs:
           security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN_PATH}"
           security import "${SIGNING_CERT_PATH}" -P "${MACOS_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${SIGNING_KEYCHAIN_PATH}"
           security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASSWORD}" "${SIGNING_KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${SIGNING_KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            if [[ -n "${kc}" ]]; then
+              EXISTING_KEYCHAINS+=("${kc}")
+            fi
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          security list-keychains -d user -s "${SIGNING_KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
 
       - name: 构建正式发行包（DMG + ZIP + SHA256SUMS + Release Notes）
         shell: bash
@@ -138,7 +150,7 @@ jobs:
             ${{ runner.temp }}/SpaceGuard-Release-${{ steps.version.outputs.version }}/build-info.txt
           retention-days: 30
 
-      - name: 按不可变制品契约发布 GitHub Release（禁止覆写不同制品）
+      - name: 按不可变制品契约发布 GitHub Release（含发布前真实哈希校验）
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -162,6 +174,9 @@ jobs:
       - name: 无条件清理临时证书文件与签名钥匙串
         if: always()
         shell: bash
+        env:
+          SIGNING_KEYCHAIN_PATH: ${{ runner.temp }}/spaceguard-signing.keychain-db
+          SIGNING_CERT_PATH: ${{ runner.temp }}/developer-id.p12
         run: |
           set -euo pipefail
           rm -f "${SIGNING_CERT_PATH}" || true
