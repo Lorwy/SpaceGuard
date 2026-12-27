@@ -171,7 +171,7 @@ final class AtomicCompressedFileStore<Payload: Codable & Sendable>: @unchecked S
         }
     }
 
-    private static func ensureSecureDirectory(_ directory: URL) -> Bool {
+    static func ensureSecureDirectory(_ directory: URL) -> Bool {
         let fm = FileManager.default
         let parent = directory.deletingLastPathComponent()
         var parentStat = stat()
@@ -201,7 +201,7 @@ final class AtomicCompressedFileStore<Payload: Codable & Sendable>: @unchecked S
         return true
     }
 
-    private static func removeFileIfRegular(at url: URL) {
+    static func removeFileIfRegular(at url: URL) {
         var info = stat()
         guard Darwin.lstat(url.path, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFREG else {
@@ -357,32 +357,42 @@ protocol SpaceReclaimStateStoring: Sendable {
 }
 
 final class DiskSpaceReclaimStateStore: SpaceReclaimStateStoring, @unchecked Sendable {
-    private let fileStore: AtomicCompressedFileStore<PersistedSpaceReclaimState>
+    private let history: ReclaimHistory
+    private let queue = DispatchQueue(label: "com.lorwy.spaceguard.reclaim-history", qos: .utility)
+    private let legacy: AtomicCompressedFileStore<PersistedSpaceReclaimState>
 
     init(fileURL: URL) {
-        self.fileStore = AtomicCompressedFileStore(fileURL: fileURL, labelSuffix: "space-reclaim")
+        history = ReclaimHistory(url: fileURL.appendingPathExtension("sqlite"))
+        legacy = AtomicCompressedFileStore(fileURL: fileURL, labelSuffix: "space-reclaim")
     }
 
     func load() -> PersistedSpaceReclaimState? {
-        guard let decoded = fileStore.load() else { return nil }
-        guard decoded.schemaVersion == PersistedSpaceReclaimState.currentSchemaVersion else {
-            // 显式失效旧 schema（例如缺少精准修改戳/冻结清单的 v1 落盘文件），避免旧缓存滞留
-            fileStore.clearAsync()
-            return nil
+        queue.sync {
+            let value = FileManager.default.fileExists(atPath: history.url.path) ? try? history.load() : legacy.load()
+            return value?.schemaVersion == PersistedSpaceReclaimState.currentSchemaVersion ? value : nil
         }
-        return decoded
+    }
+
+    private func save(_ state: PersistedSpaceReclaimState) {
+        do {
+            try history.save(state)
+            legacy.clearSynchronously()
+        } catch { NSLog("[Reclaim] history write failed: %@", String(describing: error)) }
     }
 
     func saveAsync(_ state: PersistedSpaceReclaimState) {
-        fileStore.saveAsync(state)
+        queue.async { self.save(state) }
     }
 
     func saveSynchronously(_ state: PersistedSpaceReclaimState) {
-        fileStore.saveSynchronously(state)
+        queue.sync { save(state) }
     }
 
     func clear() {
-        fileStore.clearAsync()
+        queue.async {
+            self.legacy.clearSynchronously()
+            AtomicCompressedFileStore<PersistedSpaceReclaimState>.removeFileIfRegular(at: self.history.url)
+        }
     }
 }
 

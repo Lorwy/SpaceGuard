@@ -5,6 +5,27 @@ import SpaceGuardCore
 import SpaceGuardScanner
 import SwiftUI
 
+/// 仅后台工作线程等待；取消时即使暂停也能退出。
+private final class ReclaimPause: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var paused = false
+
+    func set(_ value: Bool) {
+        condition.lock()
+        paused = value
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func wait() {
+        condition.lock()
+        while paused && !Task.isCancelled {
+            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.2))
+        }
+        condition.unlock()
+    }
+}
+
 /// SpaceGuard 1.0「空间释放」控制器：
 /// 管理存量分类清理、大文件与直属文件密集大目录的扫描、阈值切换、勾选状态与安全清理。
 @MainActor
@@ -51,7 +72,7 @@ final class SpaceReclaimController {
     }
 
     private(set) var phase: Phase = .idle
-    private(set) var scanResult: SpaceReclaimScanResult?
+    private(set) var scanResult: SpaceReclaimScanResult? { didSet { cachedSelection = nil } }
     private(set) var visitedEntries: Int = 0
     private(set) var report: SpaceReclaimRemovalReport?
     /// 当前页面展示的是否为从磁盘恢复的历史快照（仅供查看，禁止直接清理，必须先执行一次新的实时扫描获取最新证据）。
@@ -64,9 +85,9 @@ final class SpaceReclaimController {
     var searchText: String = ""
     var customLargeScanRoot: URL? = nil
 
-    var selectedReclaimIDs: Set<String> = []
-    var selectedLargeFileIDs: Set<String> = []
-    var selectedHeavyDirIDs: Set<String> = []
+    var selectedReclaimIDs: Set<String> = [] { didSet { cachedSelection = nil } }
+    var selectedLargeFileIDs: Set<String> = [] { didSet { cachedSelection = nil } }
+    var selectedHeavyDirIDs: Set<String> = [] { didSet { cachedSelection = nil } }
     var collapsedCategories: Set<ReclaimCategory> = []
 
     let scanner: SpaceReclaimScanner
@@ -141,17 +162,42 @@ final class SpaceReclaimController {
     }
 
     func updateThreshold(_ preset: ThresholdPreset) {
-        guard preset != thresholdPreset else { return }
+        guard phase != .cleaning, phase != .confirming, preset != thresholdPreset else { return }
         thresholdPreset = preset
         scan()
     }
 
     func chooseCustomScanRoot(_ url: URL?) {
+        guard phase != .cleaning, phase != .confirming else { return }
         customLargeScanRoot = url
         scan()
     }
 
+    @ObservationIgnored private let gate = ReclaimPause()
+    private(set) var isPaused = false
+    private(set) var processed = 0
+    private(set) var planned = 0
+
+    func togglePause() {
+        isPaused.toggle()
+        gate.set(isPaused)
+    }
+
+    func stop() {
+        activeTask?.cancel()
+        gate.set(false)
+        isPaused = false
+        if phase == .scanning {
+            generation = UUID()
+            scanResult = nil
+            phase = .idle
+        }
+    }
+
     func scan() {
+        guard phase != .cleaning, phase != .confirming else { return }
+        isPaused = false
+        gate.set(false)
         let token = UUID()
         generation = token
         activeTask?.cancel()
@@ -159,10 +205,33 @@ final class SpaceReclaimController {
         visitedEntries = 0
         phase = .scanning
 
-        let scanner = self.scanner
+        var configured = self.scanner
+        configured.checkpoint = { [gate] in gate.wait() }
         let threshold = thresholdPreset.rawValue
-        let targetRoot = customLargeScanRoot
+        let targetRoot = customLargeScanRoot ?? URL(fileURLWithPath: VolumeScanTarget.startupData)
 
+        scanResult = nil
+        selectedReclaimIDs.removeAll()
+        selectedLargeFileIDs.removeAll()
+        selectedHeavyDirIDs.removeAll()
+        isRestoredHistoricalSnapshot = false
+        configured.onCategoryProgress = { [weak self] count in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.phase == .scanning, self.scanResult == nil else { return }
+                self.visitedEntries = count
+            }
+        }
+        configured.onCategories = { [weak self] items in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.phase == .scanning else { return }
+                self.scanResult = SpaceReclaimScanResult(
+                    reclaimItems: items, largeFiles: [], heavyDirectories: [], scannedRootPath: targetRoot.path,
+                    thresholdBytes: threshold, visitedEntries: 0, wasTruncated: true, scannedAt: Date()
+                )
+                self.visitedEntries = 0
+            }
+        }
+        let scanner = configured
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) { [weak self] in
                 scanner.scanAll(
@@ -258,7 +327,19 @@ final class SpaceReclaimController {
         let token = UUID()
         generation = token
         phase = .cleaning
-        let cleaner = self.cleaner
+        processed = 0
+        planned = selection.plannedFilePathCount
+        isPaused = false
+        gate.set(false)
+        var configured = self.cleaner
+        configured.checkpoint = { [gate] in gate.wait() }
+        configured.progress = { [weak self] count in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.phase == .cleaning else { return }
+                self.processed = max(self.processed, count)
+            }
+        }
+        let cleaner = configured
 
         activeTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
@@ -296,11 +377,12 @@ final class SpaceReclaimController {
     func applyCleanupReport(_ executionReport: SpaceReclaimRemovalReport) {
         report = executionReport
         let denylist = cleaner.denylist
+        let moved = executionReport.removalLookup(denylist: denylist)
 
         if let current = scanResult {
             let updatedReclaimItems: [ReclaimCandidateItem] = current.reclaimItems.compactMap { item in
                 if !item.isDirectory {
-                    if executionReport.didRemove(filePath: item.path, identity: item.identity, denylist: denylist) {
+                    if moved(item.path, item.identity) {
                         return nil
                     }
                     return item
@@ -309,7 +391,7 @@ final class SpaceReclaimController {
                     return item
                 }
                 let remainingFrozen = frozen.filter { entry in
-                    !executionReport.didRemove(filePath: entry.path, identity: entry.identity, denylist: denylist)
+                    !moved(entry.path, entry.identity)
                 }
                 if remainingFrozen.count == frozen.count {
                     return item
@@ -343,13 +425,13 @@ final class SpaceReclaimController {
             }
 
             let updatedLargeFiles = current.largeFiles.filter { file in
-                !executionReport.didRemove(largeFile: file, denylist: denylist)
+                !moved(file.path, file.identity)
             }
 
             let updatedHeavyDirs: [FileHeavyDirectoryItem] = current.heavyDirectories.compactMap { dir in
                 guard !dir.directFiles.isEmpty else { return dir }
                 let remainingDirect = dir.directFiles.filter { entry in
-                    !executionReport.didRemove(filePath: entry.path, identity: entry.identity, denylist: denylist)
+                    !moved(entry.path, entry.identity)
                 }
                 if remainingDirect.count == dir.directFiles.count {
                     return dir
@@ -410,7 +492,7 @@ final class SpaceReclaimController {
     }
 
     private func persistCurrentState(synchronously: Bool) {
-        guard let result = scanResult else { return }
+        guard phase != .scanning, let result = scanResult else { return }
         let payload = PersistedSpaceReclaimState(
             thresholdBytes: thresholdPreset.rawValue,
             customLargeScanRootPath: customLargeScanRoot?.path,
@@ -449,12 +531,19 @@ final class SpaceReclaimController {
         scanResult?.heavyDirectories.filter { selectedHeavyDirIDs.contains($0.id) } ?? []
     }
 
+    // 同一选择的页脚、确认弹窗和执行入口复用预览，避免视图重绘反复遍历超大清单。
+    @ObservationIgnored private var cachedSelection: SpaceReclaimDeduplicatedSelection?
+
     var deduplicatedSelection: SpaceReclaimDeduplicatedSelection {
-        cleaner.deduplicatedSelection(
+        _ = (scanResult, selectedReclaimIDs, selectedLargeFileIDs, selectedHeavyDirIDs)
+        if let cachedSelection { return cachedSelection }
+        let selection = cleaner.deduplicatedSelection(
             reclaimItems: selectedReclaimItems,
             largeFiles: selectedLargeFiles,
             heavyDirectories: selectedHeavyDirectories
         )
+        cachedSelection = selection
+        return selection
     }
 
     var totalSelectedCount: Int {
@@ -561,7 +650,7 @@ struct SpaceReclaimPage: View {
 
             if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)
-            } else if controller.isRestoredHistoricalSnapshot {
+            } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(localization.text("reclaim.footer.historical_rescan_required"))
@@ -807,7 +896,7 @@ struct SpaceReclaimPage: View {
                             }
                             .buttonStyle(.fresh(.secondary, size: .compact))
                         }
-                    } else if controller.isRestoredHistoricalSnapshot {
+                    } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(localization.text("reclaim.footer.historical_rescan_required"))
@@ -845,7 +934,7 @@ struct SpaceReclaimPage: View {
                         Image(systemName: "folder")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(localization.text("reclaim.scope.label", controller.scanResult?.scannedRootPath ?? controller.scanner.homeDirectory.path))
+                        Text(localization.text("reclaim.scope.label", controller.customLargeScanRoot?.path ?? VolumeScanTarget.startupData))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -866,7 +955,7 @@ struct SpaceReclaimPage: View {
                         .buttonStyle(.fresh(.secondary, size: .mini))
                         .disabled(controller.phase == .scanning || controller.phase == .cleaning)
 
-                        if controller.customLargeScanRoot != nil {
+                        if controller.customLargeScanRoot != nil && controller.phase == .ready {
                             Button(localization.text("reclaim.action.reset_home")) {
                                 controller.chooseCustomScanRoot(nil)
                             }
@@ -909,9 +998,19 @@ struct SpaceReclaimPage: View {
     // MARK: - 内容主体
 
     @ViewBuilder
+    private var taskButtons: some View {
+        Button(localization.text(controller.isPaused ? "reclaim.resume" : "radar.action.pause")) {
+            controller.togglePause()
+        }
+        Button(localization.text("common.cancel")) { controller.stop() }
+    }
+
+    @ViewBuilder
     private var contentBody: some View {
         switch controller.phase {
-        case .idle, .scanning:
+        case .idle:
+            Button(localization.text("reclaim.action.rescan")) { controller.scan() }
+        case .scanning:
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
@@ -923,17 +1022,26 @@ struct SpaceReclaimPage: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    taskButtons
                 }
             }
-            Spacer()
+            if controller.activeTab == .categorized, let items = controller.scanResult?.reclaimItems, !items.isEmpty {
+                categorizedListView
+                    .disabled(true)
+            } else {
+                Spacer()
+            }
 
         case .cleaning:
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
+                    Text(verbatim: "\(controller.processed) / \(controller.planned)")
+                        .monospacedDigit()
                     Text(localization.text("reclaim.progress.cleaning"))
                         .font(.callout.weight(.medium))
                     Spacer()
+                    taskButtons
                 }
             }
             Spacer()
@@ -1305,7 +1413,7 @@ struct SpaceReclaimPage: View {
                         .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
-            } else if controller.isRestoredHistoricalSnapshot {
+            } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(localization.text("reclaim.footer.historical_rescan_required"))
@@ -1332,7 +1440,7 @@ struct SpaceReclaimPage: View {
                             Text(localization.text("reclaim.footer.dedup_notice", "\(selection.omittedDuplicateCount)"))
                                 .font(.caption2)
                                 .foregroundStyle(SpaceGuardTheme.brandTeal)
-                        } else if controller.isRestoredHistoricalSnapshot {
+                        } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(localization.text("reclaim.footer.historical_rescan_required"))
@@ -1387,7 +1495,7 @@ struct SpaceReclaimPage: View {
                             if report.isAllSucceeded {
                                 Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
                                     .font(.headline)
-                            } else if controller.isRestoredHistoricalSnapshot {
+                            } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(localization.text("reclaim.footer.historical_rescan_required"))

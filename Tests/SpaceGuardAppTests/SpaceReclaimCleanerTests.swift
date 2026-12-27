@@ -1047,3 +1047,54 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertEqual(controller.scanResult?.reclaimItems.first?.allocatedBytes, 8_192)
     }
 }
+
+extension SpaceReclaimCleanerTests {
+    func testFullScanAndCleanupAcrossFrozenBatches() throws {
+        let root = try makeTempDir("SG-Batches")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("Home")
+        let cache = home.appendingPathComponent("Library/Caches/org.example.big")
+        let trash = root.appendingPathComponent("MockTrash")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        for index in 0..<4097 {
+            try Data(repeating: 42, count: 4096).write(to: cache.appendingPathComponent(String(index)))
+        }
+        let scanner = SpaceReclaimScanner(homeDirectory: home, temporaryDirectory: trash, throttled: false)
+        let scan = scanner.scanAll(largeScanRoot: home, thresholdBytes: 1)
+        let item = try XCTUnwrap(scan.reclaimItems.first { $0.path == cache.path })
+        XCTAssertEqual(item.frozenEntries?.count, 4097)
+        XCTAssertTrue(item.isMeasurementComplete)
+        XCTAssertEqual(scan.largeFiles.count, 4097)
+        XCTAssertEqual(scan.heavyDirectories.first?.directFiles.count, 4097)
+        let database = ReclaimHistory(url: root.appendingPathComponent("state.sqlite"))
+        let state = PersistedSpaceReclaimState(thresholdBytes: 1, customLargeScanRootPath: home.path,
+                                               collapsedCategories: [], scanResult: scan)
+        try database.save(state)
+        XCTAssertEqual(try database.load(), state)
+        let late = cache.appendingPathComponent("late")
+        try Data([1]).write(to: late)
+        let mover = MockTrashMover(trashDir: trash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: home, trashMover: mover)
+        let report = cleaner.remove(reclaimItems: [item], largeFiles: [], heavyDirectories: scan.heavyDirectories)
+        XCTAssertEqual(report.failedCount, 0)
+        XCTAssertEqual(mover.movedPaths.count, 4097)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: late.path))
+    }
+
+    func testFullScanBeyondOldDepthAndDirectoryLimit() throws {
+        let root = try makeTempDir("SG-Depth")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let deep = root.appendingPathComponent(String(repeating: "d/", count: 40))
+        for index in 0..<121 {
+            let folder = deep.appendingPathComponent(String(index))
+            try writeBytes(4096, to: folder.appendingPathComponent("first"))
+            try writeBytes(4096, to: folder.appendingPathComponent("second"))
+        }
+        let scanner = SpaceReclaimScanner(homeDirectory: root)
+        let result = scanner.scanLargeFilesAndHeavyDirectoriesDetailed(rootURL: root, thresholdBytes: 1)
+        XCTAssertEqual(result.largeFiles.count, 242)
+        XCTAssertEqual(result.heavyDirectories.count, 121)
+        XCTAssertFalse(result.wasTruncated)
+    }
+}
