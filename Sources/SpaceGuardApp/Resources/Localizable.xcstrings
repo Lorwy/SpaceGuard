@@ -129,6 +129,38 @@
         }
       }
     },
+    "cleaner.error.file_modified_since_scan": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件大小或内容在扫描后已变化，请重新扫描后再确认清理"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File size or modification time changed after scan; rescan and confirm again before removing"
+          }
+        }
+      }
+    },
+    "cleaner.error.incomplete_scan_evidence": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing scan-time file size or modification timestamp evidence; refused for safety — please rescan"
+          }
+        }
+      }
+    },
     "cleaner.error.file_type_changed": {
       "localizations": {
         "zh-Hans": {
@@ -1601,6 +1633,22 @@
         }
       }
     },
+    "dev.error.brew_timeout": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "brew 卸载超时（超过 {0} 秒），已自动终止子进程"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "brew uninstall timed out after {0}s and was terminated"
+          }
+        }
+      }
+    },
     "dev.error.brew_uninstall_exit_code": {
       "localizations": {
         "zh-Hans": {
@@ -2070,13 +2118,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gradle 依赖缓存与构建守护目录（常占数 GB）"
+            "value": "仅清理 Gradle 下载依赖缓存，保留 gradle.properties 与 init.d 配置"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gradle dependency cache and daemon directory"
+            "value": "Cleans only Gradle download caches while preserving gradle.properties and init.d scripts"
           }
         }
       }
@@ -2086,13 +2134,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gradle 隐藏缓存 (~/.gradle)"
+            "value": "Gradle 依赖缓存 (~/.gradle/caches)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Gradle Cache (~/.gradle)"
+            "value": "Gradle Dependency Cache (~/.gradle/caches)"
           }
         }
       }
@@ -2166,13 +2214,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maven 依赖 JAR 缓存仓库"
+            "value": "仅清理 Maven 本地依赖仓库，保留 settings.xml；若含本地发布且无法重下的私有构件请谨慎清理"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maven local JAR dependency repository"
+            "value": "Cleans only the local Maven repository while preserving settings.xml; review carefully if it holds locally installed private artifacts"
           }
         }
       }
@@ -2182,13 +2230,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maven 本地仓库 (~/.m2)"
+            "value": "Maven 本地仓库 (~/.m2/repository)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Maven Local Repository (~/.m2)"
+            "value": "Maven Local Repository (~/.m2/repository)"
           }
         }
       }
@@ -4257,6 +4305,22 @@
         }
       }
     },
+    "leftovers.coverage.incomplete_title": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分应用安装目录未完整扫描，所有残留已降级为待核实且未自动勾选，请核对后再清理"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some app install directories were not fully scanned; all leftovers were downgraded to Review Needed with nothing pre-selected"
+          }
+        }
+      }
+    },
     "leftovers.empty.hint": {
       "localizations": {
         "zh-Hans": {
@@ -4285,6 +4349,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "No matching app leftovers found"
+          }
+        }
+      }
+    },
+    "leftovers.error.app_now_active": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到对应应用已重新安装或正在运行，已跳过清理"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matching app is now installed or running; skipped removal"
+          }
+        }
+      }
+    },
+    "leftovers.error.coverage_incomplete": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无法完整核验本机已安装应用目录，已按安全原则拒绝清理，请授权并重新扫描确认"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed-app directories could not be fully verified; removal refused for safety — grant access and rescan"
           }
         }
       }
@@ -4541,6 +4637,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hidden folder in Home ({0}) not matching common CLI/system tools or installed apps; reveal in Finder to review"
+          }
+        }
+      }
+    },
+    "leftovers.reason.incomplete_coverage": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用安装目录扫描覆盖不完整，已降级为待核实（未自动勾选）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed-app root scan coverage was incomplete; downgraded to Review Needed (unchecked by default)"
           }
         }
       }
@@ -6929,6 +7041,22 @@
         }
       }
     },
+    "reclaim.banner.historical_readonly": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前展示上次保存的历史扫描快照（仅供只读查看）；执行清理前请先重新扫描以获取实时磁盘证据。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing a saved historical scan snapshot (read-only); rescan to refresh live file evidence before cleaning."
+          }
+        }
+      }
+    },
     "reclaim.category.appCaches": {
       "localizations": {
         "zh-Hans": {
@@ -7361,6 +7489,22 @@
         }
       }
     },
+    "reclaim.footer.historical_rescan_required": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史快照仅供查看 · 重新扫描后可安全清理"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Historical preview only · Rescan before cleaning"
+          }
+        }
+      }
+    },
     "reclaim.footer.selection_hint": {
       "localizations": {
         "zh-Hans": {
@@ -7677,6 +7821,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Moved {0} item(s) to Trash (~{1})"
+          }
+        }
+      }
+    },
+    "reclaim.report.summary_partial": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分完成：完全移走 {0} 项、部分移走 {1} 项、跳过或未执行 {2} 项，本次移入废纸篓约 {3}"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partially completed: {0} fully moved, {1} partially moved, {2} skipped/not run — approx. {3} moved to Trash"
           }
         }
       }
@@ -10061,6 +10221,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "No matching apps"
+          }
+        }
+      }
+    },
+    "uninstall.error.aborted_app_not_moved": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用本体未能移入废纸篓，已中止清理关联数据以防止应用配置丢失"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App bundle could not be moved to Trash; associated data cleanup was aborted to protect app configuration"
           }
         }
       }

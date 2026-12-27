@@ -167,10 +167,37 @@ struct AppCompleteUninstallExecutor: Sendable {
         )
         results.append(appResult)
 
-        // 3. 逐条清理用户勾选且允许选择的全部关联缓存/配置/容器
+        // 3. 安全熔断：本体未能成功移入废纸篓时立即中止，绝不继续清理关联数据，避免仍在使用的应用丢失配置
         let selectedItems = scanResult.artifacts.filter {
             $0.isSelectable && selectedArtifactIDs.contains($0.id)
         }
+        guard appResult.succeeded else {
+            let abortMessage = LocalizedMessage(
+                key: "uninstall.error.aborted_app_not_moved",
+                fallback: "应用本体未能移入废纸篓，已中止清理关联数据以防止应用配置丢失"
+            )
+            for artifact in selectedItems {
+                results.append(
+                    AppUninstallItemResult(
+                        id: artifact.path,
+                        path: artifact.path,
+                        displayName: artifact.displayName,
+                        isAppBundle: false,
+                        expectedBytes: artifact.allocatedBytes,
+                        outcome: .skipped(message: abortMessage)
+                    )
+                )
+            }
+            return AppUninstallExecutionReport(
+                appName: scanResult.appName,
+                appBundleID: scanResult.appBundleID,
+                appPath: scanResult.appPath,
+                itemResults: results,
+                finishedAt: Date()
+            )
+        }
+
+        // 4. 本体确认移入废纸篓后，逐条清理用户勾选且允许选择的关联项
         for artifact in selectedItems {
             if Task.isCancelled { break }
             let itemResult = trashSingleItem(

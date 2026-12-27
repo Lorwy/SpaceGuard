@@ -124,3 +124,39 @@ public enum DatalessPolicyGuard {
         return .local
     }
 }
+
+/// 线程级磁盘 I/O 限速策略护栏（严格对称于 `DatalessPolicyGuard`）：
+/// 仅在同步区间内将当前线程的 `IOPOL_TYPE_DISK` 调整为 `IOPOL_THROTTLE`，退出时通过 `defer` 恢复原策略，
+/// 避免污染并发线程池复用线程上的后续任务。
+public enum DiskIOPolicyGuard {
+    /// 查询当前线程的磁盘 I/O 策略；系统调用失败时返回 `nil`。
+    public static func currentThreadDiskIOPolicy() -> Int32? {
+        errno = 0
+        let policy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+        return policy == -1 ? nil : policy
+    }
+
+    /// 在启用（或透传）线程级磁盘 I/O 限速的同步区间内执行操作，退出时自动恢复原线程策略。
+    public static func withThrottledDiskIO<T>(
+        enabled: Bool,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        guard enabled else {
+            return try body()
+        }
+        let previous = currentThreadDiskIOPolicy()
+        var didChange = false
+        if let previous, previous != IOPOL_THROTTLE {
+            errno = 0
+            if setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) == 0 {
+                didChange = true
+            }
+        }
+        defer {
+            if didChange, let previous {
+                _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, previous)
+            }
+        }
+        return try body()
+    }
+}

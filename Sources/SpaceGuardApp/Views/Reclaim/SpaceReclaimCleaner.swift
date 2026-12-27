@@ -5,37 +5,153 @@ import SpaceGuardScanner
 
 /// 直属文件密集大目录的安全清理策略。
 enum HeavyDirectoryCleanMode: Sendable, Equatable {
-    /// 始终仅将该目录冻结清单中已确认的直属普通文件逐项移入废纸篓，目录本身、子目录及任何扫描后新增文件完好保留
+    /// 始终仅将该目录冻结清单中已确认的普通文件逐项移入废纸篓，目录本身、子目录及任何扫描后新增文件完好保留
     case directFilesOnly
 }
 
-/// 选中清理项去重后的有效范围（用于预览大小汇总与实际执行保持 100% 一致，杜绝父目录与内部大文件重复计数/重复移动）。
+/// 精确标识一次实际移入废纸篓的文件实例（规范化路径 + 物理 FileIdentity 复合键），
+/// 防止同一物理 inode 的另一硬链接路径被误判为已移走。
+struct MovedFileRecord: Hashable, Sendable {
+    let canonicalPath: String
+    let identity: FileIdentity
+}
+
+/// 选中清理项去重后的有效范围（由统一执行规划 `SpaceReclaimExecutionPlan` 派生，保证预览大小汇总与实际执行 100% 一致）。
 struct SpaceReclaimDeduplicatedSelection: Sendable, Equatable {
     let reclaimItems: [ReclaimCandidateItem]
     let largeFiles: [LargeFileItem]
     let heavyDirectories: [FileHeavyDirectoryItem]
-    /// 去重后预计移入废纸篓的合计字节数（仅计已冻结可移走的对象；移入废纸篓本身不会立即增加卷可用空间）
+    /// 去重后预计移入废纸篓的合计物理字节数（按物理 `FileIdentity` 去重，硬链接与重叠目录均不重复计费）
     let estimatedTrashBytes: Int64
-    /// 因已被已勾选父目录覆盖而自动去重的重复条目数
+    /// 计划实际移入废纸篓的去重路径总数
+    let plannedFilePathCount: Int
+    /// 因已被其他已勾选条目覆盖而自动去重的重复条目/重叠冻结路径数
     let omittedDuplicateCount: Int
 
     var effectiveItemCount: Int {
         reclaimItems.count + largeFiles.count + heavyDirectories.count
     }
+
+    init(
+        reclaimItems: [ReclaimCandidateItem],
+        largeFiles: [LargeFileItem],
+        heavyDirectories: [FileHeavyDirectoryItem],
+        estimatedTrashBytes: Int64,
+        plannedFilePathCount: Int = 0,
+        omittedDuplicateCount: Int
+    ) {
+        self.reclaimItems = reclaimItems
+        self.largeFiles = largeFiles
+        self.heavyDirectories = heavyDirectories
+        self.estimatedTrashBytes = estimatedTrashBytes
+        self.plannedFilePathCount = plannedFilePathCount
+        self.omittedDuplicateCount = omittedDuplicateCount
+    }
 }
 
-/// 单条「空间释放」清理结果（附带实际成功移走的文件身份与目录路径，供 UI 精确同步，绝不隐藏失败项底下的文件）。
+/// 统一的全局清理执行规划（预览与实际执行严格共用同一份去重后的逐路径计划，彻底消除分类目录与重叠大目录重复计账/重复移动）。
+struct SpaceReclaimExecutionPlan: Sendable, Equatable {
+    enum Step: Sendable, Equatable {
+        case directoryEntries(
+            id: String,
+            directoryPath: String,
+            directoryIdentity: FileIdentity,
+            title: LocalizedMessage,
+            plannedEntries: [DirectFileSnapshot],
+            requireDirectChildrenOnly: Bool,
+            hadIncompleteCapture: Bool
+        )
+        case regularFile(
+            id: String,
+            path: String,
+            displayNameMessage: LocalizedMessage,
+            identity: FileIdentity,
+            logicalBytes: Int64?,
+            modifiedStamp: FileModificationStamp?,
+            modifiedAt: Date?,
+            allocatedBytes: Int64
+        )
+    }
+
+    let selection: SpaceReclaimDeduplicatedSelection
+    let steps: [Step]
+}
+
+/// 单条「空间释放」清理结果的精确状态（严格区分全部成功、部分成功、取消未执行与失败）。
+enum SpaceReclaimOutcomeStatus: Sendable, Equatable {
+    case succeeded
+    case partialSuccess(movedCount: Int, skippedOrFailedCount: Int)
+    case cancelled
+    case failed
+}
+
+/// 单条「空间释放」清理结果（附带实际成功移走的文件「路径 + 身份」复合记录，供 UI 精确同步，绝不误隐藏未移走的硬链接或失败项）。
 struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
     let id: String
     let path: String
     let displayNameMessage: LocalizedMessage
     let bytes: Int64
-    let succeeded: Bool
+    let status: SpaceReclaimOutcomeStatus
     let message: LocalizedMessage
-    /// 本条执行中实际成功移入废纸篓的精确物理文件身份集合
+    /// 本条执行中实际成功移入废纸篓的「规范化路径 + 物理身份」复合记录集合
+    let movedFiles: Set<MovedFileRecord>
+    /// 本条执行中实际成功移入废纸篓的物理文件身份集合（仅用于统计/兼容，不可单独作为路径已移除判定）
     let movedFileIdentities: Set<FileIdentity>
+    /// 本条执行中各实际移走物理 `FileIdentity` 对应的真实物理占用字节数（用于跨步骤按物理身份全局去重汇总，避免硬链接重复计费）
+    let movedPhysicalBytesByIdentity: [FileIdentity: Int64]
     /// 若本条成功将整个分类目录移入废纸篓，记录该目录的规范化真实路径
     let removedDirectoryPath: String?
+
+    /// 仅当该条目中全部预期文件均成功移入废纸篓时为 `true`；部分成功不再伪装为全部成功。
+    var succeeded: Bool {
+        status == .succeeded
+    }
+
+    var isPartialSuccess: Bool {
+        if case .partialSuccess = status { return true }
+        return false
+    }
+
+    var isCancelled: Bool {
+        status == .cancelled
+    }
+
+    var isFailed: Bool {
+        status == .failed
+    }
+
+    init(
+        id: String,
+        path: String,
+        displayNameMessage: LocalizedMessage,
+        bytes: Int64,
+        status: SpaceReclaimOutcomeStatus,
+        message: LocalizedMessage,
+        movedFiles: Set<MovedFileRecord> = [],
+        movedFileIdentities: Set<FileIdentity> = [],
+        movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:],
+        removedDirectoryPath: String? = nil
+    ) {
+        self.id = id
+        self.path = path
+        self.displayNameMessage = displayNameMessage
+        self.bytes = bytes
+        self.status = status
+        self.message = message
+        self.movedFiles = movedFiles
+        let resolvedIdentities = movedFileIdentities.isEmpty
+            ? Set(movedFiles.map(\.identity))
+            : movedFileIdentities
+        self.movedFileIdentities = resolvedIdentities
+        if !movedPhysicalBytesByIdentity.isEmpty {
+            self.movedPhysicalBytesByIdentity = movedPhysicalBytesByIdentity
+        } else if resolvedIdentities.count == 1, let onlyID = resolvedIdentities.first, bytes > 0 {
+            self.movedPhysicalBytesByIdentity = [onlyID: bytes]
+        } else {
+            self.movedPhysicalBytesByIdentity = [:]
+        }
+        self.removedDirectoryPath = removedDirectoryPath
+    }
 
     init(
         id: String,
@@ -44,17 +160,23 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
         bytes: Int64,
         succeeded: Bool,
         message: LocalizedMessage,
+        movedFiles: Set<MovedFileRecord> = [],
         movedFileIdentities: Set<FileIdentity> = [],
+        movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:],
         removedDirectoryPath: String? = nil
     ) {
-        self.id = id
-        self.path = path
-        self.displayNameMessage = displayNameMessage
-        self.bytes = bytes
-        self.succeeded = succeeded
-        self.message = message
-        self.movedFileIdentities = movedFileIdentities
-        self.removedDirectoryPath = removedDirectoryPath
+        self.init(
+            id: id,
+            path: path,
+            displayNameMessage: displayNameMessage,
+            bytes: bytes,
+            status: succeeded ? .succeeded : .failed,
+            message: message,
+            movedFiles: movedFiles,
+            movedFileIdentities: movedFileIdentities,
+            movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
+            removedDirectoryPath: removedDirectoryPath
+        )
     }
 }
 
@@ -64,42 +186,108 @@ struct SpaceReclaimRemovalReport: Sendable, Equatable {
     let finishedAt: Date
 
     var movedCount: Int { results.filter(\.succeeded).count }
-    var failedCount: Int { results.filter { !$0.succeeded }.count }
+    var partialCount: Int { results.filter(\.isPartialSuccess).count }
+    var cancelledCount: Int { results.filter(\.isCancelled).count }
+    var failedCount: Int { results.filter(\.isFailed).count }
 
-    /// 本次实际移入系统废纸篓的项目大小合计（不等于清倒废纸篓前的物理可用空间增量）。
+    /// 仅当全部选中条目均完全成功（无失败、无部分成功、无取消）时为 `true`。
+    var isAllSucceeded: Bool {
+        failedCount == 0 && partialCount == 0 && cancelledCount == 0
+    }
+
+    /// 本次实际移入系统废纸篓的物理占用合计（跨步骤按物理 `FileIdentity` 全局去重，硬链接绝不重复计费；
+    /// 物理占用也不等同于清倒废纸篓前立即可用的磁盘释放量）。
     var movedToTrashBytes: Int64 {
-        results.reduce(0) { partial, item in
-            guard item.succeeded, item.bytes > 0 else { return partial }
-            let (next, overflow) = partial.addingReportingOverflow(item.bytes)
-            return overflow ? Int64.max : next
+        var bytesByIdentity: [FileIdentity: Int64] = [:]
+        var unkeyedTotal: Int64 = 0
+
+        for item in results where item.succeeded || item.isPartialSuccess {
+            if !item.movedPhysicalBytesByIdentity.isEmpty {
+                for (identity, size) in item.movedPhysicalBytesByIdentity where size > 0 {
+                    bytesByIdentity[identity] = max(bytesByIdentity[identity] ?? 0, size)
+                }
+            } else if item.bytes > 0 {
+                let (next, overflow) = unkeyedTotal.addingReportingOverflow(item.bytes)
+                unkeyedTotal = overflow ? Int64.max : next
+            }
         }
+
+        var total = unkeyedTotal
+        for size in bytesByIdentity.values where size > 0 {
+            let (next, overflow) = total.addingReportingOverflow(size)
+            total = overflow ? Int64.max : next
+        }
+        return total
     }
 
     /// 兼容既有属性名，语义等同于 `movedToTrashBytes`。
     var cleanedBytes: Int64 { movedToTrashBytes }
 
-    /// 精确判断某个大文件是否在本次清理中实际被移入废纸篓（仅依据真实成功结果，失败目录底下的大文件返回 `false`）。
-    func didRemove(largeFile: LargeFileItem, denylist: HardcodedDenylist = HardcodedDenylist()) -> Bool {
-        let normalizedFilePath = denylist.normalizePath(largeFile.path) ?? largeFile.path
-        for outcome in results where outcome.succeeded {
-            if outcome.id == largeFile.id || outcome.movedFileIdentities.contains(largeFile.identity) {
-                return true
+    /// 精确判断指定「路径 + 物理身份」的文件是否在本次清理中实际被移入废纸篓：
+    /// 必须同时匹配规范化路径与 `FileIdentity`，绝不因为硬链接共享同一 `FileIdentity` 而将另一未移动路径误标为已移除。
+    func didRemove(
+        filePath: String,
+        identity: FileIdentity,
+        denylist: HardcodedDenylist = HardcodedDenylist()
+    ) -> Bool {
+        let normalizedTarget = Self.normalizeComparablePath(filePath, denylist: denylist)
+        let targetKey = MovedFileRecord(canonicalPath: normalizedTarget, identity: identity)
+        for outcome in results where outcome.succeeded || outcome.isPartialSuccess {
+            if !outcome.movedFiles.isEmpty {
+                if outcome.movedFiles.contains(targetKey) {
+                    return true
+                }
+                // 同时兼容调用方在合成测试中未规范化 `/tmp` -> `/private/tmp` 前缀的场景
+                if outcome.movedFiles.contains(where: {
+                    $0.identity == identity
+                        && Self.normalizeComparablePath($0.canonicalPath, denylist: denylist) == normalizedTarget
+                }) {
+                    return true
+                }
+            } else if outcome.succeeded {
+                let normalizedOutcomePath = Self.normalizeComparablePath(outcome.path, denylist: denylist)
+                if normalizedOutcomePath == normalizedTarget,
+                   (outcome.movedFileIdentities.isEmpty || outcome.movedFileIdentities.contains(identity)) {
+                    return true
+                }
             }
-            if let removedDir = outcome.removedDirectoryPath {
-                let prefix = removedDir == "/" ? "/" : removedDir + "/"
-                if normalizedFilePath == removedDir || normalizedFilePath.hasPrefix(prefix) {
+
+            if outcome.succeeded, let removedDir = outcome.removedDirectoryPath {
+                let normalizedDir = Self.normalizeComparablePath(removedDir, denylist: denylist)
+                let prefix = normalizedDir == "/" ? "/" : normalizedDir + "/"
+                if normalizedTarget == normalizedDir || normalizedTarget.hasPrefix(prefix) {
                     return true
                 }
             }
         }
         return false
     }
+
+    /// 精确判断某个大文件是否在本次清理中实际被移入废纸篓。
+    func didRemove(largeFile: LargeFileItem, denylist: HardcodedDenylist = HardcodedDenylist()) -> Bool {
+        didRemove(filePath: largeFile.path, identity: largeFile.identity, denylist: denylist)
+    }
+
+    private static func normalizeComparablePath(_ path: String, denylist: HardcodedDenylist) -> String {
+        let normalized = denylist.normalizePath(path) ?? path
+        if normalized == "/tmp" || normalized.hasPrefix("/tmp/") {
+            return "/private" + normalized
+        }
+        if normalized == "/var" || normalized.hasPrefix("/var/") {
+            return "/private" + normalized
+        }
+        if normalized == "/etc" || normalized.hasPrefix("/etc/") {
+            return "/private" + normalized
+        }
+        return normalized
+    }
 }
 
 /// 「空间释放」安全清理执行器：
-/// - 每一项执行前均通过 `SafeTrashPathVerifier` 复核词法路径、内核真实父路径（防父目录符号链接逃逸）、`HardcodedDenylist`、`fstatat(AT_SYMLINK_NOFOLLOW)`、非云占位与 `(volumeID, fileID)` 物理身份；
+/// - 每一项执行前均通过 `SafeTrashPathVerifier` 复核词法路径、内核真实父路径（防父目录符号链接逃逸）、`HardcodedDenylist`、`fstatat(AT_SYMLINK_NOFOLLOW)`、非云占位、`(volumeID, fileID)` 物理身份以及普通文件逻辑长度与高精度修改时间；
 /// - 统一移入系统废纸篓（可在系统废纸篓中找回）；
-/// - 对「直属文件密集大目录」始终严格按扫描确认时冻结的 `FileHeavyDirectoryItem.directFiles` 逐项验证 `(volumeID, fileID)` 后移入废纸篓，从根源消除关闭目录句柄后整体移动导致的并发新增文件误删窗口。
+/// - 对可变分类目录与「直属文件密集大目录」均严格按扫描确认时冻结的文件清单逐项验证后移入废纸篓，绝不整目录移动带走扫描后新增文件；
+/// - 严格区分全部成功、部分成功、取消未执行与失败状态。
 struct SpaceReclaimCleaner: Sendable {
     let homeDirectory: URL
     let denylist: HardcodedDenylist
@@ -151,168 +339,298 @@ struct SpaceReclaimCleaner: Sendable {
         return .directFilesOnly
     }
 
-    /// 对用户跨标签页勾选的分类项、大文件与大目录进行统一去重，避免父目录与内部大文件重复计数或重复移入废纸篓。
+    /// 构建统一的全局逐冻结路径执行规划：
+    /// - 每条实际移动路径全局仅规划并执行一次，彻底消除分类目录与内部/嵌套大目录重复执行；
+    /// - 物理字节按物理 `FileIdentity` 去重计费，避免重叠目录或硬链接重复计数；
+    /// - 预览摘要（`deduplicatedSelection`）与实际清理（`remove`）严格共用同一规划。
+    func buildExecutionPlan(
+        reclaimItems: [ReclaimCandidateItem],
+        largeFiles: [LargeFileItem],
+        heavyDirectories: [FileHeavyDirectoryItem]
+    ) -> SpaceReclaimExecutionPlan {
+        var uniqueReclaim: [ReclaimCandidateItem] = []
+        var uniqueHeavyDirs: [FileHeavyDirectoryItem] = []
+        var uniqueLargeFiles: [LargeFileItem] = []
+        var steps: [SpaceReclaimExecutionPlan.Step] = []
+
+        var seenEmptyDirectoryPaths = Set<String>()
+        var plannedFilePaths = Set<String>()
+        var countedPhysicalIdentities = Set<FileIdentity>()
+        var totalPhysicalBytes: Int64 = 0
+        var omitted = 0
+
+        func addPhysicalBytes(_ value: Int64, identity: FileIdentity) {
+            guard value > 0, countedPhysicalIdentities.insert(identity).inserted else { return }
+            let (next, overflow) = totalPhysicalBytes.addingReportingOverflow(value)
+            totalPhysicalBytes = overflow ? Int64.max : next
+        }
+
+        func planFrozenEntries(_ entries: [DirectFileSnapshot]) -> (planned: [DirectFileSnapshot], skippedDuplicates: Int) {
+            var planned: [DirectFileSnapshot] = []
+            planned.reserveCapacity(entries.count)
+            var skipped = 0
+            for entry in entries {
+                let normPath = normalizedPlanPath(entry.path)
+                guard plannedFilePaths.insert(normPath).inserted else {
+                    skipped += 1
+                    continue
+                }
+                planned.append(entry)
+                addPhysicalBytes(entry.allocatedBytes, identity: entry.identity)
+            }
+            return (planned, skipped)
+        }
+
+        for item in reclaimItems {
+            let normPath = normalizedPlanPath(item.path)
+            if item.isDirectory {
+                if let frozen = item.frozenEntries, !frozen.isEmpty {
+                    let (plannedEntries, skippedEntries) = planFrozenEntries(frozen)
+                    if plannedEntries.isEmpty {
+                        // 该分类目录的所有冻结文件均已被先选条目覆盖，整项去重省略
+                        omitted += 1
+                        continue
+                    }
+                    omitted += skippedEntries
+                    uniqueReclaim.append(item)
+                    steps.append(
+                        .directoryEntries(
+                            id: item.id,
+                            directoryPath: item.path,
+                            directoryIdentity: item.identity,
+                            title: item.displayNameMessage,
+                            plannedEntries: plannedEntries,
+                            requireDirectChildrenOnly: false,
+                            hadIncompleteCapture: !item.isMeasurementComplete
+                        )
+                    )
+                } else {
+                    guard seenEmptyDirectoryPaths.insert(normPath).inserted else {
+                        omitted += 1
+                        continue
+                    }
+                    // 未冻结或为空的目录保留进执行步骤，由执行阶段显式报 reclaim.error.unfrozen_manifest，绝不静默跳过或整目录移动
+                    uniqueReclaim.append(item)
+                    steps.append(
+                        .directoryEntries(
+                            id: item.id,
+                            directoryPath: item.path,
+                            directoryIdentity: item.identity,
+                            title: item.displayNameMessage,
+                            plannedEntries: [],
+                            requireDirectChildrenOnly: false,
+                            hadIncompleteCapture: !item.isMeasurementComplete
+                        )
+                    )
+                }
+            } else {
+                guard plannedFilePaths.insert(normPath).inserted else {
+                    omitted += 1
+                    continue
+                }
+                addPhysicalBytes(item.allocatedBytes, identity: item.identity)
+                uniqueReclaim.append(item)
+                steps.append(
+                    .regularFile(
+                        id: item.id,
+                        path: item.path,
+                        displayNameMessage: item.displayNameMessage,
+                        identity: item.identity,
+                        logicalBytes: item.logicalBytes,
+                        modifiedStamp: item.modifiedStamp,
+                        modifiedAt: item.modifiedAt,
+                        allocatedBytes: item.allocatedBytes
+                    )
+                )
+            }
+        }
+
+        for dir in heavyDirectories {
+            let normDirPath = normalizedPlanPath(dir.path)
+            if !dir.directFiles.isEmpty {
+                let (plannedEntries, skippedEntries) = planFrozenEntries(dir.directFiles)
+                if plannedEntries.isEmpty {
+                    omitted += 1
+                    continue
+                }
+                omitted += skippedEntries
+                uniqueHeavyDirs.append(dir)
+                steps.append(
+                    .directoryEntries(
+                        id: dir.id,
+                        directoryPath: dir.path,
+                        directoryIdentity: dir.identity,
+                        title: .literal(dir.name),
+                        plannedEntries: plannedEntries,
+                        requireDirectChildrenOnly: true,
+                        hadIncompleteCapture: dir.directFilesTruncated
+                    )
+                )
+            } else {
+                guard seenEmptyDirectoryPaths.insert(normDirPath).inserted else {
+                    omitted += 1
+                    continue
+                }
+                uniqueHeavyDirs.append(dir)
+                steps.append(
+                    .directoryEntries(
+                        id: dir.id,
+                        directoryPath: dir.path,
+                        directoryIdentity: dir.identity,
+                        title: .literal(dir.name),
+                        plannedEntries: [],
+                        requireDirectChildrenOnly: true,
+                        hadIncompleteCapture: dir.directFilesTruncated
+                    )
+                )
+            }
+        }
+
+        for file in largeFiles {
+            let normFilePath = normalizedPlanPath(file.path)
+            guard plannedFilePaths.insert(normFilePath).inserted else {
+                omitted += 1
+                continue
+            }
+            addPhysicalBytes(file.allocatedBytes, identity: file.identity)
+            uniqueLargeFiles.append(file)
+            steps.append(
+                .regularFile(
+                    id: file.id,
+                    path: file.path,
+                    displayNameMessage: .literal(file.name),
+                    identity: file.identity,
+                    logicalBytes: file.logicalBytes,
+                    modifiedStamp: file.modifiedStamp,
+                    modifiedAt: file.modifiedAt,
+                    allocatedBytes: file.allocatedBytes
+                )
+            )
+        }
+
+        let selection = SpaceReclaimDeduplicatedSelection(
+            reclaimItems: uniqueReclaim,
+            largeFiles: uniqueLargeFiles,
+            heavyDirectories: uniqueHeavyDirs,
+            estimatedTrashBytes: totalPhysicalBytes,
+            plannedFilePathCount: plannedFilePaths.count,
+            omittedDuplicateCount: omitted
+        )
+        return SpaceReclaimExecutionPlan(selection: selection, steps: steps)
+    }
+
+    /// 对用户跨标签页勾选的分类项、大文件与大目录进行统一去重（直接派生自 `buildExecutionPlan`，保证预览与执行完全一致）。
     func deduplicatedSelection(
         reclaimItems: [ReclaimCandidateItem],
         largeFiles: [LargeFileItem],
         heavyDirectories: [FileHeavyDirectoryItem]
     ) -> SpaceReclaimDeduplicatedSelection {
-        var uniqueReclaim: [ReclaimCandidateItem] = []
-        var seenIdentities = Set<FileIdentity>()
-        var wholeDirRoots: [String] = []
-        var omitted = 0
-
-        for item in reclaimItems {
-            let normPath = denylist.normalizePath(item.path) ?? item.path
-            if !seenIdentities.insert(item.identity).inserted {
-                omitted += 1
-                continue
-            }
-            if Self.isPathCoveredByRoots(normPath, roots: wholeDirRoots) {
-                omitted += 1
-                continue
-            }
-            uniqueReclaim.append(item)
-            if item.isDirectory {
-                wholeDirRoots.append(normPath)
-            }
-        }
-
-        var uniqueHeavyDirs: [FileHeavyDirectoryItem] = []
-        var coveredDirectFileIDs = Set<FileIdentity>()
-        var coveredDirectFilePaths = Set<String>()
-
-        for dir in heavyDirectories {
-            let normDirPath = denylist.normalizePath(dir.path) ?? dir.path
-            if !seenIdentities.insert(dir.identity).inserted {
-                omitted += 1
-                continue
-            }
-            if Self.isPathCoveredByRoots(normDirPath, roots: wholeDirRoots) {
-                omitted += 1
-                continue
-            }
-            uniqueHeavyDirs.append(dir)
-            for snapshot in dir.directFiles {
-                coveredDirectFileIDs.insert(snapshot.identity)
-                coveredDirectFilePaths.insert(denylist.normalizePath(snapshot.path) ?? snapshot.path)
-            }
-        }
-
-        var uniqueLargeFiles: [LargeFileItem] = []
-        for file in largeFiles {
-            let normFilePath = denylist.normalizePath(file.path) ?? file.path
-            if seenIdentities.contains(file.identity)
-                || coveredDirectFileIDs.contains(file.identity)
-                || coveredDirectFilePaths.contains(normFilePath)
-                || Self.isPathCoveredByRoots(normFilePath, roots: wholeDirRoots) {
-                omitted += 1
-                continue
-            }
-            seenIdentities.insert(file.identity)
-            uniqueLargeFiles.append(file)
-        }
-
-        var totalBytes: Int64 = 0
-        func addBytes(_ value: Int64) {
-            guard value > 0 else { return }
-            let (next, overflow) = totalBytes.addingReportingOverflow(value)
-            totalBytes = overflow ? Int64.max : next
-        }
-        for item in uniqueReclaim { addBytes(item.allocatedBytes) }
-        for file in uniqueLargeFiles { addBytes(file.allocatedBytes) }
-        for dir in uniqueHeavyDirs { addBytes(dir.frozenDirectFileBytes) }
-
-        return SpaceReclaimDeduplicatedSelection(
-            reclaimItems: uniqueReclaim,
-            largeFiles: uniqueLargeFiles,
-            heavyDirectories: uniqueHeavyDirs,
-            estimatedTrashBytes: totalBytes,
-            omittedDuplicateCount: omitted
-        )
+        buildExecutionPlan(
+            reclaimItems: reclaimItems,
+            largeFiles: largeFiles,
+            heavyDirectories: heavyDirectories
+        ).selection
     }
 
-    /// 批量清理所选分类项、大文件与直属文件密集大目录（执行前自动去重）。
+    /// 批量清理所选分类项、大文件与直属文件密集大目录（与预览严格共用同一份全局逐路径规划，取消时单列未执行项）。
     func remove(
         reclaimItems: [ReclaimCandidateItem],
         largeFiles: [LargeFileItem],
         heavyDirectories: [FileHeavyDirectoryItem]
     ) -> SpaceReclaimRemovalReport {
         defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
-        let selection = deduplicatedSelection(
+        let plan = buildExecutionPlan(
             reclaimItems: reclaimItems,
             largeFiles: largeFiles,
             heavyDirectories: heavyDirectories
         )
         var outcomes: [SpaceReclaimRemovalOutcome] = []
-        outcomes.reserveCapacity(selection.effectiveItemCount)
+        outcomes.reserveCapacity(plan.steps.count)
+        let cancelMessage = LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
 
-        for item in selection.reclaimItems {
-            if Task.isCancelled { break }
-            outcomes.append(
-                autoreleasepool {
-                    trashVerifiedItem(
-                        id: item.id,
-                        path: item.path,
-                        displayNameMessage: item.displayNameMessage,
-                        expectedIdentity: item.identity,
-                        expectDirectory: item.isDirectory,
-                        expectedBytes: item.allocatedBytes
+        for step in plan.steps {
+            switch step {
+            case let .directoryEntries(id, directoryPath, directoryIdentity, title, plannedEntries, requireDirectChildrenOnly, hadIncompleteCapture):
+                if Task.isCancelled {
+                    outcomes.append(
+                        SpaceReclaimRemovalOutcome(
+                            id: id,
+                            path: directoryPath,
+                            displayNameMessage: title,
+                            bytes: 0,
+                            status: .cancelled,
+                            message: cancelMessage
+                        )
                     )
+                    continue
                 }
-            )
-        }
+                outcomes.append(
+                    autoreleasepool {
+                        cleanFrozenDirectoryEntries(
+                            id: id,
+                            directoryPath: directoryPath,
+                            directoryIdentity: directoryIdentity,
+                            title: title,
+                            frozenEntries: plannedEntries,
+                            requireDirectChildrenOnly: requireDirectChildrenOnly,
+                            hadIncompleteCapture: hadIncompleteCapture
+                        )
+                    }
+                )
 
-        for file in selection.largeFiles {
-            if Task.isCancelled { break }
-            outcomes.append(
-                autoreleasepool {
-                    trashVerifiedItem(
-                        id: file.id,
-                        path: file.path,
-                        displayNameMessage: .literal(file.name),
-                        expectedIdentity: file.identity,
-                        expectDirectory: false,
-                        expectedBytes: file.allocatedBytes
+            case let .regularFile(id, path, displayNameMessage, identity, logicalBytes, modifiedStamp, modifiedAt, allocatedBytes):
+                if Task.isCancelled {
+                    outcomes.append(
+                        SpaceReclaimRemovalOutcome(
+                            id: id,
+                            path: path,
+                            displayNameMessage: displayNameMessage,
+                            bytes: 0,
+                            status: .cancelled,
+                            message: cancelMessage
+                        )
                     )
+                    continue
                 }
-            )
-        }
-
-        for dir in selection.heavyDirectories {
-            if Task.isCancelled { break }
-            outcomes.append(
-                autoreleasepool {
-                    cleanHeavyDirectoryDirectFiles(dir)
-                }
-            )
+                outcomes.append(
+                    autoreleasepool {
+                        trashVerifiedRegularFile(
+                            id: id,
+                            path: path,
+                            displayNameMessage: displayNameMessage,
+                            expectedIdentity: identity,
+                            expectedLogicalSize: logicalBytes,
+                            expectedModifiedStamp: modifiedStamp,
+                            expectedModifiedAt: modifiedAt,
+                            fallbackBytes: allocatedBytes
+                        )
+                    }
+                )
+            }
         }
 
         return SpaceReclaimRemovalReport(results: outcomes, finishedAt: Date())
     }
 
-    private func trashVerifiedItem(
+    private func trashVerifiedRegularFile(
         id: String,
         path: String,
         displayNameMessage: LocalizedMessage,
         expectedIdentity: FileIdentity,
-        expectDirectory: Bool,
-        expectedBytes: Int64
+        expectedLogicalSize: Int64?,
+        expectedModifiedStamp: FileModificationStamp?,
+        expectedModifiedAt: Date?,
+        fallbackBytes: Int64
     ) -> SpaceReclaimRemovalOutcome {
         let verification = SafeTrashPathVerifier.verify(
             path: path,
             expectedIdentity: expectedIdentity,
-            expectDirectory: expectDirectory,
+            expectDirectory: false,
             denylist: denylist,
-            extraProtectionCheck: { candidatePath in
-                if expectDirectory && Self.isProtectedContainerFolder(path: candidatePath, homeDirectory: homeDirectory) {
-                    return LocalizedMessage(
-                        key: "reclaim.error.protected_container",
-                        fallback: "系统标准用户目录不可整体移入废纸篓"
-                    )
-                }
-                return nil
-            }
+            expectedLogicalSize: expectedLogicalSize,
+            expectedModifiedStamp: expectedModifiedStamp,
+            expectedModifiedAt: expectedModifiedAt,
+            requireRegularFileContentEvidence: true
         )
 
         let verified: SafeTrashPathVerifier.VerifiedTarget
@@ -324,46 +642,65 @@ struct SpaceReclaimCleaner: Sendable {
                 id: id,
                 path: path,
                 displayNameMessage: displayNameMessage,
-                bytes: expectedBytes,
-                succeeded: false,
+                bytes: 0,
+                status: .failed,
                 message: message
             )
         }
 
         do {
-            _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: expectDirectory))
+            _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: false))
+            let realBytes = verified.allocatedBytes > 0 ? verified.allocatedBytes : fallbackBytes
             return SpaceReclaimRemovalOutcome(
                 id: id,
                 path: verified.realPath,
                 displayNameMessage: displayNameMessage,
-                bytes: expectedBytes,
-                succeeded: true,
+                bytes: realBytes,
+                status: .succeeded,
                 message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
-                movedFileIdentities: expectDirectory ? [] : [verified.identity],
-                removedDirectoryPath: expectDirectory ? verified.realPath : nil
+                movedFiles: [MovedFileRecord(canonicalPath: verified.realPath, identity: verified.identity)],
+                movedFileIdentities: [verified.identity],
+                movedPhysicalBytesByIdentity: realBytes > 0 ? [verified.identity: realBytes] : [:],
+                removedDirectoryPath: nil
             )
         } catch {
             return SpaceReclaimRemovalOutcome(
                 id: id,
                 path: verified.realPath,
                 displayNameMessage: displayNameMessage,
-                bytes: expectedBytes,
-                succeeded: false,
+                bytes: 0,
+                status: .failed,
                 message: .literal(error.localizedDescription)
             )
         }
     }
 
-    /// 严格按扫描确认时冻结的 `item.directFiles` 逐项验证 `(volumeID, fileID)` 后移入废纸篓，绝不整体移动目录，彻底消除并发新增文件误删窗口。
-    private func cleanHeavyDirectoryDirectFiles(_ item: FileHeavyDirectoryItem) -> SpaceReclaimRemovalOutcome {
-        let dirTitle = LocalizedMessage.literal(item.name)
-
-        // 1. 复核目录本身与父目录链（防父路径符号链接替换与 Denylist 绕过）
+    /// 统一按扫描确认时冻结的文件清单逐项复核（身份 + 逻辑长度 + 纳秒修改时间 + 所属父目录防逃逸）后移入废纸篓，
+    /// 绝不整目录移动，彻底避免带走扫描后新增的文件；严格区分 `.succeeded`、`.partialSuccess`、`.cancelled` 与 `.failed`。
+    private func cleanFrozenDirectoryEntries(
+        id: String,
+        directoryPath: String,
+        directoryIdentity: FileIdentity,
+        title: LocalizedMessage,
+        frozenEntries: [DirectFileSnapshot],
+        requireDirectChildrenOnly: Bool,
+        hadIncompleteCapture: Bool
+    ) -> SpaceReclaimRemovalOutcome {
+        // 1. 复核目录本身与父目录链（防父路径符号链接替换、Denylist 绕过与系统标准容器误操作）
         let dirVerification = SafeTrashPathVerifier.verify(
-            path: item.path,
-            expectedIdentity: item.identity,
+            path: directoryPath,
+            expectedIdentity: directoryIdentity,
             expectDirectory: true,
-            denylist: denylist
+            denylist: denylist,
+            extraProtectionCheck: { candidatePath in
+                if !requireDirectChildrenOnly && Self.isProtectedContainerFolder(path: candidatePath, homeDirectory: homeDirectory) {
+                    return LocalizedMessage(
+                        key: "reclaim.error.protected_container",
+                        fallback: "系统标准用户目录不可整体移入废纸篓"
+                    )
+                }
+                return nil
+            }
         )
         let verifiedDir: SafeTrashPathVerifier.VerifiedTarget
         switch dirVerification {
@@ -371,118 +708,175 @@ struct SpaceReclaimCleaner: Sendable {
             verifiedDir = target
         case let .blocked(message):
             return SpaceReclaimRemovalOutcome(
-                id: item.id,
-                path: item.path,
-                displayNameMessage: dirTitle,
-                bytes: item.frozenDirectFileBytes,
-                succeeded: false,
+                id: id,
+                path: directoryPath,
+                displayNameMessage: title,
+                bytes: 0,
+                status: .failed,
                 message: message
             )
         }
 
-        // 2. 必须存在扫描确认阶段冻结的直属文件清单；绝不现扫现删未确认文件
-        guard !item.directFiles.isEmpty else {
+        // 2. 必须存在扫描确认阶段冻结的文件清单；缺失时禁止整目录移动
+        guard !frozenEntries.isEmpty else {
             return SpaceReclaimRemovalOutcome(
-                id: item.id,
+                id: id,
                 path: verifiedDir.realPath,
-                displayNameMessage: dirTitle,
+                displayNameMessage: title,
                 bytes: 0,
-                succeeded: false,
+                status: .failed,
                 message: LocalizedMessage(
                     key: "reclaim.error.unfrozen_manifest",
-                    fallback: "缺少已确认的直属文件清单，已按安全原则跳过"
+                    fallback: "缺少已确认的冻结文件清单，已按安全原则禁止整体移动"
                 )
             )
         }
 
         if Task.isCancelled {
             return SpaceReclaimRemovalOutcome(
-                id: item.id,
+                id: id,
                 path: verifiedDir.realPath,
-                displayNameMessage: dirTitle,
+                displayNameMessage: title,
                 bytes: 0,
-                succeeded: false,
-                message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消")
+                status: .cancelled,
+                message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
             )
         }
 
-        // 3. 逐项验证冻结清单并移入废纸篓，精确记录每个实际成功移走的文件身份
+        // 3. 逐项复核冻结清单并移入废纸篓，精确记录实际成功移走的「路径 + 身份」复合记录与各物理身份的真实字节
         var movedFiles = 0
         var skippedOrFailedFiles = 0
+        var cancelledFiles = 0
         var movedBytes: Int64 = 0
+        var movedRecords = Set<MovedFileRecord>()
         var movedIdentities = Set<FileIdentity>()
+        var movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:]
+        let dirPrefix = verifiedDir.realPath == "/" ? "/" : verifiedDir.realPath + "/"
 
-        for snapshot in item.directFiles {
-            if Task.isCancelled { break }
+        for (index, snapshot) in frozenEntries.enumerated() {
+            if Task.isCancelled {
+                cancelledFiles = frozenEntries.count - index
+                break
+            }
             let fileCheck = SafeTrashPathVerifier.verify(
                 path: snapshot.path,
                 expectedIdentity: snapshot.identity,
                 expectDirectory: false,
-                denylist: denylist
+                denylist: denylist,
+                expectedLogicalSize: snapshot.logicalBytes,
+                expectedModifiedStamp: snapshot.modifiedStamp,
+                requireRegularFileContentEvidence: true
             )
             guard case let .verified(verifiedFile) = fileCheck else {
                 skippedOrFailedFiles += 1
                 continue
             }
-            let fileParent = (verifiedFile.realPath as NSString).deletingLastPathComponent
-            guard fileParent == verifiedDir.realPath else {
-                skippedOrFailedFiles += 1
-                continue
+            if requireDirectChildrenOnly {
+                let fileParent = (verifiedFile.realPath as NSString).deletingLastPathComponent
+                guard fileParent == verifiedDir.realPath else {
+                    skippedOrFailedFiles += 1
+                    continue
+                }
+            } else {
+                guard verifiedFile.realPath.hasPrefix(dirPrefix) else {
+                    skippedOrFailedFiles += 1
+                    continue
+                }
             }
             do {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedFile.realPath, isDirectory: false))
                 movedFiles += 1
-                movedIdentities.insert(verifiedFile.identity)
-                let (next, overflow) = movedBytes.addingReportingOverflow(snapshot.allocatedBytes)
-                movedBytes = overflow ? Int64.max : next
+                movedRecords.insert(MovedFileRecord(canonicalPath: verifiedFile.realPath, identity: verifiedFile.identity))
+                let realBytes = verifiedFile.allocatedBytes > 0 ? verifiedFile.allocatedBytes : snapshot.allocatedBytes
+                if realBytes > 0 {
+                    movedPhysicalBytesByIdentity[verifiedFile.identity] = max(
+                        movedPhysicalBytesByIdentity[verifiedFile.identity] ?? 0,
+                        realBytes
+                    )
+                }
+                if movedIdentities.insert(verifiedFile.identity).inserted {
+                    let (next, overflow) = movedBytes.addingReportingOverflow(realBytes)
+                    movedBytes = overflow ? Int64.max : next
+                }
             } catch {
                 skippedOrFailedFiles += 1
             }
         }
 
+        let unmovedCount = skippedOrFailedFiles + cancelledFiles
         if movedFiles > 0 {
-            let msg: LocalizedMessage = skippedOrFailedFiles > 0
-                ? LocalizedMessage(
-                    key: "reclaim.success.direct_files_partial",
-                    arguments: ["\(movedFiles)", "\(skippedOrFailedFiles)"],
-                    fallback: "已将 \(movedFiles) 个已确认直属文件移入废纸篓，目录与子目录/新增文件完好保留（另有 \(skippedOrFailedFiles) 个跳过或失败）"
+            if unmovedCount > 0 || hadIncompleteCapture {
+                let reportedSkipped = max(unmovedCount, hadIncompleteCapture ? 1 : 0)
+                return SpaceReclaimRemovalOutcome(
+                    id: id,
+                    path: verifiedDir.realPath,
+                    displayNameMessage: title,
+                    bytes: movedBytes,
+                    status: .partialSuccess(movedCount: movedFiles, skippedOrFailedCount: reportedSkipped),
+                    message: LocalizedMessage(
+                        key: "reclaim.success.direct_files_partial",
+                        arguments: ["\(movedFiles)", "\(reportedSkipped)"],
+                        fallback: "部分完成：已移入废纸篓 \(movedFiles) 个已确认文件，另有 \(reportedSkipped) 项因已变更、未冻结或失败而保留"
+                    ),
+                    movedFiles: movedRecords,
+                    movedFileIdentities: movedIdentities,
+                    movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
+                    removedDirectoryPath: nil
                 )
-                : LocalizedMessage(
+            }
+            return SpaceReclaimRemovalOutcome(
+                id: id,
+                path: verifiedDir.realPath,
+                displayNameMessage: title,
+                bytes: movedBytes,
+                status: .succeeded,
+                message: LocalizedMessage(
                     key: "reclaim.success.direct_files",
                     arguments: ["\(movedFiles)"],
-                    fallback: "已将 \(movedFiles) 个已确认直属文件移入废纸篓，目录与子目录/新增文件完好保留"
-                )
-            return SpaceReclaimRemovalOutcome(
-                id: item.id,
-                path: verifiedDir.realPath,
-                displayNameMessage: dirTitle,
-                bytes: movedBytes,
-                succeeded: true,
-                message: msg,
+                    fallback: "已将 \(movedFiles) 个已确认文件移入废纸篓，目录与新增文件完好保留"
+                ),
+                movedFiles: movedRecords,
                 movedFileIdentities: movedIdentities,
+                movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
                 removedDirectoryPath: nil
             )
         }
 
+        if cancelledFiles > 0 && skippedOrFailedFiles == 0 {
+            return SpaceReclaimRemovalOutcome(
+                id: id,
+                path: verifiedDir.realPath,
+                displayNameMessage: title,
+                bytes: 0,
+                status: .cancelled,
+                message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
+            )
+        }
+
         return SpaceReclaimRemovalOutcome(
-            id: item.id,
+            id: id,
             path: verifiedDir.realPath,
-            displayNameMessage: dirTitle,
+            displayNameMessage: title,
             bytes: 0,
-            succeeded: false,
+            status: .failed,
             message: skippedOrFailedFiles > 0
-                ? LocalizedMessage(key: "reclaim.error.direct_files_failed", fallback: "已确认直属文件均已变更、受保护或移入废纸篓失败")
-                : LocalizedMessage(key: "reclaim.error.direct_files_empty", fallback: "未找到可清理的已确认直属普通文件")
+                ? LocalizedMessage(key: "reclaim.error.direct_files_failed", fallback: "已确认文件均已变更、受保护或移入废纸篓失败")
+                : LocalizedMessage(key: "reclaim.error.direct_files_empty", fallback: "未找到可清理的已确认普通文件")
         )
     }
 
-    private static func isPathCoveredByRoots(_ path: String, roots: [String]) -> Bool {
-        for root in roots {
-            if path == root { return true }
-            let prefix = root == "/" ? "/" : root + "/"
-            if path.hasPrefix(prefix) { return true }
+    private func normalizedPlanPath(_ path: String) -> String {
+        let normalized = denylist.normalizePath(path) ?? path
+        if normalized == "/tmp" || normalized.hasPrefix("/tmp/") {
+            return "/private" + normalized
         }
-        return false
+        if normalized == "/var" || normalized.hasPrefix("/var/") {
+            return "/private" + normalized
+        }
+        if normalized == "/etc" || normalized.hasPrefix("/etc/") {
+            return "/private" + normalized
+        }
+        return normalized
     }
 
     private static func canonicalizeURL(_ url: URL) -> URL {

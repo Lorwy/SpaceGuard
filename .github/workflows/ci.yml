@@ -26,11 +26,23 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
           "$(go env GOPATH)/bin/actionlint" -color
 
-      - name: 运行发版脚本与不可变门禁单元测试
+      - name: 运行发版脚本与多设备返工门禁单元测试
         shell: bash
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+          python3 -m unittest discover -s scripts -p 'test_pr_device_gate.py' -v
+
+      - name: 安装 Node.js 22 供代码重复率门禁使用
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 运行跨语言代码重复率门禁 (check_duplication.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/check_duplication.sh
 
   swift-package-check:
     name: Swift 6 构建与测试 (macOS)

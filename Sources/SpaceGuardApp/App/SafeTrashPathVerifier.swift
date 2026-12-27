@@ -12,6 +12,8 @@ enum SafeTrashPathVerifier {
         let realPath: String
         let identity: FileIdentity
         let isDirectory: Bool
+        let logicalBytes: Int64
+        let allocatedBytes: Int64
     }
 
     enum VerificationResult: Sendable, Equatable {
@@ -25,6 +27,10 @@ enum SafeTrashPathVerifier {
         expectDirectory: Bool,
         denylist: HardcodedDenylist,
         allowLeafSymlink: Bool = false,
+        expectedLogicalSize: Int64? = nil,
+        expectedModifiedStamp: FileModificationStamp? = nil,
+        expectedModifiedAt: Date? = nil,
+        requireRegularFileContentEvidence: Bool = false,
         extraProtectionCheck: ((String) -> LocalizedMessage?)? = nil
     ) -> VerificationResult {
         guard let normalized = denylist.normalizePath(rawPath), normalized != "/" else {
@@ -135,11 +141,65 @@ enum SafeTrashPathVerifier {
             return .blocked(LocalizedMessage(key: "cleaner.error.toctou", fallback: "文件身份已变更（TOCTOU），已跳过"))
         }
 
+        let liveLogicalBytes = max(0, Int64(st.st_size))
+        let (rawAllocated, allocOverflow) = Int64(st.st_blocks).multipliedReportingOverflow(by: 512)
+        let liveAllocatedBytes = (allocOverflow || rawAllocated < 0) ? liveLogicalBytes : rawAllocated
+
+        // 对普通文件额外核验逻辑长度与高精度修改时间，拦截扫描后原地覆盖/追加写入的数据；
+        // 当要求完整新鲜证据（requireRegularFileContentEvidence）时，缺失逻辑长度或修改戳一律拒绝放行，绝不退回仅查 inode。
+        if fileType == S_IFREG {
+            if requireRegularFileContentEvidence,
+               (expectedLogicalSize == nil || expectedModifiedStamp == nil) {
+                return .blocked(
+                    LocalizedMessage(
+                        key: "cleaner.error.incomplete_scan_evidence",
+                        fallback: "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
+                    )
+                )
+            }
+            if let expectedLogicalSize, liveLogicalBytes != expectedLogicalSize {
+                return .blocked(
+                    LocalizedMessage(
+                        key: "cleaner.error.file_modified_since_scan",
+                        fallback: "文件大小或内容在扫描后已变化，请重新扫描后再确认清理"
+                    )
+                )
+            }
+            if let expectedModifiedStamp {
+                let liveStamp = FileModificationStamp(
+                    seconds: st.st_mtimespec.tv_sec,
+                    nanoseconds: st.st_mtimespec.tv_nsec
+                )
+                if liveStamp != expectedModifiedStamp {
+                    return .blocked(
+                        LocalizedMessage(
+                            key: "cleaner.error.file_modified_since_scan",
+                            fallback: "文件大小或内容在扫描后已变化，请重新扫描后再确认清理"
+                        )
+                    )
+                }
+            } else if let expectedModifiedAt {
+                let liveModifiedAt = Date(
+                    timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+                )
+                if abs(liveModifiedAt.timeIntervalSince(expectedModifiedAt)) >= 0.001 {
+                    return .blocked(
+                        LocalizedMessage(
+                            key: "cleaner.error.file_modified_since_scan",
+                            fallback: "文件大小或内容在扫描后已变化，请重新扫描后再确认清理"
+                        )
+                    )
+                }
+            }
+        }
+
         return .verified(
             VerifiedTarget(
                 realPath: normalizedRealTarget,
                 identity: liveIdentity,
-                isDirectory: expectDirectory
+                isDirectory: expectDirectory,
+                logicalBytes: liveLogicalBytes,
+                allocatedBytes: liveAllocatedBytes
             )
         )
     }

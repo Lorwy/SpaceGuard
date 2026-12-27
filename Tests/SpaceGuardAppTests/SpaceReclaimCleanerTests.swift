@@ -47,11 +47,21 @@ final class SpaceReclaimCleanerTests: XCTestCase {
     }
 
     private func snapshot(for url: URL, bytes: Int64) throws -> DirectFileSnapshot {
-        DirectFileSnapshot(
+        var st = stat()
+        XCTAssertEqual(Darwin.lstat(url.path, &st), 0)
+        return DirectFileSnapshot(
             name: url.lastPathComponent,
             path: url.path,
-            identity: try identity(at: url.path),
-            allocatedBytes: bytes
+            identity: FileIdentity(
+                volumeID: UInt64(UInt32(bitPattern: st.st_dev)),
+                fileID: UInt64(st.st_ino)
+            ),
+            allocatedBytes: bytes,
+            logicalBytes: Int64(st.st_size),
+            modifiedStamp: FileModificationStamp(
+                seconds: st.st_mtimespec.tv_sec,
+                nanoseconds: st.st_mtimespec.tv_nsec
+            )
         )
     }
 
@@ -302,8 +312,13 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             heavyDirectories: [leafItem, downloadsItem, unfrozenItem]
         )
 
-        XCTAssertEqual(report.movedCount, 2)
+        // 场景 1 有 1 个已确认文件成功移走、1 个已替换文件跳过 -> 严格记为 partialSuccess 而非完全成功；
+        // 场景 2 全部已确认文件移走 -> succeeded；场景 3 缺少冻结清单 -> failed。
+        XCTAssertEqual(report.movedCount, 1)
+        XCTAssertEqual(report.partialCount, 1)
         XCTAssertEqual(report.failedCount, 1)
+        XCTAssertFalse(report.isAllSucceeded)
+        XCTAssertEqual(report.results.first?.status, .partialSuccess(movedCount: 1, skippedOrFailedCount: 1))
         XCTAssertEqual(report.results.last?.message.key, "reclaim.error.unfrozen_manifest")
 
         // 场景 1 断言：已确认旧文件移走；目录、后建新文件、以及 inode 已变的同名新文件全部完好保留
@@ -412,7 +427,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             identity: try identity(at: okDir.path),
             isDirectory: true,
             allocatedBytes: 32_768,
-            modifiedAt: nil
+            modifiedAt: nil,
+            frozenEntries: [try snapshot(for: okBlob, bytes: 32_768)]
         )
         let okLarge = LargeFileItem(
             id: okBlob.path,
@@ -439,7 +455,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             identity: FileIdentity(volumeID: 999, fileID: 999_999),
             isDirectory: true,
             allocatedBytes: 32_768,
-            modifiedAt: nil
+            modifiedAt: nil,
+            frozenEntries: [try snapshot(for: failBlob, bytes: 32_768)]
         )
         let failLarge = LargeFileItem(
             id: failBlob.path,
@@ -492,7 +509,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             identity: try identity(at: cacheDir.path),
             isDirectory: true,
             allocatedBytes: 65_536,
-            modifiedAt: nil
+            modifiedAt: nil,
+            frozenEntries: [try snapshot(for: cacheBlob, bytes: 65_536)]
         )
         let nestedLarge = LargeFileItem(
             id: cacheBlob.path,
@@ -561,5 +579,471 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertEqual(report.movedCount, 2)
         XCTAssertEqual(report.failedCount, 0, "去重后不应出现第二次删除报错")
         XCTAssertEqual(report.movedToTrashBytes, 65_536 + 81_920)
+    }
+
+    /// P0-3 回归测试：临时目录取消默认勾选、扫描后新增文件不被带走、普通文件原地修改（大小/时间变化）被精确拦截。
+    func testTempDirNotRecommendedAndLateAddedOrInPlaceModifiedFilesArePreserved() throws {
+        let sandbox = try makeTempDir("SG-ReclaimP03")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let fakeTemp = sandbox.appendingPathComponent("Temp", isDirectory: true)
+        let workDir = fakeTemp.appendingPathComponent("Work", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        let existingBuild = workDir.appendingPathComponent("build.bin")
+        try Data(repeating: 1, count: 2 * 1024 * 1024).write(to: existingBuild)
+
+        let scanner = SpaceReclaimScanner(homeDirectory: fakeHome, temporaryDirectory: fakeTemp)
+        let items = scanner.scanCategorizedReclaimables()
+        let tempWorkItem = try XCTUnwrap(items.first(where: { $0.path == workDir.path }))
+        XCTAssertEqual(tempWorkItem.safety, .reviewRequired, "临时目录绝不允许默认勾选为 safeRecommended")
+
+        // 扫描完成后，在该临时目录中新增一个文件
+        let lateFresh = workDir.appendingPathComponent("new.txt")
+        try Data([2, 3, 4]).write(to: lateFresh)
+
+        // 同时构造一个普通大文件，扫描后原地覆写使其逻辑大小翻倍（inode 不变）
+        let mutableFile = fakeHome.appendingPathComponent("mutable.bin")
+        try Data(repeating: 1, count: 8_192).write(to: mutableFile)
+        var stBefore = stat()
+        XCTAssertEqual(Darwin.lstat(mutableFile.path, &stBefore), 0)
+        let largeItem = LargeFileItem(
+            id: mutableFile.path,
+            name: "mutable.bin",
+            path: mutableFile.path,
+            parentDirectory: fakeHome.path,
+            fileExtension: "bin",
+            identity: try identity(at: mutableFile.path),
+            allocatedBytes: 8_192,
+            logicalBytes: Int64(stBefore.st_size),
+            modifiedAt: Date(timeIntervalSince1970: Double(stBefore.st_mtimespec.tv_sec)),
+            modifiedStamp: FileModificationStamp(
+                seconds: stBefore.st_mtimespec.tv_sec,
+                nanoseconds: stBefore.st_mtimespec.tv_nsec
+            )
+        )
+        let handle = try FileHandle(forWritingTo: mutableFile)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data(repeating: 9, count: 16_384))
+        try handle.close()
+
+        let cleaner = SpaceReclaimCleaner(
+            homeDirectory: fakeHome,
+            trashMover: MockTrashMover(trashDir: mockTrash)
+        )
+        let report = cleaner.remove(
+            reclaimItems: [tempWorkItem],
+            largeFiles: [largeItem],
+            heavyDirectories: []
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: existingBuild.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lateFresh.path), "扫描后新增的临时目录文件绝不能被一起移走")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mutableFile.path), "扫描后原地修改的普通文件绝不能被静默移走")
+        XCTAssertEqual(report.results.last?.message.key, "cleaner.error.file_modified_since_scan")
+    }
+
+    /// 回归测试：冻结分类目录与内部重叠大目录共用同一 4096B 文件时，全局规划只计 4096B 且只移动一次；
+    /// 同时覆盖嵌套分类目录、未选中重叠项的 UI 精确同步，以及缺少精准元数据时严格拒绝执行。
+    @MainActor
+    func testOverlappingFrozenCategoryAndHeavyDirDeduplicateGloballyAndRejectIncompleteEvidence() throws {
+        let sandbox = try makeTempDir("SG-ReclaimOverlap")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        let catRoot = fakeHome.appendingPathComponent("Library/Caches/OuterCat", isDirectory: true)
+        let innerHeavy = catRoot.appendingPathComponent("NestedHeavy", isDirectory: true)
+        let sharedFile = innerHeavy.appendingPathComponent("shared.bin")
+        let extraHeavyFile = innerHeavy.appendingPathComponent("extra.bin")
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+        try writeBytes(4_096, to: sharedFile)
+        try writeBytes(4_096, to: extraHeavyFile)
+
+        let sharedSnap = try snapshot(for: sharedFile, bytes: 4_096)
+        let extraSnap = try snapshot(for: extraHeavyFile, bytes: 4_096)
+
+        let outerCategory = ReclaimCandidateItem(
+            id: "cat-outer",
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "OuterCat",
+            path: catRoot.path,
+            reason: "cache",
+            identity: try identity(at: catRoot.path),
+            isDirectory: true,
+            allocatedBytes: 4_096,
+            modifiedAt: nil,
+            frozenEntries: [sharedSnap]
+        )
+        let nestedCategory = ReclaimCandidateItem(
+            id: "cat-inner",
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "NestedHeavy",
+            path: innerHeavy.path,
+            reason: "nested cache",
+            identity: try identity(at: innerHeavy.path),
+            isDirectory: true,
+            allocatedBytes: 4_096,
+            modifiedAt: nil,
+            frozenEntries: [sharedSnap]
+        )
+        let overlappingHeavyOnlyShared = FileHeavyDirectoryItem(
+            id: "heavy-shared",
+            name: "NestedHeavy",
+            path: innerHeavy.path,
+            identity: try identity(at: innerHeavy.path),
+            directFileBytes: 4_096,
+            directFileCount: 1,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 4_096,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [sharedSnap]
+        )
+
+        let trashMover = MockTrashMover(trashDir: mockTrash)
+        let cleaner = SpaceReclaimCleaner(homeDirectory: fakeHome, trashMover: trashMover)
+
+        // 1. 合成分类目录 + 嵌套分类目录 + 内部重叠大目录均含同一 4096B 文件 -> 预估 4096B（非 8192B/12288B）且仅移动一次
+        let dedup = cleaner.deduplicatedSelection(
+            reclaimItems: [outerCategory, nestedCategory],
+            largeFiles: [],
+            heavyDirectories: [overlappingHeavyOnlyShared]
+        )
+        XCTAssertEqual(dedup.estimatedTrashBytes, 4_096, "重叠冻结文件不得重复计账")
+        XCTAssertEqual(dedup.plannedFilePathCount, 1)
+        XCTAssertEqual(dedup.omittedDuplicateCount, 2)
+
+        let report = cleaner.remove(
+            reclaimItems: [outerCategory, nestedCategory],
+            largeFiles: [],
+            heavyDirectories: [overlappingHeavyOnlyShared]
+        )
+        XCTAssertEqual(report.movedCount, 1)
+        XCTAssertEqual(report.movedToTrashBytes, 4_096)
+        XCTAssertEqual(trashMover.movedPaths.count, 1, "同一物理路径只能移动一次")
+
+        // 2. 验证未选中但与已移走文件重叠的大目录在 applyCleanupReport 后精确剔除已移文件、保留未移文件
+        let unselectedOverlappingHeavy = FileHeavyDirectoryItem(
+            id: "heavy-unselected",
+            name: "NestedHeavy",
+            path: innerHeavy.path,
+            identity: try identity(at: innerHeavy.path),
+            directFileBytes: 8_192,
+            directFileCount: 2,
+            subdirectoryCount: 0,
+            totalSubtreeBytes: 8_192,
+            directFileRatio: 1.0,
+            modifiedAt: nil,
+            directFiles: [sharedSnap, extraSnap]
+        )
+        let controller = SpaceReclaimController(
+            scanner: SpaceReclaimScanner(homeDirectory: fakeHome),
+            cleaner: cleaner,
+            stateStore: InMemorySpaceReclaimStateStore()
+        )
+        controller.setLiveScanResultForTesting(
+            SpaceReclaimScanResult(
+                reclaimItems: [outerCategory],
+                largeFiles: [],
+                heavyDirectories: [unselectedOverlappingHeavy],
+                scannedRootPath: fakeHome.path,
+                thresholdBytes: 100_000_000,
+                visitedEntries: 2,
+                wasTruncated: false,
+                skippedDirectoryCount: 0,
+                scannedAt: Date()
+            )
+        )
+        controller.applyCleanupReport(report)
+        XCTAssertTrue(controller.scanResult?.reclaimItems.isEmpty ?? false)
+        XCTAssertEqual(controller.scanResult?.heavyDirectories.first?.directFiles.map(\.path), [extraHeavyFile.path])
+        XCTAssertEqual(controller.scanResult?.heavyDirectories.first?.directFileBytes, 4_096)
+
+        // 3. 缺少逻辑长度或修改戳的普通文件（例如旧快照残留）必须被严格拒绝，绝不退回仅查 inode 放行
+        let incompleteLarge = LargeFileItem(
+            id: extraHeavyFile.path,
+            name: extraHeavyFile.lastPathComponent,
+            path: extraHeavyFile.path,
+            parentDirectory: innerHeavy.path,
+            fileExtension: "bin",
+            identity: try identity(at: extraHeavyFile.path),
+            allocatedBytes: 4_096,
+            logicalBytes: nil,
+            modifiedAt: nil,
+            modifiedStamp: nil
+        )
+        let blockedReport = cleaner.remove(reclaimItems: [], largeFiles: [incompleteLarge], heavyDirectories: [])
+        XCTAssertEqual(blockedReport.movedCount, 0)
+        XCTAssertEqual(blockedReport.failedCount, 1)
+        XCTAssertEqual(blockedReport.results.first?.message.key, "cleaner.error.incomplete_scan_evidence")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extraHeavyFile.path))
+    }
+
+    /// 回归测试（纯内存合成数据）：两条不同硬链接路径共享同一 FileIdentity，报告仅移动其中一条时，
+    /// `didRemove` 与 UI 同步绝不能将另一未移动路径误标为已移除；同时硬链接物理体积不重复计费。
+    @MainActor
+    func testHardLinkCompositePathIdentitySyncDoesNotHideUnmovedSiblingPath() {
+        let sharedID = FileIdentity(volumeID: 77, fileID: 88_888)
+        let pathA = "/private/tmp/sg-hardlink/link-a.bin"
+        let pathB = "/private/tmp/sg-hardlink/link-b.bin"
+
+        let fileA = LargeFileItem(
+            id: pathA,
+            name: "link-a.bin",
+            path: pathA,
+            parentDirectory: "/private/tmp/sg-hardlink",
+            fileExtension: "bin",
+            identity: sharedID,
+            allocatedBytes: 4_096,
+            logicalBytes: 4_096,
+            modifiedAt: nil,
+            modifiedStamp: FileModificationStamp(seconds: 1_700_000_000, nanoseconds: 123)
+        )
+        let fileB = LargeFileItem(
+            id: pathB,
+            name: "link-b.bin",
+            path: pathB,
+            parentDirectory: "/private/tmp/sg-hardlink",
+            fileExtension: "bin",
+            identity: sharedID,
+            allocatedBytes: 4_096,
+            logicalBytes: 4_096,
+            modifiedAt: nil,
+            modifiedStamp: FileModificationStamp(seconds: 1_700_000_000, nanoseconds: 123)
+        )
+
+        // 预览同时勾选两条硬链接：两条路径都会被规划移动，但物理占用只计一次 4096B
+        let cleaner = SpaceReclaimCleaner(homeDirectory: URL(fileURLWithPath: "/private/tmp/sg-hardlink", isDirectory: true))
+        let dedup = cleaner.deduplicatedSelection(reclaimItems: [], largeFiles: [fileA, fileB], heavyDirectories: [])
+        XCTAssertEqual(dedup.largeFiles.count, 2)
+        XCTAssertEqual(dedup.plannedFilePathCount, 2)
+        XCTAssertEqual(dedup.estimatedTrashBytes, 4_096, "同一物理 inode 的硬链接不得重复计费")
+
+        // 仅成功移动 pathA 的合成报告：didRemove 对 pathA 为 true，对同 inode 的 pathB 必须为 false
+        let report = SpaceReclaimRemovalReport(
+            results: [
+                SpaceReclaimRemovalOutcome(
+                    id: fileA.id,
+                    path: pathA,
+                    displayNameMessage: .literal("link-a.bin"),
+                    bytes: 4_096,
+                    status: .succeeded,
+                    message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
+                    movedFiles: [MovedFileRecord(canonicalPath: pathA, identity: sharedID)],
+                    movedFileIdentities: [sharedID]
+                )
+            ],
+            finishedAt: Date()
+        )
+        XCTAssertTrue(report.didRemove(largeFile: fileA, denylist: cleaner.denylist))
+        XCTAssertFalse(report.didRemove(largeFile: fileB, denylist: cleaner.denylist), "未移走的另一硬链接路径绝不能因同 FileIdentity 被判为已移走")
+
+        let controller = SpaceReclaimController(
+            scanner: SpaceReclaimScanner(homeDirectory: URL(fileURLWithPath: "/private/tmp/sg-hardlink", isDirectory: true)),
+            cleaner: cleaner,
+            stateStore: InMemorySpaceReclaimStateStore()
+        )
+        controller.setLiveScanResultForTesting(
+            SpaceReclaimScanResult(
+                reclaimItems: [],
+                largeFiles: [fileA, fileB],
+                heavyDirectories: [],
+                scannedRootPath: "/private/tmp/sg-hardlink",
+                thresholdBytes: 1_024,
+                visitedEntries: 2,
+                wasTruncated: false,
+                skippedDirectoryCount: 0,
+                scannedAt: Date()
+            )
+        )
+        controller.applyCleanupReport(report)
+        XCTAssertEqual(controller.scanResult?.largeFiles.map(\.path), [pathB], "UI 同步后必须保留未移走的硬链接路径 B")
+    }
+
+    /// 回归测试（纯合成数据）：同一物理 inode 的两条硬链接分属不同执行步骤时，预览与执行报告均按全局物理身份去重计为 4096B，
+    /// 同时保留两条路径的成功计数；同根不同冻结清单（分类含子目录 + 大目录仅直属）规划取并集，且只清大目录时分类视图保留未移子目录文件。
+    @MainActor
+    func testCrossStepHardLinkBytesDeduplicationAndSamePathCrossViewManifestSync() {
+        let sharedID = FileIdentity(volumeID: 88, fileID: 99_999)
+        let hardLinkA = "/private/tmp/sg-cross-step/dir-a/a.bin"
+        let hardLinkB = "/private/tmp/sg-cross-step/dir-b/b.bin"
+        let stamp = FileModificationStamp(seconds: 1_700_000_100, nanoseconds: 456)
+
+        // 1. 跨步骤硬链接：预览与合成成功报告物理体积均应为 4096B（非 8192B），且保留两条路径成功计数
+        let fileA = LargeFileItem(
+            id: hardLinkA,
+            name: "a.bin",
+            path: hardLinkA,
+            parentDirectory: "/private/tmp/sg-cross-step/dir-a",
+            fileExtension: "bin",
+            identity: sharedID,
+            allocatedBytes: 4_096,
+            logicalBytes: 4_096,
+            modifiedAt: nil,
+            modifiedStamp: stamp
+        )
+        let fileB = LargeFileItem(
+            id: hardLinkB,
+            name: "b.bin",
+            path: hardLinkB,
+            parentDirectory: "/private/tmp/sg-cross-step/dir-b",
+            fileExtension: "bin",
+            identity: sharedID,
+            allocatedBytes: 4_096,
+            logicalBytes: 4_096,
+            modifiedAt: nil,
+            modifiedStamp: stamp
+        )
+
+        let cleaner = SpaceReclaimCleaner(homeDirectory: URL(fileURLWithPath: "/private/tmp/sg-cross-step", isDirectory: true))
+        let preview = cleaner.deduplicatedSelection(reclaimItems: [], largeFiles: [fileA, fileB], heavyDirectories: [])
+        XCTAssertEqual(preview.estimatedTrashBytes, 4_096)
+        XCTAssertEqual(preview.plannedFilePathCount, 2)
+
+        let crossStepReport = SpaceReclaimRemovalReport(
+            results: [
+                SpaceReclaimRemovalOutcome(
+                    id: fileA.id,
+                    path: hardLinkA,
+                    displayNameMessage: .literal("a.bin"),
+                    bytes: 4_096,
+                    status: .succeeded,
+                    message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
+                    movedFiles: [MovedFileRecord(canonicalPath: hardLinkA, identity: sharedID)],
+                    movedFileIdentities: [sharedID]
+                ),
+                SpaceReclaimRemovalOutcome(
+                    id: fileB.id,
+                    path: hardLinkB,
+                    displayNameMessage: .literal("b.bin"),
+                    bytes: 4_096,
+                    status: .succeeded,
+                    message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
+                    movedFiles: [MovedFileRecord(canonicalPath: hardLinkB, identity: sharedID)],
+                    movedFileIdentities: [sharedID]
+                )
+            ],
+            finishedAt: Date()
+        )
+        XCTAssertEqual(crossStepReport.movedCount, 2, "两条硬链接路径均成功移走，应保留两条成功计数")
+        XCTAssertEqual(crossStepReport.movedToTrashBytes, 4_096, "同一物理 inode 跨步骤移走时，物理占用合计必须去重为 4096B")
+
+        // 2. 同根不同冻结清单：分类 Cache 含直属文件 + 子目录文件，大目录同路径仅含直属文件
+        let cachePath = "/private/tmp/sg-cross-step/Library/Caches/SharedCache"
+        let dirID = FileIdentity(volumeID: 88, fileID: 100_001)
+        let directPath = cachePath + "/direct.bin"
+        let subPath = cachePath + "/Sub/nested.bin"
+        let directSnap = DirectFileSnapshot(
+            name: "direct.bin",
+            path: directPath,
+            identity: FileIdentity(volumeID: 88, fileID: 100_002),
+            allocatedBytes: 4_096,
+            logicalBytes: 4_096,
+            modifiedStamp: stamp
+        )
+        let subSnap = DirectFileSnapshot(
+            name: "nested.bin",
+            path: subPath,
+            identity: FileIdentity(volumeID: 88, fileID: 100_003),
+            allocatedBytes: 8_192,
+            logicalBytes: 8_192,
+            modifiedStamp: stamp
+        )
+
+        let categoryCache = ReclaimCandidateItem(
+            id: cachePath,
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "SharedCache",
+            path: cachePath,
+            reason: "cache",
+            identity: dirID,
+            isDirectory: true,
+            allocatedBytes: 12_288,
+            modifiedAt: nil,
+            frozenEntries: [directSnap, subSnap]
+        )
+        let heavySamePath = FileHeavyDirectoryItem(
+            id: cachePath,
+            name: "SharedCache",
+            path: cachePath,
+            identity: dirID,
+            directFileBytes: 4_096,
+            directFileCount: 1,
+            subdirectoryCount: 1,
+            totalSubtreeBytes: 12_288,
+            directFileRatio: 0.33,
+            modifiedAt: nil,
+            directFiles: [directSnap]
+        )
+
+        // 2a. 同根两个不同冻结清单同时传入规划时，必须取文件并集（direct + sub = 12288B），不能因同目录路径丢弃子目录独有文件
+        let categoryOnlyDirect = ReclaimCandidateItem(
+            id: cachePath + "#direct",
+            category: .appCaches,
+            safety: .safeRecommended,
+            displayName: "SharedCacheDirect",
+            path: cachePath,
+            reason: "cache",
+            identity: dirID,
+            isDirectory: true,
+            allocatedBytes: 4_096,
+            modifiedAt: nil,
+            frozenEntries: [directSnap]
+        )
+        let unionPlan = cleaner.buildExecutionPlan(
+            reclaimItems: [categoryOnlyDirect, categoryCache],
+            largeFiles: [],
+            heavyDirectories: [heavySamePath]
+        )
+        XCTAssertEqual(unionPlan.selection.plannedFilePathCount, 2, "同根不同冻结清单必须取所选路径并集，绝不丢弃第二个清单中的独有子目录文件")
+        XCTAssertEqual(unionPlan.selection.estimatedTrashBytes, 12_288)
+
+        // 2b. 仅选中大目录并成功移走 direct.bin：大目录从列表移除，但同 id 的分类 Cache 必须保留且只剩未移走的 Sub/nested.bin
+        let heavyOnlyReport = SpaceReclaimRemovalReport(
+            results: [
+                SpaceReclaimRemovalOutcome(
+                    id: heavySamePath.id,
+                    path: cachePath,
+                    displayNameMessage: .literal("SharedCache"),
+                    bytes: 4_096,
+                    status: .succeeded,
+                    message: LocalizedMessage(key: "reclaim.success.direct_files", arguments: ["1"], fallback: "已移走 1 个文件"),
+                    movedFiles: [MovedFileRecord(canonicalPath: directPath, identity: directSnap.identity)],
+                    movedFileIdentities: [directSnap.identity]
+                )
+            ],
+            finishedAt: Date()
+        )
+        let controller = SpaceReclaimController(
+            scanner: SpaceReclaimScanner(homeDirectory: URL(fileURLWithPath: "/private/tmp/sg-cross-step", isDirectory: true)),
+            cleaner: cleaner,
+            stateStore: InMemorySpaceReclaimStateStore()
+        )
+        controller.setLiveScanResultForTesting(
+            SpaceReclaimScanResult(
+                reclaimItems: [categoryCache],
+                largeFiles: [],
+                heavyDirectories: [heavySamePath],
+                scannedRootPath: "/private/tmp/sg-cross-step",
+                thresholdBytes: 1_024,
+                visitedEntries: 2,
+                wasTruncated: false,
+                skippedDirectoryCount: 0,
+                scannedAt: Date()
+            )
+        )
+        controller.applyCleanupReport(heavyOnlyReport)
+        XCTAssertTrue(controller.scanResult?.heavyDirectories.isEmpty ?? false, "大目录直属文件已全部移走，应从大目录列表移除")
+        XCTAssertEqual(controller.scanResult?.reclaimItems.count, 1, "同路径分类条目中子目录文件尚未移走，绝不能仅凭同 id 隐藏整项")
+        XCTAssertEqual(controller.scanResult?.reclaimItems.first?.frozenEntries?.map(\.path), [subPath])
+        XCTAssertEqual(controller.scanResult?.reclaimItems.first?.allocatedBytes, 8_192)
     }
 }

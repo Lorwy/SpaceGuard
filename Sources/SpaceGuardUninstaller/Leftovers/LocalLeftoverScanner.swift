@@ -31,10 +31,8 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
     public let reason: String
     public let reasonMessage: LocalizedMessage
     public let foundMatchingAppInTrash: Bool
-
-    public var defaultSelected: Bool {
-        confidence == .high
-    }
+    /// 是否允许默认预勾选（安装目录覆盖不完整或非纯缓存的用户数据一律默认不选）。
+    public let defaultSelected: Bool
 
     public init(
         path: String,
@@ -50,7 +48,8 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
         confidence: LocalLeftoverConfidence,
         reason: String,
         reasonMessage: LocalizedMessage? = nil,
-        foundMatchingAppInTrash: Bool
+        foundMatchingAppInTrash: Bool,
+        defaultSelected: Bool? = nil
     ) {
         self.id = path
         self.path = path
@@ -67,6 +66,7 @@ public struct LocalLeftoverItem: Identifiable, Sendable, Equatable, Hashable {
         self.reason = reason
         self.reasonMessage = reasonMessage ?? .literal(reason)
         self.foundMatchingAppInTrash = foundMatchingAppInTrash
+        self.defaultSelected = defaultSelected ?? (confidence == .high)
     }
 }
 
@@ -106,17 +106,25 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
     public let groups: [LocalLeftoverGroup]
     public let installedAppCount: Int
     public let trashedAppBundleIDs: Set<String>
+    /// 已安装应用根目录扫描是否发生读取失败、截断或零有效根（此时严禁默认勾选任何残留）。
+    public let hasIncompleteAppCoverage: Bool
+    /// 缺失或读取失败的安装根目录描述，供界面透明提示覆盖缺口。
+    public let coverageIssues: [String]
     public let scannedAt: Date
 
     public init(
         groups: [LocalLeftoverGroup],
         installedAppCount: Int,
         trashedAppBundleIDs: Set<String>,
+        hasIncompleteAppCoverage: Bool = false,
+        coverageIssues: [String] = [],
         scannedAt: Date
     ) {
         self.groups = groups
         self.installedAppCount = installedAppCount
         self.trashedAppBundleIDs = trashedAppBundleIDs
+        self.hasIncompleteAppCoverage = hasIncompleteAppCoverage
+        self.coverageIssues = coverageIssues
         self.scannedAt = scannedAt
     }
 
@@ -146,7 +154,8 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
                     confidence: item.confidence,
                     reason: item.reason,
                     reasonMessage: item.reasonMessage,
-                    foundMatchingAppInTrash: item.foundMatchingAppInTrash
+                    foundMatchingAppInTrash: item.foundMatchingAppInTrash,
+                    defaultSelected: item.defaultSelected
                 )
             }
             return LocalLeftoverGroup(
@@ -161,6 +170,8 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
             groups: updatedGroups,
             installedAppCount: installedAppCount,
             trashedAppBundleIDs: trashedAppBundleIDs,
+            hasIncompleteAppCoverage: hasIncompleteAppCoverage,
+            coverageIssues: coverageIssues,
             scannedAt: scannedAt
         )
     }
@@ -175,6 +186,7 @@ public struct LocalLeftoverScanner: Sendable {
     public static var allLocalizationKeys: [String] {
         LocalLeftoverConfidence.allCases.map(\.labelKey) + [
             "leftovers.location.home_hidden",
+            "leftovers.reason.incomplete_coverage",
             "leftovers.reason.trash_hidden",
             "leftovers.reason.trash_match",
             "leftovers.reason.bundle_id_missing",
@@ -267,8 +279,22 @@ public struct LocalLeftoverScanner: Sendable {
         ignoredKeys: Set<String> = [],
         includeSizes: Bool = true
     ) -> LocalLeftoverScanResult {
-        // 1. 收集本机全部已安装应用的 Bundle ID 与名称集合（同时记录去空格/去横线归一化名，防止误杀如 .clash-verge）
+        // 1. 收集本机全部已安装应用的 Bundle ID 与名称集合，同时严格评估应用目录覆盖完整度
         let installedSnapshot = LocalInstalledAppCatalog(roots: applicationRoots).scan()
+        var coverageIssues: [String] = installedSnapshot.rootIssues.map { issue in
+            "\(issue.rootPath) (\(issue.reason))"
+        }
+        if installedSnapshot.wasTruncated {
+            coverageIssues.append("application-catalog-truncated")
+        }
+        if installedSnapshot.hasUnverifiedSkips {
+            coverageIssues.append("application-catalog-unverified-skips:\(installedSnapshot.skippedCount)")
+        }
+        if installedSnapshot.scannedRoots.isEmpty {
+            coverageIssues.append("no-valid-application-root")
+        }
+        let hasIncompleteAppCoverage = !coverageIssues.isEmpty
+
         var installedBundleIDs = Set<String>()
         var installedNames = Set<String>()
         var installedCompactNames = Set<String>()
@@ -335,6 +361,8 @@ public struct LocalLeftoverScanner: Sendable {
             let includeHidden: Bool
             let stripSuffix: String?
             let strongBundleLocation: Bool
+            /// 仅纯可再生缓存目录在覆盖完整时允许按反向域名自动预选；用户配置/支持/容器目录绝不因反向域名自动预选。
+            let isPureRegenerableCache: Bool
             let isGroupContainer: Bool
 
             var message: LocalizedMessage {
@@ -346,23 +374,23 @@ public struct LocalLeftoverScanner: Sendable {
         }
 
         let locations: [ScanLocation] = [
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Caches", isDirectory: true), label: "Caches", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true), label: "HTTPStorages", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("WebKit", isDirectory: true), label: "WebKit", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true), label: "Saved State", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".savedstate", strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Containers", isDirectory: true), label: "Containers", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Group Containers", isDirectory: true), label: "Group Containers", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: true),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true), label: "App Scripts", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Preferences", isDirectory: true), label: "Preferences", locationKey: nil, onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Support", isDirectory: true), label: "Application Support", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Logs", isDirectory: true), label: "Logs", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true), label: "LaunchAgents", locationKey: nil, onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Caches", isDirectory: true), label: "Caches", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("HTTPStorages", isDirectory: true), label: "HTTPStorages", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("WebKit", isDirectory: true), label: "WebKit", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Saved Application State", isDirectory: true), label: "Saved State", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".savedstate", strongBundleLocation: true, isPureRegenerableCache: true, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Containers", isDirectory: true), label: "Containers", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Group Containers", isDirectory: true), label: "Group Containers", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: false, isGroupContainer: true),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Scripts", isDirectory: true), label: "App Scripts", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: true, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Preferences", isDirectory: true), label: "Preferences", locationKey: nil, onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Application Support", isDirectory: true), label: "Application Support", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("Logs", isDirectory: true), label: "Logs", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: libraryURL.appendingPathComponent("LaunchAgents", isDirectory: true), label: "LaunchAgents", locationKey: nil, onlyPlist: true, onlyHiddenDirectories: false, includeHidden: false, stripSuffix: ".plist", strongBundleLocation: true, isPureRegenerableCache: false, isGroupContainer: false),
             // 家目录顶层 .xxx 隐藏目录（常见跨平台/旧软件残留）
-            ScanLocation(directoryURL: homeDirectory, label: "~ 隐藏目录", locationKey: "leftovers.location.home_hidden", onlyPlist: false, onlyHiddenDirectories: true, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory, label: "~ 隐藏目录", locationKey: "leftovers.location.home_hidden", onlyPlist: false, onlyHiddenDirectories: true, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false),
             // XDG 隐藏配置/缓存目录（~/.config, ~/.cache, ~/.local/share）
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".config", isDirectory: true), label: "~/.config", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".cache", isDirectory: true), label: "~/.cache", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false),
-            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".local/share", isDirectory: true), label: "~/.local/share", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isGroupContainer: false)
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".config", isDirectory: true), label: "~/.config", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".cache", isDirectory: true), label: "~/.cache", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false),
+            ScanLocation(directoryURL: homeDirectory.appendingPathComponent(".local/share", isDirectory: true), label: "~/.local/share", locationKey: nil, onlyPlist: false, onlyHiddenDirectories: false, includeHidden: true, stripSuffix: nil, strongBundleLocation: false, isPureRegenerableCache: false, isGroupContainer: false)
         ]
 
         var itemsByGroup: [String: [LocalLeftoverItem]] = [:]
@@ -465,8 +493,16 @@ public struct LocalLeftoverScanner: Sendable {
                 let confidence: LocalLeftoverConfidence
                 let reason: String
                 let reasonMessage: LocalizedMessage
-                if matchedTrashed {
+                let shouldDefaultSelect: Bool
+                if hasIncompleteAppCoverage {
+                    // 应用安装目录存在读取失败、截断或零有效根：绝不能凭“未查到”推断为已卸载，一律降级为待核实且不预选
+                    confidence = .reviewNeeded
+                    shouldDefaultSelect = false
+                    reason = "应用安装目录扫描覆盖不完整，已降级为待核实（未自动勾选）"
+                    reasonMessage = LocalizedMessage(key: "leftovers.reason.incomplete_coverage", fallback: reason)
+                } else if matchedTrashed {
                     confidence = .high
+                    shouldDefaultSelect = true
                     if loc.onlyHiddenDirectories {
                         reason = "在废纸篓中发现了对应已删除应用，该家目录隐藏目录 (\(name)) 极可能为直接拖入废纸篓留下的残留"
                         reasonMessage = LocalizedMessage(key: "leftovers.reason.trash_hidden", arguments: [name], fallback: reason)
@@ -474,28 +510,40 @@ public struct LocalLeftoverScanner: Sendable {
                         reason = "在废纸篓中发现了对应已删除应用，极可能为直接拖入废纸篓留下的残留"
                         reasonMessage = LocalizedMessage(key: "leftovers.reason.trash_match", fallback: reason)
                     }
-                } else if isReverseDNS && loc.strongBundleLocation {
+                } else if isReverseDNS && loc.strongBundleLocation && loc.isPureRegenerableCache {
                     confidence = .high
-                    reason = "明确应用标识符 (\(stem))，但本机所有应用目录与运行进程均未找到对应软件"
+                    shouldDefaultSelect = true
+                    reason = "明确应用标识符 (\(stem)) 的可再生缓存，本机所有应用目录与运行进程均未找到对应软件"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.bundle_id_missing", arguments: [stem], fallback: reason)
+                } else if isReverseDNS && loc.strongBundleLocation {
+                    // 用户偏好/容器/启动项等非纯缓存：即使反向域名未命中安装目录，也仅归为待核实且默认不预选
+                    confidence = .reviewNeeded
+                    shouldDefaultSelect = false
+                    reason = "匹配反向域名配置或容器 (\(stem))，未在当前扫描范围找到对应软件；请核对是否仍需保留"
+                    reasonMessage = LocalizedMessage(key: "leftovers.reason.reverse_dns_missing", arguments: [stem], fallback: reason)
                 } else if isReverseDNS {
-                    confidence = .high
-                    reason = "匹配反向域名应用目录 (\(stem))，本机已无对应安装副本"
+                    confidence = .reviewNeeded
+                    shouldDefaultSelect = false
+                    reason = "匹配反向域名应用目录 (\(stem))，本机已无对应安装副本（用户数据默认不预选，请自行核对）"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.reverse_dns_missing", arguments: [stem], fallback: reason)
                 } else if loc.onlyHiddenDirectories {
                     confidence = .reviewNeeded
+                    shouldDefaultSelect = false
                     reason = "家目录隐藏目录 (\(name))，未匹配本机已安装应用与常见工具链；请核对是否为旧软件残留，仍在使用的可点「忽略」"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.home_hidden", arguments: [name], fallback: reason)
                 } else if loc.label.hasPrefix("~/.") {
                     confidence = .reviewNeeded
+                    shouldDefaultSelect = false
                     reason = "位于 \(loc.label) 下的隐藏配置/缓存目录，未匹配本机已安装应用；请核对是否属于已卸载软件或命令行工具"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.xdg_hidden", arguments: [loc.label], fallback: reason)
                 } else if isHiddenEntry {
                     confidence = .reviewNeeded
+                    shouldDefaultSelect = false
                     reason = "位于 \(loc.label) 下的隐藏目录 (\(name))，未匹配本机已安装应用；请核对是否为旧软件残留"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.library_hidden", arguments: [loc.label, name], fallback: reason)
                 } else {
                     confidence = .reviewNeeded
+                    shouldDefaultSelect = false
                     reason = "未在本机应用列表中找到同名软件；请确认是否为独立工具、插件或旧软件残留"
                     reasonMessage = LocalizedMessage(key: "leftovers.reason.unmatched_name", fallback: reason)
                 }
@@ -529,7 +577,8 @@ public struct LocalLeftoverScanner: Sendable {
                     confidence: confidence,
                     reason: reason,
                     reasonMessage: reasonMessage,
-                    foundMatchingAppInTrash: matchedTrashed
+                    foundMatchingAppInTrash: matchedTrashed,
+                    defaultSelected: shouldDefaultSelect
                 )
                 itemsByGroup[groupKey, default: []].append(item)
             }
@@ -575,6 +624,8 @@ public struct LocalLeftoverScanner: Sendable {
             groups: groups,
             installedAppCount: installedSnapshot.apps.count,
             trashedAppBundleIDs: trashedBundleIDs,
+            hasIncompleteAppCoverage: hasIncompleteAppCoverage,
+            coverageIssues: coverageIssues,
             scannedAt: Date()
         )
     }

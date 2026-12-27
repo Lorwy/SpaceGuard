@@ -33,17 +33,66 @@ struct LeftoverRemovalReport: Sendable, Equatable {
     }
 }
 
-/// 残留清理执行器（`lstat` TOCTOU 复核 + `HardcodedDenylist` 护栏 + 移入系统废纸篓，不提供应用内撤销）。
+/// 清理残留前对本机已安装应用与运行中进程的实时核验快照（完整保留应用目录覆盖完整性，绝不把受限未知状态当作未安装）。
+struct LiveAppPresenceSnapshot: Sendable, Equatable {
+    let activeBundleIDs: Set<String>
+    let hasIncompleteCoverage: Bool
+    let coverageIssues: [String]
+
+    init(
+        activeBundleIDs: Set<String>,
+        hasIncompleteCoverage: Bool = false,
+        coverageIssues: [String] = []
+    ) {
+        self.activeBundleIDs = Set(activeBundleIDs.map { $0.lowercased() })
+        self.hasIncompleteCoverage = hasIncompleteCoverage
+        self.coverageIssues = coverageIssues
+    }
+}
+
+/// 残留清理执行器（逐目标复核最新安装/运行应用覆盖完整性 + `lstat` TOCTOU + `HardcodedDenylist` + 移入系统废纸篓，不提供应用内撤销）。
 struct LocalLeftoverCleaner: Sendable {
     let denylist: HardcodedDenylist
     let trashMover: any AppTrashMoving
+    /// 执行前逐目标实时核验当前已安装与运行中应用状态（含目录覆盖完整性，覆盖受限时必须阻断而不能误判为未安装）。
+    let liveAppPresenceProvider: @Sendable () -> LiveAppPresenceSnapshot
 
     init(
         denylist: HardcodedDenylist = HardcodedDenylist(),
-        trashMover: any AppTrashMoving = SystemAppTrashMover()
+        trashMover: any AppTrashMoving = SystemAppTrashMover(),
+        liveAppPresenceProvider: (@Sendable () -> LiveAppPresenceSnapshot)? = nil
     ) {
         self.denylist = denylist
         self.trashMover = trashMover
+        self.liveAppPresenceProvider = liveAppPresenceProvider ?? {
+            let snapshot = LocalInstalledAppCatalog().scan()
+            var active = Set<String>()
+            for app in snapshot.apps where !app.info.bundleID.isEmpty {
+                active.insert(app.info.bundleID.lowercased())
+            }
+            for running in NSWorkspace.shared.runningApplications {
+                if let bid = running.bundleIdentifier, !bid.isEmpty {
+                    active.insert(bid.lowercased())
+                }
+            }
+            var issues: [String] = snapshot.rootIssues.map { issue in
+                "\(issue.rootPath) (\(issue.reason))"
+            }
+            if snapshot.wasTruncated {
+                issues.append("application-catalog-truncated")
+            }
+            if snapshot.hasUnverifiedSkips {
+                issues.append("application-catalog-unverified-skips")
+            }
+            if snapshot.scannedRoots.isEmpty {
+                issues.append("no-scanned-app-roots")
+            }
+            return LiveAppPresenceSnapshot(
+                activeBundleIDs: active,
+                hasIncompleteCoverage: !issues.isEmpty,
+                coverageIssues: issues
+            )
+        }
     }
 
     func remove(items: [LocalLeftoverItem]) -> LeftoverRemovalReport {
@@ -52,6 +101,46 @@ struct LocalLeftoverCleaner: Sendable {
 
         for item in items {
             if Task.isCancelled { break }
+            // 逐目标实时复核已安装/运行应用状态与目录覆盖完整性，拦截批处理途中复活或启动的应用及覆盖未知风险
+            let presence = liveAppPresenceProvider()
+            if presence.hasIncompleteCoverage {
+                outcomes.append(LeftoverRemovalOutcome(
+                    id: item.id,
+                    path: item.path,
+                    displayName: item.displayName,
+                    bytes: item.allocatedBytes,
+                    succeeded: false,
+                    message: LocalizedMessage(
+                        key: "leftovers.error.coverage_incomplete",
+                        fallback: "当前无法完整核验本机已安装应用目录，已按安全原则拒绝清理，请授权并重新扫描确认"
+                    )
+                ))
+                continue
+            }
+
+            let loweredGroup = item.groupKey.lowercased()
+            let loweredName = item.displayName.lowercased()
+            let isNowActive = presence.activeBundleIDs.contains { bid in
+                loweredGroup == bid
+                    || loweredGroup.hasPrefix(bid + ".")
+                    || loweredName == bid
+                    || loweredName.hasPrefix(bid + ".")
+            }
+            if isNowActive {
+                outcomes.append(LeftoverRemovalOutcome(
+                    id: item.id,
+                    path: item.path,
+                    displayName: item.displayName,
+                    bytes: item.allocatedBytes,
+                    succeeded: false,
+                    message: LocalizedMessage(
+                        key: "leftovers.error.app_now_active",
+                        fallback: "检测到对应应用已重新安装或正在运行，已跳过清理"
+                    )
+                ))
+                continue
+            }
+
             let verification = SafeTrashPathVerifier.verify(
                 path: item.path,
                 expectedIdentity: item.identity,
@@ -431,6 +520,28 @@ struct AppLeftoverCleanupPage: View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
             controlsBar
+
+            if (controller.phase == .ready || controller.phase == .confirming),
+               let result = controller.scanResult,
+               result.hasIncompleteAppCoverage {
+                FreshCard(padding: 10, cornerRadius: 11, tint: SpaceGuardTheme.warmAmber) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(localization.text("leftovers.coverage.incomplete_title"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SpaceGuardTheme.warmAmber)
+                            Text(verbatim: result.coverageIssues.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
 
             if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)

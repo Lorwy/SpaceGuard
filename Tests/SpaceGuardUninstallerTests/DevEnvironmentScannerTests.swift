@@ -113,6 +113,34 @@ final class DevEnvironmentScannerTests: XCTestCase {
         XCTAssertEqual(rustup.removalKind, .moveToTrash)
     }
 
+    /// P1-6 回归测试：Gradle 与 Maven 清理目标必须限定在缓存/仓库子目录，绝不把包含用户配置的 ~/.gradle 或 ~/.m2 整体列入移除目标。
+    func testGradleAndMavenTargetsScopeToCacheSubdirectoriesAndPreserveConfigFiles() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-DevConfigScope-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let gradleCaches = root.appendingPathComponent(".gradle/caches", isDirectory: true)
+        let mavenRepo = root.appendingPathComponent(".m2/repository", isDirectory: true)
+        try FileManager.default.createDirectory(at: gradleCaches, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mavenRepo, withIntermediateDirectories: true)
+        try Data("org.gradle.daemon=true".utf8).write(to: root.appendingPathComponent(".gradle/gradle.properties"))
+        try Data("<settings/>".utf8).write(to: root.appendingPathComponent(".m2/settings.xml"))
+
+        let scanner = DevEnvironmentScanner(
+            homeDirectory: root,
+            homebrewRoots: [],
+            standaloneBinDirectories: []
+        )
+        let result = scanner.scan(includeSizes: false)
+        let runtimePaths = Set(result.items.filter { $0.category == .runtimeEnvironment }.map(\.path))
+
+        XCTAssertTrue(runtimePaths.contains { $0.hasSuffix("/.gradle/caches") }, "Gradle 应精准指向 ~/.gradle/caches")
+        XCTAssertFalse(runtimePaths.contains { $0.hasSuffix("/.gradle") }, "绝不能将包含 gradle.properties 的 ~/.gradle 整体列为清理项")
+        XCTAssertTrue(runtimePaths.contains { $0.hasSuffix("/.m2/repository") }, "Maven 应精准指向 ~/.m2/repository")
+        XCTAssertFalse(runtimePaths.contains { $0.hasSuffix("/.m2") }, "绝不能将包含 settings.xml 的 ~/.m2 整体列为清理项")
+    }
+
     private func makeExecutable(at url: URL) throws {
         try Data("#!/bin/sh\necho ok\n".utf8).write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)

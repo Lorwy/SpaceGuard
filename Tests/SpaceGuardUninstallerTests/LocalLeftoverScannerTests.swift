@@ -159,7 +159,8 @@ final class LocalLeftoverScannerTests: XCTestCase {
         XCTAssertTrue(result.groups.contains(where: { $0.id == "forgotten-cache" && $0.items.first?.locationLabel == "~/.cache" }))
         XCTAssertTrue(result.groups.contains(where: { $0.id == "hidden-plugin" && $0.items.first?.locationLabel == "Application Support" }))
         let groupContainer = try XCTUnwrap(result.groups.first(where: { $0.id == "com.deadapp.suite" }))
-        XCTAssertEqual(groupContainer.confidence, .high)
+        XCTAssertEqual(groupContainer.confidence, .reviewNeeded, "非废纸篓命中的 Group Containers 用户数据不应仅凭反向域名直接预选")
+        XCTAssertFalse(groupContainer.items.first?.defaultSelected ?? true)
         XCTAssertEqual(groupContainer.items.first?.locationLabel, "Group Containers")
 
         // 验证保护项全部排除
@@ -172,6 +173,34 @@ final class LocalLeftoverScannerTests: XCTestCase {
         XCTAssertFalse(allKeys.contains("zshrc"))
         XCTAssertFalse(allKeys.contains("gitconfig"))
         XCTAssertFalse(allKeys.contains("trash"))
+    }
+
+    /// P0-4 回归测试：安装根目录扫描失败（覆盖不完整）时，必须降级为待核实且严禁预选任何高置信残留。
+    func testIncompleteApplicationRootCoverageDowngradesAllCandidatesAndPreselectsNothing() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-LeftoverIncomplete-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let homeURL = root.appendingPathComponent("Home", isDirectory: true)
+        let invalidRoot = root.appendingPathComponent("InvalidRoot")
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        try Data([1]).write(to: invalidRoot) // 用普通文件模拟无效安装目录根
+
+        try writeFile(at: homeURL.appendingPathComponent("Library/Application Support/com.example.editor.pro/pro.db"), size: 4096)
+        try writeFile(at: homeURL.appendingPathComponent("Library/Caches/com.example.editor.pro/c.bin"), size: 4096)
+
+        let scanner = LocalLeftoverScanner(
+            homeDirectory: homeURL,
+            applicationRoots: [invalidRoot],
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path)
+        )
+        let result = scanner.scan(includeSizes: false)
+
+        XCTAssertTrue(result.hasIncompleteAppCoverage, "无效安装根必须标记为应用覆盖不完整")
+        XCTAssertFalse(result.coverageIssues.isEmpty)
+        XCTAssertTrue(result.defaultSelectedIDs.isEmpty, "覆盖不完整时绝不能默认勾选任何残留项")
+        XCTAssertTrue(result.allItems.allSatisfy { $0.confidence == .reviewNeeded && !$0.defaultSelected })
     }
 
     private func makeFakeApp(in dir: URL, name: String, bundleID: String) throws {

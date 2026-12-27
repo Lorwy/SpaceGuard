@@ -173,7 +173,87 @@ final class BurstVolumeScannerTests: XCTestCase {
         XCTAssertEqual(snapshot.directoryBytes["Top"], tinyBytes + largeBytes)
         XCTAssertEqual(snapshot.rootObservedBytes, tinyBytes + largeBytes)
 
+        // P1-5 回归测试：对被裁剪的 <32 KiB 深层小目录连续重扫 3 次，卷根与父目录必须保持零漂移
+        var prev = snapshot
+        for _ in 0..<3 {
+            let outcome = try await BurstVolumeScanner.captureIncremental(
+                target,
+                previous: prev,
+                dirtyBranches: ["Top/Mid/Tiny"],
+                minTrackedDirectoryBytes: 32_768
+            )
+            guard case let .updated(next, _) = outcome else {
+                return XCTFail("期望增量更新成功")
+            }
+            XCTAssertEqual(next.rootObservedBytes, snapshot.rootObservedBytes, "重复扫描未变化小目录不得虚增卷根容量")
+            XCTAssertEqual(next.directoryBytes["Top/Mid"], snapshot.directoryBytes["Top/Mid"])
+            XCTAssertEqual(next.directoryBytes["Top"], snapshot.directoryBytes["Top"])
+            prev = next
+        }
+
+        // 小目录跨阈值增长到 64 KiB 后，增量扫描应与全量扫描完全一致
+        try Data(repeating: 0x33, count: 65_536).write(to: tinyFile)
+        let grownOutcome = try await BurstVolumeScanner.captureIncremental(
+            target,
+            previous: prev,
+            dirtyBranches: ["Top/Mid/Tiny"],
+            minTrackedDirectoryBytes: 32_768
+        )
+        let fullAfterGrow = try await BurstVolumeScanner.capture(target, depth: 5, minTrackedDirectoryBytes: 32_768)
+        if case let .updated(grownSnap, _) = grownOutcome {
+            XCTAssertEqual(grownSnap.rootObservedBytes, fullAfterGrow.rootObservedBytes)
+            XCTAssertEqual(grownSnap.directoryBytes["Top/Mid/Tiny"], fullAfterGrow.directoryBytes["Top/Mid/Tiny"])
+            prev = grownSnap
+        } else {
+            XCTFail("期望跨阈值增长增量扫描成功")
+        }
+
+        // 删除小目录文件后，增量扫描应与全量扫描完全一致
+        try FileManager.default.removeItem(at: tinyFile)
+        let deletedOutcome = try await BurstVolumeScanner.captureIncremental(
+            target,
+            previous: prev,
+            dirtyBranches: ["Top/Mid/Tiny"],
+            minTrackedDirectoryBytes: 32_768
+        )
+        let fullAfterDelete = try await BurstVolumeScanner.capture(target, depth: 5, minTrackedDirectoryBytes: 32_768)
+        if case let .updated(delSnap, _) = deletedOutcome {
+            XCTAssertEqual(delSnap.rootObservedBytes, fullAfterDelete.rootObservedBytes)
+            XCTAssertEqual(delSnap.directoryBytes["Top/Mid"], fullAfterDelete.directoryBytes["Top/Mid"])
+            XCTAssertNil(delSnap.directoryBytes["Top/Mid/Tiny"])
+        } else {
+            XCTFail("期望删除文件后增量扫描成功")
+        }
+
         // 堆页归还接口可安全调用
         MemoryFootprintRelief.releaseUnusedHeapPages()
+    }
+
+    /// P1-8 & P2-11 回归测试：目录测量命中条目/深度上限必须明确上报不完整，且线程级磁盘限速策略退出后严格恢复。
+    func testMeasureAllocatedBytesReportsIncompletenessAndRestoresDiskIOPolicy() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for idx in 0..<12 {
+            try Data(repeating: 0x41, count: 4_096).write(to: root.appendingPathComponent("f-\(idx).bin"))
+        }
+
+        let policyBefore = DiskIOPolicyGuard.currentThreadDiskIOPolicy()
+        let capped = try XCTUnwrap(
+            BurstVolumeScanner.measureAllocatedBytes(atPath: root.path, maxDepth: 4, maxEntries: 5, throttled: true)
+        )
+        let policyAfter = DiskIOPolicyGuard.currentThreadDiskIOPolicy()
+
+        XCTAssertFalse(capped.isComplete, "命中条目上限必须明确标记为非完整测量")
+        XCTAssertEqual(capped.stopReason, .entryLimitReached)
+        XCTAssertEqual(capped.visitedEntries, 5)
+        XCTAssertEqual(policyBefore, policyAfter, "线程级磁盘 I/O 策略退出同步区间后必须恢复原值")
+
+        let complete = try XCTUnwrap(
+            BurstVolumeScanner.measureAllocatedBytes(atPath: root.path, maxDepth: 4, maxEntries: 100, throttled: false)
+        )
+        XCTAssertTrue(complete.isComplete)
+        XCTAssertNil(complete.stopReason)
+        XCTAssertGreaterThan(complete.allocatedBytes, capped.allocatedBytes)
     }
 }

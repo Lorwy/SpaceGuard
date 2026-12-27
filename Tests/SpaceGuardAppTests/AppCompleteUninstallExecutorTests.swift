@@ -277,4 +277,101 @@ final class AppCompleteUninstallExecutorTests: XCTestCase {
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: sshKey.path), "受保护密钥文件绝不能被移走")
     }
+
+    /// P0-2 回归测试：应用本体移除失败时必须立即熔断中止，模拟移动器仅收到本体 1 次调用，所有关联数据完好保留。
+    func testExecutorAbortsImmediatelyWhenAppBundleMoveFails() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        let apps = root.appendingPathComponent("Applications", isDirectory: true)
+        let trash = root.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        let appURL = apps.appendingPathComponent("StillUsed.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let cacheDir = home.appendingPathComponent("Library/Caches/com.acme.stillused", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let supportDir = home.appendingPathComponent("Library/Application Support/com.acme.stillused", isDirectory: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+
+        let appID = try fileIdentity(at: appURL.path)
+        let cacheID = try fileIdentity(at: cacheDir.path)
+        let supportID = try fileIdentity(at: supportDir.path)
+
+        let scanResult = AppUninstallScanResult(
+            appPath: appURL.path,
+            appIdentity: appID,
+            appBundleID: "com.acme.stillused",
+            appName: "StillUsed",
+            appAllocatedBytes: 4096,
+            artifacts: [
+                AppUninstallArtifact(
+                    path: cacheDir.path,
+                    displayName: "com.acme.stillused",
+                    category: .caches,
+                    isDirectory: true,
+                    identity: cacheID,
+                    allocatedBytes: 4096,
+                    reason: "cache",
+                    protection: .none,
+                    defaultSelected: true
+                ),
+                AppUninstallArtifact(
+                    path: supportDir.path,
+                    displayName: "com.acme.stillused",
+                    category: .applicationSupport,
+                    isDirectory: true,
+                    identity: supportID,
+                    allocatedBytes: 4096,
+                    reason: "support",
+                    protection: .none,
+                    defaultSelected: false
+                )
+            ],
+            hasDuplicateAppCopy: false
+        )
+
+        final class CountingFailingMover: AppTrashMoving, @unchecked Sendable {
+            let failingPath: String
+            var attemptedPaths: [String] = []
+            init(failingPath: String) { self.failingPath = failingPath }
+            func moveToTrash(at url: URL) throws -> URL {
+                attemptedPaths.append(url.path)
+                if url.path == failingPath {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+                }
+                return url
+            }
+        }
+
+        let canonicalAppPath = HardcodedDenylist(homeDirectory: home.path).normalizePath(appURL.path) ?? appURL.path
+        let mover = CountingFailingMover(failingPath: canonicalAppPath)
+        let executor = AppCompleteUninstallExecutor(
+            denylist: HardcodedDenylist(homeDirectory: home.path),
+            trashMover: mover,
+            currentBundleID: "org.example.other",
+            currentBundlePath: nil
+        )
+
+        let report = executor.execute(
+            scanResult: scanResult,
+            selectedArtifactIDs: [cacheDir.path, supportDir.path]
+        )
+
+        XCTAssertFalse(report.appBundleMoved)
+        XCTAssertEqual(mover.attemptedPaths.count, 1, "本体失败后绝不应再对任何关联文件调用移动器")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: supportDir.path))
+        let abortedArtifacts = report.itemResults.filter { !$0.isAppBundle }
+        XCTAssertEqual(abortedArtifacts.count, 2)
+        for item in abortedArtifacts {
+            if case let .skipped(msg) = item.outcome {
+                XCTAssertEqual(msg.key, "uninstall.error.aborted_app_not_moved")
+            } else {
+                XCTFail("期望关联项被标记为中止跳过")
+            }
+        }
+    }
 }
