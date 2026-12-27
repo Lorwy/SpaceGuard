@@ -102,7 +102,7 @@ gh issue edit <ISSUE_NUMBER> --remove-label "status:ready" --add-label "status:i
 在 `.worktrees/<agent>-issue-<NN>` 中完成编码与测试，提交前必须跑通：
 ```bash
 swift build
-swift test
+TMP_HOME="$(mktemp -d)" && HOME="${TMP_HOME}" CFFIXED_USER_HOME="${TMP_HOME}" swift test && rm -rf "${TMP_HOME}"
 scripts/check_duplication.sh
 ```
 
