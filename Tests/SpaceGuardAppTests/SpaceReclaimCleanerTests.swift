@@ -302,8 +302,13 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             heavyDirectories: [leafItem, downloadsItem, unfrozenItem]
         )
 
-        XCTAssertEqual(report.movedCount, 2)
+        // 场景 1 有 1 个已确认文件成功移走、1 个已替换文件跳过 -> 严格记为 partialSuccess 而非完全成功；
+        // 场景 2 全部已确认文件移走 -> succeeded；场景 3 缺少冻结清单 -> failed。
+        XCTAssertEqual(report.movedCount, 1)
+        XCTAssertEqual(report.partialCount, 1)
         XCTAssertEqual(report.failedCount, 1)
+        XCTAssertFalse(report.isAllSucceeded)
+        XCTAssertEqual(report.results.first?.status, .partialSuccess(movedCount: 1, skippedOrFailedCount: 1))
         XCTAssertEqual(report.results.last?.message.key, "reclaim.error.unfrozen_manifest")
 
         // 场景 1 断言：已确认旧文件移走；目录、后建新文件、以及 inode 已变的同名新文件全部完好保留
@@ -412,7 +417,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             identity: try identity(at: okDir.path),
             isDirectory: true,
             allocatedBytes: 32_768,
-            modifiedAt: nil
+            modifiedAt: nil,
+            frozenEntries: [try snapshot(for: okBlob, bytes: 32_768)]
         )
         let okLarge = LargeFileItem(
             id: okBlob.path,
@@ -492,7 +498,8 @@ final class SpaceReclaimCleanerTests: XCTestCase {
             identity: try identity(at: cacheDir.path),
             isDirectory: true,
             allocatedBytes: 65_536,
-            modifiedAt: nil
+            modifiedAt: nil,
+            frozenEntries: [try snapshot(for: cacheBlob, bytes: 65_536)]
         )
         let nestedLarge = LargeFileItem(
             id: cacheBlob.path,
@@ -561,5 +568,71 @@ final class SpaceReclaimCleanerTests: XCTestCase {
         XCTAssertEqual(report.movedCount, 2)
         XCTAssertEqual(report.failedCount, 0, "去重后不应出现第二次删除报错")
         XCTAssertEqual(report.movedToTrashBytes, 65_536 + 81_920)
+    }
+
+    /// P0-3 回归测试：临时目录取消默认勾选、扫描后新增文件不被带走、普通文件原地修改（大小/时间变化）被精确拦截。
+    func testTempDirNotRecommendedAndLateAddedOrInPlaceModifiedFilesArePreserved() throws {
+        let sandbox = try makeTempDir("SG-ReclaimP03")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fakeHome = sandbox.appendingPathComponent("Home", isDirectory: true)
+        let fakeTemp = sandbox.appendingPathComponent("Temp", isDirectory: true)
+        let workDir = fakeTemp.appendingPathComponent("Work", isDirectory: true)
+        let mockTrash = sandbox.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        let existingBuild = workDir.appendingPathComponent("build.bin")
+        try Data(repeating: 1, count: 2 * 1024 * 1024).write(to: existingBuild)
+
+        let scanner = SpaceReclaimScanner(homeDirectory: fakeHome, temporaryDirectory: fakeTemp)
+        let items = scanner.scanCategorizedReclaimables()
+        let tempWorkItem = try XCTUnwrap(items.first(where: { $0.path == workDir.path }))
+        XCTAssertEqual(tempWorkItem.safety, .reviewRequired, "临时目录绝不允许默认勾选为 safeRecommended")
+
+        // 扫描完成后，在该临时目录中新增一个文件
+        let lateFresh = workDir.appendingPathComponent("new.txt")
+        try Data([2, 3, 4]).write(to: lateFresh)
+
+        // 同时构造一个普通大文件，扫描后原地覆写使其逻辑大小翻倍（inode 不变）
+        let mutableFile = fakeHome.appendingPathComponent("mutable.bin")
+        try Data(repeating: 1, count: 8_192).write(to: mutableFile)
+        var stBefore = stat()
+        XCTAssertEqual(Darwin.lstat(mutableFile.path, &stBefore), 0)
+        let largeItem = LargeFileItem(
+            id: mutableFile.path,
+            name: "mutable.bin",
+            path: mutableFile.path,
+            parentDirectory: fakeHome.path,
+            fileExtension: "bin",
+            identity: try identity(at: mutableFile.path),
+            allocatedBytes: 8_192,
+            logicalBytes: Int64(stBefore.st_size),
+            modifiedAt: Date(timeIntervalSince1970: Double(stBefore.st_mtimespec.tv_sec)),
+            modifiedStamp: FileModificationStamp(
+                seconds: stBefore.st_mtimespec.tv_sec,
+                nanoseconds: stBefore.st_mtimespec.tv_nsec
+            )
+        )
+        let handle = try FileHandle(forWritingTo: mutableFile)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data(repeating: 9, count: 16_384))
+        try handle.close()
+
+        let cleaner = SpaceReclaimCleaner(
+            homeDirectory: fakeHome,
+            trashMover: MockTrashMover(trashDir: mockTrash)
+        )
+        let report = cleaner.remove(
+            reclaimItems: [tempWorkItem],
+            largeFiles: [largeItem],
+            heavyDirectories: []
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: existingBuild.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lateFresh.path), "扫描后新增的临时目录文件绝不能被一起移走")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mutableFile.path), "扫描后原地修改的普通文件绝不能被静默移走")
+        XCTAssertEqual(report.results.last?.message.key, "cleaner.error.file_modified_since_scan")
     }
 }

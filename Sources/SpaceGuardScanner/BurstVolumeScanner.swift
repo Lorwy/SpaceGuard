@@ -47,6 +47,38 @@ public enum IncrementalVolumeScanOutcome: Sendable, Equatable {
     case requiresFullRescan
 }
 
+/// 目录体积测量的截断或非完整停止原因。
+public enum DirectoryMeasurementStopReason: String, Sendable, Equatable, Codable {
+    case depthLimitReached
+    case entryLimitReached
+    case unreadableSubdirectory
+    case enumerationError
+    case cancelled
+}
+
+/// 单次目录物理体积测量结果（明确携带完整度与停止原因，禁止把部分下界误当完整结果）。
+public struct DirectoryMeasurement: Sendable, Equatable {
+    public let allocatedBytes: Int64
+    public let isComplete: Bool
+    public let stopReason: DirectoryMeasurementStopReason?
+    public let visitedEntries: Int
+    public let skippedEntries: Int
+
+    public init(
+        allocatedBytes: Int64,
+        isComplete: Bool,
+        stopReason: DirectoryMeasurementStopReason?,
+        visitedEntries: Int,
+        skippedEntries: Int
+    ) {
+        self.allocatedBytes = allocatedBytes
+        self.isComplete = isComplete
+        self.stopReason = stopReason
+        self.visitedEntries = visitedEntries
+        self.skippedEntries = skippedEntries
+    }
+}
+
 /// 基于 Darwin `getattrlistbulk` + 有界多核并发的高速目录体积扫描器：
 /// - 单次系统调用批量获取目录内全部条目的类型、inode、flags、硬链接数与物理分配大小，消除逐文件 `fstatat` 开销；
 /// - 超过 `maxDepth` 层后不分配任何路径字符串，仅在栈上累加字节并归并至第 `maxDepth` 层祖先目录；
@@ -60,12 +92,6 @@ public enum BurstVolumeScanner {
     private static let maxBranchHardlinks = 8_192
     /// 跨分支硬链接汇总表上限。
     private static let maxMergedHardlinks = 16_384
-
-    /// 在当前扫描线程启用 macOS 磁盘 I/O 降权（`IOPOL_THROTTLE`），礼让前台应用磁盘与 CPU 资源。
-    @inline(__always)
-    private static func applyThrottledDiskIOPolicy() {
-        _ = Darwin.setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
-    }
 
     /// 后台温和限流微让步：根据系统当前负载短暂让出 CPU 时间片，防止扫盘打满整机。
     @inline(__always)
@@ -236,42 +262,41 @@ public enum BurstVolumeScanner {
                 nextIndex += 1
                 group.addTask(priority: .background) {
                     try Task.checkCancellation()
-                    if throttled {
-                        applyThrottledDiskIOPolicy()
-                    }
                     return try autoreleasepool {
-                        try DatalessPolicyGuard.withMaterializationDisabled {
-                            let fd = Darwin.open(item.fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                            guard fd >= 0 else { return nil }
-                            defer { _ = Darwin.close(fd) }
-                            var st = stat()
-                            guard Darwin.fstat(fd, &st) == 0,
-                                  st.st_dev == rootDevice,
-                                  UInt64(st.st_ino) == item.expectedInode,
-                                  (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                                return nil
+                        try DiskIOPolicyGuard.withThrottledDiskIO(enabled: throttled) {
+                            try DatalessPolicyGuard.withMaterializationDisabled {
+                                let fd = Darwin.open(item.fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                                guard fd >= 0 else { return nil }
+                                defer { _ = Darwin.close(fd) }
+                                var st = stat()
+                                guard Darwin.fstat(fd, &st) == 0,
+                                      st.st_dev == rootDevice,
+                                      UInt64(st.st_ino) == item.expectedInode,
+                                      (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                                    return nil
+                                }
+                                let walker = BulkBranchWalker(
+                                    rootDevice: rootDevice,
+                                    rootVolumeID: target.rootIdentity.volumeID,
+                                    maxDepth: depth,
+                                    exclusions: exclusions,
+                                    throttled: throttled,
+                                    minTrackedDirectoryBytes: minTrackedDirectoryBytes,
+                                    progressCounter: totalVisited,
+                                    progressCallback: progress
+                                )
+                                let bytes = try walker.walkDirectory(
+                                    fd: fd,
+                                    relativePath: item.relativePath,
+                                    level: item.level
+                                )
+                                return BranchResult(
+                                    rootRelativePath: item.relativePath,
+                                    branchTotalBytes: bytes,
+                                    directoryBytes: walker.directoryBytes,
+                                    hardlinks: walker.hardlinks
+                                )
                             }
-                            let walker = BulkBranchWalker(
-                                rootDevice: rootDevice,
-                                rootVolumeID: target.rootIdentity.volumeID,
-                                maxDepth: depth,
-                                exclusions: exclusions,
-                                throttled: throttled,
-                                minTrackedDirectoryBytes: minTrackedDirectoryBytes,
-                                progressCounter: totalVisited,
-                                progressCallback: progress
-                            )
-                            let bytes = try walker.walkDirectory(
-                                fd: fd,
-                                relativePath: item.relativePath,
-                                level: item.level
-                            )
-                            return BranchResult(
-                                rootRelativePath: item.relativePath,
-                                branchTotalBytes: bytes,
-                                directoryBytes: walker.directoryBytes,
-                                hardlinks: walker.hardlinks
-                            )
                         }
                     }
                 }
@@ -378,7 +403,10 @@ public enum BurstVolumeScanner {
             return .requiresFullRescan
         }
 
-        // 若某脏分支的父目录尚未出现在旧快照中，向上提升至最近已存在祖先（或一级目录），确保新建父链完整入账
+        // 向上提升脏分支至最近一个自身拥有精确旧总量的祖先（或一级目录）：
+        // 1. 解决新建父链缺失旧基线的问题；
+        // 2. 彻底消除深层小目录（< minTrackedDirectoryBytes）因被裁剪不在 directoryBytes 中，
+        //    重复增量复扫时把旧大小误当 0 而持续虚增父级与卷根总量的漂移缺陷。
         var promoted = Set<String>()
         for raw in dirtyBranches {
             let parts = raw.split(separator: "/", omittingEmptySubsequences: true)
@@ -387,8 +415,12 @@ public enum BurstVolumeScanner {
             guard !parts.isEmpty else { continue }
             var clipped = parts.count > depth ? Array(parts.prefix(depth)) : parts
             while clipped.count > 1 {
+                let candidatePath = clipped.joined(separator: "/")
                 let parentPath = clipped.dropLast().joined(separator: "/")
-                if previous.directoryBytes[parentPath] != nil {
+                if previous.directoryBytes[candidatePath] != nil {
+                    break
+                }
+                if clipped.count <= 2 && minTrackedDirectoryBytes == 0 && previous.directoryBytes[parentPath] != nil {
                     break
                 }
                 clipped.removeLast()
@@ -437,54 +469,53 @@ public enum BurstVolumeScanner {
                 nextIndex += 1
                 group.addTask(priority: .background) {
                     try Task.checkCancellation()
-                    if throttled {
-                        applyThrottledDiskIOPolicy()
-                    }
                     return try autoreleasepool {
-                        try DatalessPolicyGuard.withMaterializationDisabled {
-                            let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
-                            var st = stat()
-                            guard Darwin.lstat(fullPath, &st) == 0 else {
-                                if errno == ENOENT {
+                        try DiskIOPolicyGuard.withThrottledDiskIO(enabled: throttled) {
+                            try DatalessPolicyGuard.withMaterializationDisabled {
+                                let fullPath = target.rootPath == "/" ? "/" + branchPath : target.rootPath + "/" + branchPath
+                                var st = stat()
+                                guard Darwin.lstat(fullPath, &st) == 0 else {
+                                    if errno == ENOENT {
+                                        return .vanished(branchPath: branchPath)
+                                    }
+                                    return .needsFullRescan
+                                }
+                                let kind = st.st_mode & S_IFMT
+                                if kind == S_IFLNK {
                                     return .vanished(branchPath: branchPath)
                                 }
-                                return .needsFullRescan
-                            }
-                            let kind = st.st_mode & S_IFMT
-                            if kind == S_IFLNK {
-                                return .vanished(branchPath: branchPath)
-                            }
-                            guard kind == S_IFDIR else {
-                                // 顶层普通文件发生变更时回退整卷以确保根文件体积精确
-                                return .needsFullRescan
-                            }
-                            guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                                return .vanished(branchPath: branchPath)
-                            }
-                            let fd = Darwin.open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                            guard fd >= 0 else {
-                                if errno == ENOENT { return .vanished(branchPath: branchPath) }
-                                return .needsFullRescan
-                            }
-                            defer { _ = Darwin.close(fd) }
+                                guard kind == S_IFDIR else {
+                                    // 顶层普通文件发生变更时回退整卷以确保根文件体积精确
+                                    return .needsFullRescan
+                                }
+                                guard st.st_dev == rootDevice, (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                                    return .vanished(branchPath: branchPath)
+                                }
+                                let fd = Darwin.open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                                guard fd >= 0 else {
+                                    if errno == ENOENT { return .vanished(branchPath: branchPath) }
+                                    return .needsFullRescan
+                                }
+                                defer { _ = Darwin.close(fd) }
 
-                            let level = 1 + branchPath.utf8.count(where: { $0 == 47 })
-                            let walker = BulkBranchWalker(
-                                rootDevice: rootDevice,
-                                rootVolumeID: target.rootIdentity.volumeID,
-                                maxDepth: depth,
-                                exclusions: exclusions,
-                                throttled: throttled,
-                                minTrackedDirectoryBytes: minTrackedDirectoryBytes,
-                                progressCounter: totalVisited,
-                                progressCallback: progress
-                            )
-                            let branchBytes = try walker.walkDirectory(fd: fd, relativePath: branchPath, level: level)
-                            var updatedSubdirs = walker.directoryBytes
-                            if branchBytes > 0 && (level <= 2 || branchBytes >= minTrackedDirectoryBytes) {
-                                updatedSubdirs[branchPath] = branchBytes
+                                let level = 1 + branchPath.utf8.count(where: { $0 == 47 })
+                                let walker = BulkBranchWalker(
+                                    rootDevice: rootDevice,
+                                    rootVolumeID: target.rootIdentity.volumeID,
+                                    maxDepth: depth,
+                                    exclusions: exclusions,
+                                    throttled: throttled,
+                                    minTrackedDirectoryBytes: minTrackedDirectoryBytes,
+                                    progressCounter: totalVisited,
+                                    progressCallback: progress
+                                )
+                                let branchBytes = try walker.walkDirectory(fd: fd, relativePath: branchPath, level: level)
+                                var updatedSubdirs = walker.directoryBytes
+                                if branchBytes > 0 && (level <= 2 || branchBytes >= minTrackedDirectoryBytes) {
+                                    updatedSubdirs[branchPath] = branchBytes
+                                }
+                                return .rescanned(branchPath: branchPath, totalBytes: branchBytes, subdirs: updatedSubdirs)
                             }
-                            return .rescanned(branchPath: branchPath, totalBytes: branchBytes, subdirs: updatedSubdirs)
                         }
                     }
                 }
@@ -602,84 +633,174 @@ public enum BurstVolumeScanner {
         maxEntries: Int = 60_000,
         throttled: Bool = true
     ) -> Int64? {
-        if throttled {
-            applyThrottledDiskIOPolicy()
-        }
-        return try? DatalessPolicyGuard.withMaterializationDisabled {
-            var rootStat = stat()
-            guard Darwin.lstat(path, &rootStat) == 0 else { return nil }
-            guard (rootStat.st_flags & UInt32(SF_DATALESS)) == 0 else { return nil }
-            let kind = rootStat.st_mode & S_IFMT
-            if kind == S_IFREG {
-                let (bytes, overflow) = Int64(rootStat.st_blocks).multipliedReportingOverflow(by: 512)
-                return overflow || bytes < 0 ? nil : bytes
-            }
-            guard kind == S_IFDIR else { return nil }
+        measureAllocatedBytes(
+            atPath: path,
+            maxDepth: maxDepth,
+            maxEntries: maxEntries,
+            throttled: throttled
+        )?.allocatedBytes
+    }
 
-            let rootFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard rootFD >= 0 else { return nil }
-            defer { _ = Darwin.close(rootFD) }
+    /// 高速测量指定路径的物理分配体积，并如实返回完整度与截断/失败原因（杜绝静默返回下界误作完整值）。
+    public static func measureAllocatedBytes(
+        atPath path: String,
+        maxDepth: Int = 24,
+        maxEntries: Int = 60_000,
+        throttled: Bool = true
+    ) -> DirectoryMeasurement? {
+        DiskIOPolicyGuard.withThrottledDiskIO(enabled: throttled) {
+            try? DatalessPolicyGuard.withMaterializationDisabled {
+                var rootStat = stat()
+                guard Darwin.lstat(path, &rootStat) == 0 else { return nil }
+                guard (rootStat.st_flags & UInt32(SF_DATALESS)) == 0 else { return nil }
+                let kind = rootStat.st_mode & S_IFMT
+                if kind == S_IFREG {
+                    let (bytes, overflow) = Int64(rootStat.st_blocks).multipliedReportingOverflow(by: 512)
+                    guard !overflow, bytes >= 0 else { return nil }
+                    return DirectoryMeasurement(
+                        allocatedBytes: bytes,
+                        isComplete: true,
+                        stopReason: nil,
+                        visitedEntries: 1,
+                        skippedEntries: 0
+                    )
+                }
+                guard kind == S_IFDIR else { return nil }
 
-            let buffer = UnsafeMutableRawBufferPointer.allocate(
-                byteCount: bufferSize,
-                alignment: MemoryLayout<UInt64>.alignment
-            )
-            defer { buffer.deallocate() }
+                let rootFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard rootFD >= 0 else { return nil }
+                defer { _ = Darwin.close(rootFD) }
 
-            var seenHardlinks = Set<UInt64>()
-            var visited = 0
-            var nextYieldAt = 4096
-            var total: Int64 = 0
-            let device = rootStat.st_dev
+                let buffer = UnsafeMutableRawBufferPointer.allocate(
+                    byteCount: bufferSize,
+                    alignment: MemoryLayout<UInt64>.alignment
+                )
+                defer { buffer.deallocate() }
 
-            func walk(fd: Int32, depth: Int) {
-                guard !Task.isCancelled, depth <= maxDepth, visited < maxEntries else { return }
-                var childNames: [(name: String, expectedInode: UInt64)] = []
-                do {
-                    try enumerateBulk(fd: fd, buffer: buffer) { entry in
-                        visited += 1
-                        if throttled && visited >= nextYieldAt {
-                            nextYieldAt = visited + 4096
-                            yieldForGentlePacing(throttled: true)
-                        }
-                        guard entry.device == device,
-                              (entry.flags & UInt32(SF_DATALESS)) == 0 else { return }
-                        if entry.objType == VREG.rawValue {
-                            if entry.linkCount > 1 {
-                                if seenHardlinks.count < maxBranchHardlinks {
-                                    guard seenHardlinks.insert(entry.fileID).inserted else { return }
+                var seenHardlinks = Set<UInt64>()
+                var visited = 0
+                var skipped = 0
+                var nextYieldAt = 4096
+                var total: Int64 = 0
+                var stopReason: DirectoryMeasurementStopReason?
+                let device = rootStat.st_dev
+
+                func recordStop(_ reason: DirectoryMeasurementStopReason) {
+                    if stopReason == nil {
+                        stopReason = reason
+                    }
+                }
+
+                func walk(fd: Int32, depth: Int) {
+                    if Task.isCancelled {
+                        recordStop(.cancelled)
+                        return
+                    }
+                    if visited >= maxEntries {
+                        recordStop(.entryLimitReached)
+                        return
+                    }
+                    var childNames: [(name: String, expectedInode: UInt64)] = []
+                    do {
+                        try enumerateBulk(
+                            fd: fd,
+                            buffer: buffer,
+                            shouldStop: {
+                                if Task.isCancelled {
+                                    recordStop(.cancelled)
+                                    return true
+                                }
+                                if visited >= maxEntries {
+                                    recordStop(.entryLimitReached)
+                                    return true
+                                }
+                                return false
+                            },
+                            onError: { _ in
+                                skipped += 1
+                                recordStop(.enumerationError)
+                            }
+                        ) { entry in
+                            guard visited < maxEntries else {
+                                recordStop(.entryLimitReached)
+                                return
+                            }
+                            visited += 1
+                            if throttled && visited >= nextYieldAt {
+                                nextYieldAt = visited + 4096
+                                yieldForGentlePacing(throttled: true)
+                            }
+                            guard entry.device == device,
+                                  (entry.flags & UInt32(SF_DATALESS)) == 0 else { return }
+                            if entry.objType == VREG.rawValue {
+                                if entry.linkCount > 1 {
+                                    if seenHardlinks.count < maxBranchHardlinks {
+                                        guard seenHardlinks.insert(entry.fileID).inserted else { return }
+                                    }
+                                }
+                                total = saturatingAdd(total, entry.allocSize)
+                            } else if entry.objType == VDIR.rawValue,
+                                      let name = entry.decodeName() {
+                                if depth >= maxDepth {
+                                    skipped += 1
+                                    recordStop(.depthLimitReached)
+                                } else if visited >= maxEntries {
+                                    skipped += 1
+                                    recordStop(.entryLimitReached)
+                                } else {
+                                    childNames.append((name, entry.fileID))
                                 }
                             }
-                            total = saturatingAdd(total, entry.allocSize)
-                        } else if entry.objType == VDIR.rawValue,
-                                  depth < maxDepth,
-                                  visited < maxEntries,
-                                  let name = entry.decodeName() {
-                            childNames.append((name, entry.fileID))
                         }
+                    } catch SpaceGuardError.cancelled {
+                        recordStop(.cancelled)
+                        return
+                    } catch {
+                        skipped += 1
+                        recordStop(.enumerationError)
+                        return
                     }
-                } catch {
-                    return
+
+                    for child in childNames {
+                        if Task.isCancelled {
+                            recordStop(.cancelled)
+                            break
+                        }
+                        if visited >= maxEntries {
+                            recordStop(.entryLimitReached)
+                            break
+                        }
+                        let childFD = Darwin.openat(fd, child.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        guard childFD >= 0 else {
+                            skipped += 1
+                            recordStop(.unreadableSubdirectory)
+                            continue
+                        }
+                        defer { _ = Darwin.close(childFD) }
+                        var st = stat()
+                        guard Darwin.fstat(childFD, &st) == 0 else {
+                            skipped += 1
+                            recordStop(.unreadableSubdirectory)
+                            continue
+                        }
+                        guard st.st_dev == device,
+                              UInt64(st.st_ino) == child.expectedInode,
+                              (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
+                            continue
+                        }
+                        walk(fd: childFD, depth: depth + 1)
+                    }
                 }
 
-                for child in childNames {
-                    guard !Task.isCancelled, visited < maxEntries else { break }
-                    let childFD = Darwin.openat(fd, child.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                    guard childFD >= 0 else { continue }
-                    defer { _ = Darwin.close(childFD) }
-                    var st = stat()
-                    guard Darwin.fstat(childFD, &st) == 0,
-                          st.st_dev == device,
-                          UInt64(st.st_ino) == child.expectedInode,
-                          (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                        continue
-                    }
-                    walk(fd: childFD, depth: depth + 1)
-                }
+                walk(fd: rootFD, depth: 0)
+                return DirectoryMeasurement(
+                    allocatedBytes: total,
+                    isComplete: stopReason == nil,
+                    stopReason: stopReason,
+                    visitedEntries: visited,
+                    skippedEntries: skipped
+                )
             }
-
-            walk(fd: rootFD, depth: 0)
-            return total
         }
     }
 
@@ -693,8 +814,10 @@ public enum BurstVolumeScanner {
         let flags: UInt32
         let fileID: UInt64
         let modSec: Int
+        let modNsec: Int
         let linkCount: UInt32
         let allocSize: Int64
+        let logicalSize: Int64?
 
         func decodeName() -> String? {
             guard nameLen > 0 else { return nil }
@@ -711,6 +834,9 @@ public enum BurstVolumeScanner {
         fd: Int32,
         buffer: UnsafeMutableRawBufferPointer,
         includeModTime: Bool = false,
+        includeLogicalSize: Bool = false,
+        shouldStop: (() -> Bool)? = nil,
+        onError: ((Int32) -> Void)? = nil,
         visitor: (RawBulkEntry) -> Void
     ) throws {
         var attrList = attrlist()
@@ -726,21 +852,27 @@ public enum BurstVolumeScanner {
             common |= attrgroup_t(ATTR_CMN_MODTIME)
         }
         attrList.commonattr = common
-        attrList.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT)
+        var fileAttrs = attrgroup_t(ATTR_FILE_LINKCOUNT)
             | attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        if includeLogicalSize {
+            fileAttrs |= attrgroup_t(ATTR_FILE_DATALENGTH)
+        }
+        attrList.fileattr = fileAttrs
 
         guard let base = buffer.baseAddress else { return }
 
         while true {
             guard !Task.isCancelled else { throw SpaceGuardError.cancelled }
+            if shouldStop?() == true { return }
             errno = 0
             let count = getattrlistbulk(fd, &attrList, base, buffer.count, 0)
             if count < 0 {
                 let code = errno
                 if code == ENOTSUP || code == EINVAL {
-                    enumerateReaddirFallback(fd: fd, visitor: visitor)
+                    enumerateReaddirFallback(fd: fd, shouldStop: shouldStop, visitor: visitor)
                     return
                 }
+                onError?(code)
                 return
             }
             if count == 0 {
@@ -750,6 +882,7 @@ public enum BurstVolumeScanner {
             let rawBuf = UnsafeRawBufferPointer(buffer)
             var offset = 0
             for _ in 0..<Int(count) {
+                if shouldStop?() == true { return }
                 guard offset + MemoryLayout<UInt32>.size <= rawBuf.count else { break }
                 let length = Int(rawBuf.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
                 guard length >= MemoryLayout<UInt32>.size, offset + length <= rawBuf.count else { break }
@@ -801,10 +934,12 @@ public enum BurstVolumeScanner {
         }
 
         var modSec: Int = 0
+        var modNsec: Int = 0
         if (returned.commonattr & attrgroup_t(ATTR_CMN_MODTIME)) != 0 {
             guard cursor + MemoryLayout<timespec>.size <= length else { return }
             let ts = entryPtr.loadUnaligned(fromByteOffset: cursor, as: timespec.self)
             modSec = Int(ts.tv_sec)
+            modNsec = Int(ts.tv_nsec)
             cursor += MemoryLayout<timespec>.size
         }
 
@@ -837,6 +972,7 @@ public enum BurstVolumeScanner {
         }
 
         var allocSize: Int64 = 0
+        var logicalSize: Int64?
         if (returned.fileattr & attrgroup_t(ATTR_FILE_ALLOCSIZE)) != 0 {
             guard cursor + MemoryLayout<Int64>.size <= length else { return }
             allocSize = max(0, entryPtr.loadUnaligned(fromByteOffset: cursor, as: Int64.self))
@@ -851,9 +987,18 @@ public enum BurstVolumeScanner {
                 if Darwin.fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
                     let (bytes, overflow) = Int64(st.st_blocks).multipliedReportingOverflow(by: 512)
                     allocSize = overflow ? 0 : max(0, bytes)
+                    logicalSize = max(0, Int64(st.st_size))
                     linkCount = UInt32(st.st_nlink)
+                    modSec = Int(st.st_mtimespec.tv_sec)
+                    modNsec = Int(st.st_mtimespec.tv_nsec)
                 }
             }
+        }
+
+        if (returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH)) != 0 {
+            guard cursor + MemoryLayout<Int64>.size <= length else { return }
+            logicalSize = max(0, entryPtr.loadUnaligned(fromByteOffset: cursor, as: Int64.self))
+            cursor += MemoryLayout<Int64>.size
         }
 
         visitor(
@@ -865,13 +1010,19 @@ public enum BurstVolumeScanner {
                 flags: flags,
                 fileID: fileID,
                 modSec: modSec,
+                modNsec: modNsec,
                 linkCount: linkCount,
-                allocSize: allocSize
+                allocSize: allocSize,
+                logicalSize: logicalSize
             )
         )
     }
 
-    private static func enumerateReaddirFallback(fd: Int32, visitor: (RawBulkEntry) -> Void) {
+    private static func enumerateReaddirFallback(
+        fd: Int32,
+        shouldStop: (() -> Bool)? = nil,
+        visitor: (RawBulkEntry) -> Void
+    ) {
         let copy = Darwin.dup(fd)
         guard copy >= 0 else { return }
         guard let stream = Darwin.fdopendir(copy) else {
@@ -881,6 +1032,7 @@ public enum BurstVolumeScanner {
         defer { _ = Darwin.closedir(stream) }
 
         while !Task.isCancelled {
+            if shouldStop?() == true { break }
             errno = 0
             guard let entry = Darwin.readdir(stream) else { break }
             let len = Int(entry.pointee.d_namlen)
@@ -907,8 +1059,10 @@ public enum BurstVolumeScanner {
                         flags: st.st_flags,
                         fileID: UInt64(st.st_ino),
                         modSec: Int(st.st_mtimespec.tv_sec),
+                        modNsec: Int(st.st_mtimespec.tv_nsec),
                         linkCount: UInt32(st.st_nlink),
-                        allocSize: overflow ? 0 : max(0, bytes)
+                        allocSize: overflow ? 0 : max(0, bytes),
+                        logicalSize: max(0, Int64(st.st_size))
                     )
                 )
             }

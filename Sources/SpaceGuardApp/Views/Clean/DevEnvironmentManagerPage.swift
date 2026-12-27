@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Observation
+import os
 import SpaceGuardCore
 import SpaceGuardScanner
 import SpaceGuardUninstaller
@@ -11,18 +12,113 @@ import SwiftUI
 struct DevEnvironmentRemover: Sendable {
     let denylist: HardcodedDenylist
     let trashMover: any AppTrashMoving
+    /// Homebrew 子进程单次卸载超时秒数（默认 120 秒，单测可注入更短值验证超时中止）。
+    let subprocessTimeoutSeconds: TimeInterval
+
+    private static let maxCapturedOutputBytes = 64 * 1024
 
     init(
         denylist: HardcodedDenylist = HardcodedDenylist(),
-        trashMover: any AppTrashMoving = SystemAppTrashMover()
+        trashMover: any AppTrashMoving = SystemAppTrashMover(),
+        subprocessTimeoutSeconds: TimeInterval = 120
     ) {
         self.denylist = denylist
         self.trashMover = trashMover
+        self.subprocessTimeoutSeconds = max(0.2, subprocessTimeoutSeconds)
     }
 
     struct Outcome: Sendable, Equatable {
         let succeeded: Bool
         let message: LocalizedMessage
+    }
+
+    /// 并发读取子进程输出尾部（上限 64 KiB）并支持超时与取消终止，彻底消除输出写满管道导致的父子进程死锁。
+    private static func runBoundedSubprocess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) throws -> (exitCode: Int32, timedOut: Bool, cancelled: Bool, outputTail: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        let tailLock = OSAllocatedUnfairLock<Data>(initialState: Data())
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+
+        let readHandle = pipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                try? readHandle.close()
+                readGroup.leave()
+            }
+            while true {
+                let chunk = readHandle.availableData
+                if chunk.isEmpty { break }
+                tailLock.withLock { buffer in
+                    if chunk.count >= maxCapturedOutputBytes {
+                        buffer = Data(chunk.suffix(maxCapturedOutputBytes))
+                    } else {
+                        buffer.append(chunk)
+                        if buffer.count > maxCapturedOutputBytes {
+                            buffer.removeFirst(buffer.count - maxCapturedOutputBytes)
+                        }
+                    }
+                }
+            }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            try? pipe.fileHandleForWriting.close()
+            readGroup.wait()
+            throw error
+        }
+        // 父进程立即关闭写端，确保子进程退出后读端可靠收到 EOF
+        try? pipe.fileHandleForWriting.close()
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var timedOut = false
+        var cancelled = false
+
+        while process.isRunning {
+            if Task.isCancelled {
+                cancelled = true
+                Self.terminateProcessGracefully(process)
+                break
+            }
+            if Date() >= deadline {
+                timedOut = true
+                Self.terminateProcessGracefully(process)
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        process.waitUntilExit()
+        _ = readGroup.wait(timeout: .now() + .seconds(2))
+
+        let tailData = tailLock.withLock { $0 }
+        let outputTail = String(decoding: tailData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, timedOut, cancelled, outputTail)
+    }
+
+    private static func terminateProcessGracefully(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let graceDeadline = Date().addingTimeInterval(0.5)
+        while process.isRunning && Date() < graceDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if process.isRunning {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+        }
     }
 
     /// 移除单个条目：Homebrew 走无 shell 注入的 `Process(executableURL: brew, arguments: ["uninstall", ...])`，独立二进制/目录走废纸篓。
@@ -39,25 +135,35 @@ struct DevEnvironmentRemover: Sendable {
                     )
                 )
             }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: brewExecutable)
-            process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
             do {
-                try process.run()
-                process.waitUntilExit()
-                let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-                let output = String(decoding: outputData, as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if process.terminationStatus == 0 {
+                let result = try Self.runBoundedSubprocess(
+                    executable: brewExecutable,
+                    arguments: arguments,
+                    timeoutSeconds: subprocessTimeoutSeconds
+                )
+                if result.cancelled {
+                    return Outcome(
+                        succeeded: false,
+                        message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
+                    )
+                }
+                if result.timedOut {
+                    return Outcome(
+                        succeeded: false,
+                        message: LocalizedMessage(
+                            key: "dev.error.brew_timeout",
+                            arguments: ["\(Int(subprocessTimeoutSeconds))"],
+                            fallback: "brew 卸载超时（超过 \(Int(subprocessTimeoutSeconds)) 秒），已自动终止子进程"
+                        )
+                    )
+                }
+                if result.exitCode == 0 {
                     return Outcome(
                         succeeded: true,
                         message: LocalizedMessage(key: "dev.success.brew_uninstalled", fallback: "Homebrew 卸载成功")
                     )
                 }
-                if let lastLine = output.split(separator: "\n").last.map(String.init), !lastLine.isEmpty {
+                if let lastLine = result.outputTail.split(separator: "\n").last.map(String.init), !lastLine.isEmpty {
                     return Outcome(
                         succeeded: false,
                         message: LocalizedMessage(
@@ -71,8 +177,8 @@ struct DevEnvironmentRemover: Sendable {
                     succeeded: false,
                     message: LocalizedMessage(
                         key: "dev.error.brew_uninstall_exit_code",
-                        arguments: ["\(process.terminationStatus)"],
-                        fallback: "brew 卸载失败（退出码 \(process.terminationStatus)）"
+                        arguments: ["\(result.exitCode)"],
+                        fallback: "brew 卸载失败（退出码 \(result.exitCode)）"
                     )
                 )
             } catch {

@@ -135,8 +135,70 @@ final class AppUninstallArtifactScannerTests: XCTestCase {
         let foundCategories = Set(result.artifacts.map(\.category))
         XCTAssertEqual(foundCategories, Set(AppUninstallArtifactCategory.allCases))
         XCTAssertTrue(result.artifacts.allSatisfy(\.isSelectable))
-        XCTAssertTrue(result.artifacts.allSatisfy(\.defaultSelected))
+        // P0-1：仅精确 Bundle ID 命中的可再生缓存与日志默认勾选；名称匹配、弱前缀匹配及偏好/应用支持/容器/组容器/启动项均默认不选
+        for artifact in result.artifacts {
+            let isExactBundleCacheOrLog = (artifact.category == .caches || artifact.category == .logs)
+                && (artifact.displayName.lowercased() == bundleID.lowercased()
+                    || artifact.displayName.lowercased() == "\(bundleID.lowercased()).savedstate"
+                    || artifact.displayName.lowercased() == "\(bundleID.lowercased()).binarycookies")
+            if isExactBundleCacheOrLog {
+                XCTAssertTrue(artifact.defaultSelected, "精确 Bundle ID 匹配缓存/日志应默认勾选：\(artifact.path)")
+            } else {
+                XCTAssertFalse(artifact.defaultSelected, "名称匹配或用户数据/配置/容器不应默认勾选：\(artifact.path)")
+            }
+        }
         XCTAssertGreaterThan(result.totalSelectedBytes(selectedArtifactIDs: result.defaultSelectedArtifactIDs), 0)
+    }
+
+    /// P0-1 回归测试：卸载主应用时绝不误把兄弟应用（如 com.example.editor.pro）的数据归给前者，且名称/弱前缀匹配不默认勾选。
+    func testScannerExcludesSiblingInstalledAppDataAndDefaultsOnlyExactCaches() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("Home", isDirectory: true)
+        let apps = root.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
+
+        let (editorApp, editorID) = try makeSyntheticApp(
+            in: apps, folderName: "Example.app", name: "Example", bundleID: "com.example.editor"
+        )
+        let (proApp, proID) = try makeSyntheticApp(
+            in: apps, folderName: "Pro.app", name: "ExamplePro", bundleID: "com.example.editor.pro"
+        )
+
+        let editorExactCache = home.appendingPathComponent("Library/Caches/com.example.editor/cache.bin")
+        let editorPrefixHelperCache = home.appendingPathComponent("Library/Caches/com.example.editor.helper/h.bin")
+        let editorSupport = home.appendingPathComponent("Library/Application Support/com.example.editor/state.db")
+        let proSupport = home.appendingPathComponent("Library/Application Support/com.example.editor.pro/pro.db")
+        let proCache = home.appendingPathComponent("Library/Caches/com.example.editor.pro/pro.cache")
+        for f in [editorExactCache, editorPrefixHelperCache, editorSupport, proSupport, proCache] {
+            try writeFile(at: f)
+        }
+
+        let scanner = AppUninstallArtifactScanner(
+            homeDirectory: home,
+            denylist: HardcodedDenylist(homeDirectory: home.path),
+            groupIDsReader: { _ in [] }
+        )
+        let scan = scanner.scan(
+            appPath: editorApp.path,
+            appIdentity: editorID,
+            bundleID: "com.example.editor",
+            appName: "Example",
+            otherInstalledApps: [(proApp.path, "com.example.editor.pro", proID)]
+        )
+
+        let proSupportDir = home.appendingPathComponent("Library/Application Support/com.example.editor.pro").path
+        let proCacheDir = home.appendingPathComponent("Library/Caches/com.example.editor.pro").path
+        let editorCacheDir = home.appendingPathComponent("Library/Caches/com.example.editor").path
+        let editorHelperDir = home.appendingPathComponent("Library/Caches/com.example.editor.helper").path
+        let editorSupportDir = home.appendingPathComponent("Library/Application Support/com.example.editor").path
+
+        XCTAssertFalse(scan.artifacts.contains { $0.path == proSupportDir }, "兄弟应用 Pro 的 Application Support 绝不能归给主应用")
+        XCTAssertFalse(scan.artifacts.contains { $0.path == proCacheDir }, "兄弟应用 Pro 的 Caches 绝不能归给主应用")
+        XCTAssertTrue(scan.defaultSelectedArtifactIDs.contains(editorCacheDir), "主应用精确匹配的缓存应默认勾选")
+        XCTAssertFalse(scan.defaultSelectedArtifactIDs.contains(editorHelperDir), "仅凭前缀匹配的辅助缓存不应默认勾选")
+        XCTAssertFalse(scan.defaultSelectedArtifactIDs.contains(editorSupportDir), "Application Support 不应默认勾选")
     }
 
     func testScannerProtectsWeChatContainerButAllowsSafeCacheSubdirectory() throws {

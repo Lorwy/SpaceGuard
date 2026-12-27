@@ -16,6 +16,17 @@ public struct FileIdentity: Sendable, Hashable, Codable {
     }
 }
 
+/// 文件高精度修改时间戳（精确记录 POSIX `st_mtimespec` 秒与纳秒，避免 `Date` 浮点精度损失，用于普通文件原地修改复核）。
+public struct FileModificationStamp: Sendable, Hashable, Codable {
+    public let seconds: Int
+    public let nanoseconds: Int
+
+    public init(seconds: Int, nanoseconds: Int) {
+        self.seconds = seconds
+        self.nanoseconds = nanoseconds
+    }
+}
+
 /// 文件系统条目类型枚举（用于扫描记录与 TOCTOU 复核比对）。
 public enum FileEntryType: String, Sendable, Hashable, Codable, CaseIterable {
     /// 普通文件

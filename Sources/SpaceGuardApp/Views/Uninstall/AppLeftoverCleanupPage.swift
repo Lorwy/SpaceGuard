@@ -33,25 +33,65 @@ struct LeftoverRemovalReport: Sendable, Equatable {
     }
 }
 
-/// 残留清理执行器（`lstat` TOCTOU 复核 + `HardcodedDenylist` 护栏 + 移入系统废纸篓，不提供应用内撤销）。
+/// 残留清理执行器（执行前复核最新安装/运行应用 + `lstat` TOCTOU + `HardcodedDenylist` + 移入系统废纸篓，不提供应用内撤销）。
 struct LocalLeftoverCleaner: Sendable {
     let denylist: HardcodedDenylist
     let trashMover: any AppTrashMoving
+    /// 执行前实时检查最新运行或新安装的应用 Bundle ID 集合，防止扫描后重新安装/启动的应用数据被误删。
+    let liveActiveBundleIDsProvider: @Sendable () -> Set<String>
 
     init(
         denylist: HardcodedDenylist = HardcodedDenylist(),
-        trashMover: any AppTrashMoving = SystemAppTrashMover()
+        trashMover: any AppTrashMoving = SystemAppTrashMover(),
+        liveActiveBundleIDsProvider: (@Sendable () -> Set<String>)? = nil
     ) {
         self.denylist = denylist
         self.trashMover = trashMover
+        self.liveActiveBundleIDsProvider = liveActiveBundleIDsProvider ?? {
+            var active = Set<String>()
+            let snapshot = LocalInstalledAppCatalog().scan()
+            for app in snapshot.apps where !app.info.bundleID.isEmpty {
+                active.insert(app.info.bundleID.lowercased())
+            }
+            for running in NSWorkspace.shared.runningApplications {
+                if let bid = running.bundleIdentifier, !bid.isEmpty {
+                    active.insert(bid.lowercased())
+                }
+            }
+            return active
+        }
     }
 
     func remove(items: [LocalLeftoverItem]) -> LeftoverRemovalReport {
         var outcomes: [LeftoverRemovalOutcome] = []
         outcomes.reserveCapacity(items.count)
+        let activeBundleIDs = Set(liveActiveBundleIDsProvider().map { $0.lowercased() })
 
         for item in items {
             if Task.isCancelled { break }
+            let loweredGroup = item.groupKey.lowercased()
+            let loweredName = item.displayName.lowercased()
+            let isNowActive = activeBundleIDs.contains { bid in
+                loweredGroup == bid
+                    || loweredGroup.hasPrefix(bid + ".")
+                    || loweredName == bid
+                    || loweredName.hasPrefix(bid + ".")
+            }
+            if isNowActive {
+                outcomes.append(LeftoverRemovalOutcome(
+                    id: item.id,
+                    path: item.path,
+                    displayName: item.displayName,
+                    bytes: item.allocatedBytes,
+                    succeeded: false,
+                    message: LocalizedMessage(
+                        key: "leftovers.error.app_now_active",
+                        fallback: "检测到对应应用已重新安装或正在运行，已跳过清理"
+                    )
+                ))
+                continue
+            }
+
             let verification = SafeTrashPathVerifier.verify(
                 path: item.path,
                 expectedIdentity: item.identity,
@@ -431,6 +471,28 @@ struct AppLeftoverCleanupPage: View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
             controlsBar
+
+            if (controller.phase == .ready || controller.phase == .confirming),
+               let result = controller.scanResult,
+               result.hasIncompleteAppCoverage {
+                FreshCard(padding: 10, cornerRadius: 11, tint: SpaceGuardTheme.warmAmber) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(localization.text("leftovers.coverage.incomplete_title"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SpaceGuardTheme.warmAmber)
+                            Text(verbatim: result.coverageIssues.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
 
             if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)

@@ -172,6 +172,115 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: swappedURL.path))
     }
 
+    /// P0-4 回归测试：清理残留前若检测到对应应用已重新安装或正在运行，必须立即阻断跳过。
+    func testLeftoverCleanerReverifiesNewlyActiveOrReinstalledAppBeforeMoving() throws {
+        let rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-LeftoverActiveCheck-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+
+        let trashURL = rootURL.appendingPathComponent("MockTrash", isDirectory: true)
+        let cacheDir = rootURL.appendingPathComponent("Library/Caches/com.example.revived", isDirectory: true)
+        try FileManager.default.createDirectory(at: trashURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let item = LocalLeftoverItem(
+            path: cacheDir.path,
+            displayName: "com.example.revived",
+            locationLabel: "Caches",
+            groupKey: "com.example.revived",
+            groupDisplayName: "Revived",
+            isDirectory: true,
+            identity: try readIdentity(of: cacheDir.path),
+            allocatedBytes: 4096,
+            modifiedAt: Date(),
+            confidence: .high,
+            reason: "test",
+            foundMatchingAppInTrash: false
+        )
+
+        let cleaner = LocalLeftoverCleaner(
+            denylist: HardcodedDenylist(homeDirectory: rootURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: trashURL),
+            liveActiveBundleIDsProvider: { ["com.example.revived"] }
+        )
+        let report = cleaner.remove(items: [item])
+        XCTAssertEqual(report.movedCount, 0)
+        XCTAssertEqual(report.failedCount, 1)
+        XCTAssertEqual(report.results.first?.message.key, "leftovers.error.app_now_active")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheDir.path))
+    }
+
+    /// P1-7 回归测试：子进程持续输出超过 256 KiB（远超管道 64 KB 缓冲区）时并发排空不死锁；超长阻塞按超时终止。
+    func testDevEnvironmentRemoverHandlesLargeSubprocessOutputWithoutDeadlockAndEnforcesTimeout() throws {
+        let rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-BrewPipeTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+
+        let noisyScript = rootURL.appendingPathComponent("noisy-brew.sh")
+        // 写出超过 256 KiB 的混合 stdout/stderr 输出，若父进程先 waitUntilExit 再读将必然死锁
+        try """
+        #!/bin/sh
+        /usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' 'x'
+        echo "done-ok" >&2
+        """.write(to: noisyScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: noisyScript.path)
+
+        let hangingScript = rootURL.appendingPathComponent("hang-brew.sh")
+        try """
+        #!/bin/sh
+        /bin/sleep 10
+        """.write(to: hangingScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangingScript.path)
+
+        let noisyRemover = DevEnvironmentRemover(
+            denylist: HardcodedDenylist(homeDirectory: rootURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: rootURL.appendingPathComponent("Trash")),
+            subprocessTimeoutSeconds: 5.0
+        )
+        let hangRemover = DevEnvironmentRemover(
+            denylist: HardcodedDenylist(homeDirectory: rootURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: rootURL.appendingPathComponent("Trash")),
+            subprocessTimeoutSeconds: 0.5
+        )
+
+        let noisyItem = DevEnvironmentItem(
+            id: "brew:noisy",
+            name: "noisy",
+            version: "1.0",
+            category: .homebrew,
+            sourceBadge: "Homebrew",
+            path: noisyScript.path,
+            resolvedPath: nil,
+            identity: nil,
+            isDirectory: false,
+            allocatedBytes: 0,
+            description: "large output probe",
+            removalKind: .homebrewCommand(brewExecutable: noisyScript.path, arguments: [], displayCommand: "noisy")
+        )
+        let noisyOutcome = noisyRemover.remove(noisyItem)
+        XCTAssertTrue(noisyOutcome.succeeded, "超过管道缓冲区的大输出子进程必须并发读取正常退出而不死锁")
+
+        let hangItem = DevEnvironmentItem(
+            id: "brew:hang",
+            name: "hang",
+            version: "1.0",
+            category: .homebrew,
+            sourceBadge: "Homebrew",
+            path: hangingScript.path,
+            resolvedPath: nil,
+            identity: nil,
+            isDirectory: false,
+            allocatedBytes: 0,
+            description: "timeout probe",
+            removalKind: .homebrewCommand(brewExecutable: hangingScript.path, arguments: [], displayCommand: "hang")
+        )
+        let hangOutcome = hangRemover.remove(hangItem)
+        XCTAssertFalse(hangOutcome.succeeded)
+        XCTAssertEqual(hangOutcome.message.key, "dev.error.brew_timeout")
+    }
+
     private func readIdentity(of path: String) throws -> FileIdentity {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0 else {

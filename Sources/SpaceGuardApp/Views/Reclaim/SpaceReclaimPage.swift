@@ -103,7 +103,8 @@ final class SpaceReclaimController {
         collapsedCategories = Set(saved.collapsedCategories)
         scanResult = saved.scanResult
         visitedEntries = saved.scanResult.visitedEntries
-        selectedReclaimIDs = saved.scanResult.defaultSelectedReclaimIDs
+        // 历史落盘快照仅供展示，不自动预选任何推荐项，防止用户未重新确认就执行旧快照清理
+        selectedReclaimIDs.removeAll()
         selectedLargeFileIDs.removeAll()
         selectedHeavyDirIDs.removeAll()
         phase = .ready
@@ -267,24 +268,84 @@ final class SpaceReclaimController {
             }
             guard let self, self.generation == token else { return }
             self.report = executionReport
-            let succeededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
+            let completelySucceededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
+            let partialMovedByID: [String: Set<FileIdentity>] = Dictionary(
+                uniqueKeysWithValues: executionReport.results.compactMap { outcome in
+                    outcome.isPartialSuccess ? (outcome.id, outcome.movedFileIdentities) : nil
+                }
+            )
             let actuallyRemovedLargeFileIDs: Set<String> = {
-                guard let current = self.scanResult else { return succeededIDs }
+                guard let current = self.scanResult else { return completelySucceededIDs }
                 return Set(
                     current.largeFiles
                         .filter { executionReport.didRemove(largeFile: $0, denylist: cleaner.denylist) }
                         .map(\.id)
                 )
             }()
-            self.selectedReclaimIDs.subtract(succeededIDs)
+            self.selectedReclaimIDs.subtract(completelySucceededIDs)
             self.selectedLargeFileIDs.subtract(actuallyRemovedLargeFileIDs)
-            self.selectedHeavyDirIDs.subtract(succeededIDs)
+            self.selectedHeavyDirIDs.subtract(completelySucceededIDs)
 
             if let current = self.scanResult {
+                let updatedReclaimItems: [ReclaimCandidateItem] = current.reclaimItems.compactMap { item in
+                    if completelySucceededIDs.contains(item.id) { return nil }
+                    guard let movedIDs = partialMovedByID[item.id], let frozen = item.frozenEntries else {
+                        return item
+                    }
+                    let remainingFrozen = frozen.filter { !movedIDs.contains($0.identity) }
+                    let remainingBytes = remainingFrozen.reduce(Int64(0)) { sum, entry in
+                        let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
+                        return overflow ? Int64.max : next
+                    }
+                    return ReclaimCandidateItem(
+                        id: item.id,
+                        category: item.category,
+                        safety: item.safety,
+                        displayName: item.displayName,
+                        displayNameMessage: item.displayNameMessage,
+                        path: item.path,
+                        reason: item.reason,
+                        reasonMessage: item.reasonMessage,
+                        identity: item.identity,
+                        isDirectory: item.isDirectory,
+                        allocatedBytes: remainingBytes,
+                        logicalBytes: item.logicalBytes,
+                        modifiedAt: item.modifiedAt,
+                        modifiedStamp: item.modifiedStamp,
+                        frozenEntries: remainingFrozen,
+                        isMeasurementComplete: item.isMeasurementComplete,
+                        measurementStopReason: item.measurementStopReason
+                    )
+                }
+
+                let updatedHeavyDirs: [FileHeavyDirectoryItem] = current.heavyDirectories.compactMap { dir in
+                    if completelySucceededIDs.contains(dir.id) { return nil }
+                    guard let movedIDs = partialMovedByID[dir.id] else { return dir }
+                    let remainingDirect = dir.directFiles.filter { !movedIDs.contains($0.identity) }
+                    let remainingBytes = remainingDirect.reduce(Int64(0)) { sum, entry in
+                        let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
+                        return overflow ? Int64.max : next
+                    }
+                    return FileHeavyDirectoryItem(
+                        id: dir.id,
+                        name: dir.name,
+                        path: dir.path,
+                        identity: dir.identity,
+                        directFileBytes: remainingBytes,
+                        directFileCount: remainingDirect.count,
+                        subdirectoryCount: dir.subdirectoryCount,
+                        totalSubtreeBytes: max(remainingBytes, dir.totalSubtreeBytes - (dir.frozenDirectFileBytes - remainingBytes)),
+                        directFileRatio: dir.directFileRatio,
+                        modifiedAt: dir.modifiedAt,
+                        directFiles: remainingDirect,
+                        directFilesTruncated: dir.directFilesTruncated
+                    )
+                }
+
                 self.scanResult = SpaceReclaimScanResult(
-                    reclaimItems: current.reclaimItems.filter { !succeededIDs.contains($0.id) },
+                    reclaimItems: updatedReclaimItems,
                     largeFiles: current.largeFiles.filter { !actuallyRemovedLargeFileIDs.contains($0.id) },
-                    heavyDirectories: current.heavyDirectories.filter { !succeededIDs.contains($0.id) },
+                    heavyDirectories: updatedHeavyDirs,
                     scannedRootPath: current.scannedRootPath,
                     thresholdBytes: current.thresholdBytes,
                     visitedEntries: current.visitedEntries,
@@ -729,7 +790,7 @@ struct SpaceReclaimPage: View {
         if result.skippedDirectoryCount > 0 {
             segments.append(localization.text("reclaim.coverage.skipped_dirs", "\(result.skippedDirectoryCount)"))
         }
-        if result.hasTruncatedHeavyDirectories {
+        if result.hasTruncatedHeavyDirectories || result.hasIncompleteCategoryMeasurements {
             segments.append(localization.text("reclaim.coverage.heavy_dirs_capped"))
         }
         // 仅当存在权限受限目录时使用琥珀色提醒；纯性能/安全分批保护使用柔和信息提示，避免让用户误以为发生异常。
@@ -905,7 +966,7 @@ struct SpaceReclaimPage: View {
                                             : SpaceGuardTheme.warmAmber
                                     )
                                     Spacer()
-                                    Text(verbatim: ByteFormatters.formatBytes(item.allocatedBytes))
+                                    Text(verbatim: (item.isMeasurementComplete ? "" : "≥ ") + ByteFormatters.formatBytes(item.allocatedBytes))
                                         .font(.caption.monospacedDigit().weight(.semibold))
                                         .foregroundStyle(.primary)
                                 }
@@ -1183,18 +1244,31 @@ struct SpaceReclaimPage: View {
                 FreshCard(
                     padding: 16,
                     cornerRadius: 14,
-                    tint: report.failedCount == 0 ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
+                    tint: report.isAllSucceeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
                 ) {
                     HStack(spacing: 12) {
                         FreshIconBadge(
-                            systemName: report.failedCount == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                            color: report.failedCount == 0 ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber,
+                            systemName: report.isAllSucceeded ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                            color: report.isAllSucceeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber,
                             size: 40,
                             iconSize: 20
                         )
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
+                            if report.isAllSucceeded {
+                                Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
+                                    .font(.headline)
+                            } else {
+                                Text(
+                                    localization.text(
+                                        "reclaim.report.summary_partial",
+                                        "\(report.movedCount)",
+                                        "\(report.partialCount)",
+                                        "\(report.failedCount + report.cancelledCount)",
+                                        ByteFormatters.formatBytes(report.cleanedBytes)
+                                    )
+                                )
                                 .font(.headline)
+                            }
                             Text(localization.text("reclaim.report.empty_trash_hint"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -1210,9 +1284,17 @@ struct SpaceReclaimPage: View {
                 FreshCard(padding: 12, cornerRadius: 13) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(report.results) { outcome in
+                            let (icon, color): (String, Color) = {
+                                switch outcome.status {
+                                case .succeeded: return ("checkmark.circle.fill", SpaceGuardTheme.healthyGreen)
+                                case .partialSuccess: return ("exclamationmark.circle.fill", SpaceGuardTheme.warmAmber)
+                                case .cancelled: return ("minus.circle.fill", .secondary)
+                                case .failed: return ("xmark.circle.fill", SpaceGuardTheme.alertCoral)
+                                }
+                            }()
                             HStack(spacing: 8) {
-                                Image(systemName: outcome.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundStyle(outcome.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.alertCoral)
+                                Image(systemName: icon)
+                                    .foregroundStyle(color)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(verbatim: localization.resolve(outcome.displayNameMessage))
                                         .font(.callout.weight(.medium))

@@ -273,7 +273,7 @@ final class LocalStatePersistenceTests: XCTestCase {
         XCTAssertEqual(controller.thresholdPreset, .mb500)
         XCTAssertEqual(controller.customLargeScanRoot?.path, dir.path)
         XCTAssertEqual(controller.collapsedCategories, [.appLogs])
-        XCTAssertEqual(controller.selectedReclaimIDs, ["cache-1"])
+        XCTAssertTrue(controller.selectedReclaimIDs.isEmpty, "恢复的旧落盘快照仅供展示，不应自动预选任何推荐项")
         XCTAssertEqual(controller.scanResult?.heavyDirectories.first?.directFiles.count, 1)
     }
 }
