@@ -21,7 +21,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from package_release import parse_release_version
+from package_release import parse_release_version, sha256_file
 
 SHA40_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 SHA256_LINE_PATTERN = re.compile(r"^([0-9a-f]{64})\s+\*?(.+?)\s*$")
@@ -150,6 +150,87 @@ def verify_channel_policy(build_info: dict[str, str], *, require_notarized: bool
     return channel, release_title
 
 
+def _require_regular_file(path: Path, label: str) -> None:
+    """确认路径存在、非符号链接且为普通文件。"""
+    if path.is_symlink():
+        raise ValueError(f"安全门禁拦截：{label} 不能是符号链接（{path.name}）。")
+    if not path.is_file():
+        raise ValueError(f"缺少待发布{label}：{path}")
+
+
+def verify_release_artifacts(
+    release_dir: Path,
+    *,
+    expected_tag: str,
+    expected_commit: str,
+) -> tuple[dict[str, str], dict[str, str], list[Path]]:
+    """发布前强制核验全部构建元数据与待上传资产的真实 SHA-256 哈希。
+
+    校验内容：
+    1. `build-info.txt`、`SHA256SUMS.txt`、`RELEASE_NOTES.md` 均为普通非符号链接文件；
+    2. `build-info.txt` 中 `COMMIT`、`TAG`、`VERSION` 与目标发布完全一致；
+    3. `SHA256SUMS.txt` 内所有文件名均为安全单段基名，无路径穿越与符号链接；
+    4. 重新计算每个本地待上传资产的真实 SHA-256，与 `SHA256SUMS.txt` 逐字节一致。
+    """
+    parsed_ver = parse_release_version(expected_tag)
+    normalized_commit = expected_commit.strip().lower()
+    if not SHA40_PATTERN.match(normalized_commit):
+        raise ValueError(f"目标发布提交 SHA 非法：'{expected_commit}'")
+
+    out_dir = release_dir.resolve()
+    build_info_path = out_dir / "build-info.txt"
+    checksums_path = out_dir / "SHA256SUMS.txt"
+    notes_path = out_dir / "RELEASE_NOTES.md"
+
+    _require_regular_file(build_info_path, "构建元数据 build-info.txt")
+    _require_regular_file(checksums_path, "校验清单 SHA256SUMS.txt")
+    _require_regular_file(notes_path, "发布说明 RELEASE_NOTES.md")
+    if notes_path.stat().st_size == 0:
+        raise ValueError("RELEASE_NOTES.md 内容为空，拒绝发布。")
+
+    build_info = parse_build_info(build_info_path.read_text(encoding="utf-8"))
+    built_commit = build_info.get("COMMIT", "").strip().lower()
+    if built_commit != normalized_commit:
+        raise ValueError(
+            f"制品构建提交 ({built_commit}) 与目标发布提交 ({normalized_commit}) 不一致，拒绝发布。"
+        )
+    built_tag = build_info.get("TAG", "").strip()
+    if built_tag != parsed_ver.tag:
+        raise ValueError(
+            f"制品构建标签 ({built_tag}) 与目标发布标签 ({parsed_ver.tag}) 不一致，拒绝发布。"
+        )
+    built_version = build_info.get("VERSION", "").strip()
+    if built_version and built_version != parsed_ver.display:
+        raise ValueError(
+            f"制品版本号 ({built_version}) 与目标版本号 ({parsed_ver.display}) 不一致，拒绝发布。"
+        )
+
+    declared_checksums = parse_sha256sums(checksums_path.read_text(encoding="utf-8"))
+    verified_checksums: dict[str, str] = {}
+    asset_paths: list[Path] = []
+    for filename, declared_digest in declared_checksums.items():
+        if Path(filename).name != filename or "/" in filename or "\\" in filename or filename in {".", ".."}:
+            raise ValueError(f"安全门禁拦截：SHA256SUMS.txt 包含非法路径文件名 '{filename}'。")
+        asset_path = out_dir / filename
+        _require_regular_file(asset_path, f"发行资产 {filename}")
+        if asset_path.resolve().parent != out_dir:
+            raise ValueError(f"安全门禁拦截：发行资产路径逃逸出构建目录 '{filename}'。")
+        if asset_path.stat().st_size == 0:
+            raise ValueError(f"发行资产为空文件，拒绝发布：{filename}")
+
+        actual_digest = sha256_file(asset_path)
+        if actual_digest != declared_digest:
+            raise ValueError(
+                f"发布前真实文件哈希校验失败：{filename} 实际 SHA-256 为 {actual_digest}，"
+                f"与 SHA256SUMS.txt 声明值 {declared_digest} 不一致，拒绝发布。"
+            )
+        verified_checksums[filename] = actual_digest
+        asset_paths.append(asset_path)
+
+    asset_paths.append(checksums_path)
+    return build_info, verified_checksums, asset_paths
+
+
 def decide_release_publish(
     *,
     tag: str,
@@ -159,6 +240,7 @@ def decide_release_publish(
     local_checksums: dict[str, str],
     remote_asset_names: set[str] | None = None,
     remote_checksums_text: str | None = None,
+    remote_asset_digests: dict[str, str] | None = None,
 ) -> PublishDecision:
     """不可变制品发布决策：拒绝不同内容覆盖已存在 Release，仅相同制品幂等跳过。"""
     verify_tag_commit_match(
@@ -187,6 +269,17 @@ def decide_release_publish(
             f"不可变发布门禁拦截：Release {tag} 已存在且制品或校验和与本次构建不一致，拒绝覆盖已发布版本；"
             "请递增语义化版本号后重新发布。"
         )
+
+    if remote_asset_digests:
+        for filename, local_digest in local_checksums.items():
+            raw_remote = remote_asset_digests.get(filename, "").strip().lower()
+            if raw_remote:
+                normalized_remote = raw_remote.removeprefix("sha256:")
+                if normalized_remote != local_digest:
+                    raise ValueError(
+                        f"不可变发布门禁拦截：远端已发布资产 {filename} 真实摘要 ({normalized_remote}) "
+                        f"与本地构建摘要 ({local_digest}) 不一致，拒绝跳过或覆盖。"
+                    )
 
     return PublishDecision(
         action="skip_identical",
@@ -270,23 +363,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
     out_dir = Path(args.release_dir).resolve()
     repo_root = Path(args.repo).resolve()
 
-    build_info = parse_build_info((out_dir / "build-info.txt").read_text(encoding="utf-8"))
-    built_commit = build_info.get("COMMIT", "").strip()
-    if built_commit.lower() != build_sha.lower():
-        raise ValueError(
-            f"制品构建提交 ({built_commit}) 与目标发布提交 ({build_sha}) 不一致，拒绝发布。"
-        )
+    build_info, local_checksums, asset_paths = verify_release_artifacts(
+        out_dir,
+        expected_tag=tag,
+        expected_commit=build_sha,
+    )
 
     require_notarized = parse_bool_env(args.require_notarized, default=False)
     channel, release_title = verify_channel_policy(build_info, require_notarized=require_notarized)
-
-    checksums_path = out_dir / "SHA256SUMS.txt"
     notes_path = out_dir / "RELEASE_NOTES.md"
-    local_checksums = parse_sha256sums(checksums_path.read_text(encoding="utf-8"))
-    asset_paths = [out_dir / name for name in local_checksums.keys()] + [checksums_path]
-    for path in asset_paths:
-        if not path.is_file():
-            raise ValueError(f"缺少待发布资产文件：{path}")
 
     remote_tag_commit = resolve_remote_tag_commit(repo_root, tag)
 
@@ -300,10 +385,16 @@ def cmd_publish(args: argparse.Namespace) -> int:
     release_exists = view_proc.returncode == 0
     remote_asset_names: set[str] | None = None
     remote_checksums_text: str | None = None
+    remote_asset_digests: dict[str, str] = {}
 
     if release_exists:
         release_meta = json.loads(view_proc.stdout)
-        remote_asset_names = {asset["name"] for asset in release_meta.get("assets", [])}
+        assets_list = release_meta.get("assets", [])
+        remote_asset_names = {asset["name"] for asset in assets_list}
+        for asset in assets_list:
+            digest = asset.get("digest")
+            if isinstance(digest, str) and digest:
+                remote_asset_digests[asset["name"]] = digest
         if "SHA256SUMS.txt" in remote_asset_names:
             with tempfile.TemporaryDirectory(prefix="sg-remote-sums-") as tmp_dir:
                 dl_proc = subprocess.run(
@@ -326,6 +417,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         local_checksums=local_checksums,
         remote_asset_names=remote_asset_names,
         remote_checksums_text=remote_checksums_text,
+        remote_asset_digests=remote_asset_digests,
     )
     print(f"[release-guard] {decision.reason} (channel={channel})")
     if decision.action == "skip_identical":
