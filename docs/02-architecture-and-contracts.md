@@ -29,7 +29,7 @@ SpaceGuard/
 │   ├── acceptance_resource_probe.swift         # 无 GUI 离线资源包中英文零缺失探针
 │   ├── check_duplication.sh                    # jscpd 跨语言代码重复率棘轮门禁
 │   └── release/                                # package_release.py / release_guard.py 及对应 Python 离线回归单测
-├── .github/workflows/                          # ci.yml (Swift 6 + actionlint) 与 release.yml (自动构建与不可变发版)
+├── .github/workflows/                          # ci.yml (Swift 6 + actionlint，自 #509 起合入 main) 与 release.yml (自动构建与不可变发版)
 └── docs/                                       # 工程文档与中英文界面截图资产
 ```
 
@@ -117,12 +117,15 @@ SpaceGuard/
 
 ## 5. 本地状态持久化契约（`LocalStatePersistence`）
 
-- **落盘位置**：`~/Library/Application Support/SpaceGuard/State/`（目录权限 `0700`，文件权限 `0600`），并已在 `BurstVolumeScanner.collectPrivateExclusions` 中排除，避免自身落盘触发暴增雷达。
-- **格式与原子性**：
+- **落盘位置**：`~/Library/Application Support/SpaceGuard/State/`（新建目录时设为 `0700`、新写入文件设为 `0600`；不强行重写已存在目录权限），并已在 `BurstVolumeScanner.collectPrivateExclusions` 中排除，避免自身落盘触发暴增雷达。
+- **保存范围与历史边界**：
+  - 暴增雷达仅保留**原始基线快照、最新一次快照、已确认低水位字典与最近最多 100 条告警记录**，并非全量时间序列历史；
+  - 空间释放仅保留**最近一次扫描快照供打开页面时快速查看历史结果**，旧快照条目在执行实际清理前需重新核对或重新扫描确认。
+- **格式与原子替换尝试**：
   - 使用 Apple 原生 `Codable` + `JSONEncoder` + **LZFSE 压缩**（无第三方库），独立存放 `burst-radar-state.v1.lzfse` 与 `space-reclaim-state.v1.lzfse`。
-  - 写入统一在后台串行队列（`.utility`）通过 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` + `fsync` + `rename` 原子替换；应用退出（`applicationShouldTerminate`）前执行同步刷盘。
-  - 读取时校验 `schemaVersion`、拒绝符号链接与非普通文件、限制文件大小上限（压缩包 ≤ 16 MB、解压后 ≤ 64 MB），文件损坏静默降级返回 `nil`。
-- **测试隔离**：检测到 `XCTestConfigurationFilePath` 时自动回退到无副作用的内存替身，绝不污染真实用户目录。
+  - 写入在后台串行队列（`.utility`）通过 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` 写临时文件并调用 `fsync`（未断言其返回值）与 `rename` 尝试原子替换；应用退出（`applicationShouldTerminate`）前同步落盘。
+  - 读取时拒绝符号链接与非普通文件，在读取前限制压缩文件 ≤ 16 MiB、解压后执行 ≤ 64 MiB 大小检查并校验 `schemaVersion`；文件损坏时静默降级返回 `nil`。
+- **测试目录隔离说明**：`LocalStatePersistence` 默认通过 `XCTestConfigurationFilePath` 环境变量切换为内存替身，但 SwiftPM `swift test` 未必设置该变量；需要确保零副作用不写入宿主用户目录时，请使用隔离 `HOME` 与 `CFFIXED_USER_HOME` 运行测试（详见 [03-features-and-release-guide.md](./03-features-and-release-guide.md)）。
 - **偏好持久化**：语言偏好、浅色/深色外观、暴增雷达层级与阈值、残留忽略名单分别托管于独立可注入协议的 `UserDefaults` 存储。
 
 ---

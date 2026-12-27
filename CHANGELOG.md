@@ -7,13 +7,13 @@ All notable changes to **SpaceGuard** are documented in this file.
 ### What's New / 更新内容
 
 - **Local State Persistence Across Restarts (本地状态 LZFSE 原子落盘与跨重启恢复)** (#508)
-  - **Burst Radar (暴增雷达)**: Persists baseline snapshot, latest snapshot, **Known / Deleted** low-water acknowledgments, alert history, and monitoring state in `~/Library/Application Support/SpaceGuard/State/` using native LZFSE compression and atomic `0600` POSIX writes. Restarting keeps the original baseline intact and resumes delta tracking; added a permanent **Rebuild Baseline (重建基线)** button in the Burst Radar control bar.
-  - **Space Reclaim (空间释放)**: Persists the latest scan snapshot (including scan timestamp, frozen direct-file safety manifests, threshold preset, and collapsed category states) so reopening SpaceGuard restores results immediately without forcing a rescan.
+  - **Burst Radar (暴增雷达)**: Attempts atomic `0600` LZFSE persistence of baseline snapshot, latest snapshot, **Known / Deleted** low-water acknowledgments, up to 100 recent alerts, and monitoring state in `~/Library/Application Support/SpaceGuard/State/`. Restarting keeps the original baseline intact and resumes delta tracking; added a permanent **Rebuild Baseline (重建基线)** button in the Burst Radar control bar.
+  - **Space Reclaim (空间释放)**: Persists the latest scan snapshot (including scan timestamp, frozen direct-file manifests, threshold preset, and collapsed category states) so reopening SpaceGuard restores the historical scan view for quick review (re-verify or rescan before cleaning).
   - Excludes `~/Library/Application Support/SpaceGuard` from Burst Radar scanning so SpaceGuard's own state writes never trigger false alerts.
 - **Sidebar Brand Layout Fix (侧栏默认与最小宽度优化，防止品牌标题换行)** (#506)
   - Widened the sidebar column (`min: 216, ideal: 224, max: 260`) and locked the `SpaceGuard` brand header and `1.0` badge to single-line layout.
 - **Calmer Space Reclaim Coverage Notice (空间释放扫描边界提示温和化优化)** (#507)
-  - Switched non-permission scan safety caps (450k item cap / 4,096 direct-file batch cap) from an amber warning triangle to a calm info banner (`info.circle.fill`) with clear bilingual copy reassuring users that listed items remain safe to clean as usual.
+  - Switched non-permission scan safety caps (450k item cap / 4,096 direct-file batch cap) from an amber warning triangle to a calm info banner (`info.circle.fill`) explaining the scan boundary caps and reminding users to review listed items before cleaning.
 
 ## [v1.0.0] - 2026-12-27
 

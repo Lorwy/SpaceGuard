@@ -1,6 +1,8 @@
 # SpaceGuard — 当前功能现状、测试矩阵与构建发版指南
 
-> **对应版本**：`v1.0.1`（及当前 `main` 主线）
+> **对应基线**：`main` 主线（含 `v1.0.1` 标签 `b824d06` 及后续合入 `main` 的 #509 发布门禁加固）
+>
+> **版本区分说明**：`v1.0.1` 已发布标签（`b824d06`）对应基础版发版流程（不含 `actionlint` 门禁与发布前真实文件 SHA-256 逐字节校验）；下述 `ci.yml` `actionlint` 校验、`release.yml` step 级 `runner.temp` 修复与 `release_guard.py` 真实文件哈希/完整资产集门禁均由后续合入 `main` 的 **#509** 引入，将在下一发行版生效。
 >
 > **适用读者**：开源用户、代码审查者与参与功能迭代的贡献者。
 
@@ -13,8 +15,8 @@ SpaceGuard 主窗口（最小与默认尺寸 `1180×700`，适配 13 寸 MacBook
 | 模块 | 页面 / 入口 | 当前已实现的核心能力 |
 | :--- | :--- | :--- |
 | **空间总览** | `OverviewPage` | 启动盘容量与可用空间进度条、暴增雷达实时摘要、完全磁盘访问权限状态与一键引导、浅色/深色主题切换与设置入口。 |
-| **暴增雷达** | `BurstRadarView` + `BurstRadarMonitorSession` | 根目录下沉最多 N 层（默认 5 层，可在设置页调整 1–8 层）实时增长监控；可调暴增阈值（默认 100 MB）；最深根因去重；单目录「已知 / 已删」低水位标记；Mach CPU/热节流错峰；**跨重启 LZFSE 原子落盘保留基线、标记与告警历史**；支持退出前监控自动续监与控制栏一键「重建基线」。 |
-| **空间释放** | `SpaceReclaimPage` + `SpaceReclaimController` | 顶部 3 张概览卡一体切换视图；6 大可折叠分类（构建与包缓存、应用缓存、临时目录、应用日志、崩溃报告、下载安装包）、单一大文件与直属文件密集大目录；切页保留扫描状态且后台跑完自动回收临时堆页；**跨重启秒恢复上次扫描结果与时间**；跨标签勾选去重、冻结直属文件清单清理与温和覆盖边界提示。 |
+| **暴增雷达** | `BurstRadarView` + `BurstRadarMonitorSession` | 根目录下沉最多 N 层（默认 5 层，可在设置页调整 1–8 层）实时增长监控；可调暴增阈值（默认 100 MB）；最深根因去重；单目录「已知 / 已删」低水位标记；Mach CPU/热节流错峰；**通过 LZFSE 尝试原子落盘保留原始基线、最新快照、已确认标记与最近最多 100 条告警记录**；支持退出前监控自动续监与控制栏一键「重建基线」。 |
+| **空间释放** | `SpaceReclaimPage` + `SpaceReclaimController` | 顶部 3 张概览卡一体切换视图；6 大可折叠分类（构建与包缓存、应用缓存、临时目录、应用日志、崩溃报告、下载安装包）、单一大文件与直属文件密集大目录；切页保留扫描状态且后台跑完自动回收临时堆页；**重启后恢复上次扫描历史结果与扫描时间以供快速查看（清理前建议重新核对或重新扫描）**；跨标签勾选去重、冻结直属文件清单清理与覆盖边界提示。 |
 | **软件卸载** | `InstalledAppsUninstallPage` | 固定左右分栏布局；按「应用程序目录 / 便携与其他位置 / 临时与构建产物」三类归属展示；深度扫描关联缓存、日志、偏好、Application Support、容器、组容器与启动项；运行中自保护与同 Bundle ID 共享数据锁定；优雅退出进程后统一移入废纸篓。 |
 | **软件残留清理** | `AppLeftoverCleanupPage` | 交叉比对已安装应用、运行进程与 `~/.Trash`，扫描 `~/Library` 与 `~/.xxx` 隐藏目录孤儿残留；按原应用可折叠分组、高置信/疑似分级、`隐藏目录 (.xxx)` 筛选与持久化忽略名单。 |
 | **开发环境与 CLI** | `DevEnvironmentManagerPage` | 直读 Homebrew Formulae/Casks（支持复制或固定参数 `brew uninstall`）；扫描非 Brew 独立 CLI 并去重 Brew 软链；统一展示主流语言运行时、构建缓存与本地 AI 模型大户（Ollama、LM Studio、Hugging Face）；非 Brew 移除前强制核验物理 `FileIdentity`。 |
@@ -25,16 +27,18 @@ SpaceGuard 主窗口（最小与默认尺寸 `1180×700`，适配 13 寸 MacBook
 
 ## 2. 自动化测试与质量门禁矩阵
 
-本地与 CI 使用统一的质量门禁：
+本地与当前 `main` 主线 CI（含 #509 新增的 `actionlint` 与真实文件哈希校验）使用以下质量门禁：
 
 ```bash
 # 1. Swift 6 严格并发零警告编译
 swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
 
-# 2. 运行全部隔离单元测试（共 77 项，全部在临时夹具中执行，绝不触碰真实用户文件）
-swift test
+# 2. 在隔离 HOME 中运行全部单元测试（77 项，避免 SwiftPM 未设 XCTestConfigurationFilePath 时写入真实用户 Application Support 目录）
+TMP_HOME="$(mktemp -d)"
+HOME="${TMP_HOME}" CFFIXED_USER_HOME="${TMP_HOME}" swift test
+rm -rf "${TMP_HOME}"
 
-# 3. 运行发版打包与不可变发布门禁 Python 单元测试（共 13 项）
+# 3. 运行发版打包与不可变发布门禁 Python 单元测试（当前 main 含 #509 共 13 项；v1.0.1 标签为 12 项）
 python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
 # 4. 跨语言代码重复率棘轮门禁（阈值固定于 .jscpd.json，只降不升）
@@ -72,9 +76,11 @@ scripts/check_duplication.sh
 
 ### 3.2 GitHub Actions 自动发版（`.github/workflows/release.yml`）
 
+> 以下 step 级 `runner.temp` 路径修复、DMG+ZIP 完整产物校验与发布前真实文件 SHA-256 逐字节核验已由 **#509** 合入当前 `main`（`v1.0.1` 标签发布时早于 #509，不包含该次加固）。
+
 - **自动触发**：将符合 SemVer 的标签（如 `v1.0.2`）推送到 `main` 上对应提交，自动在 `macos-15` 执行门禁、构建并发布 GitHub Release。
 - **手动触发**：在 GitHub Actions 页面运行 `workflow_dispatch`，填写目标版本号、可选 `prerelease` / `draft` / `require_notarized`。
-- **不可变制品门禁（`scripts/release/release_guard.py`）**：
+- **不可变制品门禁（`scripts/release/release_guard.py`，main 主线）**：
   - 发布前强制校验远端标签最终解引用 commit 与构建 SHA 一致、构建元数据 `VERSION`/`TAG`/`COMMIT` 一致、DMG+ZIP 完整交付集合齐全且全部待上传文件真实 SHA-256 与 `SHA256SUMS.txt` 逐字节一致；
   - 严禁使用 `--clobber` 覆写已发布的不同内容；仅在标签、资产集合与全部真实摘要完全一致时幂等跳过。
 
