@@ -94,13 +94,13 @@
 ### 1. 暴增雷达（实时增量监测 + CPU 负载感知错峰）
 * **底层原生高速**：基于 Darwin `getattrlistbulk` + `FSEvents` 局部增量分支复扫，毫秒级定位正在膨胀的目录。
 * **最深根因去重**：自动消除 `/Users`、`/Users/<用户名>` 等上层祖先链刷屏，精准直指真正增长的目录，同时保留父目录自身独立直属增量。
-* **已知 / 已删低水位标记**：确认过的目录一键标为「已知」或「已删」，立刻移出榜单并刷新低水位基线；后续一旦再度暴增，第一时间重新弹窗/上榜告警。
+* **已知 / 已删低水位标记与跨重启持久化基线**：确认过的目录一键标为「已知」或「已删」，立刻移出榜单并刷新低水位基线，后续再度暴增第一时间重新告警；基线、标记与告警历史通过原生 `LZFSE` 原子落盘保存在 `~/Library/Application Support/SpaceGuard/State/`，重启后自动延续原基线，控制栏也随时支持一键 **「重建基线」**。
 * **绝不抢占前台算力**：直接读取 Mach 内核 `HOST_CPU_LOAD_INFO` 与热节流状态；全机 CPU **≥ 55%** 或设备发热时自动错峰推迟复扫，回落至 **< 45%** 后再调度到 Apple Silicon 能效核（`.background` QoS + `IOPOL_THROTTLE`）平滑执行。
 
 ### 2. 空间释放（存量体检，看得清、删得稳）
 * **六大可折叠分类**：开发构建与包管理缓存（Xcode `DerivedData` / `DeviceSupport` / `Archives`、CocoaPods、SwiftPM、Homebrew、npm、Gradle、Cargo、Hugging Face、Ollama）、应用缓存、临时目录、应用日志、崩溃诊断报告、下载目录安装包。
 * **单一大文件与直属文件密集大目录**：单次低开销遍历同时挖掘超阈值大文件，以及“单文件不大、但直属零散普通文件合起来占比极高”的大目录（自动过滤只装子目录的顶层壳目录）。
-* **透明统计与切页不丢结果**：跨标签勾选自动去重，诚实区分“移入废纸篓大小”与实际清倒后释放量，明确提示遍历上限或受限目录；扫描结果跨页保留并标注上次扫描时间，开始扫描后切走也会在后台跑完并自动回收临时内存。
+* **透明统计与跨重启秒恢复**：跨标签勾选自动去重，诚实区分“移入废纸篓大小”与实际清倒后释放量，温和提示遍历边界与受限目录；扫描结果与上次扫描时间不仅跨切页保留，还会原生原子落盘，重启打开秒恢复，无需反复重扫。
 
 ### 3. 软件彻底卸载（三类清晰归属）
 | 分类 | 发现范围与机制 | 典型场景 |
@@ -189,6 +189,6 @@ open /private/tmp/SpaceGuard-Release-1.0.0/SpaceGuard.app
 
 ## 参与贡献与开源协议
 
-欢迎提交 Issue 反馈问题、补充更多 AI / 开发工具链目录规则、在 `Sources/SpaceGuardApp/Resources/Localizable.xcstrings` 中贡献新语言翻译，或直接发起 Pull Request！
+欢迎提交 Issue 反馈问题、补充更多 AI / 开发工具链目录规则、在 `Sources/SpaceGuardApp/Resources/Localizable.xcstrings` 中贡献新语言翻译，或直接发起 Pull Request！更多架构契约与发版说明见 [docs/README.md](docs/README.md)。
 
 本项目基于 [MIT License](LICENSE) 开源。

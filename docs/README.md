@@ -1,13 +1,21 @@
-# SpaceGuard 设计与工程规范文档中心 (`docs/`)
+# SpaceGuard 文档中心 (`docs/`)
 
-本目录集中存放 **SpaceGuard** 的产品立项、技术架构、模块契约与 GitHub 拆卡规范（Single Source of Truth）：
+本目录存放 **SpaceGuard** 面向开源社区与贡献者的工程架构、安全契约、功能现状与构建发版文档，全部内容与当前 `main` 分支真实代码保持一致。
 
-| 阅读顺序 | 文档名称 | 核心内容 |
-| :---: | :--- | :--- |
-| **01** | **[01-SpaceGuard-立项方案.md](./01-SpaceGuard-立项方案.md)** | 立项背景、AI Agent 与 Rust 编译产物痛点、竞品取舍、双端产品规格、七大核心算法、PhotoHarbor 联动契约、OTA 热更与 AI Protocol v1。 |
-| **02** | **[02-architecture-and-contracts.md](./02-architecture-and-contracts.md)** | Swift 6.0 Monorepo 分层架构、严格并发与零强解包安全规范、核心数据契约、JSON 规则库与 Ed25519 OTA 契约、AI Protocol v1 `Codable` 契约、`.xcstrings` 多语言规范。 |
-| **03** | **[03-implementation-plan-and-issues.md](./03-implementation-plan-and-issues.md)** | 面向多 Agent（`antigravity`、`chatgpt-dot`、`qoder`、`dsh` 等）并行开发的 **18 张原子化 GitHub Issue 任务卡**、依赖 DAG、`Owned Paths` 边界与硬性验收标准。 |
+## 文档索引
 
-**补充入口**：
-- **高保真交互原型**：[prototype/index.html](../prototype/index.html)（零后端、`file://` 直开，支持简体中文 / English、Light/Dark 与 OTA 热更演示）
-- **研发协作规范**：[AGENTS.md](../AGENTS.md) ｜ [CONTRIBUTING.md](../CONTRIBUTING.md)
+| 文档 | 核心内容 |
+| :--- | :--- |
+| **[02-architecture-and-contracts.md](./02-architecture-and-contracts.md)** | Swift 6.0 4-Target 分层架构、零第三方依赖拓扑、严格并发与安全红线、`SafeTrashPathVerifier` 防逃逸与 TOCTOU 复核、TN3150 防云实体化、LZFSE 原子状态持久化与 `.xcstrings` 国际化契约。 |
+| **[03-features-and-release-guide.md](./03-features-and-release-guide.md)** | 当前版本 6 大核心页面与状态栏哨兵功能现状、自动化测试矩阵、本地编译/验收打包与 GitHub Releases 发版流程说明。 |
+
+## 静态资源目录
+
+- [assets/SG_LOGO.jpeg](./assets/SG_LOGO.jpeg)：项目横幅 Logo。
+- [assets/screenshots/en/](./assets/screenshots/en/) 与 [assets/screenshots/zh/](./assets/screenshots/zh/)：英文与简体中文界面预览图（6 个主功能页 + 状态栏哨兵弹窗）。
+
+## 其他项目入口
+
+- **项目首页**：[README.md](../README.md) ｜ [简体中文 README](../README.zh-CN.md)
+- **版本变更记录**：[CHANGELOG.md](../CHANGELOG.md)
+- **贡献与工程协作**：[CONTRIBUTING.md](../CONTRIBUTING.md) ｜ [AGENTS.md](../AGENTS.md)

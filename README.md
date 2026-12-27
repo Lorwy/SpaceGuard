@@ -94,13 +94,13 @@ Check free space and active Burst Radar alerts directly from the macOS menu bar 
 ### 1. Burst Radar (Real-Time Growth Detection + CPU Load Backoff)
 * **Native Darwin Speed**: Combines `getattrlistbulk` and `FSEvents` incremental branch rescans to pinpoint growing directories in milliseconds.
 * **Root-Cause Deduplication**: Automatically suppresses redundant parent-chain noise (`/Users`, `/Users/<you>`, etc.) while still surfacing independent direct growth in parent folders.
-* **Known / Deleted Acknowledgment**: Mark expected or cleaned directories to hide them immediately and lower their watermark—SpaceGuard alerts you again the moment they start growing anew.
+* **Known / Deleted Acknowledgment & Persistent Baselines**: Mark expected or cleaned directories to hide them immediately and lower their watermark—SpaceGuard alerts you again the moment they start growing anew. Baselines, acknowledgments, and alerts persist atomically across restarts (`LZFSE` compressed in `~/Library/Application Support/SpaceGuard/State/`), with a one-click **Rebuild Baseline** button whenever you want a fresh starting point.
 * **Zero Foreground Interference**: Samples Mach `HOST_CPU_LOAD_INFO` and macOS thermal states directly. Auto-rescans defer when system CPU hits **≥ 55%** or thermal pressure rises, and resume smoothly below **45%** on Apple Silicon efficiency cores (`.background` QoS + `IOPOL_THROTTLE`).
 
 ### 2. Space Reclaim (Stock Cleanup Without Guesswork)
 * **6 Collapsible Categories**: Build & Package Caches (Xcode `DerivedData` / `DeviceSupport` / `Archives`, CocoaPods, SwiftPM, Homebrew, npm, Gradle, Cargo, Hugging Face, Ollama), App Caches, Temporary Files, Application Logs, Crash & Diagnostic Reports, and Downloaded Installers.
 * **Large Files & Direct-File Heavy Folders**: A single low-footprint traversal finds both oversized individual files and folders where loose direct files dominate total size (ignoring hollow parent shells).
-* **Honest Reporting & Smart Caching**: Deduplicates overlapping selections across tabs, distinguishes bytes moved to Trash from emptied disk space, surfaces scan truncation or restricted-directory counts transparently, and keeps scan results cached with timestamps across page switches.
+* **Honest Reporting & Persistent Caching**: Deduplicates overlapping selections across tabs, distinguishes bytes moved to Trash from emptied disk space, surfaces scan caps or restricted-directory counts calmly, and persists scan results with timestamps across both tab switches and app restarts.
 
 ### 3. App Uninstaller (3 Clear Locations)
 | Category | How It Discovers Apps | Typical Targets |
@@ -189,6 +189,6 @@ To inspect `~/Library`, `~/.Trash`, sandbox containers, and hidden dot-directori
 
 ## Contributing & License
 
-Issues, toolchain path suggestions, new language translations (by adding a locale to `Sources/SpaceGuardApp/Resources/Localizable.xcstrings`), and Pull Requests are very welcome!
+Issues, toolchain path suggestions, new language translations (by adding a locale to `Sources/SpaceGuardApp/Resources/Localizable.xcstrings`), and Pull Requests are very welcome! For architecture details and release docs, see [docs/README.md](docs/README.md).
 
 Released under the [MIT License](LICENSE).
