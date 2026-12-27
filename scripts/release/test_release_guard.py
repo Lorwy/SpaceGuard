@@ -102,7 +102,7 @@ class ReleaseGuardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
 
-        # 4. TAG 或 COMMIT 与构建元数据不一致 -> 必须阻断
+        # 4. TAG、VERSION 或 COMMIT 缺失/不一致 -> 必须阻断
         with tempfile.TemporaryDirectory(prefix="sg-verify-mismatch-") as tmp:
             out_dir = Path(tmp)
             self._create_valid_release_dir(out_dir)
@@ -110,6 +110,76 @@ class ReleaseGuardTests(unittest.TestCase):
                 verify_release_artifacts(out_dir, expected_tag="v1.0.3", expected_commit=SHA_A)
             with self.assertRaises(ValueError):
                 verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_B)
+
+            # 缺失 VERSION 字段必须被拒绝
+            info_without_version = "\n".join([
+                "TAG=v1.0.2",
+                f"COMMIT={SHA_A}",
+                "SIGNING=ad-hoc",
+                "NOTARIZED=no",
+                "",
+            ])
+            (out_dir / "build-info.txt").write_text(info_without_version, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
+
+            # VERSION 与目标版本号不一致必须被拒绝
+            (out_dir / "build-info.txt").write_text(
+                f"VERSION=1.0.9\nTAG=v1.0.2\nCOMMIT={SHA_A}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
+
+        # 5. 缺少 DMG、缺少 ZIP、错名资产或多余资产 -> 必须全部阻断
+        with tempfile.TemporaryDirectory(prefix="sg-verify-missing-dmg-") as tmp:
+            out_dir = Path(tmp)
+            _, zip_sum = self._create_valid_release_dir(out_dir)
+            (out_dir / "SpaceGuard-1.0.2-arm64.dmg").unlink()
+            (out_dir / "SHA256SUMS.txt").write_text(
+                f"{zip_sum}  SpaceGuard-1.0.2-arm64.zip\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
+
+        with tempfile.TemporaryDirectory(prefix="sg-verify-missing-zip-") as tmp:
+            out_dir = Path(tmp)
+            dmg_sum, _ = self._create_valid_release_dir(out_dir)
+            (out_dir / "SpaceGuard-1.0.2-arm64.zip").unlink()
+            (out_dir / "SHA256SUMS.txt").write_text(
+                f"{dmg_sum}  SpaceGuard-1.0.2-arm64.dmg\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
+
+        with tempfile.TemporaryDirectory(prefix="sg-verify-extra-asset-") as tmp:
+            out_dir = Path(tmp)
+            dmg_sum, zip_sum = self._create_valid_release_dir(out_dir)
+            extra_bytes = b"unexpected-extra-file"
+            extra_sum = hashlib.sha256(extra_bytes).hexdigest()
+            (out_dir / "extra.bin").write_bytes(extra_bytes)
+            (out_dir / "SHA256SUMS.txt").write_text(
+                f"{dmg_sum}  SpaceGuard-1.0.2-arm64.dmg\n"
+                f"{zip_sum}  SpaceGuard-1.0.2-arm64.zip\n"
+                f"{extra_sum}  extra.bin\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
+
+        with tempfile.TemporaryDirectory(prefix="sg-verify-wrong-name-") as tmp:
+            out_dir = Path(tmp)
+            dmg_sum, zip_sum = self._create_valid_release_dir(out_dir)
+            (out_dir / "SpaceGuard-1.0.2-arm64.dmg").rename(out_dir / "SpaceGuard-9.9.9-arm64.dmg")
+            (out_dir / "SHA256SUMS.txt").write_text(
+                f"{dmg_sum}  SpaceGuard-9.9.9-arm64.dmg\n"
+                f"{zip_sum}  SpaceGuard-1.0.2-arm64.zip\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_release_artifacts(out_dir, expected_tag="v1.0.2", expected_commit=SHA_A)
 
     def test_resolve_workflow_inputs_rejects_shell_injection_payloads(self) -> None:
         for payload in (
@@ -191,6 +261,43 @@ class ReleaseGuardTests(unittest.TestCase):
             remote_asset_digests=matching_digests,
         )
         self.assertEqual(identical.action, "skip_identical")
+
+        # 远端资产集合多出未声明资产 -> 拒绝跳过或覆盖
+        with self.assertRaises(ValueError):
+            decide_release_publish(
+                tag="v1.0.0",
+                build_sha=SHA_A,
+                resolved_tag_commit=SHA_A,
+                release_exists=True,
+                local_checksums=local_sums,
+                remote_asset_names=full_assets | {"unexpected.bin"},
+                remote_checksums_text=remote_sums_identical,
+                remote_asset_digests=matching_digests,
+            )
+
+        # 缺失远端真实 digest（或仅缺其中一项）-> 绝不把未知视为一致，必须阻断
+        with self.assertRaises(ValueError):
+            decide_release_publish(
+                tag="v1.0.0",
+                build_sha=SHA_A,
+                resolved_tag_commit=SHA_A,
+                release_exists=True,
+                local_checksums=local_sums,
+                remote_asset_names=full_assets,
+                remote_checksums_text=remote_sums_identical,
+                remote_asset_digests=None,
+            )
+        with self.assertRaises(ValueError):
+            decide_release_publish(
+                tag="v1.0.0",
+                build_sha=SHA_A,
+                resolved_tag_commit=SHA_A,
+                release_exists=True,
+                local_checksums=local_sums,
+                remote_asset_names=full_assets,
+                remote_checksums_text=remote_sums_identical,
+                remote_asset_digests={"SpaceGuard-1.0.0-arm64.dmg": f"sha256:{SUM_DMG_1}"},
+            )
 
         # 远端服务端报告的资产真实 digest 与 SHA256SUMS 不一致 -> 必须阻断
         with self.assertRaises(ValueError):

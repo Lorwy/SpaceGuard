@@ -158,18 +158,26 @@ def _require_regular_file(path: Path, label: str) -> None:
         raise ValueError(f"缺少待发布{label}：{path}")
 
 
+def expected_release_asset_names(version_display: str) -> set[str]:
+    """正式 GitHub Release 交付契约要求的完整发行制品集合（DMG + ZIP）。"""
+    return {
+        f"SpaceGuard-{version_display}-arm64.dmg",
+        f"SpaceGuard-{version_display}-arm64.zip",
+    }
+
+
 def verify_release_artifacts(
     release_dir: Path,
     *,
     expected_tag: str,
     expected_commit: str,
 ) -> tuple[dict[str, str], dict[str, str], list[Path]]:
-    """发布前强制核验全部构建元数据与待上传资产的真实 SHA-256 哈希。
+    """发布前强制核验全部构建元数据、完整交付集合与待上传资产的真实 SHA-256 哈希。
 
     校验内容：
     1. `build-info.txt`、`SHA256SUMS.txt`、`RELEASE_NOTES.md` 均为普通非符号链接文件；
-    2. `build-info.txt` 中 `COMMIT`、`TAG`、`VERSION` 与目标发布完全一致；
-    3. `SHA256SUMS.txt` 内所有文件名均为安全单段基名，无路径穿越与符号链接；
+    2. `build-info.txt` 中 `COMMIT`、`TAG`、`VERSION` 均非空且与目标发布严格一致；
+    3. `SHA256SUMS.txt` 声明的资产集合严格等于 `SpaceGuard-<version>-arm64.dmg` 与 `.zip`（拒绝缺项、错名或多余资产）；
     4. 重新计算每个本地待上传资产的真实 SHA-256，与 `SHA256SUMS.txt` 逐字节一致。
     """
     parsed_ver = parse_release_version(expected_tag)
@@ -200,15 +208,26 @@ def verify_release_artifacts(
             f"制品构建标签 ({built_tag}) 与目标发布标签 ({parsed_ver.tag}) 不一致，拒绝发布。"
         )
     built_version = build_info.get("VERSION", "").strip()
-    if built_version and built_version != parsed_ver.display:
+    if not built_version or built_version != parsed_ver.display:
         raise ValueError(
-            f"制品版本号 ({built_version}) 与目标版本号 ({parsed_ver.display}) 不一致，拒绝发布。"
+            f"制品元数据缺少合法 VERSION 或与目标版本号 ({parsed_ver.display}) 不一致（实际：'{built_version}'），拒绝发布。"
         )
 
     declared_checksums = parse_sha256sums(checksums_path.read_text(encoding="utf-8"))
+    expected_names = expected_release_asset_names(parsed_ver.display)
+    declared_names = set(declared_checksums.keys())
+    if declared_names != expected_names:
+        missing = sorted(expected_names - declared_names)
+        unexpected = sorted(declared_names - expected_names)
+        raise ValueError(
+            "正式发布制品集合不符合 DMG+ZIP 完整交付契约"
+            f"（缺失：{missing or '无'}；多余或文件名不匹配：{unexpected or '无'}），拒绝发布。"
+        )
+
     verified_checksums: dict[str, str] = {}
     asset_paths: list[Path] = []
-    for filename, declared_digest in declared_checksums.items():
+    for filename in sorted(expected_names):
+        declared_digest = declared_checksums[filename]
         if Path(filename).name != filename or "/" in filename or "\\" in filename or filename in {".", ".."}:
             raise ValueError(f"安全门禁拦截：SHA256SUMS.txt 包含非法路径文件名 '{filename}'。")
         asset_path = out_dir / filename
@@ -242,7 +261,7 @@ def decide_release_publish(
     remote_checksums_text: str | None = None,
     remote_asset_digests: dict[str, str] | None = None,
 ) -> PublishDecision:
-    """不可变制品发布决策：拒绝不同内容覆盖已存在 Release，仅相同制品幂等跳过。"""
+    """不可变制品发布决策：严格比对资产集合与全部真实 SHA-256，绝不把未知当一致，拒绝覆写不同内容。"""
     verify_tag_commit_match(
         tag=tag,
         build_sha=build_sha,
@@ -264,26 +283,33 @@ def decide_release_publish(
     expected_assets = set(local_checksums.keys()) | {"SHA256SUMS.txt"}
     actual_assets = set(remote_asset_names or ())
 
-    if remote_checksums != local_checksums or not expected_assets.issubset(actual_assets):
+    if remote_checksums != local_checksums or actual_assets != expected_assets:
         raise ValueError(
-            f"不可变发布门禁拦截：Release {tag} 已存在且制品或校验和与本次构建不一致，拒绝覆盖已发布版本；"
-            "请递增语义化版本号后重新发布。"
+            f"不可变发布门禁拦截：Release {tag} 已存在且远端资产集合或校验和与本次构建不完全一致，"
+            "拒绝覆盖已发布版本；请递增语义化版本号后重新发布。"
         )
 
-    if remote_asset_digests:
-        for filename, local_digest in local_checksums.items():
-            raw_remote = remote_asset_digests.get(filename, "").strip().lower()
-            if raw_remote:
-                normalized_remote = raw_remote.removeprefix("sha256:")
-                if normalized_remote != local_digest:
-                    raise ValueError(
-                        f"不可变发布门禁拦截：远端已发布资产 {filename} 真实摘要 ({normalized_remote}) "
-                        f"与本地构建摘要 ({local_digest}) 不一致，拒绝跳过或覆盖。"
-                    )
+    if not remote_asset_digests:
+        raise ValueError(
+            f"不可变发布门禁拦截：Release {tag} 已存在但无法获取远端资产真实 SHA-256 摘要，拒绝将未知状态视为一致。"
+        )
+
+    for filename, local_digest in local_checksums.items():
+        raw_remote = remote_asset_digests.get(filename, "").strip().lower()
+        normalized_remote = raw_remote.removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", normalized_remote):
+            raise ValueError(
+                f"不可变发布门禁拦截：远端资产 {filename} 缺少合法 SHA-256 摘要，拒绝将未知状态视为一致。"
+            )
+        if normalized_remote != local_digest:
+            raise ValueError(
+                f"不可变发布门禁拦截：远端已发布资产 {filename} 真实摘要 ({normalized_remote}) "
+                f"与本地构建摘要 ({local_digest}) 不一致，拒绝跳过或覆盖。"
+            )
 
     return PublishDecision(
         action="skip_identical",
-        reason=f"Release {tag} 已存在且标签提交与全部制品 SHA-256 完全一致，按不可变契约幂等跳过。",
+        reason=f"Release {tag} 已存在且标签提交、资产集合及全部资产真实 SHA-256 完全一致，按不可变契约幂等跳过。",
     )
 
 
@@ -408,6 +434,20 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     remote_sums_file = Path(tmp_dir) / "SHA256SUMS.txt"
                     if remote_sums_file.is_file():
                         remote_checksums_text = remote_sums_file.read_text(encoding="utf-8")
+
+                # 若 GitHub API 未返回某远端资产的 digest，实机下载并计算真实 SHA-256，绝不把未知视为一致
+                for filename in local_checksums.keys():
+                    if filename not in remote_asset_digests and filename in remote_asset_names:
+                        asset_dl = subprocess.run(
+                            ["gh", "release", "download", tag, "--pattern", filename, "--dir", tmp_dir],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            check=False,
+                        )
+                        downloaded = Path(tmp_dir) / filename
+                        if asset_dl.returncode == 0 and downloaded.is_file() and not downloaded.is_symlink():
+                            remote_asset_digests[filename] = f"sha256:{sha256_file(downloaded)}"
 
     decision = decide_release_publish(
         tag=tag,
