@@ -30,6 +30,7 @@ enum SafeTrashPathVerifier {
         expectedLogicalSize: Int64? = nil,
         expectedModifiedStamp: FileModificationStamp? = nil,
         expectedModifiedAt: Date? = nil,
+        requireRegularFileContentEvidence: Bool = false,
         extraProtectionCheck: ((String) -> LocalizedMessage?)? = nil
     ) -> VerificationResult {
         guard let normalized = denylist.normalizePath(rawPath), normalized != "/" else {
@@ -144,8 +145,18 @@ enum SafeTrashPathVerifier {
         let (rawAllocated, allocOverflow) = Int64(st.st_blocks).multipliedReportingOverflow(by: 512)
         let liveAllocatedBytes = (allocOverflow || rawAllocated < 0) ? liveLogicalBytes : rawAllocated
 
-        // 对普通文件额外核验逻辑长度与高精度修改时间，拦截扫描后原地覆盖/追加写入的数据
+        // 对普通文件额外核验逻辑长度与高精度修改时间，拦截扫描后原地覆盖/追加写入的数据；
+        // 当要求完整新鲜证据（requireRegularFileContentEvidence）时，缺失逻辑长度或修改戳一律拒绝放行，绝不退回仅查 inode。
         if fileType == S_IFREG {
+            if requireRegularFileContentEvidence,
+               (expectedLogicalSize == nil || expectedModifiedStamp == nil) {
+                return .blocked(
+                    LocalizedMessage(
+                        key: "cleaner.error.incomplete_scan_evidence",
+                        fallback: "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
+                    )
+                )
+            }
             if let expectedLogicalSize, liveLogicalBytes != expectedLogicalSize {
                 return .blocked(
                     LocalizedMessage(

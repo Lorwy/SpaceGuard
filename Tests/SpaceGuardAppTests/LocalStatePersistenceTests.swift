@@ -265,15 +265,41 @@ final class LocalStatePersistenceTests: XCTestCase {
             scanner: SpaceReclaimScanner(homeDirectory: dir),
             stateStore: DiskSpaceReclaimStateStore(fileURL: storeURL)
         )
-        // 调用 loadIfNeeded() 应直接从磁盘恢复上次扫描结果并停在 .ready，不触发重新扫描
+        // 调用 loadIfNeeded() 应直接从磁盘恢复上次扫描结果并停在 .ready（历史只读态），不触发重新扫描
         controller.loadIfNeeded()
 
         XCTAssertEqual(controller.phase, .ready)
+        XCTAssertTrue(controller.isRestoredHistoricalSnapshot, "从磁盘恢复的快照必须标记为只读历史视图")
         XCTAssertEqual(controller.scanResult, persistedResult)
         XCTAssertEqual(controller.thresholdPreset, .mb500)
         XCTAssertEqual(controller.customLargeScanRoot?.path, dir.path)
         XCTAssertEqual(controller.collapsedCategories, [.appLogs])
         XCTAssertTrue(controller.selectedReclaimIDs.isEmpty, "恢复的旧落盘快照仅供展示，不应自动预选任何推荐项")
         XCTAssertEqual(controller.scanResult?.heavyDirectories.first?.directFiles.count, 1)
+
+        // 历史快照处于只读态：禁止勾选与发起清理确认，必须重新扫描获取实时证据
+        controller.setReclaimSelected("cache-1", isSelected: true)
+        controller.setLargeFileSelected("file-1", isSelected: true)
+        controller.setHeavyDirSelected("heavy-1", isSelected: true)
+        controller.selectRecommendedOnly()
+        XCTAssertTrue(controller.selectedReclaimIDs.isEmpty)
+        XCTAssertTrue(controller.selectedLargeFileIDs.isEmpty)
+        XCTAssertTrue(controller.selectedHeavyDirIDs.isEmpty)
+        controller.requestCleanConfirmation()
+        XCTAssertEqual(controller.phase, .ready, "历史快照绝不允许进入清理确认或执行清理")
+
+        // 验证旧 v1 Schema 显式失效迁移路径：v1 落盘文件读取返回 nil 并被清除
+        let legacyURL = dir.appendingPathComponent("legacy-v1.lzfse")
+        let legacyStore = DiskSpaceReclaimStateStore(fileURL: legacyURL)
+        legacyStore.saveSynchronously(
+            PersistedSpaceReclaimState(
+                schemaVersion: 1,
+                thresholdBytes: SpaceReclaimController.ThresholdPreset.mb100.rawValue,
+                customLargeScanRootPath: nil,
+                collapsedCategories: [],
+                scanResult: persistedResult
+            )
+        )
+        XCTAssertNil(legacyStore.load(), "旧 v1 缺少完整新鲜证据的快照必须显式失效返回 nil")
     }
 }

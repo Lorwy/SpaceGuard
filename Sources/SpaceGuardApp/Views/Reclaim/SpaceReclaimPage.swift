@@ -54,6 +54,8 @@ final class SpaceReclaimController {
     private(set) var scanResult: SpaceReclaimScanResult?
     private(set) var visitedEntries: Int = 0
     private(set) var report: SpaceReclaimRemovalReport?
+    /// 当前页面展示的是否为从磁盘恢复的历史快照（仅供查看，禁止直接清理，必须先执行一次新的实时扫描获取最新证据）。
+    private(set) var isRestoredHistoricalSnapshot: Bool = false
 
     var activeTab: SectionTab = .categorized
     var thresholdPreset: ThresholdPreset = .mb100
@@ -103,7 +105,8 @@ final class SpaceReclaimController {
         collapsedCategories = Set(saved.collapsedCategories)
         scanResult = saved.scanResult
         visitedEntries = saved.scanResult.visitedEntries
-        // 历史落盘快照仅供展示，不自动预选任何推荐项，防止用户未重新确认就执行旧快照清理
+        isRestoredHistoricalSnapshot = true
+        // 历史落盘快照仅供只读展示，禁止预选或直接清理，必须先重新扫描核验最新磁盘证据
         selectedReclaimIDs.removeAll()
         selectedLargeFileIDs.removeAll()
         selectedHeavyDirIDs.removeAll()
@@ -180,6 +183,7 @@ final class SpaceReclaimController {
             guard let self, self.generation == token, !Task.isCancelled else { return }
             self.scanResult = result
             self.visitedEntries = result.visitedEntries
+            self.isRestoredHistoricalSnapshot = false
             self.selectedReclaimIDs = result.defaultSelectedReclaimIDs
             self.selectedLargeFileIDs.removeAll()
             self.selectedHeavyDirIDs.removeAll()
@@ -192,20 +196,20 @@ final class SpaceReclaimController {
     }
 
     func setReclaimSelected(_ id: String, isSelected: Bool) {
-        guard phase == .ready else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot else { return }
         if isSelected { selectedReclaimIDs.insert(id) }
         else { selectedReclaimIDs.remove(id) }
     }
 
     func setCategorySelected(_ category: ReclaimCategory, isSelected: Bool) {
-        guard phase == .ready, let result = scanResult else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot, let result = scanResult else { return }
         let ids = result.items(in: category).map(\.id)
         if isSelected { selectedReclaimIDs.formUnion(ids) }
         else { selectedReclaimIDs.subtract(ids) }
     }
 
     func selectRecommendedOnly() {
-        guard phase == .ready, let result = scanResult else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot, let result = scanResult else { return }
         selectedReclaimIDs = result.defaultSelectedReclaimIDs
         selectedLargeFileIDs.removeAll()
         selectedHeavyDirIDs.removeAll()
@@ -219,19 +223,19 @@ final class SpaceReclaimController {
     }
 
     func setLargeFileSelected(_ id: String, isSelected: Bool) {
-        guard phase == .ready else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot else { return }
         if isSelected { selectedLargeFileIDs.insert(id) }
         else { selectedLargeFileIDs.remove(id) }
     }
 
     func setHeavyDirSelected(_ id: String, isSelected: Bool) {
-        guard phase == .ready else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot else { return }
         if isSelected { selectedHeavyDirIDs.insert(id) }
         else { selectedHeavyDirIDs.remove(id) }
     }
 
     func requestCleanConfirmation() {
-        guard phase == .ready, totalSelectedCount > 0 else { return }
+        guard phase == .ready, !isRestoredHistoricalSnapshot, totalSelectedCount > 0 else { return }
         phase = .confirming
     }
 
@@ -241,7 +245,10 @@ final class SpaceReclaimController {
     }
 
     func confirmCleanSelected() {
-        guard phase == .confirming else { return }
+        guard phase == .confirming, !isRestoredHistoricalSnapshot else {
+            if phase == .confirming { phase = .ready }
+            return
+        }
         let selection = deduplicatedSelection
         guard selection.effectiveItemCount > 0 else {
             phase = .ready
@@ -267,97 +274,134 @@ final class SpaceReclaimController {
                 worker.cancel()
             }
             guard let self, self.generation == token else { return }
-            self.report = executionReport
-            let completelySucceededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
-            let partialMovedByID: [String: Set<FileIdentity>] = Dictionary(
-                uniqueKeysWithValues: executionReport.results.compactMap { outcome in
-                    outcome.isPartialSuccess ? (outcome.id, outcome.movedFileIdentities) : nil
-                }
-            )
-            let actuallyRemovedLargeFileIDs: Set<String> = {
-                guard let current = self.scanResult else { return completelySucceededIDs }
-                return Set(
-                    current.largeFiles
-                        .filter { executionReport.didRemove(largeFile: $0, denylist: cleaner.denylist) }
-                        .map(\.id)
-                )
-            }()
-            self.selectedReclaimIDs.subtract(completelySucceededIDs)
-            self.selectedLargeFileIDs.subtract(actuallyRemovedLargeFileIDs)
-            self.selectedHeavyDirIDs.subtract(completelySucceededIDs)
-
-            if let current = self.scanResult {
-                let updatedReclaimItems: [ReclaimCandidateItem] = current.reclaimItems.compactMap { item in
-                    if completelySucceededIDs.contains(item.id) { return nil }
-                    guard let movedIDs = partialMovedByID[item.id], let frozen = item.frozenEntries else {
-                        return item
-                    }
-                    let remainingFrozen = frozen.filter { !movedIDs.contains($0.identity) }
-                    let remainingBytes = remainingFrozen.reduce(Int64(0)) { sum, entry in
-                        let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
-                        return overflow ? Int64.max : next
-                    }
-                    return ReclaimCandidateItem(
-                        id: item.id,
-                        category: item.category,
-                        safety: item.safety,
-                        displayName: item.displayName,
-                        displayNameMessage: item.displayNameMessage,
-                        path: item.path,
-                        reason: item.reason,
-                        reasonMessage: item.reasonMessage,
-                        identity: item.identity,
-                        isDirectory: item.isDirectory,
-                        allocatedBytes: remainingBytes,
-                        logicalBytes: item.logicalBytes,
-                        modifiedAt: item.modifiedAt,
-                        modifiedStamp: item.modifiedStamp,
-                        frozenEntries: remainingFrozen,
-                        isMeasurementComplete: item.isMeasurementComplete,
-                        measurementStopReason: item.measurementStopReason
-                    )
-                }
-
-                let updatedHeavyDirs: [FileHeavyDirectoryItem] = current.heavyDirectories.compactMap { dir in
-                    if completelySucceededIDs.contains(dir.id) { return nil }
-                    guard let movedIDs = partialMovedByID[dir.id] else { return dir }
-                    let remainingDirect = dir.directFiles.filter { !movedIDs.contains($0.identity) }
-                    let remainingBytes = remainingDirect.reduce(Int64(0)) { sum, entry in
-                        let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
-                        return overflow ? Int64.max : next
-                    }
-                    return FileHeavyDirectoryItem(
-                        id: dir.id,
-                        name: dir.name,
-                        path: dir.path,
-                        identity: dir.identity,
-                        directFileBytes: remainingBytes,
-                        directFileCount: remainingDirect.count,
-                        subdirectoryCount: dir.subdirectoryCount,
-                        totalSubtreeBytes: max(remainingBytes, dir.totalSubtreeBytes - (dir.frozenDirectFileBytes - remainingBytes)),
-                        directFileRatio: dir.directFileRatio,
-                        modifiedAt: dir.modifiedAt,
-                        directFiles: remainingDirect,
-                        directFilesTruncated: dir.directFilesTruncated
-                    )
-                }
-
-                self.scanResult = SpaceReclaimScanResult(
-                    reclaimItems: updatedReclaimItems,
-                    largeFiles: current.largeFiles.filter { !actuallyRemovedLargeFileIDs.contains($0.id) },
-                    heavyDirectories: updatedHeavyDirs,
-                    scannedRootPath: current.scannedRootPath,
-                    thresholdBytes: current.thresholdBytes,
-                    visitedEntries: current.visitedEntries,
-                    wasTruncated: current.wasTruncated,
-                    skippedDirectoryCount: current.skippedDirectoryCount,
-                    scannedAt: current.scannedAt
-                )
-            }
+            self.applyCleanupReport(executionReport)
             self.phase = .finished
             self.activeTask = nil
             self.persistCurrentState(synchronously: false)
             MemoryFootprintRelief.releaseUnusedHeapPages()
+        }
+    }
+
+    /// 供单元测试注入当前扫描快照以直接验证报表同步（非历史只读状态）。
+    func setLiveScanResultForTesting(_ result: SpaceReclaimScanResult) {
+        scanResult = result
+        visitedEntries = result.visitedEntries
+        isRestoredHistoricalSnapshot = false
+        phase = .ready
+    }
+
+    /// 按本次真实移入废纸篓的「规范化路径 + 物理 FileIdentity」复合记录同步全部列表（含未选中但存在路径重叠的条目），
+    /// 绝不因硬链接共享同一 `FileIdentity` 而隐藏另一未移动路径。
+    func applyCleanupReport(_ executionReport: SpaceReclaimRemovalReport) {
+        report = executionReport
+        let completelySucceededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
+        let denylist = cleaner.denylist
+
+        if let current = scanResult {
+            let updatedReclaimItems: [ReclaimCandidateItem] = current.reclaimItems.compactMap { item in
+                if completelySucceededIDs.contains(item.id) { return nil }
+                if !item.isDirectory {
+                    if executionReport.didRemove(filePath: item.path, identity: item.identity, denylist: denylist) {
+                        return nil
+                    }
+                    return item
+                }
+                guard let frozen = item.frozenEntries, !frozen.isEmpty else {
+                    return item
+                }
+                let remainingFrozen = frozen.filter { entry in
+                    !executionReport.didRemove(filePath: entry.path, identity: entry.identity, denylist: denylist)
+                }
+                if remainingFrozen.count == frozen.count {
+                    return item
+                }
+                if remainingFrozen.isEmpty && item.isMeasurementComplete {
+                    return nil
+                }
+                let remainingBytes = remainingFrozen.reduce(Int64(0)) { sum, entry in
+                    let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
+                    return overflow ? Int64.max : next
+                }
+                return ReclaimCandidateItem(
+                    id: item.id,
+                    category: item.category,
+                    safety: item.safety,
+                    displayName: item.displayName,
+                    displayNameMessage: item.displayNameMessage,
+                    path: item.path,
+                    reason: item.reason,
+                    reasonMessage: item.reasonMessage,
+                    identity: item.identity,
+                    isDirectory: item.isDirectory,
+                    allocatedBytes: remainingBytes,
+                    logicalBytes: item.logicalBytes,
+                    modifiedAt: item.modifiedAt,
+                    modifiedStamp: item.modifiedStamp,
+                    frozenEntries: remainingFrozen,
+                    isMeasurementComplete: item.isMeasurementComplete,
+                    measurementStopReason: item.measurementStopReason
+                )
+            }
+
+            let updatedLargeFiles = current.largeFiles.filter { file in
+                !executionReport.didRemove(largeFile: file, denylist: denylist)
+            }
+
+            let updatedHeavyDirs: [FileHeavyDirectoryItem] = current.heavyDirectories.compactMap { dir in
+                if completelySucceededIDs.contains(dir.id) { return nil }
+                guard !dir.directFiles.isEmpty else { return dir }
+                let remainingDirect = dir.directFiles.filter { entry in
+                    !executionReport.didRemove(filePath: entry.path, identity: entry.identity, denylist: denylist)
+                }
+                if remainingDirect.count == dir.directFiles.count {
+                    return dir
+                }
+                if remainingDirect.isEmpty && !dir.directFilesTruncated {
+                    return nil
+                }
+                let remainingBytes = remainingDirect.reduce(Int64(0)) { sum, entry in
+                    let (next, overflow) = sum.addingReportingOverflow(entry.allocatedBytes)
+                    return overflow ? Int64.max : next
+                }
+                let removedBytes = max(0, dir.frozenDirectFileBytes - remainingBytes)
+                return FileHeavyDirectoryItem(
+                    id: dir.id,
+                    name: dir.name,
+                    path: dir.path,
+                    identity: dir.identity,
+                    directFileBytes: remainingBytes,
+                    directFileCount: remainingDirect.count,
+                    subdirectoryCount: dir.subdirectoryCount,
+                    totalSubtreeBytes: max(remainingBytes, dir.totalSubtreeBytes - removedBytes),
+                    directFileRatio: dir.directFileRatio,
+                    modifiedAt: dir.modifiedAt,
+                    directFiles: remainingDirect,
+                    directFilesTruncated: dir.directFilesTruncated
+                )
+            }
+
+            let remainingReclaimIDs = Set(updatedReclaimItems.map(\.id))
+            let remainingLargeIDs = Set(updatedLargeFiles.map(\.id))
+            let remainingHeavyIDs = Set(updatedHeavyDirs.map(\.id))
+            selectedReclaimIDs = selectedReclaimIDs.intersection(remainingReclaimIDs).subtracting(completelySucceededIDs)
+            selectedLargeFileIDs = selectedLargeFileIDs.intersection(remainingLargeIDs)
+            selectedHeavyDirIDs = selectedHeavyDirIDs.intersection(remainingHeavyIDs).subtracting(completelySucceededIDs)
+
+            scanResult = SpaceReclaimScanResult(
+                reclaimItems: updatedReclaimItems,
+                largeFiles: updatedLargeFiles,
+                heavyDirectories: updatedHeavyDirs,
+                scannedRootPath: current.scannedRootPath,
+                thresholdBytes: current.thresholdBytes,
+                visitedEntries: current.visitedEntries,
+                wasTruncated: current.wasTruncated,
+                skippedDirectoryCount: current.skippedDirectoryCount,
+                scannedAt: current.scannedAt
+            )
+        } else {
+            selectedReclaimIDs.subtract(completelySucceededIDs)
+            selectedLargeFileIDs.subtract(completelySucceededIDs)
+            selectedHeavyDirIDs.subtract(completelySucceededIDs)
         }
     }
 
@@ -492,6 +536,25 @@ struct SpaceReclaimPage: View {
             controlsBar
 
             if (controller.phase == .ready || controller.phase == .confirming),
+               controller.isRestoredHistoricalSnapshot {
+                FreshCard(padding: 11, cornerRadius: 12, tint: SpaceGuardTheme.warmAmber) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .foregroundStyle(SpaceGuardTheme.warmAmber)
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption)
+                        Spacer()
+                        Button {
+                            controller.scan()
+                        } label: {
+                            Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.fresh(.primary, size: .compact))
+                    }
+                }
+            }
+
+            if (controller.phase == .ready || controller.phase == .confirming),
                let result = controller.scanResult,
                result.hasCoverageNotice {
                 coverageNoticeBanner(for: result)
@@ -499,6 +562,23 @@ struct SpaceReclaimPage: View {
 
             if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)
+            } else if controller.isRestoredHistoricalSnapshot {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localization.text("reclaim.footer.historical_rescan_required"))
+                            .font(.system(.callout, design: .rounded, weight: .semibold))
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.scan()
+                    } label: {
+                        Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .regular))
+                }
             } else {
                 contentBody
             }
@@ -728,7 +808,24 @@ struct SpaceReclaimPage: View {
                             }
                             .buttonStyle(.fresh(.secondary, size: .compact))
                         }
-                    } else {
+                    } else if controller.isRestoredHistoricalSnapshot {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localization.text("reclaim.footer.historical_rescan_required"))
+                            .font(.system(.callout, design: .rounded, weight: .semibold))
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.scan()
+                    } label: {
+                        Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .regular))
+                }
+            } else {
                         Picker("", selection: Binding(
                             get: { controller.thresholdPreset },
                             set: { controller.updateThreshold($0) }
@@ -1209,6 +1306,23 @@ struct SpaceReclaimPage: View {
                         .buttonStyle(.fresh(.destructive, size: .regular))
                     }
                 }
+            } else if controller.isRestoredHistoricalSnapshot {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localization.text("reclaim.footer.historical_rescan_required"))
+                            .font(.system(.callout, design: .rounded, weight: .semibold))
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.scan()
+                    } label: {
+                        Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .regular))
+                }
             } else {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1219,7 +1333,24 @@ struct SpaceReclaimPage: View {
                             Text(localization.text("reclaim.footer.dedup_notice", "\(selection.omittedDuplicateCount)"))
                                 .font(.caption2)
                                 .foregroundStyle(SpaceGuardTheme.brandTeal)
-                        } else {
+                        } else if controller.isRestoredHistoricalSnapshot {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localization.text("reclaim.footer.historical_rescan_required"))
+                            .font(.system(.callout, design: .rounded, weight: .semibold))
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.scan()
+                    } label: {
+                        Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .regular))
+                }
+            } else {
                             Text(localization.text("reclaim.footer.selection_hint"))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -1257,7 +1388,24 @@ struct SpaceReclaimPage: View {
                             if report.isAllSucceeded {
                                 Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
                                     .font(.headline)
-                            } else {
+                            } else if controller.isRestoredHistoricalSnapshot {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localization.text("reclaim.footer.historical_rescan_required"))
+                            .font(.system(.callout, design: .rounded, weight: .semibold))
+                        Text(localization.text("reclaim.banner.historical_readonly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.scan()
+                    } label: {
+                        Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .regular))
+                }
+            } else {
                                 Text(
                                     localization.text(
                                         "reclaim.report.summary_partial",

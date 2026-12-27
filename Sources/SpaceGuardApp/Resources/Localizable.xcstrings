@@ -145,6 +145,22 @@
         }
       }
     },
+    "cleaner.error.incomplete_scan_evidence": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing scan-time file size or modification timestamp evidence; refused for safety — please rescan"
+          }
+        }
+      }
+    },
     "cleaner.error.file_type_changed": {
       "localizations": {
         "zh-Hans": {
@@ -4353,6 +4369,22 @@
         }
       }
     },
+    "leftovers.error.coverage_incomplete": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无法完整核验本机已安装应用目录，已按安全原则拒绝清理，请授权并重新扫描确认"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed-app directories could not be fully verified; removal refused for safety — grant access and rescan"
+          }
+        }
+      }
+    },
     "leftovers.filter.all": {
       "localizations": {
         "zh-Hans": {
@@ -7009,6 +7041,22 @@
         }
       }
     },
+    "reclaim.banner.historical_readonly": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前展示上次保存的历史扫描快照（仅供只读查看）；执行清理前请先重新扫描以获取实时磁盘证据。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing a saved historical scan snapshot (read-only); rescan to refresh live file evidence before cleaning."
+          }
+        }
+      }
+    },
     "reclaim.category.appCaches": {
       "localizations": {
         "zh-Hans": {
@@ -7437,6 +7485,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "{0} selected · ~{1} to Trash"
+          }
+        }
+      }
+    },
+    "reclaim.footer.historical_rescan_required": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史快照仅供查看 · 重新扫描后可安全清理"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Historical preview only · Rescan before cleaning"
           }
         }
       }

@@ -320,9 +320,10 @@ final class InMemoryBurstRadarStateStore: BurstRadarStateStoring, @unchecked Sen
 
 // MARK: - 空间释放持久化契约
 
-/// 空间释放可落盘快照（保存完整扫描结果、冻结直属文件清单、阈值与分类折叠偏好）。
+/// 空间释放可落盘快照（保存完整扫描结果、冻结直属文件清单、阈值与分类折叠偏好；历史恢复仅供只读预览，清理前需重新扫描）。
+/// - v1 → v2 迁移：v2 要求冻结清单与大文件均携带逻辑长度及纳秒修改戳；旧 v1 快照在读取时显式失效并异步清除，绝不把旧缓存当实时证据使用。
 struct PersistedSpaceReclaimState: Codable, Sendable, Equatable {
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 
     let schemaVersion: Int
     let savedAt: Date
@@ -363,8 +364,10 @@ final class DiskSpaceReclaimStateStore: SpaceReclaimStateStoring, @unchecked Sen
     }
 
     func load() -> PersistedSpaceReclaimState? {
-        guard let decoded = fileStore.load(),
-              decoded.schemaVersion == PersistedSpaceReclaimState.currentSchemaVersion else {
+        guard let decoded = fileStore.load() else { return nil }
+        guard decoded.schemaVersion == PersistedSpaceReclaimState.currentSchemaVersion else {
+            // 显式失效旧 schema（例如缺少精准修改戳/冻结清单的 v1 落盘文件），避免旧缓存滞留
+            fileStore.clearAsync()
             return nil
         }
         return decoded
