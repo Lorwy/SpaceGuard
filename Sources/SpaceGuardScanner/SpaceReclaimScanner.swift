@@ -302,7 +302,8 @@ public struct SpaceReclaimScanResult: Sendable, Equatable, Codable {
     }
 
     public var totalLargeFilesBytes: Int64 {
-        Self.saturatingSum(largeFiles.map(\.allocatedBytes))
+        var seen = Set<FileIdentity>()
+        return Self.saturatingSum(largeFiles.compactMap { seen.insert($0.identity).inserted ? $0.allocatedBytes : nil })
     }
 
     public var totalHeavyDirectoriesBytes: Int64 {
@@ -1061,8 +1062,9 @@ public struct SpaceReclaimScanner: Sendable {
                             folder: { path, key in
                                 stack.append(Frame(path, key))
                             }, file: { file, linked in
-                                if linked && !links.insert(file.identity.fileID).inserted { return }
-                                frame.direct = Self.saturatingAdd(frame.direct, file.allocatedBytes)
+                                if !linked || links.insert(file.identity.fileID).inserted {
+                                    frame.direct = Self.saturatingAdd(frame.direct, file.allocatedBytes)
+                                }
                                 frame.files.append(file)
                             }, tick: { count in progress(visited + count) })
                         visited += result.count
@@ -1129,6 +1131,24 @@ public struct SpaceReclaimScanner: Sendable {
 }
 
 extension SpaceReclaimScanner {
+    /// 大文件与大目录不进入系统、其他账户和应用数据区。分类白名单另行核验。
+    package func excludesLargeScan(_ path: String) -> Bool {
+        let data = VolumeScanTarget.startupData.lowercased()
+        var value = path.lowercased()
+        if value == data { return false }
+        if value.hasPrefix(data + "/") { value.removeFirst(data.count) }
+        if value.hasPrefix("/volumes/") {
+            let parts = value.split(separator: "/")
+            value = "/" + parts.dropFirst(2).joined(separator: "/")
+        }
+        let home = homeDirectory.path.lowercased()
+        if value.hasPrefix("/users/"), value != home, !value.hasPrefix(home + "/") { return true }
+        return [home + "/library", "/library", "/system", "/private/var/vm", "/var/vm",
+                "/opt", "/usr", "/applications", "/private/var/db", "/private/var/root"].contains {
+            value == $0 || value.hasPrefix($0 + "/")
+        }
+    }
+
     /// 单目录读取的工作集固定为一个 bulk 缓冲，访客同步写入工作队列或清单。
     package func enumerateReclaimFolder(
         _ path: String, identity: FileIdentity, category: Bool,
@@ -1136,6 +1156,7 @@ extension SpaceReclaimScanner {
         file: (DirectFileSnapshot, Bool) throws -> Void,
         tick: (Int) -> Void
     ) throws -> (count: Int, incomplete: Bool, subdirectories: Int) {
+        if !category && excludesLargeScan(path) { return (0, false, 0) }
         let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else { throw VolumeScanTarget.failure("open", path, errno) }
         defer { _ = Darwin.close(fd) }
@@ -1175,7 +1196,7 @@ extension SpaceReclaimScanner {
                     let lower = name.lowercased()
                     if !category && ([".trash", ".trashes", ".git", ".svn", ".hg", ".spotlight-v100", ".fseventsd"].contains(lower)
                         || Self.opaquePackageSuffixes.contains(where: { lower.hasSuffix($0) })) { return }
-                    guard full != state else { return }
+                    guard full != state, category || !excludesLargeScan(full) else { return }
                     if denylist.match(path: full, isDirectory: false) != nil,
                        denylist.match(path: full + "/.spaceguard-traversal", isDirectory: false) != nil { return }
                     try folder(full, key)

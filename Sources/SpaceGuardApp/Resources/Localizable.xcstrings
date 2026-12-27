@@ -7083,13 +7083,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "恢复启动盘"
+            "value": "恢复主目录"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reset to Startup Disk"
+            "value": "Reset to Home Folder"
           }
         }
       }

@@ -4,7 +4,13 @@ import SpaceGuardScanner
 
 extension ReclaimIndex {
     static let pageSize = 100
+    struct CategoryTotal: Sendable {
+        var count = 0
+        var bytes: Int64 = 0
+    }
+
     struct Page: Sendable {
+        let totals: [ReclaimCategory: CategoryTotal]
         let result: SpaceReclaimScanResult
         let counts: [Int]
         let bytes: [Int64]
@@ -16,7 +22,8 @@ extension ReclaimIndex {
     private static let large = "scope='' AND size>=?"
     private static let category = "bytes>=1048576"
 
-    func page(tab: Int, offset: Int = 0, search: String = "", oldest: Bool = false) throws -> Page {
+    func page(tab: Int, offset: Int = 0, search: String = "", oldest: Bool = false,
+              catalog: LocalizedCatalog? = nil, locale: String = "zh-Hans") throws -> Page {
         try access { db in
             try db.exec("PRAGMA busy_timeout=3000; PRAGMA temp_store=FILE; PRAGMA cache_size=-4096")
             guard let job = try job(db) else { throw db.failure }
@@ -27,11 +34,37 @@ extension ReclaimIndex {
             for (table, predicate, size, args) in sources {
                 guard let row = try db.rows("SELECT count(*),sum(\(size)) FROM \(table) WHERE \(predicate)",args).first else { throw db.failure }
                 counts.append(Int(row[0]) ?? 0)
-                bytes.append(Int64(row[1]) ?? 0)
+                if table == "files", try db.number("SELECT EXISTS(SELECT 1 FROM linkedFolders)") != 0 {
+                    bytes.append(Int64(try db.number("SELECT sum(b) FROM (SELECT max(size) b FROM files WHERE " + predicate + " GROUP BY device,inode)",args)))
+                } else { bytes.append(Int64(row[1]) ?? 0) }
             }
             let (table, predicate, size, params) = sources[tab]
-            let filter = search.isEmpty ? "" : " AND instr(lower(path),lower(?))>0"
-            let args = search.isEmpty ? params : params + [search]
+            var totals = [ReclaimCategory: CategoryTotal]()
+            var filter = ""
+            var args = params
+            if tab == 0 {
+                let query = search.lowercased()
+                let strings = !query.isEmpty ? (catalog ?? LocalizedCatalog.load()) : nil
+                if strings != nil {
+                    try db.exec("CREATE TEMP TABLE matched(path TEXT PRIMARY KEY)")
+                    filter = " AND path IN (SELECT path FROM matched)"
+                }
+                try eachCategory(db) { item, _, amount in
+                    totals[item.category, default: CategoryTotal()].count += 1
+                    totals[item.category, default: CategoryTotal()].bytes += amount
+                    guard let strings else { return }
+                    let fields = [item.path, item.displayName, item.reason,
+                                  strings.string(forKey: item.category.titleKey, localeIdentifier: locale),
+                                  strings.resolve(item.displayNameMessage, localeIdentifier: locale),
+                                  strings.resolve(item.reasonMessage, localeIdentifier: locale)]
+                    if fields.contains(where: { $0.lowercased().contains(query) }) {
+                        try db.run("INSERT INTO matched VALUES(?)", [item.path])
+                    }
+                }
+            } else if !search.isEmpty {
+                filter = " AND instr(lower(path),lower(?))>0"
+                args.append(search)
+            }
             let from = " FROM \(table) WHERE \(predicate)\(filter)"
             let matches = search.isEmpty ? counts[tab] : try db.number("SELECT count(*)" + from,args)
             let order = tab == 1 && oldest ? "seconds ASC," : ""
@@ -76,7 +109,7 @@ extension ReclaimIndex {
                 thresholdBytes: job.threshold, visitedEntries: try db.number("SELECT sum(seen) FROM dirs"),
                 wasTruncated: job.phase == "scan", skippedDirectoryCount: try db.number("SELECT sum(skipped) FROM dirs"),
                 scannedAt: job.stamp)
-            return Page(result: result, counts: counts, bytes: bytes, matches: matches, offset: start)
+            return Page(totals: totals, result: result, counts: counts, bytes: bytes, matches: matches, offset: start)
         }
     }
 
@@ -102,27 +135,33 @@ extension ReclaimIndex {
         try access { try pendingPaths($0, offset: offset) }
     }
 
-    /// 分类操作覆盖全部分页。仅保留选中标识，每次解码一页。
-    func categoryIDs(_ category: ReclaimCategory?) throws -> Set<String> {
-        try access { db in
-            var ids = Set<String>()
-            var cursor = ""
-            while true {
-                let rows = try db.rows("""
-                    SELECT path,payload,incomplete FROM cats WHERE \(Self.category) AND path>? ORDER BY path LIMIT ?
-                    """, [cursor, String(Self.pageSize)])
-                for row in rows {
-                    guard let data = Data(base64Encoded: row[1]) else { throw db.failure }
-                    let item = try JSONDecoder().decode(ReclaimCandidateItem.self, from: data)
-                    if let category {
-                        if item.category == category { ids.insert(item.id) }
-                    } else if row[2] == "0", item.safety == .safeRecommended {
-                        ids.insert(item.id)
-                    }
-                    cursor = row[0]
-                }
-                if rows.count < Self.pageSize { return ids }
+    /// 分类选择、统计和本地化搜索使用同一候选集合，按路径游标分块解码。
+    private func eachCategory(_ db: ReclaimSQL, visit: (ReclaimCandidateItem, Bool, Int64) throws -> Void) throws {
+        var cursor = ""
+        while true {
+            let rows = try db.rows("""
+                SELECT path,payload,incomplete,bytes FROM cats WHERE \(Self.category) AND path>? ORDER BY path LIMIT ?
+                """, [cursor, String(Self.pageSize)])
+            for row in rows {
+                guard let data = Data(base64Encoded: row[1]), let amount = Int64(row[3]) else { throw db.failure }
+                let item = try JSONDecoder().decode(ReclaimCandidateItem.self, from: data)
+                try visit(item, row[2] == "0", amount)
+                cursor = row[0]
             }
+            if rows.count < Self.pageSize { return }
+        }
+    }
+
+    func categoryIDs(_ category: ReclaimCategory?) throws -> [ReclaimCategory: Set<String>] {
+        try access { db in
+            var ids = [ReclaimCategory: Set<String>]()
+            try eachCategory(db) { item, complete, _ in
+                if let category {
+                    guard item.category == category else { return }
+                } else if !complete || item.safety != .safeRecommended { return }
+                ids[item.category, default: []].insert(item.id)
+            }
+            return ids
         }
     }
 
@@ -149,13 +188,13 @@ extension ReclaimIndex {
                         WHERE f.scope=? AND EXISTS(SELECT 1 FROM cats WHERE path=? AND bytes>=1048576)
                         """,[path,path,path])
                 }
-                for path in selection.directories {
+                for path in selection.directories where !scanner.excludesLargeScan(path) {
                     try db.run(head + """
                         d.device,d.inode,0 FROM files f JOIN dirs d ON d.scope='' AND d.path=f.parent
                         WHERE f.scope='' AND f.parent=? AND d.eligible=1
                         """,[path,path])
                 }
-                for path in selection.large {
+                for path in selection.large where !scanner.excludesLargeScan(path) {
                     try db.run(head + "NULL,NULL,0 FROM files f WHERE f.scope='' AND path=? AND size>=?",
                                [path,path,String(active.threshold)])
                 }
@@ -170,10 +209,12 @@ extension ReclaimIndex {
         try access { db in try summary(db) }
     }
 
-    func discardPlan() throws {
+    func discardPlan() throws -> Bool {
         try access { db in
             try db.transaction {
+                guard let active = try job(db), ["confirm", "clean"].contains(active.phase) else { throw db.failure }
                 try db.exec("DELETE FROM plan; UPDATE job SET phase=CASE WHEN phase='confirm' THEN 'ready' ELSE 'spent' END")
+                return active.phase == "clean"
             }
         }
     }

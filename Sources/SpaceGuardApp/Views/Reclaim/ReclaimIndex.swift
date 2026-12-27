@@ -118,7 +118,10 @@ extension ReclaimIndex {
     }
 
     func job(_ db: ReclaimSQL) throws -> Job? {
-        guard let r = try db.rows("SELECT * FROM job LIMIT 1").first,
+        // 旧验收版的全盘任务可能包含受保护路径，禁止将其恢复为可执行清单。
+        let version = try db.number("PRAGMA user_version")
+        guard version <= 1 else { throw db.failure }
+        guard version == 1, let r = try db.rows("SELECT * FROM job LIMIT 1").first,
               let device = UInt64(r[1]), let inode = UInt64(r[2]), let threshold = Int64(r[4]),
               let stamp = Double(r[6]) else { return nil }
         return Job(root: r[0], threshold: threshold, phase: r[5], stamp: Date(timeIntervalSince1970: stamp),
@@ -224,12 +227,12 @@ extension ReclaimIndex {
             var reuse = false
             if case .changes(let paths) = mode, let previous, previous.phase == "ready", previous.root == root,
                previous.threshold == threshold, previous.anchor == key, previous.uuid == uuid {
-                reuse = try invalidate(db, paths, root: root)
+                reuse = try invalidate(db, paths.filter { !scanner.excludesLargeScan($0) }, root: root)
             }
             if let previous, previous.phase == "clean" || previous.phase == "confirm" {
                 throw SpaceGuardError.invalidPath(path: previous.root, reason: "Unfinished plan requires confirmation")
             }
-            try db.exec("DELETE FROM plan; DELETE FROM job;")
+            try db.exec("DELETE FROM plan; DELETE FROM job; PRAGMA user_version=1;")
             if !reuse { try db.exec("DELETE FROM cats; DELETE FROM files; DELETE FROM dirs; DELETE FROM links; DELETE FROM linkedFolders") }
             try db.run("INSERT INTO job VALUES(?,?,?,?,?,'scan',?)",
                        [root,String(key.volumeID),String(key.fileID),uuid,String(threshold),String(Date().timeIntervalSince1970)])
@@ -248,17 +251,19 @@ extension ReclaimIndex {
         let scope = row[0], path = row[1]
         guard let dev = UInt64(row[2]), let inode = UInt64(row[3]), let depth = Int(row[4]) else { throw db.failure }
         let key = FileIdentity(volumeID: dev, fileID: inode)
-        var bytes: Int64 = 0, count = 0, children = 0, visited = 0, failed = false
+        var bytes: Int64 = 0, count = 0, children = 0, visited = 0, failed = false, hasLinks = false
         do {
             let result = try scanner.enumerateReclaimFolder(path, identity: key, category: !scope.isEmpty, folder: { sub, id in
                 try enqueue(db, scope: scope, path: sub, parent: path, key: id, depth: depth + 1)
             }, file: { file, linked in
+                var firstLink = true
                 if linked {
-                    if scope.isEmpty { try db.run("INSERT OR IGNORE INTO linkedFolders VALUES(?)", [path]) }
+                    if scope.isEmpty && !hasLinks { try db.run("INSERT OR IGNORE INTO linkedFolders VALUES(?)", [path]) }
+                    hasLinks = true
                     try db.run("INSERT OR IGNORE INTO links VALUES(?,?,?)", [scope,String(dev),String(file.identity.fileID)])
-                    if try db.number("SELECT changes()") == 0 { return }
+                    firstLink = try db.number("SELECT changes()") != 0
                 }
-                let (sum, overflow) = bytes.addingReportingOverflow(file.allocatedBytes)
+                let (sum, overflow) = bytes.addingReportingOverflow(firstLink ? file.allocatedBytes : 0)
                 bytes = overflow ? .max : sum
                 count += 1
                 try store(db, file, scope: scope, parent: path)
@@ -274,8 +279,8 @@ extension ReclaimIndex {
             }
         }
         try Task.checkCancellation()
-        let eligible = !failed && path != scanner.homeDirectory.path && path != "/" && !scanner.denylist.isBlocked(path: path)
-        if scope.isEmpty && bytes < threshold {
+        let eligible = !failed && path != VolumeScanTarget.startupData && path != scanner.homeDirectory.path && path != "/" && !scanner.denylist.isBlocked(path: path)
+        if scope.isEmpty && !hasLinks && bytes < threshold {
             try db.run("DELETE FROM files WHERE scope='' AND parent=?", [path])
         }
         try db.run("""

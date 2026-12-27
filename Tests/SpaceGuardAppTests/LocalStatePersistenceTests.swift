@@ -170,9 +170,18 @@ final class LocalStatePersistenceTests: XCTestCase {
         XCTAssertEqual(session2.summary?.items.map(\.relativePath), ["Users/demo/Build"])
         XCTAssertEqual(session2.summary?.items.first?.deltaBytes, 200_000_000)
 
+        // 后台扫描的调度时间受系统负载影响，等待实际完成再核对基线与增量。
+        func waitForScan() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while session2.isBusyScanning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(session2.isBusyScanning, "等待雷达扫描完成超时")
+        }
+
         // 重启后再次 start() 必须沿用原基线做 Delta 对比，而不是清空基线重来
         session2.start()
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitForScan()
         XCTAssertEqual(session2.baselineSnapshot?.finishedAt, baseline.finishedAt)
         XCTAssertEqual(session2.summary?.items.map(\.relativePath), ["Users/demo/Build"])
         XCTAssertEqual(session2.summary?.items.first?.deltaBytes, 400_000_000)
@@ -180,7 +189,7 @@ final class LocalStatePersistenceTests: XCTestCase {
 
         // 显式调用 resetBaseline() 才重建全新基线
         session2.resetBaseline()
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitForScan()
         XCTAssertEqual(session2.baselineSnapshot?.finishedAt, deltaAfterRestart.finishedAt)
         XCTAssertEqual(session2.acknowledgedDirectoryCount, 0)
         XCTAssertTrue(session2.summary?.items.isEmpty ?? false)

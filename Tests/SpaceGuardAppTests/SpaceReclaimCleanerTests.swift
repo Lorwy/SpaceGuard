@@ -1065,8 +1065,8 @@ extension SpaceReclaimCleanerTests {
         let item = try XCTUnwrap(scan.reclaimItems.first { $0.path == cache.path })
         XCTAssertEqual(item.frozenEntries?.count, 4097)
         XCTAssertTrue(item.isMeasurementComplete)
-        XCTAssertEqual(scan.largeFiles.count, 4097)
-        XCTAssertEqual(scan.heavyDirectories.first?.directFiles.count, 4097)
+        XCTAssertTrue(scan.largeFiles.isEmpty)
+        XCTAssertTrue(scan.heavyDirectories.isEmpty)
         let database = ReclaimHistory(url: root.appendingPathComponent("state.sqlite"))
         let state = PersistedSpaceReclaimState(thresholdBytes: 1, customLargeScanRootPath: home.path,
                                                collapsedCategories: [], scanResult: scan)
