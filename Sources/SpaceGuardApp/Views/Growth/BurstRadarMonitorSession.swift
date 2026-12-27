@@ -117,10 +117,11 @@ final class BurstRadarMonitorSession {
         case deleted
     }
 
-    /// 后台自动复扫的错峰判定结果：正常放行、继续错峰等待，或触达上限后强制温和兜底复扫。
+    /// 后台自动复扫的错峰判定结果：正常放行、继续错峰等待、临界热保护挂起，或触达上限后强制温和兜底复扫。
     enum AutoRescanDeferralDecision: Equatable, Sendable {
         case proceed
         case deferWait(nextAttemptCount: Int)
+        case holdCriticalThermal
         case forceCatchUp
     }
 
@@ -149,8 +150,10 @@ final class BurstRadarMonitorSession {
     private(set) var eventGapOccurred: Bool = false
     private(set) var lastScanMode: ScanMode?
     private(set) var lastScanElapsedMilliseconds: Int?
-    /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，但触达次数或时长上限后必定温和兜底复扫一轮，防止长期饿死。
+    /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，但触达次数或时长上限后必定温和兜底复扫一轮（临界过热 `.critical` 独立挂起待降温恢复）。
     private(set) var deferredDueToHighLoad: Bool = false
+    /// 当增量变更因事件缺口或分支溢出升级为整卷复扫且尚在整卷冷却保护期内时置为 `true`。
+    private(set) var waitingForFullRescanCooldown: Bool = false
     private(set) var deferredAttemptCount: Int = 0
     private(set) var lastSystemCPUPercent: Int?
     private(set) var deferReasonMessage: LocalizedMessage?
@@ -178,6 +181,7 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var lastScanFinishedAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastHighLoadCheckAt: ContinuousClock.Instant?
     @ObservationIgnored private var deferredSince: ContinuousClock.Instant?
+    @ObservationIgnored private var deferredScopeWasIncremental: Bool = false
     @ObservationIgnored private var lastScanDuration: Duration = .zero
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
@@ -596,6 +600,19 @@ final class BurstRadarMonitorSession {
         lastDirtyAt = timestamp
     }
 
+    /// 供单元测试注入事件缺口并回退整卷复扫，覆盖「增量错峰中 → 升级整卷 → 冷却保护」状态迁移。
+    func enqueueEventGapForTesting(at timestamp: ContinuousClock.Instant = .now) {
+        markEventGapOccurred()
+        pendingChangeDetected = true
+        if firstDirtyAt == nil { firstDirtyAt = timestamp }
+        lastDirtyAt = timestamp
+    }
+
+    /// 供单元测试设定最近一次扫描完成时间，精确验证整卷/增量冷却保护边界。
+    func setLastScanFinishedAtForTesting(_ timestamp: ContinuousClock.Instant) {
+        lastScanFinishedAt = timestamp
+    }
+
     // MARK: - 纯确定性对比引擎（供单测直接调用）
 
     /// 将 `/System/Volumes/Data` 相对路径格式化为用户直观的 macOS 展示路径。
@@ -893,8 +910,7 @@ final class BurstRadarMonitorSession {
                         pendingDirtyBranches = pruned
                     } else {
                         // 归并至第 2 层仍超过上限时回退整卷安全复扫
-                        eventGapOccurred = true
-                        pendingDirtyBranches.removeAll(keepingCapacity: true)
+                        markEventGapOccurred()
                     }
                 }
             }
@@ -906,8 +922,7 @@ final class BurstRadarMonitorSession {
                 if firstDirtyAt == nil { firstDirtyAt = now }
                 lastDirtyAt = now
             case .gap:
-                eventGapOccurred = true
-                pendingDirtyBranches.removeAll(keepingCapacity: true)
+                markEventGapOccurred()
                 pendingChangeDetected = true
                 if firstDirtyAt == nil { firstDirtyAt = now }
                 lastDirtyAt = now
@@ -923,6 +938,11 @@ final class BurstRadarMonitorSession {
         }
 
         let canRunIncremental = !eventGapOccurred && !pendingDirtyBranches.isEmpty && latestSnapshot != nil
+        if deferredDueToHighLoad && deferredScopeWasIncremental && !canRunIncremental {
+            // 复扫范围已从增量升级为整卷：立即作废原增量错峰计时与计数，避免滞留错误的 90 秒保证提示
+            clearHighLoadDeferralState()
+        }
+
         let maxWait: Duration = canRunIncremental ? .seconds(15) : .seconds(45)
         let settled = (now - last) >= debounceSeconds || (now - first) >= maxWait
         guard settled else { return }
@@ -930,12 +950,29 @@ final class BurstRadarMonitorSession {
         let baseCooldown = canRunIncremental ? minIncrementalCooldownSeconds : minFullRescanCooldownSeconds
         let dynamicCooldown = max(baseCooldown, lastScanDuration)
         if let finished = lastScanFinishedAt, (now - finished) < dynamicCooldown {
+            if !canRunIncremental {
+                let remaining = dynamicCooldown - (now - finished)
+                let remainingSeconds = max(1, Int(remaining.components.seconds))
+                // 保持整卷冷却保护，且绝不把冷却期计入 CPU 错峰期限
+                deferredDueToHighLoad = false
+                deferredAttemptCount = 0
+                deferredSince = nil
+                lastHighLoadCheckAt = nil
+                deferredScopeWasIncremental = false
+                waitingForFullRescanCooldown = true
+                deferReasonMessage = LocalizedMessage(
+                    key: "radar.defer.full_rescan_cooldown",
+                    arguments: ["\(remainingSeconds)"],
+                    fallback: "变更范围已升级为整卷复扫，正在整卷冷却保护中（约 \(remainingSeconds) 秒后重新评估）"
+                )
+            }
             return
         }
+        waitingForFullRescanCooldown = false
 
-        // 高负载错峰门禁：默认 CPU ≥ 75%（恢复阈值 < 65%）或热节流时礼让前台程序；
-        // 但最多连续错峰 maxDeferralAttempts 次（默认 6 次）或累计等待 maxDeferralDuration（默认 90 秒），
-        // 触达任一上限后必须执行一轮低优先级温和兜底复扫，防止长期高负载下雷达一直不扫。
+        // 高负载错峰门禁：默认 CPU ≥ 75%（恢复阈值 < 65%）或 `.serious` 热压力时礼让前台程序，
+        // 最多连续错峰 maxDeferralAttempts 次（默认 6 次）或累计等待 maxDeferralDuration（默认 90 秒）后温和兜底复扫；
+        // `.critical` 临界过热状态独立挂起待降温后自动恢复，不纳入强制兜底。
         if deferredDueToHighLoad,
            let lastCheck = lastHighLoadCheckAt,
            (now - lastCheck) < highLoadRetryInterval,
@@ -954,14 +991,27 @@ final class BurstRadarMonitorSession {
             maxDeferralAttempts: maxDeferralAttempts,
             maxDeferralDuration: maxDeferralDuration
         )
-        if case let .deferWait(nextAttemptCount) = decision {
+        switch decision {
+        case .holdCriticalThermal:
+            deferredDueToHighLoad = true
+            deferredAttemptCount = 0
+            deferredSince = nil
+            deferredScopeWasIncremental = canRunIncremental
+            deferReasonMessage = LocalizedMessage(
+                key: "radar.defer.thermal_critical",
+                fallback: "设备处于临界过热保护，已暂停自动复扫，待降温后将自动恢复"
+            )
+            return
+
+        case let .deferWait(nextAttemptCount):
             if deferredSince == nil {
                 deferredSince = now
             }
             deferredDueToHighLoad = true
             deferredAttemptCount = nextAttemptCount
+            deferredScopeWasIncremental = canRunIncremental
             let maxWaitSeconds = max(1, Int(maxDeferralDuration.components.seconds))
-            if load.thermalState == .serious || load.thermalState == .critical {
+            if load.thermalState == .serious {
                 deferReasonMessage = LocalizedMessage(
                     key: "radar.defer.thermal_bounded",
                     arguments: ["\(nextAttemptCount)", "\(maxDeferralAttempts)", "\(maxWaitSeconds)"],
@@ -981,6 +1031,9 @@ final class BurstRadarMonitorSession {
                 )
             }
             return
+
+        case .proceed, .forceCatchUp:
+            break
         }
 
         clearHighLoadDeferralState()
@@ -999,12 +1052,22 @@ final class BurstRadarMonitorSession {
         }
     }
 
+    private func markEventGapOccurred() {
+        eventGapOccurred = true
+        pendingDirtyBranches.removeAll(keepingCapacity: true)
+        if deferredDueToHighLoad && deferredScopeWasIncremental {
+            clearHighLoadDeferralState()
+        }
+    }
+
     private func clearHighLoadDeferralState() {
         deferredDueToHighLoad = false
+        waitingForFullRescanCooldown = false
         deferredAttemptCount = 0
         deferReasonMessage = nil
         deferredSince = nil
         lastHighLoadCheckAt = nil
+        deferredScopeWasIncremental = false
     }
 
     private func mergeHotPaths(_ counts: [String: Int], rootPath: String) {
@@ -1044,7 +1107,9 @@ final class BurstRadarMonitorSession {
         currentlyDeferred ? !load.shouldResumeDeferredRescan() : load.shouldDeferBackgroundRescan()
     }
 
-    /// 综合系统负载、已连续错峰次数与累计等待时长，判定本次自动复扫应立即放行、继续错峰，还是强制兜底执行一轮。
+    /// 综合系统负载、已连续错峰次数与累计等待时长，判定本次自动复扫应立即放行、继续错峰、临界热保护挂起，还是强制兜底执行一轮。
+    /// - 临界过热（`.critical`）不适用防饿死强制兜底，保留待扫状态直至设备降温后自动恢复；
+    /// - CPU 持续高负载与 `.serious` 普通热压力遵循 `maxDeferralAttempts` / `maxDeferralDuration` 双上限防饿死。
     static func evaluateAutoRescanDeferral(
         load: SystemLoadSnapshot,
         currentlyDeferred: Bool,
@@ -1053,6 +1118,9 @@ final class BurstRadarMonitorSession {
         maxDeferralAttempts: Int = defaultMaxDeferralAttempts,
         maxDeferralDuration: Duration = defaultMaxDeferralDuration
     ) -> AutoRescanDeferralDecision {
+        if load.thermalState == .critical {
+            return .holdCriticalThermal
+        }
         guard shouldDeferAutoRescan(load: load, currentlyDeferred: currentlyDeferred) else {
             return .proceed
         }

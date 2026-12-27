@@ -225,7 +225,7 @@ final class BurstRadarMonitorTests: XCTestCase {
             ),
             .forceCatchUp
         )
-        // 即使错峰次数未满，只要累计等待达到 maxDeferralDuration（含热节流）也必定兜底复扫
+        // 即使错峰次数未满，只要累计等待达到 maxDeferralDuration（普通热压力 .serious）也必定兜底复扫
         XCTAssertEqual(
             BurstRadarMonitorSession.evaluateAutoRescanDeferral(
                 load: hot,
@@ -238,12 +238,237 @@ final class BurstRadarMonitorTests: XCTestCase {
             .forceCatchUp
         )
 
+        // 临界过热（.critical）独立挂起，绝不因次数或时长上限强行触发复扫
+        let critical = SystemLoadSnapshot(cpuUsageRatio: 0.25, thermalState: .critical, isLowPowerMode: false)
+        XCTAssertEqual(
+            BurstRadarMonitorSession.evaluateAutoRescanDeferral(
+                load: critical,
+                currentlyDeferred: true,
+                consecutiveDeferrals: 20,
+                elapsedSinceFirstDeferral: .seconds(600),
+                maxDeferralAttempts: 6,
+                maxDeferralDuration: .seconds(90)
+            ),
+            .holdCriticalThermal
+        )
+
         // 真实内核采样器不应崩溃，返回合法区间
         let live = SystemLoadMonitor().sample()
         if let ratio = live.cpuUsageRatio {
             XCTAssertGreaterThanOrEqual(ratio, 0.0)
             XCTAssertLessThanOrEqual(ratio, 1.0)
         }
+    }
+
+    func testCriticalThermalHoldsUntilCooledThenAutoResumes() async throws {
+        final class MutableLoadSampler: SystemLoadSampling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: SystemLoadSnapshot
+            init(_ initial: SystemLoadSnapshot) { self.current = initial }
+            func set(_ next: SystemLoadSnapshot) {
+                lock.lock()
+                current = next
+                lock.unlock()
+            }
+            func sample() -> SystemLoadSnapshot {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+        }
+        actor ScanCounter {
+            var incrementalCalls = 0
+            func recordIncremental() { incrementalCalls += 1 }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardCriticalThermalTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sampler = MutableLoadSampler(
+            SystemLoadSnapshot(cpuUsageRatio: 0.30, thermalState: .critical, isLowPowerMode: false)
+        )
+        let counter = ScanCounter()
+        let makeSnapshot: @Sendable (VolumeScanTarget, Int) -> CompactVolumeSnapshot = { target, depth in
+            CompactVolumeSnapshot(
+                volumeUUID: target.volumeUUID,
+                rootIdentity: target.rootIdentity,
+                rootPath: target.rootPath,
+                depth: depth,
+                startedAt: Date(),
+                finishedAt: Date(),
+                rootObservedBytes: 1_000_000,
+                directoryBytes: ["Sub": 1_000_000],
+                visitedEntries: 10
+            )
+        }
+
+        let session = BurstRadarMonitorSession(
+            preferences: RadarPreferences(store: InMemoryRadarPreferencesStore()),
+            supportURL: nil,
+            stateStore: InMemoryBurstRadarStateStore(),
+            debounceSeconds: .seconds(5),
+            minIncrementalCooldownSeconds: .zero,
+            minFullRescanCooldownSeconds: .zero,
+            highLoadRetryInterval: .seconds(10),
+            maxDeferralAttempts: 2,
+            maxDeferralDuration: .seconds(30),
+            systemLoadMonitor: sampler,
+            captureScan: { target, depth, _ in makeSnapshot(target, depth) },
+            captureIncrementalScan: { target, previous, branches, _ in
+                await counter.recordIncremental()
+                return .updated(snapshot: makeSnapshot(target, previous.depth), rescannedBranchCount: branches.count)
+            }
+        )
+
+        session.chooseVolume(tempDir)
+        session.start()
+        for _ in 0..<50 where session.phase != .monitoring {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.phase, .monitoring)
+
+        let t0 = ContinuousClock.now
+        session.enqueueDirtyBranchForTesting("Sub", at: t0)
+
+        // 持续临界过热超过次数上限（2 次）与时长上限（30 秒），始终挂起保留待扫状态而不强扫
+        for offset in [10, 20, 30, 50, 120] {
+            session.tick(now: t0.advanced(by: .seconds(offset)))
+            XCTAssertTrue(session.deferredDueToHighLoad)
+            XCTAssertEqual(session.deferredAttemptCount, 0)
+            XCTAssertEqual(session.deferReasonMessage?.key, "radar.defer.thermal_critical")
+        }
+        let whileCritical = await counter.incrementalCalls
+        XCTAssertEqual(whileCritical, 0)
+
+        // 降温回落至正常状态后，下一次检查立即自动恢复并完成待扫复扫
+        sampler.set(SystemLoadSnapshot(cpuUsageRatio: 0.30, thermalState: .nominal, isLowPowerMode: false))
+        session.tick(now: t0.advanced(by: .seconds(130)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+        for _ in 0..<50 {
+            let calls = await counter.incrementalCalls
+            if calls >= 1 && session.phase == .monitoring { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterCooling = await counter.incrementalCalls
+        XCTAssertEqual(afterCooling, 1)
+        session.stop()
+    }
+
+    func testIncrementalDeferralUpgradingToFullRescanHonorsFullCooldownAndResetsDeferralTimer() async throws {
+        struct ConstantLoadSampler: SystemLoadSampling {
+            let snapshot: SystemLoadSnapshot
+            func sample() -> SystemLoadSnapshot { snapshot }
+        }
+        actor ScanCounter {
+            var fullCalls = 0
+            var incrementalCalls = 0
+            func recordFull() { fullCalls += 1 }
+            func recordIncremental() { incrementalCalls += 1 }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardGapCooldownTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let counter = ScanCounter()
+        let makeSnapshot: @Sendable (VolumeScanTarget, Int) -> CompactVolumeSnapshot = { target, depth in
+            CompactVolumeSnapshot(
+                volumeUUID: target.volumeUUID,
+                rootIdentity: target.rootIdentity,
+                rootPath: target.rootPath,
+                depth: depth,
+                startedAt: Date(),
+                finishedAt: Date(),
+                rootObservedBytes: 1_000_000,
+                directoryBytes: ["Sub": 1_000_000],
+                visitedEntries: 10
+            )
+        }
+
+        let session = BurstRadarMonitorSession(
+            preferences: RadarPreferences(store: InMemoryRadarPreferencesStore()),
+            supportURL: nil,
+            stateStore: InMemoryBurstRadarStateStore(),
+            debounceSeconds: .seconds(5),
+            minIncrementalCooldownSeconds: .seconds(15),
+            minFullRescanCooldownSeconds: .seconds(180),
+            highLoadRetryInterval: .seconds(10),
+            maxDeferralAttempts: 3,
+            maxDeferralDuration: .seconds(90),
+            systemLoadMonitor: ConstantLoadSampler(
+                snapshot: SystemLoadSnapshot(cpuUsageRatio: 0.88, thermalState: .nominal, isLowPowerMode: false)
+            ),
+            captureScan: { target, depth, _ in
+                await counter.recordFull()
+                return makeSnapshot(target, depth)
+            },
+            captureIncrementalScan: { target, previous, branches, _ in
+                await counter.recordIncremental()
+                return .updated(snapshot: makeSnapshot(target, previous.depth), rescannedBranchCount: branches.count)
+            }
+        )
+
+        session.chooseVolume(tempDir)
+        session.start()
+        for _ in 0..<50 where session.phase != .monitoring {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.phase, .monitoring)
+        let baselineFullCalls = await counter.fullCalls
+        XCTAssertEqual(baselineFullCalls, 1)
+
+        // 1. 设最近完成时间为 t0，t0+20s 时满足增量冷却（15s），开始增量 CPU 错峰
+        let t0 = ContinuousClock.now
+        session.setLastScanFinishedAtForTesting(t0)
+        session.enqueueDirtyBranchForTesting("Sub", at: t0.advanced(by: .seconds(10)))
+        session.tick(now: t0.advanced(by: .seconds(20)))
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertFalse(session.waitingForFullRescanCooldown)
+        XCTAssertEqual(session.deferredAttemptCount, 1)
+        XCTAssertEqual(session.deferReasonMessage?.key, "radar.defer.cpu_percent_bounded")
+
+        // 2. 增量错峰期间发生事件缺口升级为整卷复扫：原增量错峰计时立刻清零，冷却期内准确显示整卷冷却状态且不提前扫
+        session.enqueueEventGapForTesting(at: t0.advanced(by: .seconds(25)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 0)
+
+        session.tick(now: t0.advanced(by: .seconds(120)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+        XCTAssertTrue(session.waitingForFullRescanCooldown)
+        XCTAssertEqual(session.deferReasonMessage?.key, "radar.defer.full_rescan_cooldown")
+        let fullDuringCooldown = await counter.fullCalls
+        XCTAssertEqual(fullDuringCooldown, 1)
+
+        // 3. 180 秒整卷冷却期满后（t0+185s），不得把之前的冷却时间算作 CPU 错峰期限，应从第 1 次重新开始错峰计时
+        session.tick(now: t0.advanced(by: .seconds(185)))
+        XCTAssertFalse(session.waitingForFullRescanCooldown)
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 1)
+        XCTAssertEqual(session.deferReasonMessage?.key, "radar.defer.cpu_percent_bounded")
+        let fullRightAfterCooldown = await counter.fullCalls
+        XCTAssertEqual(fullRightAfterCooldown, 1)
+
+        // 4. 在新整卷错峰窗口内再经 2 次（达上限 3 次）后第 4 次必扫一轮整卷
+        session.tick(now: t0.advanced(by: .seconds(195)))
+        XCTAssertEqual(session.deferredAttemptCount, 2)
+        session.tick(now: t0.advanced(by: .seconds(205)))
+        XCTAssertEqual(session.deferredAttemptCount, 3)
+        session.tick(now: t0.advanced(by: .seconds(215)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+
+        for _ in 0..<50 {
+            let calls = await counter.fullCalls
+            if calls >= 2 && session.phase == .monitoring { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let fullAfterCatchUp = await counter.fullCalls
+        let incCalls = await counter.incrementalCalls
+        XCTAssertEqual(fullAfterCatchUp, 2)
+        XCTAssertEqual(incCalls, 0)
+        session.stop()
     }
 
     func testSustainedHighCPUDefersUpToCapThenForcesCatchUpScan() async throws {
