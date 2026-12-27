@@ -28,7 +28,7 @@ struct BurstRadarView: View {
             if session.hasPendingDepthChange {
                 pendingDepthChangeBanner
             }
-            if session.deferredDueToHighLoad {
+            if session.deferredDueToHighLoad || session.waitingForFullRescanCooldown {
                 highLoadDeferredBanner
             }
             if case let .failed(message) = session.phase {
@@ -110,6 +110,9 @@ struct BurstRadarView: View {
             case .monitoring:
                 if session.deferredDueToHighLoad {
                     return (localization.text("radar.status.waiting_cpu"), SpaceGuardTheme.warmAmber)
+                }
+                if session.waitingForFullRescanCooldown {
+                    return (localization.text("radar.status.waiting_cooldown"), SpaceGuardTheme.warmAmber)
                 }
                 return (localization.text("radar.status.monitoring"), SpaceGuardTheme.healthyGreen)
             case .scanningDelta:

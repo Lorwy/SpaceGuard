@@ -19,14 +19,19 @@ public struct SystemLoadSnapshot: Sendable, Equatable {
         self.isLowPowerMode = isLowPowerMode
     }
 
+    /// 触发后台自动复扫错峰的默认全机 CPU 占用阈值（75%）。
+    public static let defaultBusyThreshold: Double = 0.75
+    /// 解除错峰并恢复自动复扫的默认全机 CPU 占用阈值（65%，保留 10% 迟滞区间防频繁抖动）。
+    public static let defaultResumeThreshold: Double = 0.65
+
     /// 整数百分比形式的 CPU 占用率（例如 `68` 代表 `68%`）。
     public var cpuUsagePercent: Int? {
         guard let ratio = cpuUsageRatio else { return nil }
         return Int((min(max(ratio, 0), 1) * 100).rounded())
     }
 
-    /// 判断当前是否应推迟后台自动复扫（默认全机 CPU ≥ 55% 或处于严重热节流时礼让其他程序）。
-    public func shouldDeferBackgroundRescan(busyThreshold: Double = 0.55) -> Bool {
+    /// 判断当前是否应推迟后台自动复扫（默认全机 CPU ≥ 75% 或处于严重热节流时礼让其他程序）。
+    public func shouldDeferBackgroundRescan(busyThreshold: Double = Self.defaultBusyThreshold) -> Bool {
         if thermalState == .serious || thermalState == .critical {
             return true
         }
@@ -37,7 +42,7 @@ public struct SystemLoadSnapshot: Sendable, Equatable {
     }
 
     /// 判断已因高负载推迟的后台复扫是否可以安全恢复（带 10% 迟滞区间防频繁抖动）。
-    public func shouldResumeDeferredRescan(resumeThreshold: Double = 0.45) -> Bool {
+    public func shouldResumeDeferredRescan(resumeThreshold: Double = Self.defaultResumeThreshold) -> Bool {
         if thermalState == .serious || thermalState == .critical {
             return false
         }
@@ -53,8 +58,8 @@ public struct SystemLoadSnapshot: Sendable, Equatable {
             return 8_000
         }
         if let ratio = cpuUsageRatio {
-            if ratio >= 0.70 { return 6_000 }
-            if ratio >= 0.50 { return 3_000 }
+            if ratio >= 0.80 { return 6_000 }
+            if ratio >= 0.65 { return 3_000 }
         }
         if isLowPowerMode {
             return 2_500
