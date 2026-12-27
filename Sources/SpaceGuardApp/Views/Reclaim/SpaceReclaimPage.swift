@@ -628,14 +628,14 @@ final class SpaceReclaimController {
             let worker = Task.detached(priority: .utility) { [weak self] in
                 try work.scan(root: root, threshold: threshold, mode: refresh, progress: { [weak self] count in
                     Task { @MainActor [weak self] in
-                        guard let self, generation == token, phase == .scanning else { return }
-                        visitedEntries = max(visitedEntries, count)
+                        guard let self, self.generation == token, self.phase == .scanning else { return }
+                        self.visitedEntries = max(self.visitedEntries, count)
                     }
                 }, categoriesReady: { [weak self] result in
                     Task { @MainActor [weak self] in
-                        guard let self, generation == token, phase == .scanning else { return }
-                        page = result
-                        scanResult = result.result
+                        guard let self, self.generation == token, self.phase == .scanning else { return }
+                        self.page = result
+                        self.scanResult = result.result
                     }
                 })
             }
@@ -750,8 +750,8 @@ final class SpaceReclaimController {
             let worker = Task.detached(priority: .userInitiated) { [weak self] in
                 try live.clean(using: executor) { [weak self] count in
                     Task { @MainActor [weak self] in
-                        guard let self, generation == token, phase == .cleaning else { return }
-                        processed = max(processed, count)
+                        guard let self, self.generation == token, self.phase == .cleaning else { return }
+                        self.processed = max(self.processed, count)
                     }
                 }
             }
