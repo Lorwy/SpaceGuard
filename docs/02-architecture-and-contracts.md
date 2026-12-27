@@ -1,110 +1,137 @@
-# SpaceGuard — Swift 6 工程架构与模块契约规范（v1.0）
+# SpaceGuard — Swift 6 工程架构与安全契约
 
-> **运行基线**：macOS 14.0+ (Sonoma) · Apple Silicon（M 系列芯片 `arm64` 原生优先）· Swift 6.0 Strict Concurrency  
-> **定位**：本文档为全部模块编码与交叉 Review 的技术契约基石（Single Source of Truth）。
+> **运行基线**：macOS 14.0+ (Sonoma) · Apple Silicon（`arm64` 原生）· Swift 6.0 Strict Concurrency · **零第三方依赖**
+>
+> **定位**：本文档与当前仓库真实源码 1:1 对齐，作为日常研发、安全审计与开源贡献的技术事实基准。
 
 ---
 
-## 1. Monorepo 目录与 Swift Package 分层架构
+## 1. SwiftPM 分层架构与目录布局
 
-采用 **9 个高内聚库 Target + 1 个 macOS 原生应用 Target** 的单向无环依赖设计（Zero Circular Dependencies），确保多 Agent 按目录物理隔离并行开发不冲突：
+项目采用 **3 个核心库 Target + 1 个 macOS 原生应用 Target** 的严格单向无环结构（全部声明于 [Package.swift](../Package.swift)），不引入任何外部 SwiftPM 依赖，仅使用 Apple 原生框架（`Foundation`、`SwiftUI`、`AppKit`、`Darwin`、`Combine`、`Observation`、`CoreServices`、`UniformTypeIdentifiers`、`os`）。
 
 ```text
 SpaceGuard/
-├── Package.swift                       # Swift 6.0 Package 清单 (macOS 14+)
-├── Rules/
-│   └── built-in-rules.json             # 出厂内置声明式多语言规则包 (v2026.12.08)
+├── Package.swift                               # Swift 6.0 清单 (macOS 14+, 0 external dependencies)
 ├── Sources/
-│   ├── SpaceGuardCore/                 # 公共值类型、R0–R4 风险模型、Denylist、错误域、Protocol 契约
-│   ├── SpaceGuardStorage/              # SQLite WAL 持久化 Actor 与 10 张核心表 Schema
-│   ├── SpaceGuardScanner/              # 全盘只读扫盘引擎、APFS 物理块/硬链接去重、TN3150 防实体化
-│   ├── SpaceGuardRadar/                # 全天候 FSEvents AsyncStream + libproc 突发写入进程链反查
-│   ├── SpaceGuardRules/                # 多语言 JSON 规则引擎、动态工程发现、Ed25519 OTA 热更与回滚
-│   ├── SpaceGuardDeletion/             # R0–R4 门禁、不可变 Manifest、lstat TOCTOU 复核、废纸篓与撤销
-│   ├── SpaceGuardUninstaller/          # 多信号应用身份图、共享冲突阻断、废纸篓 Sentinel 与残留分级
-│   ├── SpaceGuardDedupe/               # 精确重复四级流水线 (Size + 硬链接消重 + 预哈希 + SHA-256)
-│   ├── SpaceGuardAI/                   # 可选自定义 AI 解释器 (Protocol v1, Local/Remote, Keychain)
-│   └── SpaceGuardApp/                  # SwiftUI + AppKit (NSOutlineView / Quick Look / MenuBarExtra / .xcstrings)
+│   ├── SpaceGuardCore/                         # 基础值类型、FileIdentity、HardcodedDenylist、LocalizedMessage、错误域与权限状态
+│   ├── SpaceGuardScanner/                      # 暴增雷达高速扫描 (getattrlistbulk)、存量空间释放扫描、TN3150 防云实体化、Mach CPU/热负载采样
+│   ├── SpaceGuardUninstaller/                  # 应用目录/Spotlight/临时构建三类发现、关联残留扫描、废纸篓对照孤儿残留、Brew/CLI/运行时扫描
+│   └── SpaceGuardApp/                          # SwiftUI + AppKit 原生应用（主窗口 6 页 + 状态栏哨兵 + 4 大安全清理执行器 + LZFSE 原子落盘 + .xcstrings）
 ├── Tests/
-│   └── SpaceGuardCoreTests/            # 单元测试与文件系统夹具测试
-├── docs/                               # 01 立项 / 02 架构契约 / 03 拆卡清单
-├── prototype/                          # 高保真 HTML/JS 交互原型
-└── scripts/                            # GitHub Issue 同步与代码重复率棘轮门禁
+│   ├── SpaceGuardCoreTests/                    # Denylist 与核心类型单测
+│   ├── SpaceGuardScannerTests/                 # 暴增目录扫描、空间释放扫描与覆盖边界单测
+│   ├── SpaceGuardUninstallerTests/             # 应用图谱、卸载产物、孤儿残留与开发环境扫描单测
+│   └── SpaceGuardAppTests/                     # 清理安全执行器、持久化重启恢复、暴增雷达对比与 UI 壳层冒烟单测
+├── scripts/
+│   ├── build_release.sh                        # 正式发行版离线打包入口 (.dmg + .zip + SHA256SUMS.txt + RELEASE_NOTES.md)
+│   ├── build_acceptance_app.sh                 # 本地内部验收离线打包脚本
+│   ├── acceptance_resource_probe.swift         # 无 GUI 离线资源包中英文零缺失探针
+│   ├── check_duplication.sh                    # jscpd 跨语言代码重复率棘轮门禁
+│   └── release/                                # package_release.py / release_guard.py 及对应 Python 离线回归单测
+├── .github/workflows/                          # ci.yml (Swift 6 + actionlint，自 #509 起合入 main) 与 release.yml (自动构建与不可变发版)
+└── docs/                                       # 工程文档与中英文界面截图资产
 ```
 
 ### 模块依赖拓扑（严格单向无环）
 
-- `SpaceGuardCore`：零外部业务依赖，仅依赖 Apple 系统框架（`Foundation`）。
-- `SpaceGuardStorage` → `SpaceGuardCore`
-- `SpaceGuardScanner` → `SpaceGuardCore`, `SpaceGuardStorage`
-- `SpaceGuardRadar` → `SpaceGuardCore`, `SpaceGuardStorage`
-- `SpaceGuardRules` → `SpaceGuardCore`, `SpaceGuardStorage`（使用 `CryptoKit` 验签）
-- `SpaceGuardDeletion` → `SpaceGuardCore`, `SpaceGuardStorage`
-- `SpaceGuardUninstaller` → `SpaceGuardCore`, `SpaceGuardStorage`, `SpaceGuardScanner`
-- `SpaceGuardDedupe` → `SpaceGuardCore`, `SpaceGuardScanner`（使用 `CryptoKit`）
-- `SpaceGuardAI` → `SpaceGuardCore`, `SpaceGuardRules`（`Security` Keychain 托管密钥）
-- `SpaceGuardApp` → 聚合上述全部 9 个库 Target。
+- `SpaceGuardCore`：底层公共契约，零业务依赖。
+- `SpaceGuardScanner` → `SpaceGuardCore`
+- `SpaceGuardUninstaller` → `SpaceGuardCore`, `SpaceGuardScanner`
+- `SpaceGuardApp` → `SpaceGuardCore`, `SpaceGuardScanner`, `SpaceGuardUninstaller`
 
 ---
 
-## 2. Swift 6 并发与生产安全规范（硬门禁）
+## 2. Swift 6 并发与生产安全规范
 
-1. **Strict Concurrency**：全仓开启 Swift 6 严格并发检查。跨模块传递的数据模型必须严格遵守 `Sendable`；状态管理引擎（SQLite 写入、扫盘器、FSEvents 雷达、删除事务执行器）必须封装为 `actor`。
-2. **零强制解包与零崩溃红线**：
-   - 生产代码（`Sources/**`）**严禁**使用强制解包 `!`、`try!`、`as!`、`fatalError()`（单元测试 `Tests/**` 除外）。
-   - 所有系统调用（`lstat`、`getattrlistbulk`、`proc_pidinfo`、`setiopolicy_np`）必须显式处理 `errno` 与权限拒绝，转化为结构化 `SpaceGuardError`。
-3. **许可证隔离**：严禁复制 `GPL` 项目（如 `Tencent/lemon-cleaner`、`GrandPerspective`、`tw93/mole`）源码进入工程，仅允许洁净室机制借鉴。
-
----
-
-## 3. 核心数据契约（`SpaceGuardCore`）
-
-### 3.1 文件身份与四时间、四口径空间模型
-
-- **`FileIdentity`**：`volumeID: UInt64` + `fileID: UInt64`（跨重命名与硬链接去重的主身份，路径仅作为当前观测位置）。
-- **`SizeMetrics`**：
-  - `logicalBytes: Int64`（逻辑长度）
-  - `allocatedBytes: Int64`（实际物理块占用 `st_blocks * 512`）
-  - `estimatedReclaimableBytes: Int64?`（若含 APFS Clone/Snapshot 无法精确估算则为 `nil`，UI 展示保守值或“未知”）
-  - `actualFreedBytes: Int64?`（仅删除事务完成后由卷容量前后差值写入）
-- **`TimestampSet`**：`createdAt`、`modifiedAt`、`accessedAt`、`firstSeenAt` 四者严格分离，严禁混用。
-
-### 3.2 五级风险门禁与硬编码 Denylist
-
-- **`RiskLevel`**：`R0`（只读事实）、`R1`（高置信可再生缓存）、`R2`（需用户确认）、`R3`（高影响数据，强警告且默认不选）、`R4`（系统保护/核心数据/共享冲突，**底层接口直接拒收删除**）。
-- **`HardcodedDenylist`**：编译期固化的不可删路径/模式（`/`、`~`、`/System`、`/usr`、`/bin`、`/sbin`、`~/.ssh`、`~/.gnupg`、`~/Library/Keychains`、`~/.codex/config.toml`、`~/.claude/projects`、微信 `Message/` 数据库等）。任何规则、AI 建议或 OTA 包试图触碰 Denylist 均在校验层被硬拦截。
-
-### 3.3 事务式删除 Manifest 与 TOCTOU 复核
-
-- **单 App 手选缓存（#408）**：仅正式安装列表精确匹配的一个用户缓存目录，归属未证实、默认不选。下发规则不授予删除权限，也不是用户主动选择的前提。仅在覆盖、身份、父目录和有界后代元数据复核均通过且无已知共享与保护冲突时提供 R3 手选；再次确认两项路径、本体成功记账后才发独立单项卸载清单。缓存失败不回滚、不自动重试，不提供应用内撤销。系统废纸篓 URL 操作不是源身份的原子比较与移动。
-
-- **`OperationManifest`**：不可变值对象，记录每项待删目标的 `(volumeID, fileID, canonicalPath, fileType, logicalBytes, modifiedAt, riskLevel)`。
-- **执行前复核**：执行器逐项调用 `lstat`，比对 `(volumeID, fileID, fileType, logicalBytes, modifiedAt)`，并确认未被替换为符号链接；任一不匹配立即跳过并标记 `toctouMismatch`。普通移除统一调用 `FileManager.default.trashItem(at:resultingItemURL:)`。
+1. **Strict Concurrency 零警告**：
+   - 全仓构建门禁使用 `swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete`。
+   - 跨模块传递模型均实现 `Sendable`（并在需要持久化时实现 `Codable`）；UI 状态与会话控制器统一标注 `@MainActor @Observable`；耗时磁盘扫描与清理通过隔离的后台 `Task.detached` 执行，避免阻塞主线程。
+2. **零强解包与零崩溃红线**：
+   - 生产源码（`Sources/**`）严禁使用强制解包 `!`、`try!`、`as!`、`fatalError()`（单元测试 `Tests/**` 除外）。
+   - 所有 POSIX / Darwin / Foundation 失败必须显式处理并转化为结构化 `SpaceGuardError` 或安全降级结果。
+3. **洁净室与许可证合规**：
+   - 本仓库采用 MIT 协议开源，严禁复制 `GPL` 项目源码进入仓库。
 
 ---
 
-## 4. 声明式多语言规则包与 Ed25519 OTA 热更契约
+## 3. 核心数据契约与安全护栏
 
-1. **纯声明式 Schema v1**：严禁下发可执行脚本或二进制。每条规则必须包含 `id`、`schemaVersion`、`packVersion`、`title_i18n`（`zh-Hans`、`en`）、`notes_i18n`、`match`、`risk`、`defaultSelected`（OTA 新规则强制 `false`）。
-2. **四层安全热更链路**：拉取 `manifest.json` + `rules.json` + `.sig` → `CryptoKit.Curve25519.Signing.PublicKey.isValidSignature` 验签 → `HardcodedDenylist` 静态冲突扫描 → SQLite 记录 `RulePackVersion` 并原子热替换，支持一键回滚至上一版本或出厂包。
-3. **合并优先级**：`Layer 0 硬编码 Denylist (R4)` > `Layer 1 用户本地规则/白名单` > `Layer 2 线上签名 OTA 包` > `Layer 3 出厂内置规则包`。
+### 3.1 物理文件身份与不可删红线（`SpaceGuardCore`）
+
+- **`FileIdentity`**：`volumeID: UInt64`（`st_dev`）+ `fileID: UInt64`（`st_ino`），用于硬链接去重、扫描期到清理期的 TOCTOU 身份复核以及卷身份一致性验证。
+- **`HardcodedDenylist`**：编译期固化的永久禁碰名单，覆盖：
+  - 系统根目录与系统区：`/`、`~`、`/System`、`/usr`、`/bin`、`/sbin`、`/Library` 核心目录、`/Applications` 本体等；
+  - 敏感凭据与密钥：`~/Library/Keychains`、`/Library/Keychains`、`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`；
+  - AI 工具核心配置与用户资产：Claude / Codex 关键配置与项目目录、微信聊天数据库等。
+  - 任何扫描器与清理执行器均在入口和执行前双重校验 `HardcodedDenylist`，无法被任何配置绕过。
+- **`LocalizedMessage`**：底层引擎仅产出稳定语义 `key`、动态位置参数 `arguments` 与兜底文本 `fallback`，由应用层 `LocalizationController` 统一查表渲染，确保引擎层与多语言文案彻底解耦。
+
+### 3.2 Apple TN3150 防云占位实体化（`DatalessPolicyGuard`）
+
+- 所有扫描路径在进入文件系统遍历前调用 `DatalessPolicyGuard.withMaterializationDisabled` 禁用当前线程的 iCloud / FileProvider 隐式实体化，并显式识别跳过带 `SF_DATALESS` 标志的云端占位文件，绝不意外触发 iCloud 下载。
+
+### 3.3 统一防逃逸与 TOCTOU 清理验证（`SafeTrashPathVerifier`）
+
+所有清理执行器——`SpaceReclaimCleaner`、`AppCompleteUninstallExecutor`、`LocalLeftoverCleaner` 与 `DevEnvironmentRemover`——均遵循以下安全契约：
+
+1. **只进系统废纸篓，绝不硬删**：全部清理均调用 `FileManager.default.trashItem(at:resultingItemURL:)`（除用户显式选择的固定参数 `brew uninstall` 外，绝不执行 `rm -rf`）。
+2. **双层路径与父目录符号链接防逃逸**：
+   - 先对词法路径做 `HardcodedDenylist` 检查；
+   - 再以 `O_NOFOLLOW` 逐级或按父目录打开文件描述符，通过 `fcntl(fd, F_GETPATH, ...)` 获取内核真实解析路径并二次核验 `HardcodedDenylist`，防止父目录被切换为指向敏感路径的符号链接。
+3. **TOCTOU 物理身份一致性复核**：
+   - 使用 `fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW)` 读取目标实时元数据，与扫描阶段记录的 `FileIdentity(volumeID, fileID)` 比对；
+   - 任何不匹配（如文件已被替换或类型变化）立即拦截跳过并回报失败，绝不误删。
+4. **大目录冻结直属文件清单（`DirectFileSnapshot`）**：
+   - 清理「直属文件密集大目录」时**永不整目录移动**，严格按扫描确认时冻结的 `directFiles` 清单逐项复核路径、父目录与 `FileIdentity` 后移入废纸篓，绝不误伤子目录或扫描后新写入的文件。
+   - 单目录冻结清单上限为 **4,096 项**；超出上限时标记 `directFilesTruncated = true` 并在 UI 诚实提示，仅操作已冻结项。
 
 ---
 
-## 5. 端内实时 AI（Protocol v1）与 PhotoHarbor 联动契约
+## 4. 核心引擎设计要点
 
-1. **AI 交互标准（Protocol v1）**：
-   - 作为**可选自定义扩展入口**，支持 `off | local (Ollama/LM Studio) | remote (OpenAI 兼容 + Keychain)`。
-   - **Request Envelope v1**：`protocolVersion ("1.0")`、`locale`、`maskedPath`（`~` 脱敏）、`allocatedBytes`、`fileCount`、`extensionHistogram`、`sampleEntries`（最多 20 项）、`fileContentsRead: false`。
-   - **Response Schema v1**：Swift `Codable` 强校验（`ownerApp`、`category`、`purpose`、`deleteConsequence`、`suggestedRisk`、`confidence`、`recommendedAction`），执行**风险只升不降**原则。
-2. **PhotoHarbor 双向联动**：
-   - 唤起 PhotoHarbor：`photoharbor://scan?path=<url-encoded-path>&mode=similar&source=spaceguard`
-   - 唤起 SpaceGuard：`spaceguard://open?tab=<overview|radar|growth|clean|uninstall>&path=<optional-path>&source=photoharbor`
-   - 通过 `NSWorkspace.shared.urlForApplication(toOpen:)` 探测安装态，未安装时降级展示配置项 `companionLandingURL` 介绍卡片。
+### 4.1 暴增目录雷达（`BurstVolumeScanner` + `BurstRadarMonitorSession`）
+
+- **高速低内存遍历**：使用 Darwin `getattrlistbulk` 批量获取目录条目元数据，超出设定监控深度（默认 **5 层**，支持 **1–8 层**）后仅在栈上累加字节、不分配路径字符串；第 3 层及以下裁掉 `< 32 KiB` 的极小目录键，将常驻紧凑快照控制在极低内存占用。
+- **局部增量复扫**：结合 `FSEvents` 捕获活跃写入分支（`VolumeRootSignals`），按祖先/后代去重归并脏分支（超 48 支自动逐级向上归并），仅重扫变化子树并同步祖先净变化；发生事件丢失或异常时安全回退整卷复扫。
+- **最深根因去重**：对增长目录做祖先链解释归属去重，过滤被子目录完全解释的上层祖先噪声，同时保留父目录自身的独立直属增量。
+- **已知 / 已删低水位棘轮（Low-Water Mark Ratchet）**：支持单目录标记「已知」或「已删」，同步吸收其对祖先链的贡献；当该目录后续体积缩小时自动下调水位，再度增长时立刻重新报警。
+- **系统负载感知错峰（`SystemLoadMonitor`）**：直接读取 Mach 内核 `HOST_CPU_LOAD_INFO` 与 macOS 热状态；当整机 CPU **≥ 55%** 或出现热节流时自动推迟后台自动复扫，回落至 **< 45%** 后再以 `.background` QoS + `IOPOL_THROTTLE` 温和执行。
+
+### 4.2 存量空间释放（`SpaceReclaimScanner` + `SpaceReclaimCleaner`）
+
+- **单次低开销体检**：同时产出 6 大可折叠清理分类（开发构建与包管理缓存、应用缓存、临时目录、应用日志、崩溃诊断报告、下载安装包）、单一大文件排行与直属文件密集大目录（自动过滤仅含子目录的顶层壳目录）。
+- **透明覆盖边界**：遍历设 450,000 条目与 24 层深度上限，完整记录 `wasTruncated`、`skippedDirectoryCount` 与 `hasTruncatedHeavyDirectories` 并在 UI 以温和信息条透明展示。
+- **跨标签去重与诚实口径**：清理前自动去重跨分类与嵌套大文件的重叠勾选，明确区分「预计移入废纸篓大小」与实际物理释放空间；清理后按实际成功对象精确更新界面列表。
+
+### 4.3 应用卸载、孤儿残留与开发环境（`SpaceGuardUninstaller`）
+
+- **三类应用发现（`LocalInstalledAppCatalog`）**：
+  1. 标准应用目录（`/Applications`、`~/Applications` 含一级子目录）；
+  2. 便携 / 自定义位置（Spotlight `MDQuery` + 运行中进程）；
+  3. 临时 / 构建产物（`/private/tmp`、`/var/folders`、`DerivedData`、`.build`、`Caskroom`），自动保护运行中的自身进程，检测同 Bundle ID 多副本或共享组容器时自动锁定共享数据。
+- **孤儿残留（`LocalLeftoverScanner`）**：交叉比对本机全部应用、运行进程与 `~/.Trash`，扫描 `~/Library`、`~/.xxx` 隐藏目录、`~/.config`、`~/.cache`、`~/.local/share` 与 `Group Containers`，区分高置信残留与需核对项。
+- **开发环境与独立 CLI（`DevEnvironmentScanner`）**：直读 Homebrew `Cellar`/`Caskroom`（无需拉起慢速 `brew list`）、扫描非 Brew 独立 CLI（去重 Brew 软链），并汇总主流语言运行时、构建缓存与本地 AI 模型目录；扫描阶段记录 `FileIdentity`，清理非 Brew 目标前强制复核身份。
 
 ---
 
-## 6. 多语言国际化规范（`.xcstrings`）
+## 5. 本地状态持久化契约（`LocalStatePersistence`）
 
-- 应用内全部用户可见文本统一托管于 `Sources/SpaceGuardApp/Resources/Localizable.xcstrings`（首发完整覆盖 `zh-Hans` 与 `en`）。
-- 设置页提供三态切换（`跟随系统 / 简体中文 / English`），切换后同步刷新 UI、JSON 规则 `*_i18n` 文案及 AI Request Envelope 的 `locale` 字段。
+- **落盘位置**：`~/Library/Application Support/SpaceGuard/State/`（新建目录时设为 `0700`、新写入文件设为 `0600`；不强行重写已存在目录权限），并已在 `BurstVolumeScanner.collectPrivateExclusions` 中排除，避免自身落盘触发暴增雷达。
+- **保存范围与历史边界**：
+  - 暴增雷达仅保留**原始基线快照、最新一次快照、已确认低水位字典与最近最多 100 条告警记录**，并非全量时间序列历史；
+  - 空间释放仅保留**最近一次扫描快照供打开页面时快速查看历史结果**，旧快照条目在执行实际清理前需重新核对或重新扫描确认。
+- **格式与原子替换尝试**：
+  - 使用 Apple 原生 `Codable` + `JSONEncoder` + **LZFSE 压缩**（无第三方库），独立存放 `burst-radar-state.v1.lzfse` 与 `space-reclaim-state.v1.lzfse`。
+  - 写入在后台串行队列（`.utility`）通过 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` 写临时文件并调用 `fsync`（未断言其返回值）与 `rename` 尝试原子替换；应用退出（`applicationShouldTerminate`）前同步落盘。
+  - 读取时拒绝符号链接与非普通文件，在读取前限制压缩文件 ≤ 16 MiB、解压后执行 ≤ 64 MiB 大小检查并校验 `schemaVersion`；文件损坏时静默降级返回 `nil`。
+- **测试目录隔离说明**：`LocalStatePersistence` 默认通过 `XCTestConfigurationFilePath` 环境变量切换为内存替身，但 SwiftPM `swift test` 未必设置该变量；需要确保零副作用不写入宿主用户目录时，请使用隔离 `HOME` 与 `CFFIXED_USER_HOME` 运行测试（详见 [03-features-and-release-guide.md](./03-features-and-release-guide.md)）。
+- **偏好持久化**：语言偏好、浅色/深色外观、暴增雷达层级与阈值、残留忽略名单分别托管于独立可注入协议的 `UserDefaults` 存储。
+
+---
+
+## 6. 国际化与资源打包契约（`AppLocalization`）
+
+- 应用全部可见文本统一托管于 `Sources/SpaceGuardApp/Resources/Localizable.xcstrings`（当前完整覆盖 `zh-Hans` 与 `en`，684 词条零缺失）。
+- `AppLocalization` 支持双格式加载：既兼容 Xcode 编译后的 `*.lproj/Localizable.strings`，也兼容 SwiftPM 保留的原始 `.xcstrings` JSON，彻底消除不同构建环境的资源读取差异。
+- `scripts/acceptance_resource_probe.swift` 在离线打包产物上执行无 GUI 探针，验证解包后的 `SpaceGuard.app` 真实 `Bundle.module` 路径与中英文零缺失。

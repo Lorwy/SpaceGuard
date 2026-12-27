@@ -37,9 +37,9 @@
 
 在认领任何 Issue、编写代码或执行交叉 Review 前，**必须**先阅读并对标以下核心文档：
 
-1. **[docs/01-SpaceGuard-立项方案.md](./docs/01-SpaceGuard-立项方案.md)** — 产品定位、五大安全铁律、七大核心算法、PhotoHarbor 联动、OTA 热更与 AI Protocol v1。
-2. **[docs/02-architecture-and-contracts.md](./docs/02-architecture-and-contracts.md)** — Swift 6 分层架构、严格并发与零强解包规范、核心数据契约与安全边界。
-3. **[docs/03-implementation-plan-and-issues.md](./docs/03-implementation-plan-and-issues.md)** — 全部 18 张工程任务卡、并行依赖 DAG、`Owned Paths` 与硬性验收标准。
+1. **[docs/README.md](./docs/README.md)** — 开源文档导航中心与目录索引。
+2. **[docs/02-architecture-and-contracts.md](./docs/02-architecture-and-contracts.md)** — Swift 6 分层架构、严格并发与零强解包规范、核心安全边界与状态持久化契约。
+3. **[docs/03-features-and-release-guide.md](./docs/03-features-and-release-guide.md)** — 当前功能现状总览、测试门禁矩阵与本地/CI 发版指南。
 4. **[CONTRIBUTING.md](./CONTRIBUTING.md)** — 完整协作流转图、交付门禁（DoD）与交叉审查细则。
 
 ---
@@ -102,7 +102,7 @@ gh issue edit <ISSUE_NUMBER> --remove-label "status:ready" --add-label "status:i
 在 `.worktrees/<agent>-issue-<NN>` 中完成编码与测试，提交前必须跑通：
 ```bash
 swift build
-swift test
+TMP_HOME="$(mktemp -d)" && HOME="${TMP_HOME}" CFFIXED_USER_HOME="${TMP_HOME}" swift test && rm -rf "${TMP_HOME}"
 scripts/check_duplication.sh
 ```
 
