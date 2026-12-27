@@ -2,6 +2,24 @@
 
 All notable changes to **SpaceGuard** are documented in this file.
 
+## [v1.0.2] - 2026-12-27
+
+### What's New / 更新内容
+
+- **Full-Coverage Space Reclaim Index, Resumable Scans & Auto-Batched Cleanup (空间释放全量索引、断点续扫与 4096 项分批流式清理)** (#514)
+  - Removed the 450,000-entry traversal cap, depth cap, and default Top-N ranking truncation for Space Reclaim while defaulting to the user's Home folder (with optional custom folder/volume selection) and continuing to exclude `~/Library`, `/Library`, `/System`, `/private/var/vm`, `/opt`, `/usr`, `/Applications`, and other user accounts from generic Large File / Heavy Folder scans.
+  - Added a local SQLite index (`reclaim-index.sqlite`) supporting 100-item paginated browsing, cross-page localized category search and selection, incremental FSEvents invalidation, pause/resume across interruptions, and automatic 4,096-item batched Trash cleanup over the frozen confirmation plan.
+- **Burst Radar Anti-Starvation CPU Backoff & Thermal Protection (暴增雷达 CPU 错峰阈值调优与防饿死兜底机制)** (#512)
+  - Raised Burst Radar background rescan CPU backoff thresholds from **55% / 45%** to **75% / 65%** (keeping a 10% hysteresis band) and added a bounded anti-starvation guarantee (**max 6 consecutive deferrals or 90 seconds**) so sustained moderate/high CPU no longer starves scans indefinitely.
+  - Separated `.critical` thermal protection (stays paused until cooled) and full-volume 180s cooldown state from the 90s CPU deferral window.
+- **Comprehensive Cleanup & Engine Security Hardening (全量安全审计 P0/P1/P2 修复)** (#511)
+  - **App Uninstaller**: Prevented prefix collisions with sibling installed apps, narrowed default preselection to exact Bundle ID caches/logs only, and aborted associated-artifact cleanup immediately if moving the primary `.app` fails.
+  - **Space Reclaim**: Required complete scan-time file size + nanosecond `mtime` evidence before moving regular files, marked restored historical snapshots read-only until rescanned, unified cross-view frozen-path planning with physical-identity byte deduplication (including hard-link composite `(path, FileIdentity)` UI sync), and explicitly invalidated legacy `v1` snapshots.
+  - **App Leftovers & Dev Environments**: Propagated installed-app catalog coverage gaps to disable auto-selection and block leftover removal when coverage is incomplete or an app becomes active mid-batch; narrowed Gradle/Maven targets to `~/.gradle/caches` and `~/.m2/repository`; added non-blocking pipe draining with timeout for `brew` subprocesses.
+  - **Scanner Hygiene**: Fixed incremental Burst Radar upward drift on pruned `< 32 KiB` deep directories, surfaced incomplete directory measurement metadata, and restored thread-level `IOPOL_THROTTLE` disk I/O policy on exit.
+- **Release Pipeline & Documentation Alignment (发版门禁加固与文档收敛对齐)** (#509, #510)
+  - Fixed `release.yml` step-level `runner.temp` context usage, added `actionlint`, `test_pr_device_gate.py`, and `check_duplication.sh` to CI, enforced real-file SHA-256 and complete DMG+ZIP verification in `release_guard.py`, retired legacy planning docs/scripts, and aligned READMEs and architecture docs with the current codebase.
+
 ## [v1.0.1] - 2026-12-27
 
 ### What's New / 更新内容
