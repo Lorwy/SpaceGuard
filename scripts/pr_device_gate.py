@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 
-AGENTS = {"antigravity", "chatgpt-dot", "qoder", "dsh", "doubao-dot"}
+AGENTS = {"antigravity", "chatgpt-dot", "qoder", "dsh", "doubao-dot", "codex"}
 SHA = re.compile(r"[a-f0-9]{40}")
 DEVICE = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}", re.IGNORECASE)
 FIELD = re.compile(r"^<!--\s*(spaceguard-(?:agent|fix-device))\s*:\s*([^\r\n]*?)\s*-->$", re.MULTILINE)

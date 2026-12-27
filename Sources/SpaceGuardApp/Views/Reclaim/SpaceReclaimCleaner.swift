@@ -268,6 +268,26 @@ struct SpaceReclaimRemovalReport: Sendable, Equatable {
         didRemove(filePath: largeFile.path, identity: largeFile.identity, denylist: denylist)
     }
 
+    /// 只建立一次已移动路径索引，避免未选中的每个文件都线性搜索完整移动清单。
+    func removalLookup(denylist: HardcodedDenylist) -> (String, FileIdentity) -> Bool {
+        var records = Set<MovedFileRecord>()
+        var legacy: [SpaceReclaimRemovalOutcome] = []
+        for result in results where result.succeeded || result.isPartialSuccess {
+            for record in result.movedFiles {
+                records.insert(MovedFileRecord(
+                    canonicalPath: Self.normalizeComparablePath(record.canonicalPath, denylist: denylist),
+                    identity: record.identity
+                ))
+            }
+            if result.movedFiles.isEmpty || result.removedDirectoryPath != nil { legacy.append(result) }
+        }
+        let fallback = Self(results: legacy, finishedAt: finishedAt)
+        return { path, identity in
+            let key = MovedFileRecord(canonicalPath: Self.normalizeComparablePath(path, denylist: denylist), identity: identity)
+            return records.contains(key) || (!legacy.isEmpty && fallback.didRemove(filePath: path, identity: identity, denylist: denylist))
+        }
+    }
+
     private static func normalizeComparablePath(_ path: String, denylist: HardcodedDenylist) -> String {
         let normalized = denylist.normalizePath(path) ?? path
         if normalized == "/tmp" || normalized.hasPrefix("/tmp/") {
@@ -291,6 +311,8 @@ struct SpaceReclaimRemovalReport: Sendable, Equatable {
 struct SpaceReclaimCleaner: Sendable {
     let homeDirectory: URL
     let denylist: HardcodedDenylist
+    var checkpoint: @Sendable () -> Void = {}
+    var progress: @Sendable (Int) -> Void = { _ in }
     let trashMover: any AppTrashMoving
 
     private static let protectedUserFolderNames: Set<String> = [
@@ -548,7 +570,9 @@ struct SpaceReclaimCleaner: Sendable {
         outcomes.reserveCapacity(plan.steps.count)
         let cancelMessage = LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
 
+        var completed = 0
         for step in plan.steps {
+            checkpoint()
             switch step {
             case let .directoryEntries(id, directoryPath, directoryIdentity, title, plannedEntries, requireDirectChildrenOnly, hadIncompleteCapture):
                 if Task.isCancelled {
@@ -573,11 +597,14 @@ struct SpaceReclaimCleaner: Sendable {
                             title: title,
                             frozenEntries: plannedEntries,
                             requireDirectChildrenOnly: requireDirectChildrenOnly,
-                            hadIncompleteCapture: hadIncompleteCapture
+                            hadIncompleteCapture: hadIncompleteCapture,
+                            offset: completed
                         )
                     }
                 )
 
+                completed += plannedEntries.count
+                if !Task.isCancelled { progress(completed) }
             case let .regularFile(id, path, displayNameMessage, identity, logicalBytes, modifiedStamp, modifiedAt, allocatedBytes):
                 if Task.isCancelled {
                     outcomes.append(
@@ -606,6 +633,8 @@ struct SpaceReclaimCleaner: Sendable {
                         )
                     }
                 )
+                completed += 1
+                progress(completed)
             }
         }
 
@@ -684,7 +713,8 @@ struct SpaceReclaimCleaner: Sendable {
         title: LocalizedMessage,
         frozenEntries: [DirectFileSnapshot],
         requireDirectChildrenOnly: Bool,
-        hadIncompleteCapture: Bool
+        hadIncompleteCapture: Bool,
+        offset: Int
     ) -> SpaceReclaimRemovalOutcome {
         // 1. 复核目录本身与父目录链（防父路径符号链接替换、Denylist 绕过与系统标准容器误操作）
         let dirVerification = SafeTrashPathVerifier.verify(
@@ -753,54 +783,68 @@ struct SpaceReclaimCleaner: Sendable {
         var movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:]
         let dirPrefix = verifiedDir.realPath == "/" ? "/" : verifiedDir.realPath + "/"
 
-        for (index, snapshot) in frozenEntries.enumerated() {
-            if Task.isCancelled {
-                cancelledFiles = frozenEntries.count - index
-                break
-            }
-            let fileCheck = SafeTrashPathVerifier.verify(
-                path: snapshot.path,
-                expectedIdentity: snapshot.identity,
-                expectDirectory: false,
-                denylist: denylist,
-                expectedLogicalSize: snapshot.logicalBytes,
-                expectedModifiedStamp: snapshot.modifiedStamp,
-                requireRegularFileContentEvidence: true
-            )
-            guard case let .verified(verifiedFile) = fileCheck else {
-                skippedOrFailedFiles += 1
-                continue
-            }
-            if requireDirectChildrenOnly {
-                let fileParent = (verifiedFile.realPath as NSString).deletingLastPathComponent
-                guard fileParent == verifiedDir.realPath else {
-                    skippedOrFailedFiles += 1
-                    continue
-                }
-            } else {
-                guard verifiedFile.realPath.hasPrefix(dirPrefix) else {
-                    skippedOrFailedFiles += 1
-                    continue
-                }
-            }
-            do {
-                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedFile.realPath, isDirectory: false))
-                movedFiles += 1
-                movedRecords.insert(MovedFileRecord(canonicalPath: verifiedFile.realPath, identity: verifiedFile.identity))
-                let realBytes = verifiedFile.allocatedBytes > 0 ? verifiedFile.allocatedBytes : snapshot.allocatedBytes
-                if realBytes > 0 {
-                    movedPhysicalBytesByIdentity[verifiedFile.identity] = max(
-                        movedPhysicalBytesByIdentity[verifiedFile.identity] ?? 0,
-                        realBytes
+        // 批间释放临时对象。只对已确认的清单切片，绝不重扫补入新文件。
+        for start in stride(from: 0, to: frozenEntries.count, by: 4096) {
+            let end = min(start + 4096, frozenEntries.count)
+            autoreleasepool {
+                for index in start..<end {
+                    checkpoint()
+                    if Task.isCancelled {
+                        cancelledFiles = frozenEntries.count - index
+                        break
+                    }
+                    let snapshot = frozenEntries[index]
+                    defer {
+                        if (index + 1).isMultiple(of: 64) || index + 1 == end {
+                            progress(offset + index + 1)
+                        }
+                    }
+                    let fileCheck = SafeTrashPathVerifier.verify(
+                        path: snapshot.path,
+                        expectedIdentity: snapshot.identity,
+                        expectDirectory: false,
+                        denylist: denylist,
+                        expectedLogicalSize: snapshot.logicalBytes,
+                        expectedModifiedStamp: snapshot.modifiedStamp,
+                        requireRegularFileContentEvidence: true
                     )
+                    guard case let .verified(verifiedFile) = fileCheck else {
+                        skippedOrFailedFiles += 1
+                        continue
+                    }
+                    if requireDirectChildrenOnly {
+                        let fileParent = (verifiedFile.realPath as NSString).deletingLastPathComponent
+                        guard fileParent == verifiedDir.realPath else {
+                            skippedOrFailedFiles += 1
+                            continue
+                        }
+                    } else {
+                        guard verifiedFile.realPath.hasPrefix(dirPrefix) else {
+                            skippedOrFailedFiles += 1
+                            continue
+                        }
+                    }
+                    do {
+                        _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedFile.realPath, isDirectory: false))
+                        movedFiles += 1
+                        movedRecords.insert(MovedFileRecord(canonicalPath: verifiedFile.realPath, identity: verifiedFile.identity))
+                        let realBytes = verifiedFile.allocatedBytes > 0 ? verifiedFile.allocatedBytes : snapshot.allocatedBytes
+                        if realBytes > 0 {
+                            movedPhysicalBytesByIdentity[verifiedFile.identity] = max(
+                                movedPhysicalBytesByIdentity[verifiedFile.identity] ?? 0,
+                                realBytes
+                            )
+                        }
+                        if movedIdentities.insert(verifiedFile.identity).inserted {
+                            let (next, overflow) = movedBytes.addingReportingOverflow(realBytes)
+                            movedBytes = overflow ? Int64.max : next
+                        }
+                    } catch {
+                        skippedOrFailedFiles += 1
+                    }
                 }
-                if movedIdentities.insert(verifiedFile.identity).inserted {
-                    let (next, overflow) = movedBytes.addingReportingOverflow(realBytes)
-                    movedBytes = overflow ? Int64.max : next
-                }
-            } catch {
-                skippedOrFailedFiles += 1
             }
+            if cancelledFiles > 0 { break }
         }
 
         let unmovedCount = skippedOrFailedFiles + cancelledFiles

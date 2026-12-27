@@ -50,7 +50,7 @@ public struct ReclaimCandidateItem: Identifiable, Sendable, Equatable, Codable {
     /// 普通文件高精度修改时间戳（秒+纳秒，用于清理前精确复核）。
     public let modifiedStamp: FileModificationStamp?
     /// 可变分类目录在扫描确认时冻结的待清理文件清单（禁止整目录移动带走扫描后新增文件）。
-    public let frozenEntries: [DirectFileSnapshot]?
+    public package(set) var frozenEntries: [DirectFileSnapshot]?
     /// 目录体积测量与冻结清单是否完整；不完整时预览仅作下界且禁止整体自动勾选/整目录移动。
     public let isMeasurementComplete: Bool
     /// 若测量未完整完成，记录具体截断/跳过原因。
@@ -190,8 +190,8 @@ public struct FileHeavyDirectoryItem: Identifiable, Sendable, Equatable, Codable
     public let directFileRatio: Double
     public let modifiedAt: Date?
     /// 扫描确认时冻结的直属普通文件清单（含精确路径、卷号与 inode，清理时只允许操作此清单内的对象）
-    public let directFiles: [DirectFileSnapshot]
-    /// 若单目录直属普通文件超过快照记录上限则标记为 `true`，清理时仅移除清单中已冻结的前 4096 项
+    public package(set) var directFiles: [DirectFileSnapshot]
+    /// 枚举不完整时标记，未确认的对象永不加入清理计划
     public let directFilesTruncated: Bool
 
     /// 冻结清单中实际允许移入废纸篓的直属文件总字节数（截断时与目录总直属大小区分显示）。
@@ -245,7 +245,7 @@ public struct SpaceReclaimScanResult: Sendable, Equatable, Codable {
     public let scannedRootPath: String
     public let thresholdBytes: Int64
     public let visitedEntries: Int
-    /// 遍历是否命中条目上限（450,000）或目录深度上限（24），用于向用户诚实提示覆盖边界
+    /// 遍历是否取消，或调用方显式指定了会截断结果的数量限制
     public let wasTruncated: Bool
     /// 遍历过程中因权限不足或无法打开而跳过的目录数量
     public let skippedDirectoryCount: Int
@@ -273,7 +273,7 @@ public struct SpaceReclaimScanResult: Sendable, Equatable, Codable {
         self.scannedAt = scannedAt
     }
 
-    /// 是否存在任一因超 4096 冻结上限而部分覆盖的大目录。
+    /// 是否存在任一因读取失败而部分覆盖的大目录。
     public var hasTruncatedHeavyDirectories: Bool {
         heavyDirectories.contains(where: \.directFilesTruncated)
     }
@@ -302,7 +302,8 @@ public struct SpaceReclaimScanResult: Sendable, Equatable, Codable {
     }
 
     public var totalLargeFilesBytes: Int64 {
-        Self.saturatingSum(largeFiles.map(\.allocatedBytes))
+        var seen = Set<FileIdentity>()
+        return Self.saturatingSum(largeFiles.compactMap { seen.insert($0.identity).inserted ? $0.allocatedBytes : nil })
     }
 
     public var totalHeavyDirectoriesBytes: Int64 {
@@ -333,10 +334,12 @@ public struct SpaceReclaimScanner: Sendable {
     public let throttled: Bool
 
     private static let bulkBufferSize = 32 * 1024
-    private static let maxHardlinkEntries = 16_384
-    private static let maxTraversalDepth = 24
-    private static let maxVisitedEntries = 450_000
-    private static let maxDirectFileSnapshotsPerDir = 4_096
+    /// 提供后台任务的协作暂停点。
+    public var checkpoint: @Sendable () -> Void = {}
+
+    /// 分类完成即可向界面发出只读预览，后续遍历不会更改该清单。
+    public var onCategories: @Sendable ([ReclaimCandidateItem]) -> Void = { _ in }
+    public var onCategoryProgress: @Sendable (Int) -> Void = { _ in }
 
     private static let installerExtensions: Set<String> = [
         "dmg", "pkg", "mpkg", "iso", "xip", "ipsw"
@@ -392,16 +395,18 @@ public struct SpaceReclaimScanner: Sendable {
         largeScanRoot: URL? = nil,
         thresholdBytes: Int64 = 100_000_000,
         minCategoryItemBytes: Int64 = 1_048_576,
-        maxLargeFiles: Int = 200,
-        maxHeavyDirectories: Int = 120,
+        maxLargeFiles: Int = .max,
+        maxHeavyDirectories: Int = .max,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) -> SpaceReclaimScanResult {
         defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
         return DiskIOPolicyGuard.withThrottledDiskIO(enabled: throttled) {
-            let targetRoot = Self.canonicalizeURL(largeScanRoot ?? homeDirectory)
+            let requested = largeScanRoot ?? homeDirectory
+            let targetRoot = Self.canonicalizeURL(requested.path == "/" ? URL(fileURLWithPath: VolumeScanTarget.startupData) : requested)
             let reclaimItems = autoreleasepool {
                 scanCategorizedReclaimables(minItemBytes: max(1, minCategoryItemBytes))
             }
+            onCategories(reclaimItems)
             let (largeFiles, heavyDirs, visited, wasTruncated, skippedDirs) = autoreleasepool {
                 scanLargeFilesAndHeavyDirectoriesDetailed(
                     rootURL: targetRoot,
@@ -635,6 +640,11 @@ public struct SpaceReclaimScanner: Sendable {
 
     /// 扫描分类可释放目录与文件（Xcode 构建缓存、包管理缓存、应用缓存、临时文件、日志与下载安装包）。
     public func scanCategorizedReclaimables(minItemBytes: Int64 = 1_048_576) -> [ReclaimCandidateItem] {
+        classified(minItemBytes: minItemBytes, rootsOnly: false)
+    }
+
+    /// 持久化队列只需分类入口，目录测量与清单冻结由分批扫描执行。
+    package func classified(minItemBytes: Int64, rootsOnly: Bool) -> [ReclaimCandidateItem] {
         var items: [ReclaimCandidateItem] = []
         var seenIdentities = Set<FileIdentity>()
         var seenPaths = Set<String>()
@@ -675,13 +685,15 @@ public struct SpaceReclaimScanner: Sendable {
             let isComplete: Bool
             let stopReason: DirectoryMeasurementStopReason?
 
-            if isDir {
-                guard let snapshot = self.collectCategoryDirectorySnapshot(
-                    atPath: normalized,
-                    maxDepth: 20,
-                    maxEntries: 80_000,
-                    maxFrozenFiles: Self.maxDirectFileSnapshotsPerDir
-                ) else { return }
+            if isDir && rootsOnly {
+                bytes = 0
+                logicalBytes = nil
+                modifiedStamp = nil
+                frozenEntries = nil
+                isComplete = true
+                stopReason = nil
+            } else if isDir {
+                guard let snapshot = self.collectCategoryDirectorySnapshot(atPath: normalized) else { return }
                 bytes = snapshot.allocatedBytes
                 logicalBytes = nil
                 modifiedStamp = nil
@@ -702,7 +714,7 @@ public struct SpaceReclaimScanner: Sendable {
                 stopReason = nil
             }
 
-            guard bytes >= threshold else { return }
+            guard rootsOnly || bytes >= threshold else { return }
             seenPaths.insert(normalized)
             seenIdentities.insert(identity)
             // 若目录测量或冻结清单不完整，强制降级为需核对，绝不自动预选
@@ -899,8 +911,8 @@ public struct SpaceReclaimScanner: Sendable {
     public func scanLargeFilesAndHeavyDirectories(
         rootURL: URL,
         thresholdBytes: Int64 = 100_000_000,
-        maxLargeFiles: Int = 200,
-        maxHeavyDirectories: Int = 120,
+        maxLargeFiles: Int = .max,
+        maxHeavyDirectories: Int = .max,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) -> (largeFiles: [LargeFileItem], heavyDirectories: [FileHeavyDirectoryItem], visitedEntries: Int) {
         let detailed = scanLargeFilesAndHeavyDirectoriesDetailed(
@@ -917,8 +929,8 @@ public struct SpaceReclaimScanner: Sendable {
     public func scanLargeFilesAndHeavyDirectoriesDetailed(
         rootURL: URL,
         thresholdBytes: Int64 = 100_000_000,
-        maxLargeFiles: Int = 200,
-        maxHeavyDirectories: Int = 120,
+        maxLargeFiles: Int = .max,
+        maxHeavyDirectories: Int = .max,
         progress: @escaping @Sendable (Int) -> Void = { _ in }
     ) -> (
         largeFiles: [LargeFileItem],
@@ -928,17 +940,10 @@ public struct SpaceReclaimScanner: Sendable {
         skippedDirectoryCount: Int
     ) {
         let canonicalRoot = Self.canonicalizeURL(rootURL)
-        let rootPath = canonicalRoot.path
-        let skipLibraryAtRoot = (rootPath == homeDirectory.path)
-        let effectiveThreshold = max(1, thresholdBytes)
-
+        let rootPath = canonicalRoot.path == "/" ? VolumeScanTarget.startupData : canonicalRoot.path
         var collectedLargeFiles: [LargeFileItem] = []
-        collectedLargeFiles.reserveCapacity(min(maxLargeFiles * 2 + 1, 512))
-        var minKeptLargeFileBytes: Int64 = effectiveThreshold
-
         var collectedHeavyDirs: [FileHeavyDirectoryItem] = []
-        collectedHeavyDirs.reserveCapacity(min(maxHeavyDirectories * 2 + 1, 256))
-        var minKeptHeavyDirBytes: Int64 = effectiveThreshold
+        let threshold = max(1, thresholdBytes)
 
         let sortLargeFiles: (LargeFileItem, LargeFileItem) -> Bool = { lhs, rhs in
             if lhs.allocatedBytes != rhs.allocatedBytes { return lhs.allocatedBytes > rhs.allocatedBytes }
@@ -950,274 +955,36 @@ public struct SpaceReclaimScanner: Sendable {
             return lhs.path.utf8.lexicographicallyPrecedes(rhs.path.utf8)
         }
 
-        var visitedEntries = 0
-        var wasTruncated = false
-        var skippedDirectoryCount = 0
-
-        _ = try? DatalessPolicyGuard.withMaterializationDisabled {
-            let rootFD = Darwin.open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard rootFD >= 0 else {
-                if errno == EACCES || errno == EPERM {
-                    skippedDirectoryCount += 1
-                }
-                return
+        let stats = traverse(rootPath, category: false, progress: progress) { frame in
+            let path = frame.path
+            for file in frame.files where file.allocatedBytes >= threshold {
+                collectedLargeFiles.append(LargeFileItem(
+                    id: file.path, name: file.name, path: file.path, parentDirectory: path,
+                    fileExtension: (file.name as NSString).pathExtension.lowercased(),
+                    identity: file.identity, allocatedBytes: file.allocatedBytes,
+                    logicalBytes: file.logicalBytes, modifiedAt: file.modifiedStamp.map {
+                        Date(timeIntervalSince1970: Double($0.seconds) + Double($0.nanoseconds) / 1e9)
+                    }, modifiedStamp: file.modifiedStamp
+                ))
             }
-            defer { _ = Darwin.close(rootFD) }
-
-            var rootStat = stat()
-            guard Darwin.fstat(rootFD, &rootStat) == 0,
-                  (rootStat.st_flags & UInt32(SF_DATALESS)) == 0 else { return }
-
-            let rootDevice = rootStat.st_dev
-            let rootVolumeID = UInt64(UInt32(bitPattern: rootDevice))
-            let buffer = UnsafeMutableRawBufferPointer.allocate(
-                byteCount: Self.bulkBufferSize,
-                alignment: MemoryLayout<UInt64>.alignment
-            )
-            defer { buffer.deallocate() }
-
-            var seenHardlinks = Set<UInt64>()
-            var nextProgressAt = 4096
-            var nextYieldAt = 4096
-
-            struct PendingChildDir {
-                let name: String
-                let expectedInode: UInt64
-                let modSec: Int
-            }
-
-            func walk(fd: Int32, dirPath: String, dirIdentity: FileIdentity, dirModSec: Int, depth: Int) -> Int64 {
-                guard !Task.isCancelled else { return 0 }
-                if depth > Self.maxTraversalDepth || visitedEntries >= Self.maxVisitedEntries {
-                    wasTruncated = true
-                    return 0
-                }
-
-                var directFileBytes: Int64 = 0
-                var directFileCount = 0
-                var directFileSnapshots: [DirectFileSnapshot] = []
-                var directFilesTruncated = false
-                var childDirs: [PendingChildDir] = []
-                var skippedSubdirCount = 0
-
-                do {
-                    try BurstVolumeScanner.enumerateBulk(
-                        fd: fd,
-                        buffer: buffer,
-                        includeModTime: true,
-                        includeLogicalSize: true
-                    ) { entry in
-                    visitedEntries += 1
-                    if visitedEntries >= nextProgressAt {
-                        nextProgressAt = visitedEntries + 4096
-                        progress(visitedEntries)
-                    }
-                    if throttled && visitedEntries >= nextYieldAt {
-                        nextYieldAt = visitedEntries + 4096
-                        let usec = SystemLoadMonitor.shared.sample().recommendedPacingMicroseconds
-                        if usec > 0 { Darwin.usleep(usec) }
-                    }
-                    guard entry.device == rootDevice,
-                          (entry.flags & UInt32(SF_DATALESS)) == 0 else { return }
-
-                    if entry.objType == VREG.rawValue {
-                        if entry.linkCount > 1 {
-                            if seenHardlinks.count < Self.maxHardlinkEntries {
-                                guard seenHardlinks.insert(entry.fileID).inserted else { return }
-                            }
-                        }
-                        let fileBytes = entry.allocSize
-                        directFileCount += 1
-                        directFileBytes = Self.saturatingAdd(directFileBytes, fileBytes)
-
-                        if let name = entry.decodeName() {
-                            let fullPath = dirPath == "/" ? "/" + name : dirPath + "/" + name
-                            let fileIdentity = FileIdentity(volumeID: rootVolumeID, fileID: entry.fileID)
-                            let isAllowed = denylist.match(path: fullPath, isDirectory: false) == nil
-                            let modStamp: FileModificationStamp? = entry.modSec > 0
-                                ? FileModificationStamp(seconds: entry.modSec, nanoseconds: entry.modNsec)
-                                : nil
-
-                            if dirPath != homeDirectory.path && dirPath != "/" && isAllowed {
-                                if directFileSnapshots.count < Self.maxDirectFileSnapshotsPerDir {
-                                    directFileSnapshots.append(
-                                        DirectFileSnapshot(
-                                            name: name,
-                                            path: fullPath,
-                                            identity: fileIdentity,
-                                            allocatedBytes: fileBytes,
-                                            logicalBytes: entry.logicalSize,
-                                            modifiedStamp: modStamp
-                                        )
-                                    )
-                                } else {
-                                    directFilesTruncated = true
-                                }
-                            }
-
-                            if fileBytes >= minKeptLargeFileBytes && isAllowed {
-                                let ext = (name as NSString).pathExtension.lowercased()
-                                let modDate = entry.modSec > 0
-                                    ? Date(timeIntervalSince1970: Double(entry.modSec) + Double(entry.modNsec) / 1e9)
-                                    : nil
-                                collectedLargeFiles.append(
-                                    LargeFileItem(
-                                        id: fullPath,
-                                        name: name,
-                                        path: fullPath,
-                                        parentDirectory: dirPath,
-                                        fileExtension: ext,
-                                        identity: fileIdentity,
-                                        allocatedBytes: fileBytes,
-                                        logicalBytes: entry.logicalSize,
-                                        modifiedAt: modDate,
-                                        modifiedStamp: modStamp
-                                    )
-                                )
-                                if collectedLargeFiles.count >= maxLargeFiles * 2 {
-                                    collectedLargeFiles.sort(by: sortLargeFiles)
-                                    collectedLargeFiles.removeSubrange(maxLargeFiles...)
-                                    minKeptLargeFileBytes = max(effectiveThreshold, collectedLargeFiles.last?.allocatedBytes ?? effectiveThreshold)
-                                }
-                            }
-                        } else {
-                            directFilesTruncated = true
-                        }
-                    } else if entry.objType == VDIR.rawValue, let name = entry.decodeName() {
-                        if depth == 0 && skipLibraryAtRoot && name == "Library" {
-                            skippedSubdirCount += 1
-                            return
-                        }
-                        if name == ".Trash" || name == ".git" || name == ".svn" || name == ".hg" {
-                            skippedSubdirCount += 1
-                            return
-                        }
-                        let lowered = name.lowercased()
-                        if Self.opaquePackageSuffixes.contains(where: { lowered.hasSuffix($0) }) {
-                            skippedSubdirCount += 1
-                            return
-                        }
-                        let childPath = dirPath == "/" ? "/" + name : dirPath + "/" + name
-                        if denylist.match(path: childPath, isDirectory: true) != nil {
-                            skippedSubdirCount += 1
-                            return
-                        }
-                        if depth < Self.maxTraversalDepth && visitedEntries < Self.maxVisitedEntries {
-                            childDirs.append(PendingChildDir(name: name, expectedInode: entry.fileID, modSec: entry.modSec))
-                        } else {
-                            wasTruncated = true
-                            skippedSubdirCount += 1
-                        }
-                    }
-                }
-                } catch {
-                    skippedDirectoryCount += 1
-                }
-
-                var childrenTotalBytes: Int64 = 0
-                for child in childDirs {
-                    guard !Task.isCancelled else { break }
-                    if visitedEntries >= Self.maxVisitedEntries {
-                        wasTruncated = true
-                        break
-                    }
-                    let childFD = Darwin.openat(fd, child.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                    guard childFD >= 0 else {
-                        if errno == EACCES || errno == EPERM {
-                            skippedDirectoryCount += 1
-                        }
-                        continue
-                    }
-                    defer { _ = Darwin.close(childFD) }
-                    var st = stat()
-                    guard Darwin.fstat(childFD, &st) == 0,
-                          st.st_dev == rootDevice,
-                          UInt64(st.st_ino) == child.expectedInode,
-                          (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                        continue
-                    }
-                    let childPath = dirPath == "/" ? "/" + child.name : dirPath + "/" + child.name
-                    let childIdentity = FileIdentity(volumeID: rootVolumeID, fileID: child.expectedInode)
-                    let subBytes = walk(
-                        fd: childFD,
-                        dirPath: childPath,
-                        dirIdentity: childIdentity,
-                        dirModSec: Int(st.st_mtimespec.tv_sec),
-                        depth: depth + 1
-                    )
-                    childrenTotalBytes = Self.saturatingAdd(childrenTotalBytes, subBytes)
-                }
-
-                let totalSubtreeBytes = Self.saturatingAdd(directFileBytes, childrenTotalBytes)
-                let totalSubdirs = childDirs.count + skippedSubdirCount
-
-                // 判定「直属文件密集大目录」：
-                // - 绝不把用户主目录 ~ 或根目录 / 本身作为清理项；
-                // - 直属非目录普通文件合计达到阈值且直属文件数 >= 2；
-                // - 直属文件占该目录总大小 >= 40%（或直属文件体积已达 3 倍阈值，确保超大文件堆积目录不被大子目录掩盖）。
-                if dirPath != homeDirectory.path,
-                   dirPath != "/",
-                   directFileCount >= 2,
-                   directFileBytes >= minKeptHeavyDirBytes,
-                   denylist.match(path: dirPath, isDirectory: true) == nil {
-                    let ratio = totalSubtreeBytes > 0
-                        ? min(1.0, max(0.0, Double(directFileBytes) / Double(totalSubtreeBytes)))
-                        : 1.0
-                    let isTripleThreshold = effectiveThreshold <= (Int64.max / 3)
-                        && directFileBytes >= effectiveThreshold * 3
-                    if ratio >= 0.40 || isTripleThreshold {
-                        let folderName = (dirPath as NSString).lastPathComponent
-                        let modDate = dirModSec > 0 ? Date(timeIntervalSince1970: TimeInterval(dirModSec)) : nil
-                        collectedHeavyDirs.append(
-                            FileHeavyDirectoryItem(
-                                id: dirPath,
-                                name: folderName,
-                                path: dirPath,
-                                identity: dirIdentity,
-                                directFileBytes: directFileBytes,
-                                directFileCount: directFileCount,
-                                subdirectoryCount: totalSubdirs,
-                                totalSubtreeBytes: totalSubtreeBytes,
-                                directFileRatio: ratio,
-                                modifiedAt: modDate,
-                                directFiles: directFileSnapshots,
-                                directFilesTruncated: directFilesTruncated
-                            )
-                        )
-                        if collectedHeavyDirs.count >= maxHeavyDirectories * 2 {
-                            collectedHeavyDirs.sort(by: sortHeavyDirs)
-                            collectedHeavyDirs.removeSubrange(maxHeavyDirectories...)
-                            minKeptHeavyDirBytes = max(effectiveThreshold, collectedHeavyDirs.last?.directFileBytes ?? effectiveThreshold)
-                        }
-                    }
-                }
-
-                return totalSubtreeBytes
-            }
-
-            let rootIdentity = FileIdentity(volumeID: rootVolumeID, fileID: UInt64(rootStat.st_ino))
-            _ = walk(
-                fd: rootFD,
-                dirPath: rootPath,
-                dirIdentity: rootIdentity,
-                dirModSec: Int(rootStat.st_mtimespec.tv_sec),
-                depth: 0
-            )
+            guard path != homeDirectory.path, path != "/", path != VolumeScanTarget.startupData, frame.files.count >= 2,
+                  frame.direct >= threshold, !denylist.isBlocked(path: path) else { return }
+            let ratio = Double(frame.direct) / Double(frame.total)
+            guard ratio >= 0.40 || frame.direct / 3 >= threshold else { return }
+            collectedHeavyDirs.append(FileHeavyDirectoryItem(
+                id: path, name: (path as NSString).lastPathComponent, path: path,
+                identity: frame.identity, directFileBytes: frame.direct, directFileCount: frame.files.count,
+                subdirectoryCount: frame.subdirectories, totalSubtreeBytes: frame.total,
+                directFileRatio: ratio, modifiedAt: frame.modified, directFiles: frame.files,
+                directFilesTruncated: frame.incomplete
+            ))
         }
-
-        progress(visitedEntries)
-
         collectedLargeFiles.sort(by: sortLargeFiles)
-        if collectedLargeFiles.count > maxLargeFiles {
-            collectedLargeFiles.removeSubrange(maxLargeFiles...)
-        }
-
         collectedHeavyDirs.sort(by: sortHeavyDirs)
-        if collectedHeavyDirs.count > maxHeavyDirectories {
-            collectedHeavyDirs.removeSubrange(maxHeavyDirectories...)
-        }
-
-        return (collectedLargeFiles, collectedHeavyDirs, visitedEntries, wasTruncated, skippedDirectoryCount)
+        let files = max(0, maxLargeFiles), dirs = max(0, maxHeavyDirectories)
+        let limited = collectedLargeFiles.count > files || collectedHeavyDirs.count > dirs
+        return (Array(collectedLargeFiles.prefix(files)), Array(collectedHeavyDirs.prefix(dirs)),
+                stats.count, limited || Task.isCancelled, stats.skipped)
     }
 
     // MARK: - 分类目录体积测量与冻结清单采集
@@ -1231,172 +998,86 @@ public struct SpaceReclaimScanner: Sendable {
 
     /// 遍历单个分类目录：同步测量物理体积、记录完整度与停止原因，并冻结目录内普通文件的物理身份/逻辑长度/纳秒修改时间清单，
     /// 使清理执行器严格只移除扫描确认时存在的普通文件，彻底杜绝整目录移动带走扫描后新增内容。
-    private func collectCategoryDirectorySnapshot(
-        atPath path: String,
-        maxDepth: Int,
-        maxEntries: Int,
-        maxFrozenFiles: Int
-    ) -> CategoryDirectorySnapshot? {
-        var rootStat = stat()
-        guard Darwin.lstat(path, &rootStat) == 0,
-              (rootStat.st_flags & UInt32(SF_DATALESS)) == 0,
-              (rootStat.st_mode & S_IFMT) == S_IFDIR else {
-            return nil
+    private func collectCategoryDirectorySnapshot(atPath path: String) -> CategoryDirectorySnapshot? {
+        var entries: [DirectFileSnapshot] = []
+        var bytes: Int64 = 0
+        let stats = traverse(path, category: true, progress: onCategoryProgress) { frame in
+            entries.append(contentsOf: frame.files)
+            bytes = Self.saturatingAdd(bytes, frame.direct)
         }
+        let reason: DirectoryMeasurementStopReason? = Task.isCancelled ? .cancelled :
+            (stats.skipped > 0 ? .unreadableSubdirectory : nil)
+        return CategoryDirectorySnapshot(allocatedBytes: bytes, frozenFiles: entries,
+                                         isComplete: reason == nil, stopReason: reason)
+    }
 
-        let rootFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard rootFD >= 0 else { return nil }
-        defer { _ = Darwin.close(rootFD) }
+    /// 后序遍历只保留待处理目录和当前祖先，避免递归栈与打开句柄随深度耗尽。
+    private final class Frame {
+        let path: String
+        let identity: FileIdentity
+        var modified: Date?
+        var files: [DirectFileSnapshot] = []
+        var direct: Int64 = 0
+        var total: Int64 = 0
+        var subdirectories = 0
+        var incomplete = false
+        var entered = false
 
-        let buffer = UnsafeMutableRawBufferPointer.allocate(
-            byteCount: 32 * 1024,
-            alignment: MemoryLayout<UInt64>.alignment
-        )
-        defer { buffer.deallocate() }
-
-        let device = rootStat.st_dev
-        let volumeID = UInt64(UInt32(bitPattern: device))
-        var seenHardlinks = Set<UInt64>()
-        var frozenFiles: [DirectFileSnapshot] = []
-        var totalBytes: Int64 = 0
-        var visited = 0
-        var stopReason: DirectoryMeasurementStopReason?
-
-        func recordStop(_ reason: DirectoryMeasurementStopReason) {
-            if stopReason == nil {
-                stopReason = reason
-            }
+        init(_ path: String, _ identity: FileIdentity) {
+            self.path = path
+            self.identity = identity
         }
+    }
 
-        func walk(fd: Int32, dirPath: String, depth: Int) {
-            if Task.isCancelled {
-                recordStop(.cancelled)
-                return
-            }
-            if visited >= maxEntries {
-                recordStop(.entryLimitReached)
-                return
-            }
-
-            var childDirs: [(name: String, expectedInode: UInt64)] = []
-            do {
-                try BurstVolumeScanner.enumerateBulk(
-                    fd: fd,
-                    buffer: buffer,
-                    includeModTime: true,
-                    includeLogicalSize: true,
-                    shouldStop: {
-                        if Task.isCancelled {
-                            recordStop(.cancelled)
-                            return true
+    private func traverse(
+        _ root: String, category: Bool, progress: (Int) -> Void, finish: (Frame) -> Void
+    ) -> (count: Int, skipped: Int) {
+        var visited = 0, skipped = 0
+        var links = Set<UInt64>()
+        do {
+            try DatalessPolicyGuard.withMaterializationDisabled {
+                var info = stat()
+                guard Darwin.lstat(root, &info) == 0 else { skipped += 1; return }
+                let anchor = VolumeScanTarget.identity(info)
+                var stack = [Frame(root, anchor)]
+                var parents: [Frame] = []
+                while let frame = stack.popLast() {
+                    checkpoint()
+                    guard !Task.isCancelled else { break }
+                    if frame.entered {
+                        _ = parents.popLast()
+                        finish(frame)
+                        if let parent = parents.last {
+                            parent.total = Self.saturatingAdd(parent.total, frame.total)
                         }
-                        if visited >= maxEntries {
-                            recordStop(.entryLimitReached)
-                            return true
-                        }
-                        return false
-                    },
-                    onError: { _ in
-                        recordStop(.enumerationError)
+                        continue
                     }
-                ) { entry in
-                    guard visited < maxEntries else {
-                        recordStop(.entryLimitReached)
-                        return
-                    }
-                    visited += 1
-                    guard entry.device == device,
-                          (entry.flags & UInt32(SF_DATALESS)) == 0 else { return }
-
-                    if entry.objType == VREG.rawValue {
-                        if entry.linkCount > 1, seenHardlinks.count < Self.maxHardlinkEntries {
-                            guard seenHardlinks.insert(entry.fileID).inserted else { return }
-                        }
-                        totalBytes = Self.saturatingAdd(totalBytes, entry.allocSize)
-                        guard let name = entry.decodeName() else {
-                            recordStop(.enumerationError)
-                            return
-                        }
-                        let fullPath = dirPath == "/" ? "/" + name : dirPath + "/" + name
-                        if denylist.match(path: fullPath, isDirectory: false) != nil {
-                            return
-                        }
-                        if frozenFiles.count < maxFrozenFiles {
-                            let modStamp: FileModificationStamp? = entry.modSec > 0
-                                ? FileModificationStamp(seconds: entry.modSec, nanoseconds: entry.modNsec)
-                                : nil
-                            frozenFiles.append(
-                                DirectFileSnapshot(
-                                    name: name,
-                                    path: fullPath,
-                                    identity: FileIdentity(volumeID: volumeID, fileID: entry.fileID),
-                                    allocatedBytes: entry.allocSize,
-                                    logicalBytes: entry.logicalSize,
-                                    modifiedStamp: modStamp
-                                )
-                            )
-                        } else {
-                            recordStop(.entryLimitReached)
-                        }
-                    } else if entry.objType == VDIR.rawValue,
-                              let name = entry.decodeName() {
-                        if depth >= maxDepth {
-                            recordStop(.depthLimitReached)
-                        } else if visited >= maxEntries {
-                            recordStop(.entryLimitReached)
-                        } else {
-                            childDirs.append((name, entry.fileID))
-                        }
-                    }
+                    var current = stat()
+                    if Darwin.lstat(frame.path, &current) == 0 { frame.modified = Self.modifiedDate(from: current) }
+                    frame.entered = true
+                    stack.append(frame)
+                    parents.append(frame)
+                    do {
+                        let result = try enumerateReclaimFolder(frame.path, identity: frame.identity, category: category,
+                            folder: { path, key in
+                                stack.append(Frame(path, key))
+                            }, file: { file, linked in
+                                if !linked || links.insert(file.identity.fileID).inserted {
+                                    frame.direct = Self.saturatingAdd(frame.direct, file.allocatedBytes)
+                                }
+                                frame.files.append(file)
+                            }, tick: { count in progress(visited + count) })
+                        visited += result.count
+                        frame.incomplete = result.incomplete
+                        frame.subdirectories = result.subdirectories
+                    } catch { frame.incomplete = true }
+                    if frame.incomplete { skipped += 1 }
+                    frame.total = frame.direct
                 }
-            } catch SpaceGuardError.cancelled {
-                recordStop(.cancelled)
-                return
-            } catch {
-                recordStop(.enumerationError)
-                return
             }
-
-            for child in childDirs {
-                if Task.isCancelled {
-                    recordStop(.cancelled)
-                    break
-                }
-                if visited >= maxEntries {
-                    recordStop(.entryLimitReached)
-                    break
-                }
-                let childFD = Darwin.openat(fd, child.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard childFD >= 0 else {
-                    recordStop(.unreadableSubdirectory)
-                    continue
-                }
-                defer { _ = Darwin.close(childFD) }
-                var st = stat()
-                guard Darwin.fstat(childFD, &st) == 0 else {
-                    recordStop(.unreadableSubdirectory)
-                    continue
-                }
-                guard st.st_dev == device,
-                      UInt64(st.st_ino) == child.expectedInode,
-                      (st.st_flags & UInt32(SF_DATALESS)) == 0 else {
-                    continue
-                }
-                let childPath = dirPath == "/" ? "/" + child.name : dirPath + "/" + child.name
-                if denylist.match(path: childPath, isDirectory: true) != nil {
-                    continue
-                }
-                walk(fd: childFD, dirPath: childPath, depth: depth + 1)
-            }
-        }
-
-        walk(fd: rootFD, dirPath: path, depth: 0)
-        return CategoryDirectorySnapshot(
-            allocatedBytes: totalBytes,
-            frozenFiles: frozenFiles,
-            isComplete: stopReason == nil,
-            stopReason: stopReason
-        )
+        } catch { skipped += 1 }
+        if !category || visited >= 4096 { progress(visited) }
+        return (visited, skipped)
     }
 
     // MARK: - 底层 POSIX 辅助
@@ -1446,5 +1127,88 @@ public struct SpaceReclaimScanner: Sendable {
         guard rhs > 0 else { return lhs }
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         return overflow ? Int64.max : sum
+    }
+}
+
+extension SpaceReclaimScanner {
+    /// 大文件与大目录不进入系统、其他账户和应用数据区。分类白名单另行核验。
+    package func excludesLargeScan(_ path: String) -> Bool {
+        let data = VolumeScanTarget.startupData.lowercased()
+        var value = path.lowercased()
+        if value == data { return false }
+        if value.hasPrefix(data + "/") { value.removeFirst(data.count) }
+        if value.hasPrefix("/volumes/") {
+            let parts = value.split(separator: "/")
+            value = "/" + parts.dropFirst(2).joined(separator: "/")
+        }
+        let home = homeDirectory.path.lowercased()
+        if value.hasPrefix("/users/"), value != home, !value.hasPrefix(home + "/") { return true }
+        return [home + "/library", "/library", "/system", "/private/var/vm", "/var/vm",
+                "/opt", "/usr", "/applications", "/private/var/db", "/private/var/root"].contains {
+            value == $0 || value.hasPrefix($0 + "/")
+        }
+    }
+
+    /// 单目录读取的工作集固定为一个 bulk 缓冲，访客同步写入工作队列或清单。
+    package func enumerateReclaimFolder(
+        _ path: String, identity: FileIdentity, category: Bool,
+        folder: (String, FileIdentity) throws -> Void,
+        file: (DirectFileSnapshot, Bool) throws -> Void,
+        tick: (Int) -> Void
+    ) throws -> (count: Int, incomplete: Bool, subdirectories: Int) {
+        if !category && excludesLargeScan(path) { return (0, false, 0) }
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw VolumeScanTarget.failure("open", path, errno) }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0, VolumeScanTarget.identity(info) == identity,
+              info.st_flags & UInt32(SF_DATALESS) == 0 else {
+            throw SpaceGuardError.toctouMismatch(path: path, reason: "Folder changed")
+        }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.bulkBufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+        var visited = 0, incomplete = false, subdirectories = 0
+        let mount = path == VolumeScanTarget.startupData
+        let prefix = mount || path == "/" ? "/" : path + "/"
+        let state = homeDirectory.appendingPathComponent("Library/Application Support/SpaceGuard/State").path
+        var failure: Error?
+        try BurstVolumeScanner.enumerateBulk(
+            fd: fd, buffer: buffer, includeModTime: true, includeLogicalSize: true,
+            shouldStop: { failure != nil }, onError: { _ in incomplete = true }
+        ) { entry in
+            visited += 1
+            if visited.isMultiple(of: 4096) {
+                checkpoint()
+                tick(visited)
+                if throttled {
+                    let delay = SystemLoadMonitor.shared.sample().recommendedPacingMicroseconds
+                    if delay > 0 { usleep(delay) }
+                }
+            }
+            guard entry.device == info.st_dev, entry.flags & UInt32(SF_DATALESS) == 0,
+                  entry.objType == VDIR.rawValue || entry.objType == VREG.rawValue else { return }
+            guard let name = entry.decodeName() else { incomplete = true; return }
+            let full = prefix + name
+            let key = FileIdentity(volumeID: identity.volumeID, fileID: entry.fileID)
+            do {
+                if entry.objType == VDIR.rawValue {
+                    subdirectories += 1
+                    let lower = name.lowercased()
+                    if !category && ([".trash", ".trashes", ".git", ".svn", ".hg", ".spotlight-v100", ".fseventsd"].contains(lower)
+                        || Self.opaquePackageSuffixes.contains(where: { lower.hasSuffix($0) })) { return }
+                    guard full != state, category || !excludesLargeScan(full) else { return }
+                    if denylist.match(path: full, isDirectory: false) != nil,
+                       denylist.match(path: full + "/.spaceguard-traversal", isDirectory: false) != nil { return }
+                    try folder(full, key)
+                } else if !mount && !denylist.isBlocked(path: full, isDirectory: false) {
+                    let stamp = FileModificationStamp(seconds: entry.modSec, nanoseconds: entry.modNsec)
+                    try file(DirectFileSnapshot(name: name, path: full, identity: key,
+                                                allocatedBytes: entry.allocSize, logicalBytes: entry.logicalSize,
+                                                modifiedStamp: entry.modSec > 0 ? stamp : nil), entry.linkCount > 1)
+                }
+            } catch { failure = error }
+        }
+        if let failure { throw failure }
+        return (visited, incomplete, subdirectories)
     }
 }

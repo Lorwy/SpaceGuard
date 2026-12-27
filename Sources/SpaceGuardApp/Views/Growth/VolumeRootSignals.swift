@@ -16,8 +16,10 @@ final class VolumeRootSignals {
         let privateRoots: [PrivateRoot]
         let rootPath: String
         let maxDepth: Int
+        let strictReclaim: Bool
 
-        init(_ roots: [PrivateRoot], rootPath: String, maxDepth: Int) {
+        init(_ roots: [PrivateRoot], rootPath: String, maxDepth: Int, strictReclaim: Bool) {
+            self.strictReclaim = strictReclaim
             self.privateRoots = roots
             self.rootPath = rootPath
             self.maxDepth = max(1, maxDepth)
@@ -119,15 +121,16 @@ final class VolumeRootSignals {
         return UUID(uuidString: value as String)
     }
 
-    init(target: VolumeScanTarget, support: URL, maxDepth: Int = 5) throws {
+    init(target: VolumeScanTarget, support: URL, maxDepth: Int = 5, strictReclaim: Bool = false) throws {
         let error = SpaceGuardError.invalidPath(path: "", reason: "Cannot start volume monitor")
         guard let id = UInt32(exactly: target.rootIdentity.volumeID), target.volumeUUID != nil, id != 0 else { throw error }
         self.target = target
         device = dev_t(bitPattern: id)
-        let roots = ["SpaceGuard-DiskDepthHistory", "SpaceGuard-GrowthHistory"].compactMap {
+        let names = ["SpaceGuard-DiskDepthHistory", "SpaceGuard-GrowthHistory"] + (strictReclaim ? ["SpaceGuard/State"] : [])
+        let roots = names.compactMap {
             PrivateRoot(support.appendingPathComponent($0, isDirectory: true), target: target)
         }
-        inbox = Inbox(roots, rootPath: target.rootPath, maxDepth: maxDepth)
+        inbox = Inbox(roots, rootPath: target.rootPath, maxDepth: maxDepth, strictReclaim: strictReclaim)
         guard (try? VolumeScanTarget.select(URL(fileURLWithPath: target.rootPath, isDirectory: true))) == target else { throw error }
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(inbox).toOpaque(),
             retain: { pointer in
@@ -158,6 +161,21 @@ final class VolumeRootSignals {
     }
 
     func take() -> Pulse { inbox.take() }
+
+    /// 空间释放使用独立订阅；无效日志、路径过多或丢事件时回退全量。
+    func changesForReclaim(root: String) -> Set<String>? {
+        guard valid(), let stream else { return nil }
+        FSEventStreamFlushSync(stream)
+        delivery.sync {}
+        let pulse = take()
+        let paths = takeHotPaths()
+        guard pulse != .gap, paths.count < 256, pulse == .clean || !paths.isEmpty else { return nil }
+        let prefix = target.rootPath == VolumeScanTarget.startupData ? "/" : target.rootPath + "/"
+        let changed = Set(paths.keys.map { prefix + $0 })
+        if target.rootPath == root { return changed }
+        guard !changed.contains(where: { root.hasPrefix($0 + "/") }) else { return nil }
+        return changed.filter { $0 == root || $0.hasPrefix(root + "/") }
+    }
 
     /// 取出并清空本轮 `FSEvents` 捕获并归并至 `maxDepth` 层内的活跃写入目录计数。
     func takeHotPaths() -> [String: Int] { inbox.takeHotPaths() }
@@ -210,6 +228,13 @@ final class VolumeRootSignals {
 
     deinit { stop() }
 
+    /// 雷达只需热点样本，空间释放依赖完整失效集合，样本溢出时必须放弃增量。
+    static func collect(_ path: String?, into paths: inout [String], strictReclaim: Bool) -> Pulse {
+        guard paths.count < 128, let path else { return strictReclaim ? .gap : .dirty }
+        paths.append(path)
+        return .dirty
+    }
+
     private static let callback: FSEventStreamCallback = { _, context, count, raw, flags, _ in
         guard let context else { return }
         autoreleasepool {
@@ -232,10 +257,12 @@ final class VolumeRootSignals {
                 let bytes = UnsafeRawBufferPointer(start: pointer, count: length)
                 if !inbox.privateRoots.contains(where: { $0.excludes(bytes) }) {
                     dirty = true
-                    if rolledPaths.count < 128,
-                       let pathText = String(bytes: bytes, encoding: .utf8),
-                       let rolled = VolumeRootSignals.rollUpPath(pathText, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth) {
-                        rolledPaths.append(rolled)
+                    let rolled = rolledPaths.count < 128 ? String(bytes: bytes, encoding: .utf8).flatMap {
+                        rollUpPath($0, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth)
+                    } : nil
+                    if collect(rolled, into: &rolledPaths, strictReclaim: inbox.strictReclaim) == .gap {
+                        inbox.offer(.gap)
+                        return
                     }
                 }
             }
