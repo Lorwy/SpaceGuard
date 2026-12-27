@@ -290,16 +290,15 @@ final class SpaceReclaimController {
         phase = .ready
     }
 
-    /// 按本次真实移入废纸篓的「规范化路径 + 物理 FileIdentity」复合记录同步全部列表（含未选中但存在路径重叠的条目），
-    /// 绝不因硬链接共享同一 `FileIdentity` 而隐藏另一未移动路径。
+    /// 按本次真实移入废纸篓的「规范化路径 + 物理 FileIdentity」复合记录同步全部列表（含未选中但存在路径重叠的条目）：
+    /// - 绝不仅凭同路径 `id` 成功就跨视图隐藏其他条目（例如大目录视图只移走直属文件时，同路径分类视图中未移走的子目录文件必须保留）；
+    /// - 绝不因硬链接共享同一 `FileIdentity` 而隐藏另一未移动路径。
     func applyCleanupReport(_ executionReport: SpaceReclaimRemovalReport) {
         report = executionReport
-        let completelySucceededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
         let denylist = cleaner.denylist
 
         if let current = scanResult {
             let updatedReclaimItems: [ReclaimCandidateItem] = current.reclaimItems.compactMap { item in
-                if completelySucceededIDs.contains(item.id) { return nil }
                 if !item.isDirectory {
                     if executionReport.didRemove(filePath: item.path, identity: item.identity, denylist: denylist) {
                         return nil
@@ -348,7 +347,6 @@ final class SpaceReclaimController {
             }
 
             let updatedHeavyDirs: [FileHeavyDirectoryItem] = current.heavyDirectories.compactMap { dir in
-                if completelySucceededIDs.contains(dir.id) { return nil }
                 guard !dir.directFiles.isEmpty else { return dir }
                 let remainingDirect = dir.directFiles.filter { entry in
                     !executionReport.didRemove(filePath: entry.path, identity: entry.identity, denylist: denylist)
@@ -383,9 +381,9 @@ final class SpaceReclaimController {
             let remainingReclaimIDs = Set(updatedReclaimItems.map(\.id))
             let remainingLargeIDs = Set(updatedLargeFiles.map(\.id))
             let remainingHeavyIDs = Set(updatedHeavyDirs.map(\.id))
-            selectedReclaimIDs = selectedReclaimIDs.intersection(remainingReclaimIDs).subtracting(completelySucceededIDs)
+            selectedReclaimIDs = selectedReclaimIDs.intersection(remainingReclaimIDs)
             selectedLargeFileIDs = selectedLargeFileIDs.intersection(remainingLargeIDs)
-            selectedHeavyDirIDs = selectedHeavyDirIDs.intersection(remainingHeavyIDs).subtracting(completelySucceededIDs)
+            selectedHeavyDirIDs = selectedHeavyDirIDs.intersection(remainingHeavyIDs)
 
             scanResult = SpaceReclaimScanResult(
                 reclaimItems: updatedReclaimItems,
@@ -399,6 +397,7 @@ final class SpaceReclaimController {
                 scannedAt: current.scannedAt
             )
         } else {
+            let completelySucceededIDs = Set(executionReport.results.filter(\.succeeded).map(\.id))
             selectedReclaimIDs.subtract(completelySucceededIDs)
             selectedLargeFileIDs.subtract(completelySucceededIDs)
             selectedHeavyDirIDs.subtract(completelySucceededIDs)

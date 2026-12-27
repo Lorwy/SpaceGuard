@@ -97,6 +97,8 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
     let movedFiles: Set<MovedFileRecord>
     /// 本条执行中实际成功移入废纸篓的物理文件身份集合（仅用于统计/兼容，不可单独作为路径已移除判定）
     let movedFileIdentities: Set<FileIdentity>
+    /// 本条执行中各实际移走物理 `FileIdentity` 对应的真实物理占用字节数（用于跨步骤按物理身份全局去重汇总，避免硬链接重复计费）
+    let movedPhysicalBytesByIdentity: [FileIdentity: Int64]
     /// 若本条成功将整个分类目录移入废纸篓，记录该目录的规范化真实路径
     let removedDirectoryPath: String?
 
@@ -127,6 +129,7 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
         message: LocalizedMessage,
         movedFiles: Set<MovedFileRecord> = [],
         movedFileIdentities: Set<FileIdentity> = [],
+        movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:],
         removedDirectoryPath: String? = nil
     ) {
         self.id = id
@@ -136,9 +139,17 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
         self.status = status
         self.message = message
         self.movedFiles = movedFiles
-        self.movedFileIdentities = movedFileIdentities.isEmpty
+        let resolvedIdentities = movedFileIdentities.isEmpty
             ? Set(movedFiles.map(\.identity))
             : movedFileIdentities
+        self.movedFileIdentities = resolvedIdentities
+        if !movedPhysicalBytesByIdentity.isEmpty {
+            self.movedPhysicalBytesByIdentity = movedPhysicalBytesByIdentity
+        } else if resolvedIdentities.count == 1, let onlyID = resolvedIdentities.first, bytes > 0 {
+            self.movedPhysicalBytesByIdentity = [onlyID: bytes]
+        } else {
+            self.movedPhysicalBytesByIdentity = [:]
+        }
         self.removedDirectoryPath = removedDirectoryPath
     }
 
@@ -151,6 +162,7 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
         message: LocalizedMessage,
         movedFiles: Set<MovedFileRecord> = [],
         movedFileIdentities: Set<FileIdentity> = [],
+        movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:],
         removedDirectoryPath: String? = nil
     ) {
         self.init(
@@ -162,6 +174,7 @@ struct SpaceReclaimRemovalOutcome: Identifiable, Sendable, Equatable {
             message: message,
             movedFiles: movedFiles,
             movedFileIdentities: movedFileIdentities,
+            movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
             removedDirectoryPath: removedDirectoryPath
         )
     }
@@ -182,13 +195,29 @@ struct SpaceReclaimRemovalReport: Sendable, Equatable {
         failedCount == 0 && partialCount == 0 && cancelledCount == 0
     }
 
-    /// 本次实际移入系统废纸篓的项目大小合计（含部分成功项中实际移走的文件；不等于清倒废纸篓前的物理可用空间增量）。
+    /// 本次实际移入系统废纸篓的物理占用合计（跨步骤按物理 `FileIdentity` 全局去重，硬链接绝不重复计费；
+    /// 物理占用也不等同于清倒废纸篓前立即可用的磁盘释放量）。
     var movedToTrashBytes: Int64 {
-        results.reduce(0) { partial, item in
-            guard (item.succeeded || item.isPartialSuccess), item.bytes > 0 else { return partial }
-            let (next, overflow) = partial.addingReportingOverflow(item.bytes)
-            return overflow ? Int64.max : next
+        var bytesByIdentity: [FileIdentity: Int64] = [:]
+        var unkeyedTotal: Int64 = 0
+
+        for item in results where item.succeeded || item.isPartialSuccess {
+            if !item.movedPhysicalBytesByIdentity.isEmpty {
+                for (identity, size) in item.movedPhysicalBytesByIdentity where size > 0 {
+                    bytesByIdentity[identity] = max(bytesByIdentity[identity] ?? 0, size)
+                }
+            } else if item.bytes > 0 {
+                let (next, overflow) = unkeyedTotal.addingReportingOverflow(item.bytes)
+                unkeyedTotal = overflow ? Int64.max : next
+            }
         }
+
+        var total = unkeyedTotal
+        for size in bytesByIdentity.values where size > 0 {
+            let (next, overflow) = total.addingReportingOverflow(size)
+            total = overflow ? Int64.max : next
+        }
+        return total
     }
 
     /// 兼容既有属性名，语义等同于 `movedToTrashBytes`。
@@ -324,7 +353,7 @@ struct SpaceReclaimCleaner: Sendable {
         var uniqueLargeFiles: [LargeFileItem] = []
         var steps: [SpaceReclaimExecutionPlan.Step] = []
 
-        var seenContainerPaths = Set<String>()
+        var seenEmptyDirectoryPaths = Set<String>()
         var plannedFilePaths = Set<String>()
         var countedPhysicalIdentities = Set<FileIdentity>()
         var totalPhysicalBytes: Int64 = 0
@@ -355,10 +384,6 @@ struct SpaceReclaimCleaner: Sendable {
         for item in reclaimItems {
             let normPath = normalizedPlanPath(item.path)
             if item.isDirectory {
-                if !seenContainerPaths.insert(normPath).inserted {
-                    omitted += 1
-                    continue
-                }
                 if let frozen = item.frozenEntries, !frozen.isEmpty {
                     let (plannedEntries, skippedEntries) = planFrozenEntries(frozen)
                     if plannedEntries.isEmpty {
@@ -380,6 +405,10 @@ struct SpaceReclaimCleaner: Sendable {
                         )
                     )
                 } else {
+                    guard seenEmptyDirectoryPaths.insert(normPath).inserted else {
+                        omitted += 1
+                        continue
+                    }
                     // 未冻结或为空的目录保留进执行步骤，由执行阶段显式报 reclaim.error.unfrozen_manifest，绝不静默跳过或整目录移动
                     uniqueReclaim.append(item)
                     steps.append(
@@ -418,10 +447,6 @@ struct SpaceReclaimCleaner: Sendable {
 
         for dir in heavyDirectories {
             let normDirPath = normalizedPlanPath(dir.path)
-            if !seenContainerPaths.insert(normDirPath).inserted {
-                omitted += 1
-                continue
-            }
             if !dir.directFiles.isEmpty {
                 let (plannedEntries, skippedEntries) = planFrozenEntries(dir.directFiles)
                 if plannedEntries.isEmpty {
@@ -442,6 +467,10 @@ struct SpaceReclaimCleaner: Sendable {
                     )
                 )
             } else {
+                guard seenEmptyDirectoryPaths.insert(normDirPath).inserted else {
+                    omitted += 1
+                    continue
+                }
                 uniqueHeavyDirs.append(dir)
                 steps.append(
                     .directoryEntries(
@@ -621,15 +650,17 @@ struct SpaceReclaimCleaner: Sendable {
 
         do {
             _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verified.realPath, isDirectory: false))
+            let realBytes = verified.allocatedBytes > 0 ? verified.allocatedBytes : fallbackBytes
             return SpaceReclaimRemovalOutcome(
                 id: id,
                 path: verified.realPath,
                 displayNameMessage: displayNameMessage,
-                bytes: verified.allocatedBytes > 0 ? verified.allocatedBytes : fallbackBytes,
+                bytes: realBytes,
                 status: .succeeded,
                 message: LocalizedMessage(key: "cleaner.success.moved_to_trash", fallback: "已移入系统废纸篓"),
                 movedFiles: [MovedFileRecord(canonicalPath: verified.realPath, identity: verified.identity)],
                 movedFileIdentities: [verified.identity],
+                movedPhysicalBytesByIdentity: realBytes > 0 ? [verified.identity: realBytes] : [:],
                 removedDirectoryPath: nil
             )
         } catch {
@@ -712,13 +743,14 @@ struct SpaceReclaimCleaner: Sendable {
             )
         }
 
-        // 3. 逐项复核冻结清单并移入废纸篓，精确记录实际成功移走的「路径 + 身份」复合记录与真实物理字节
+        // 3. 逐项复核冻结清单并移入废纸篓，精确记录实际成功移走的「路径 + 身份」复合记录与各物理身份的真实字节
         var movedFiles = 0
         var skippedOrFailedFiles = 0
         var cancelledFiles = 0
         var movedBytes: Int64 = 0
         var movedRecords = Set<MovedFileRecord>()
         var movedIdentities = Set<FileIdentity>()
+        var movedPhysicalBytesByIdentity: [FileIdentity: Int64] = [:]
         let dirPrefix = verifiedDir.realPath == "/" ? "/" : verifiedDir.realPath + "/"
 
         for (index, snapshot) in frozenEntries.enumerated() {
@@ -755,8 +787,14 @@ struct SpaceReclaimCleaner: Sendable {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedFile.realPath, isDirectory: false))
                 movedFiles += 1
                 movedRecords.insert(MovedFileRecord(canonicalPath: verifiedFile.realPath, identity: verifiedFile.identity))
+                let realBytes = verifiedFile.allocatedBytes > 0 ? verifiedFile.allocatedBytes : snapshot.allocatedBytes
+                if realBytes > 0 {
+                    movedPhysicalBytesByIdentity[verifiedFile.identity] = max(
+                        movedPhysicalBytesByIdentity[verifiedFile.identity] ?? 0,
+                        realBytes
+                    )
+                }
                 if movedIdentities.insert(verifiedFile.identity).inserted {
-                    let realBytes = verifiedFile.allocatedBytes > 0 ? verifiedFile.allocatedBytes : snapshot.allocatedBytes
                     let (next, overflow) = movedBytes.addingReportingOverflow(realBytes)
                     movedBytes = overflow ? Int64.max : next
                 }
@@ -782,6 +820,7 @@ struct SpaceReclaimCleaner: Sendable {
                     ),
                     movedFiles: movedRecords,
                     movedFileIdentities: movedIdentities,
+                    movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
                     removedDirectoryPath: nil
                 )
             }
@@ -798,6 +837,7 @@ struct SpaceReclaimCleaner: Sendable {
                 ),
                 movedFiles: movedRecords,
                 movedFileIdentities: movedIdentities,
+                movedPhysicalBytesByIdentity: movedPhysicalBytesByIdentity,
                 removedDirectoryPath: nil
             )
         }
