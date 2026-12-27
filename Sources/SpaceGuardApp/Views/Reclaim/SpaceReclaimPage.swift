@@ -90,6 +90,22 @@ final class SpaceReclaimController {
     var selectedHeavyDirIDs: Set<String> = [] { didSet { cachedSelection = nil } }
     var collapsedCategories: Set<ReclaimCategory> = []
 
+    @ObservationIgnored private var live: ReclaimIndex?
+    @ObservationIgnored private var signals: VolumeRootSignals?
+    @ObservationIgnored private var watching: String?
+    @ObservationIgnored private var pageToken = UUID()
+    private(set) var page: ReclaimIndex.Page?
+    private(set) var planOffset = 0
+    private(set) var planPaths: [String] = []
+    private(set) var preview: ReclaimIndex.Plan?
+    private(set) var indexFailure = false
+    private(set) var preparing = false
+    private(set) var canResume = false
+    var indexed: Bool { live != nil }
+    var picks: ReclaimIndex.Selection {
+        .init(categories: selectedReclaimIDs, large: selectedLargeFileIDs, directories: selectedHeavyDirIDs)
+    }
+
     let scanner: SpaceReclaimScanner
     let cleaner: SpaceReclaimCleaner
 
@@ -100,16 +116,36 @@ final class SpaceReclaimController {
     init(
         scanner: SpaceReclaimScanner = SpaceReclaimScanner(),
         cleaner: SpaceReclaimCleaner = SpaceReclaimCleaner(),
-        stateStore: (any SpaceReclaimStateStoring)? = nil
+        stateStore: (any SpaceReclaimStateStoring)? = nil,
+        indexURL: URL? = nil
     ) {
         self.scanner = scanner
         self.cleaner = cleaner
         self.stateStore = stateStore ?? LocalStateStorageLayout.defaultSpaceReclaimStore()
+        if let indexURL {
+            live = ReclaimIndex(url: indexURL, scanner: scanner)
+        } else if stateStore == nil, !LocalStateStorageLayout.isRunningUnderUnitTests,
+                  ProcessInfo.processInfo.processName != "xctest",
+                  let dir = LocalStateStorageLayout.defaultStateDirectory() {
+            live = ReclaimIndex(url: dir.appendingPathComponent("reclaim-index.sqlite"), scanner: scanner)
+        }
     }
 
     /// 尝试从本地落盘缓存恢复上次空间释放扫描结果（保留真实扫描时间与冻结直属文件清单），避免重启后被迫重扫。
     @discardableResult
     func restorePersistedStateIfAvailable() -> Bool {
+        if let live, !preparing, phase == .idle, scanResult == nil, let job = try? live.job() {
+            thresholdPreset = ThresholdPreset(rawValue: job.threshold) ?? .mb100
+            customLargeScanRoot = job.root == VolumeScanTarget.startupData ? nil : URL(fileURLWithPath: job.root)
+            if job.phase == "scan" { startIndex(live, resume: true) }
+            else if job.phase == "clean" || job.phase == "confirm" { recoverPlan(live) }
+            else {
+                isRestoredHistoricalSnapshot = true
+                phase = .ready
+                refreshPage()
+            }
+            return true
+        }
         guard phase == .idle, scanResult == nil,
               let saved = stateStore.load() else {
             return false
@@ -136,7 +172,7 @@ final class SpaceReclaimController {
     }
 
     func loadIfNeeded() {
-        guard phase == .idle, scanResult == nil else { return }
+        guard !preparing, phase == .idle, scanResult == nil else { return }
         if restorePersistedStateIfAvailable() {
             return
         }
@@ -162,14 +198,16 @@ final class SpaceReclaimController {
     }
 
     func updateThreshold(_ preset: ThresholdPreset) {
-        guard phase != .cleaning, phase != .confirming, preset != thresholdPreset else { return }
+        guard !preparing, phase != .cleaning, phase != .confirming, preset != thresholdPreset else { return }
         thresholdPreset = preset
+        canResume = false
         scan()
     }
 
     func chooseCustomScanRoot(_ url: URL?) {
-        guard phase != .cleaning, phase != .confirming else { return }
+        guard !preparing, phase != .cleaning, phase != .confirming else { return }
         customLargeScanRoot = url
+        canResume = false
         scan()
     }
 
@@ -190,12 +228,18 @@ final class SpaceReclaimController {
         if phase == .scanning {
             generation = UUID()
             scanResult = nil
+            canResume = indexed
             phase = .idle
         }
     }
 
     func scan() {
-        guard phase != .cleaning, phase != .confirming else { return }
+        guard phase != .cleaning, phase != .confirming, !preparing else { return }
+        if let live {
+            if canResume && report != nil { recoverPlan(live); return }
+            startIndex(live, resume: canResume)
+            return
+        }
         isPaused = false
         gate.set(false)
         let token = UUID()
@@ -272,6 +316,7 @@ final class SpaceReclaimController {
 
     func setCategorySelected(_ category: ReclaimCategory, isSelected: Bool) {
         guard phase == .ready, !isRestoredHistoricalSnapshot, let result = scanResult else { return }
+        if let live { selectIndexed(live, category: category, selected: isSelected); return }
         let ids = result.items(in: category).map(\.id)
         if isSelected { selectedReclaimIDs.formUnion(ids) }
         else { selectedReclaimIDs.subtract(ids) }
@@ -279,6 +324,7 @@ final class SpaceReclaimController {
 
     func selectRecommendedOnly() {
         guard phase == .ready, !isRestoredHistoricalSnapshot, let result = scanResult else { return }
+        if let live { selectIndexed(live, category: nil, selected: true); return }
         selectedReclaimIDs = result.defaultSelectedReclaimIDs
         selectedLargeFileIDs.removeAll()
         selectedHeavyDirIDs.removeAll()
@@ -304,18 +350,31 @@ final class SpaceReclaimController {
     }
 
     func requestCleanConfirmation() {
+        if let live, phase == .ready, !isRestoredHistoricalSnapshot, !preparing {
+            recoverPlan(live, selection: picks)
+            return
+        }
         guard phase == .ready, !isRestoredHistoricalSnapshot, totalSelectedCount > 0 else { return }
         phase = .confirming
     }
 
     func cancelConfirmation() {
         guard phase == .confirming else { return }
+        if let live {
+            do { try live.discardPlan() } catch { indexFailure = true; return }
+            preview = nil
+            if scanResult == nil { startIndex(live); return }
+        }
         phase = .ready
     }
 
     func confirmCleanSelected() {
         guard phase == .confirming, !isRestoredHistoricalSnapshot else {
             if phase == .confirming { phase = .ready }
+            return
+        }
+        if let live, let preview {
+            cleanIndex(live, preview)
             return
         }
         let selection = deduplicatedSelection
@@ -492,7 +551,7 @@ final class SpaceReclaimController {
     }
 
     private func persistCurrentState(synchronously: Bool) {
-        guard phase != .scanning, let result = scanResult else { return }
+        guard live == nil, phase != .scanning, let result = scanResult else { return }
         let payload = PersistedSpaceReclaimState(
             thresholdBytes: thresholdPreset.rawValue,
             customLargeScanRootPath: customLargeScanRoot?.path,
@@ -508,6 +567,10 @@ final class SpaceReclaimController {
 
     func dismissReport() {
         report = nil
+        if let live {
+            if canResume { recoverPlan(live) } else { startIndex(live) }
+            return
+        }
         phase = .ready
     }
 
@@ -516,6 +579,197 @@ final class SpaceReclaimController {
         activeTask?.cancel()
         activeTask = nil
     }
+
+    // MARK: - 可恢复扫描、按页查询与冻结清单
+
+    private func startIndex(_ live: ReclaimIndex, resume: Bool = false) {
+        let token = UUID()
+        generation = token
+        activeTask?.cancel()
+        pageToken = UUID()
+        isPaused = false
+        gate.set(false)
+        indexFailure = false
+        canResume = false
+        page = nil
+        preview = nil
+        report = nil
+        scanResult = nil
+        isRestoredHistoricalSnapshot = false
+        visitedEntries = 0
+        selectedReclaimIDs = []
+        selectedLargeFileIDs = []
+        selectedHeavyDirIDs = []
+        phase = .scanning
+        let requested = customLargeScanRoot?.path ?? VolumeScanTarget.startupData
+        let root = requested == "/" ? VolumeScanTarget.startupData : requested
+        let threshold = thresholdPreset.rawValue
+        var mode: ReclaimIndex.Refresh = .full
+        if resume {
+            mode = .resume
+        } else if watching == root, let dirty = signals?.changesForReclaim() {
+            mode = .changes(dirty)
+        }
+        if case .full = mode {
+            signals?.stop()
+            signals = nil
+            watching = nil
+            if let target = try? VolumeScanTarget.select(URL(fileURLWithPath: root)),
+               let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                signals = try? VolumeRootSignals(target: target, support: support, maxDepth: 64)
+                watching = root
+            }
+        }
+        var configured = scanner
+        configured.checkpoint = { [gate] in gate.wait() }
+        let work = ReclaimIndex(url: live.url, scanner: configured)
+        let refresh = mode
+        activeTask = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) { [weak self] in
+                try work.scan(root: root, threshold: threshold, mode: refresh, progress: { [weak self] count in
+                    Task { @MainActor [weak self] in
+                        guard let self, generation == token, phase == .scanning else { return }
+                        visitedEntries = max(visitedEntries, count)
+                    }
+                }, categoriesReady: { [weak self] result in
+                    Task { @MainActor [weak self] in
+                        guard let self, generation == token, phase == .scanning else { return }
+                        page = result
+                        scanResult = result.result
+                    }
+                })
+            }
+            let outcome = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+            guard let self, generation == token else { return }
+            activeTask = nil
+            if case .failure = outcome {
+                indexFailure = true
+                canResume = (try? live.job()?.phase) == "scan"
+                signals?.stop()
+                signals = nil
+                phase = .idle
+                return
+            }
+            phase = .ready
+            refreshPage()
+        }
+    }
+
+    func refreshPage(_ offset: Int = 0) {
+        guard let live, phase == .ready, !preparing else { return }
+        let token = UUID()
+        pageToken = token
+        let tab = activeTab == .categorized ? 0 : activeTab == .largeFiles ? 1 : 2
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldest = largeFileSort == .oldestFirst
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard self?.pageToken == token else { return }
+            let outcome = await Task.detached {
+                try live.page(tab: tab, offset: offset, search: query, oldest: oldest)
+            }.result
+            guard let self, pageToken == token, phase == .ready else { return }
+            switch outcome {
+            case .success(let value):
+                page = value
+                scanResult = value.result
+                visitedEntries = value.result.visitedEntries
+            case .failure: indexFailure = true
+            }
+        }
+    }
+
+    private func selectIndexed(_ live: ReclaimIndex, category: ReclaimCategory?, selected: Bool) {
+        guard !preparing else { return }
+        preparing = true
+        Task {
+            defer { preparing = false }
+            do {
+                let ids = try await Task.detached { try live.categoryIDs(category) }.value
+                guard phase == .ready else { return }
+                if category == nil { clearAllSelection() }
+                if selected { selectedReclaimIDs.formUnion(ids) }
+                else { selectedReclaimIDs.subtract(ids) }
+            } catch { indexFailure = true }
+        }
+    }
+
+    func showPlanPage(_ offset: Int) {
+        guard let live, let preview, phase == .confirming, !preparing, offset >= 0, offset < preview.count else { return }
+        preparing = true
+        Task {
+            defer { preparing = false }
+            do {
+                let paths = try await Task.detached { try live.pendingPaths(offset: offset) }.value
+                guard phase == .confirming else { return }
+                planPaths = paths
+                planOffset = offset
+            } catch { indexFailure = true }
+        }
+    }
+
+    private func recoverPlan(_ live: ReclaimIndex, selection: ReclaimIndex.Selection? = nil) {
+        guard !preparing else { return }
+        preparing = true
+        canResume = false
+        report = nil
+        let token = generation
+        Task { [weak self] in
+            let result = await Task.detached {
+                if let selection { return try live.freeze(selection) }
+                return try live.pending()
+            }.result
+            guard let self, generation == token else { return }
+            preparing = false
+            guard case .success(let plan) = result, plan.count > 0 else {
+                indexFailure = true
+                phase = scanResult == nil ? .idle : .ready
+                return
+            }
+            planPaths = plan.paths
+            planOffset = 0
+            preview = plan
+            isRestoredHistoricalSnapshot = false
+            phase = .confirming
+        }
+    }
+
+    private func cleanIndex(_ live: ReclaimIndex, _ plan: ReclaimIndex.Plan) {
+        let token = UUID()
+        generation = token
+        indexFailure = false
+        phase = .cleaning
+        planned = plan.count
+        processed = 0
+        isPaused = false
+        gate.set(false)
+        var configured = cleaner
+        configured.checkpoint = { [gate] in gate.wait() }
+        let executor = configured
+        activeTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) { [weak self] in
+                try live.clean(using: executor) { [weak self] count in
+                    Task { @MainActor [weak self] in
+                        guard let self, generation == token, phase == .cleaning else { return }
+                        processed = max(processed, count)
+                    }
+                }
+            }
+            let result = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+            guard let self, generation == token else { return }
+            activeTask = nil
+            switch result {
+            case .success(let value):
+                report = value
+                canResume = (try? live.job()?.phase) == "clean"
+                phase = .finished
+            case .failure:
+                indexFailure = true
+                recoverPlan(live)
+            }
+        }
+    }
+
 
     // MARK: - 过滤与统计派生
 
@@ -556,7 +810,7 @@ final class SpaceReclaimController {
 
     func filteredReclaimCategories(using localization: LocalizationController) -> [(category: ReclaimCategory, items: [ReclaimCandidateItem])] {
         guard let result = scanResult else { return [] }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = indexed ? "" : searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let categories = categoryFilter.map { [$0] } ?? ReclaimCategory.allCases
         return categories.compactMap { cat in
             let list = result.items(in: cat).filter { item in
@@ -572,7 +826,7 @@ final class SpaceReclaimController {
 
     var filteredLargeFiles: [LargeFileItem] {
         guard let list = scanResult?.largeFiles else { return [] }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = indexed ? "" : searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matched = list.filter { file in
             guard !query.isEmpty else { return true }
             return file.name.lowercased().contains(query)
@@ -594,7 +848,7 @@ final class SpaceReclaimController {
 
     var filteredHeavyDirectories: [FileHeavyDirectoryItem] {
         guard let list = scanResult?.heavyDirectories else { return [] }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = indexed ? "" : searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return list.filter { dir in
             guard !query.isEmpty else { return true }
             return dir.name.lowercased().contains(query) || dir.path.lowercased().contains(query)
@@ -620,8 +874,16 @@ struct SpaceReclaimPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
-            summaryTiles
+            summaryTiles.disabled(controller.preparing || controller.phase == .confirming)
             controlsBar
+                .disabled(controller.preparing || controller.phase == .confirming || controller.phase == .finished)
+            if controller.preparing { ProgressView().controlSize(.small) }
+            if controller.indexFailure {
+                Text(localization.text("reclaim.index.error")).foregroundStyle(.orange)
+            }
+            if let page = controller.page, page.matches > ReclaimIndex.pageSize, controller.phase == .ready {
+                pagination(page.offset, page.matches) { controller.refreshPage($0) }
+            }
 
             if (controller.phase == .ready || controller.phase == .confirming),
                controller.isRestoredHistoricalSnapshot {
@@ -648,7 +910,19 @@ struct SpaceReclaimPage: View {
                 coverageNoticeBanner(for: result)
             }
 
-            if controller.phase == .finished, let report = controller.report {
+            if let plan = controller.preview, controller.phase == .confirming {
+                Text(localization.text("reclaim.index.scope", "\(plan.count)", "\(plan.processed)"))
+                if plan.count > ReclaimIndex.pageSize {
+                    pagination(controller.planOffset, plan.count) { controller.showPlanPage($0) }
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading) {
+                        ForEach(controller.planPaths, id: \.self) { path in
+                            Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }.id(controller.planOffset)
+            } else if controller.phase == .finished, let report = controller.report {
                 cleanupReportView(report)
             } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {
                 HStack {
@@ -668,16 +942,19 @@ struct SpaceReclaimPage: View {
                     .buttonStyle(.fresh(.primary, size: .regular))
                 }
             } else {
-                contentBody
+                contentBody.disabled(controller.preparing)
             }
 
             if controller.phase == .ready || controller.phase == .confirming,
-               controller.scanResult != nil {
-                pinnedFooterBar
+               controller.scanResult != nil || controller.preview != nil {
+                pinnedFooterBar.disabled(controller.preparing)
             }
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: controller.activeTab) { controller.refreshPage() }
+        .onChange(of: controller.largeFileSort) { controller.refreshPage() }
+        .onChange(of: controller.searchText) { controller.refreshPage() }
         .onAppear {
             controller.loadIfNeeded()
         }
@@ -709,7 +986,7 @@ struct SpaceReclaimPage: View {
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     if let result = controller.scanResult {
                         FreshPillBadge(
-                            title: localization.text("reclaim.pill.reclaimable", ByteFormatters.formatBytes(result.totalReclaimableBytes)),
+                            title: localization.text("reclaim.pill.reclaimable", ByteFormatters.formatBytes(controller.page?.bytes[0] ?? result.totalReclaimableBytes)),
                             color: SpaceGuardTheme.brandTeal
                         )
                         FreshPillBadge(
@@ -730,7 +1007,7 @@ struct SpaceReclaimPage: View {
                 Label(localization.text("reclaim.action.rescan"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.fresh(.primary, size: .regular))
-            .disabled(controller.phase == .scanning || controller.phase == .cleaning)
+            .disabled(controller.phase == .scanning || controller.phase == .cleaning || controller.phase == .confirming || controller.preparing || controller.canResume && controller.phase == .finished)
         }
     }
 
@@ -748,8 +1025,8 @@ struct SpaceReclaimPage: View {
                 tab: .categorized,
                 title: localization.text("reclaim.tile.categorized"),
                 subtitle: localization.text("reclaim.tile.categorized_desc"),
-                value: result.map { ByteFormatters.formatBytes($0.totalReclaimableBytes) } ?? "—",
-                detail: result.map { localization.text("reclaim.tile.items_count", "\($0.reclaimItems.count)") } ?? "",
+                value: result.map { ByteFormatters.formatBytes(controller.page?.bytes[0] ?? $0.totalReclaimableBytes) } ?? "—",
+                detail: result.map { localization.text("reclaim.tile.items_count", "\(controller.page?.counts[0] ?? $0.reclaimItems.count)") } ?? "",
                 accent: SpaceGuardTheme.brandTeal,
                 symbol: "hammer.fill"
             )
@@ -757,8 +1034,8 @@ struct SpaceReclaimPage: View {
                 tab: .largeFiles,
                 title: localization.text("reclaim.tile.large_files", controller.thresholdPreset.label),
                 subtitle: localization.text("reclaim.tile.large_files_desc"),
-                value: result.map { ByteFormatters.formatBytes($0.totalLargeFilesBytes) } ?? "—",
-                detail: result.map { localization.text("reclaim.tile.files_count", "\($0.largeFiles.count)") } ?? "",
+                value: result.map { ByteFormatters.formatBytes(controller.page?.bytes[1] ?? $0.totalLargeFilesBytes) } ?? "—",
+                detail: result.map { localization.text("reclaim.tile.files_count", "\(controller.page?.counts[1] ?? $0.largeFiles.count)") } ?? "",
                 accent: SpaceGuardTheme.warmAmber,
                 symbol: "doc.fill"
             )
@@ -766,8 +1043,8 @@ struct SpaceReclaimPage: View {
                 tab: .heavyDirectories,
                 title: localization.text("reclaim.tile.heavy_dirs"),
                 subtitle: localization.text("reclaim.tile.heavy_dirs_desc"),
-                value: result.map { ByteFormatters.formatBytes($0.totalHeavyDirectoriesBytes) } ?? "—",
-                detail: result.map { localization.text("reclaim.tile.dirs_count", "\($0.heavyDirectories.count)") } ?? "",
+                value: result.map { ByteFormatters.formatBytes(controller.page?.bytes[2] ?? $0.totalHeavyDirectoriesBytes) } ?? "—",
+                detail: result.map { localization.text("reclaim.tile.dirs_count", "\(controller.page?.counts[2] ?? $0.heavyDirectories.count)") } ?? "",
                 accent: SpaceGuardTheme.brandSky,
                 symbol: "folder.fill.badge.gearshape"
             )
@@ -1006,10 +1283,22 @@ struct SpaceReclaimPage: View {
     }
 
     @ViewBuilder
+    private func pagination(_ offset: Int, _ count: Int, turn: @escaping (Int) -> Void) -> some View {
+        HStack {
+            Button { turn(offset - ReclaimIndex.pageSize) } label: { Image(systemName: "chevron.left") }
+                .disabled(offset == 0)
+            Text(verbatim: "\(offset + 1)–\(min(offset + ReclaimIndex.pageSize, count)) / \(count)")
+                .monospacedDigit()
+            Button { turn(offset + ReclaimIndex.pageSize) } label: { Image(systemName: "chevron.right") }
+                .disabled(offset + ReclaimIndex.pageSize >= count)
+        }
+    }
+
+    @ViewBuilder
     private var contentBody: some View {
         switch controller.phase {
         case .idle:
-            Button(localization.text("reclaim.action.rescan")) { controller.scan() }
+            Button(localization.text(controller.canResume ? "reclaim.resume" : "reclaim.action.rescan")) { controller.scan() }
         case .scanning:
             FreshCard(padding: 24, cornerRadius: 14) {
                 HStack(spacing: 12) {
@@ -1386,9 +1675,9 @@ struct SpaceReclaimPage: View {
     // MARK: - 底部确认与清理报告
 
     private var pinnedFooterBar: some View {
-        let selection = controller.deduplicatedSelection
-        let count = selection.effectiveItemCount
-        let bytes = selection.estimatedTrashBytes
+        let selection = controller.indexed ? nil : controller.deduplicatedSelection
+        let count = controller.preview?.count ?? selection?.effectiveItemCount ?? controller.picks.count
+        let bytes = controller.preview?.bytes ?? selection?.estimatedTrashBytes ?? 0
         return FreshCard(
             padding: 13,
             cornerRadius: 14,
@@ -1433,10 +1722,10 @@ struct SpaceReclaimPage: View {
             } else {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(localization.text("reclaim.footer.selected_summary", "\(count)", ByteFormatters.formatBytes(bytes)))
+                        Text(controller.indexed ? localization.text("reclaim.index.selected", "\(count)") : localization.text("reclaim.footer.selected_summary", "\(count)", ByteFormatters.formatBytes(bytes)))
                             .font(.system(.callout, design: .rounded, weight: .semibold))
                             .monospacedDigit()
-                        if selection.omittedDuplicateCount > 0 {
+                        if let selection, selection.omittedDuplicateCount > 0 {
                             Text(localization.text("reclaim.footer.dedup_notice", "\(selection.omittedDuplicateCount)"))
                                 .font(.caption2)
                                 .foregroundStyle(SpaceGuardTheme.brandTeal)
@@ -1492,7 +1781,9 @@ struct SpaceReclaimPage: View {
                             iconSize: 20
                         )
                         VStack(alignment: .leading, spacing: 3) {
-                            if report.isAllSucceeded {
+                            if controller.indexed, let outcome = report.results.first {
+                                Text(localization.resolve(outcome.message)).font(.headline)
+                            } else if report.isAllSucceeded {
                                 Text(localization.text("reclaim.report.summary", "\(report.movedCount)", ByteFormatters.formatBytes(report.cleanedBytes)))
                                     .font(.headline)
                             } else if controller.isRestoredHistoricalSnapshot && controller.phase == .ready {

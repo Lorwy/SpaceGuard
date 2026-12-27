@@ -124,7 +124,7 @@ final class VolumeRootSignals {
         guard let id = UInt32(exactly: target.rootIdentity.volumeID), target.volumeUUID != nil, id != 0 else { throw error }
         self.target = target
         device = dev_t(bitPattern: id)
-        let roots = ["SpaceGuard-DiskDepthHistory", "SpaceGuard-GrowthHistory"].compactMap {
+        let roots = ["SpaceGuard-DiskDepthHistory", "SpaceGuard-GrowthHistory", "SpaceGuard/State"].compactMap {
             PrivateRoot(support.appendingPathComponent($0, isDirectory: true), target: target)
         }
         inbox = Inbox(roots, rootPath: target.rootPath, maxDepth: maxDepth)
@@ -158,6 +158,18 @@ final class VolumeRootSignals {
     }
 
     func take() -> Pulse { inbox.take() }
+
+    /// 空间释放使用独立订阅；无效日志、路径过多或丢事件时回退全量。
+    func changesForReclaim() -> Set<String>? {
+        guard valid(), let stream else { return nil }
+        FSEventStreamFlushSync(stream)
+        delivery.sync {}
+        let pulse = take()
+        let paths = takeHotPaths()
+        guard pulse != .gap, paths.count < 256, pulse == .clean || !paths.isEmpty else { return nil }
+        let prefix = target.rootPath == VolumeScanTarget.startupData ? "/" : target.rootPath + "/"
+        return Set(paths.keys.map { prefix + $0 })
+    }
 
     /// 取出并清空本轮 `FSEvents` 捕获并归并至 `maxDepth` 层内的活跃写入目录计数。
     func takeHotPaths() -> [String: Int] { inbox.takeHotPaths() }
@@ -236,7 +248,7 @@ final class VolumeRootSignals {
                        let pathText = String(bytes: bytes, encoding: .utf8),
                        let rolled = VolumeRootSignals.rollUpPath(pathText, rootPath: inbox.rootPath, maxDepth: inbox.maxDepth) {
                         rolledPaths.append(rolled)
-                    }
+                    } else { inbox.offer(.gap) }
                 }
             }
             if !rolledPaths.isEmpty { inbox.recordHotPaths(rolledPaths) }

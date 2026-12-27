@@ -19,6 +19,15 @@ class DeviceGateTests(unittest.TestCase):
     def check(self, mode, agent="antigravity", device="Lorwy-mbp", **changed):
         return decide(mode, agent, device, HEAD, self.pr, self.commits, self.pr | changed)
 
+    def test_codex_is_bound_to_registered_device_and_never_self_reviews(self):
+        self.pr["body"] = BODY.replace("antigravity", "codex")
+        self.commits[0]["commit"]["author"]["name"] = "codex"
+        self.assertIn("登记返工设备", self.check("repair", "codex"))
+        with self.assertRaisesRegex(ValueError, "禁止自审"):
+            self.check("review", "codex")
+        with self.assertRaisesRegex(ValueError, "仅观察"):
+            self.check("repair", "codex", "other")
+
     def test_devices_do_not_change_reviewer_identity(self):
         for device in ("Lorwy-mbp", "Lorwy-m4"):
             with self.assertRaisesRegex(ValueError, "禁止自审"):

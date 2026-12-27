@@ -639,6 +639,11 @@ public struct SpaceReclaimScanner: Sendable {
 
     /// 扫描分类可释放目录与文件（Xcode 构建缓存、包管理缓存、应用缓存、临时文件、日志与下载安装包）。
     public func scanCategorizedReclaimables(minItemBytes: Int64 = 1_048_576) -> [ReclaimCandidateItem] {
+        classified(minItemBytes: minItemBytes, rootsOnly: false)
+    }
+
+    /// 持久化队列只需分类入口，目录测量与清单冻结由分批扫描执行。
+    package func classified(minItemBytes: Int64, rootsOnly: Bool) -> [ReclaimCandidateItem] {
         var items: [ReclaimCandidateItem] = []
         var seenIdentities = Set<FileIdentity>()
         var seenPaths = Set<String>()
@@ -679,7 +684,14 @@ public struct SpaceReclaimScanner: Sendable {
             let isComplete: Bool
             let stopReason: DirectoryMeasurementStopReason?
 
-            if isDir {
+            if isDir && rootsOnly {
+                bytes = 0
+                logicalBytes = nil
+                modifiedStamp = nil
+                frozenEntries = nil
+                isComplete = true
+                stopReason = nil
+            } else if isDir {
                 guard let snapshot = self.collectCategoryDirectorySnapshot(atPath: normalized) else { return }
                 bytes = snapshot.allocatedBytes
                 logicalBytes = nil
@@ -701,7 +713,7 @@ public struct SpaceReclaimScanner: Sendable {
                 stopReason = nil
             }
 
-            guard bytes >= threshold else { return }
+            guard rootsOnly || bytes >= threshold else { return }
             seenPaths.insert(normalized)
             seenIdentities.insert(identity)
             // 若目录测量或冻结清单不完整，强制降级为需核对，绝不自动预选
@@ -1020,16 +1032,12 @@ public struct SpaceReclaimScanner: Sendable {
         _ root: String, category: Bool, progress: (Int) -> Void, finish: (Frame) -> Void
     ) -> (count: Int, skipped: Int) {
         var visited = 0, skipped = 0
-        let statePath = homeDirectory.appendingPathComponent("Library/Application Support/SpaceGuard/State").path
         var links = Set<UInt64>()
         do {
             try DatalessPolicyGuard.withMaterializationDisabled {
                 var info = stat()
                 guard Darwin.lstat(root, &info) == 0 else { skipped += 1; return }
                 let anchor = VolumeScanTarget.identity(info)
-                let startup = root == VolumeScanTarget.startupData
-                let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.bulkBufferSize, alignment: 8)
-                defer { buffer.deallocate() }
                 var stack = [Frame(root, anchor)]
                 var parents: [Frame] = []
                 while let frame = stack.popLast() {
@@ -1043,60 +1051,24 @@ public struct SpaceReclaimScanner: Sendable {
                         }
                         continue
                     }
-                    let fd = Darwin.open(frame.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-                    guard fd >= 0 else { skipped += 1; continue }
-                    defer { _ = Darwin.close(fd) }
                     var current = stat()
-                    guard Darwin.fstat(fd, &current) == 0, VolumeScanTarget.identity(current) == frame.identity,
-                          current.st_flags & UInt32(SF_DATALESS) == 0 else { skipped += 1; continue }
-                    frame.modified = Self.modifiedDate(from: current)
+                    if Darwin.lstat(frame.path, &current) == 0 { frame.modified = Self.modifiedDate(from: current) }
                     frame.entered = true
                     stack.append(frame)
                     parents.append(frame)
-                    // 启动数据卷的一级子目录通过公开路径重新打开并比对身份，保护规则始终看到 /Users 等真实路径。
-                    let atMount = startup && frame.path == root
-                    let prefix = atMount || frame.path == "/" ? "/" : frame.path + "/"
-                    try BurstVolumeScanner.enumerateBulk(
-                        fd: fd, buffer: buffer, includeModTime: true, includeLogicalSize: true,
-                        onError: { _ in frame.incomplete = true }
-                    ) { entry in
-                        visited += 1
-                        if visited.isMultiple(of: 4096) {
-                            checkpoint()
-                            progress(visited)
-                            if throttled {
-                                let delay = SystemLoadMonitor.shared.sample().recommendedPacingMicroseconds
-                                if delay > 0 { Darwin.usleep(delay) }
-                            }
-                        }
-                        guard entry.device == info.st_dev, entry.flags & UInt32(SF_DATALESS) == 0,
-                              entry.objType == VDIR.rawValue || entry.objType == VREG.rawValue else { return }
-                        guard let name = entry.decodeName() else { frame.incomplete = true; return }
-                        let path = prefix + name
-                        let identity = FileIdentity(volumeID: anchor.volumeID, fileID: entry.fileID)
-                        if entry.objType == VDIR.rawValue {
-                            frame.subdirectories += 1
-                            if !category {
-                                let lower = name.lowercased()
-                                guard ![".trash", ".trashes", ".git", ".svn", ".hg", ".spotlight-v100", ".fseventsd"].contains(lower),
-                                      !Self.opaquePackageSuffixes.contains(where: { lower.hasSuffix($0) }) else { return }
-                            }
-                            // 禁止整体清理的祖先仍需只读下钻，受保护的整棵子树则跳过。
-                            if denylist.match(path: path, isDirectory: false) != nil,
-                               denylist.match(path: path + "/.spaceguard-traversal", isDirectory: false) != nil { return }
-                            if path == statePath { return }
-                            stack.append(Frame(path, identity))
-                            return
-                        }
-                        guard !atMount, denylist.match(path: path, isDirectory: false) == nil else { return }
-                        if entry.linkCount > 1 && !links.insert(entry.fileID).inserted { return }
-                        frame.direct = Self.saturatingAdd(frame.direct, entry.allocSize)
-                        frame.files.append(DirectFileSnapshot(
-                            name: name, path: path, identity: identity, allocatedBytes: entry.allocSize,
-                            logicalBytes: entry.logicalSize, modifiedStamp: entry.modSec > 0
-                                ? FileModificationStamp(seconds: entry.modSec, nanoseconds: entry.modNsec) : nil
-                        ))
-                    }
+                    do {
+                        let result = try enumerateReclaimFolder(frame.path, identity: frame.identity, category: category,
+                            folder: { path, key in
+                                stack.append(Frame(path, key))
+                            }, file: { file, linked in
+                                if linked && !links.insert(file.identity.fileID).inserted { return }
+                                frame.direct = Self.saturatingAdd(frame.direct, file.allocatedBytes)
+                                frame.files.append(file)
+                            }, tick: { count in progress(visited + count) })
+                        visited += result.count
+                        frame.incomplete = result.incomplete
+                        frame.subdirectories = result.subdirectories
+                    } catch { frame.incomplete = true }
                     if frame.incomplete { skipped += 1 }
                     frame.total = frame.direct
                 }
@@ -1153,5 +1125,69 @@ public struct SpaceReclaimScanner: Sendable {
         guard rhs > 0 else { return lhs }
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         return overflow ? Int64.max : sum
+    }
+}
+
+extension SpaceReclaimScanner {
+    /// 单目录读取的工作集固定为一个 bulk 缓冲，访客同步写入工作队列或清单。
+    package func enumerateReclaimFolder(
+        _ path: String, identity: FileIdentity, category: Bool,
+        folder: (String, FileIdentity) throws -> Void,
+        file: (DirectFileSnapshot, Bool) throws -> Void,
+        tick: (Int) -> Void
+    ) throws -> (count: Int, incomplete: Bool, subdirectories: Int) {
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw VolumeScanTarget.failure("open", path, errno) }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0, VolumeScanTarget.identity(info) == identity,
+              info.st_flags & UInt32(SF_DATALESS) == 0 else {
+            throw SpaceGuardError.toctouMismatch(path: path, reason: "Folder changed")
+        }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.bulkBufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+        var visited = 0, incomplete = false, subdirectories = 0
+        let mount = path == VolumeScanTarget.startupData
+        let prefix = mount || path == "/" ? "/" : path + "/"
+        let state = homeDirectory.appendingPathComponent("Library/Application Support/SpaceGuard/State").path
+        var failure: Error?
+        try BurstVolumeScanner.enumerateBulk(
+            fd: fd, buffer: buffer, includeModTime: true, includeLogicalSize: true,
+            shouldStop: { failure != nil }, onError: { _ in incomplete = true }
+        ) { entry in
+            visited += 1
+            if visited.isMultiple(of: 4096) {
+                checkpoint()
+                tick(visited)
+                if throttled {
+                    let delay = SystemLoadMonitor.shared.sample().recommendedPacingMicroseconds
+                    if delay > 0 { usleep(delay) }
+                }
+            }
+            guard entry.device == info.st_dev, entry.flags & UInt32(SF_DATALESS) == 0,
+                  entry.objType == VDIR.rawValue || entry.objType == VREG.rawValue else { return }
+            guard let name = entry.decodeName() else { incomplete = true; return }
+            let full = prefix + name
+            let key = FileIdentity(volumeID: identity.volumeID, fileID: entry.fileID)
+            do {
+                if entry.objType == VDIR.rawValue {
+                    subdirectories += 1
+                    let lower = name.lowercased()
+                    if !category && ([".trash", ".trashes", ".git", ".svn", ".hg", ".spotlight-v100", ".fseventsd"].contains(lower)
+                        || Self.opaquePackageSuffixes.contains(where: { lower.hasSuffix($0) })) { return }
+                    guard full != state else { return }
+                    if denylist.match(path: full, isDirectory: false) != nil,
+                       denylist.match(path: full + "/.spaceguard-traversal", isDirectory: false) != nil { return }
+                    try folder(full, key)
+                } else if !mount && !denylist.isBlocked(path: full, isDirectory: false) {
+                    let stamp = FileModificationStamp(seconds: entry.modSec, nanoseconds: entry.modNsec)
+                    try file(DirectFileSnapshot(name: name, path: full, identity: key,
+                                                allocatedBytes: entry.allocSize, logicalBytes: entry.logicalSize,
+                                                modifiedStamp: entry.modSec > 0 ? stamp : nil), entry.linkCount > 1)
+                }
+            } catch { failure = error }
+        }
+        if let failure { throw failure }
+        return (visited, incomplete, subdirectories)
     }
 }

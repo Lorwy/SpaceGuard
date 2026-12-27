@@ -7073,6 +7073,10 @@
         }
       }
     },
+    "reclaim.index.error": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "任务中断或无法读取清单，请检查卷连接、访问权限和剩余空间后重试。"}}, "en": {"stringUnit": {"state": "translated", "value": "Task interrupted. Check the volume, permissions and free space, then retry."}}}},
+    "reclaim.index.selected": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "已选 {0} 项，确认前将合并重叠路径"}}, "en": {"stringUnit": {"state": "translated", "value": "{0} items selected. Overlapping paths will be combined."}}}},
+    "reclaim.index.report": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "已移入废纸篓 {0} 个，变化或失败 {1} 个，未执行 {2} 个"}}, "en": {"stringUnit": {"state": "translated", "value": "Moved {0} to Trash, skipped or failed {1}, pending {2}"}}}},
+    "reclaim.index.scope": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "待确认 {0} 个文件，此前已处理 {1} 个。下方列出待处理文件路径。"}}, "en": {"stringUnit": {"state": "translated", "value": "Confirm {0} files. Previously processed {1}. Pending file paths are listed below."}}}},
     "reclaim.resume": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "继续"}}, "en": {"stringUnit": {"state": "translated", "value": "Resume"}}}},
     "reclaim.action.reset_home": {
       "localizations": {

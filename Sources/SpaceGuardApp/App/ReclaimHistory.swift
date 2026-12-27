@@ -20,7 +20,7 @@ struct ReclaimHistory {
         .systemCallFailed(operation: operation, path: url.path, errnoCode: EIO)
     }
 
-    private func access<T>(write: Bool, _ body: (OpaquePointer) throws -> T) throws -> T {
+    func access<T>(write: Bool, _ body: (OpaquePointer) throws -> T) throws -> T {
         let dir = url.deletingLastPathComponent()
         if write && !AtomicCompressedFileStore<PersistedSpaceReclaimState>.ensureSecureDirectory(dir) {
             throw failure("history.directory")
