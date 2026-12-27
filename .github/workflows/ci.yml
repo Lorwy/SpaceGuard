@@ -11,6 +11,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflow-lint:
+    name: GitHub Actions 语法与发版门禁检查 (actionlint)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装并运行 actionlint 校验全部工作流
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          "$(go env GOPATH)/bin/actionlint" -color
+
+      - name: 运行发版脚本与不可变门禁单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+
   swift-package-check:
     name: Swift 6 构建与测试 (macOS)
     runs-on: macos-15
@@ -23,7 +44,7 @@ jobs:
         run: swift --version
 
       - name: 构建工作区 (swift build)
-        run: swift build
+        run: swift build -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
 
       - name: 运行全部单元测试 (swift test)
         run: swift test
