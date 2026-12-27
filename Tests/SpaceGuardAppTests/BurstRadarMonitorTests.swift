@@ -167,28 +167,76 @@ final class BurstRadarMonitorTests: XCTestCase {
     }
 
     func testSystemLoadDeferralHysteresisAndThermalBackoff() {
-        // 正常低载（30%）不推迟
-        let calm = SystemLoadSnapshot(cpuUsageRatio: 0.30, thermalState: .nominal, isLowPowerMode: false)
+        // 正常中低载（60%，低于 75% 触发线与 65% 恢复线）不推迟
+        let calm = SystemLoadSnapshot(cpuUsageRatio: 0.60, thermalState: .nominal, isLowPowerMode: false)
         XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: calm, currentlyDeferred: false))
         XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: calm, currentlyDeferred: true))
         XCTAssertEqual(calm.recommendedPacingMicroseconds, 1_000)
 
-        // CPU 吃紧（≥55%）触发自动错峰推迟
-        let busy = SystemLoadSnapshot(cpuUsageRatio: 0.68, thermalState: .nominal, isLowPowerMode: false)
+        // CPU 持续高负载（≥75%）触发自动错峰推迟
+        let busy = SystemLoadSnapshot(cpuUsageRatio: 0.82, thermalState: .nominal, isLowPowerMode: false)
         XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: busy, currentlyDeferred: false))
         XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: busy, currentlyDeferred: true))
-        XCTAssertGreaterThanOrEqual(busy.recommendedPacingMicroseconds, 3_000)
+        XCTAssertGreaterThanOrEqual(busy.recommendedPacingMicroseconds, 6_000)
 
-        // 迟滞区间（50%，介于 45% 和 55% 之间）：尚未推迟时可扫，已经推迟时继续等待直到 <45%
-        let hysteresis = SystemLoadSnapshot(cpuUsageRatio: 0.50, thermalState: .nominal, isLowPowerMode: false)
+        // 迟滞区间（70%，介于 65% 和 75% 之间）：尚未推迟时可扫，已经推迟时继续等待直到 <65%
+        let hysteresis = SystemLoadSnapshot(cpuUsageRatio: 0.70, thermalState: .nominal, isLowPowerMode: false)
         XCTAssertFalse(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hysteresis, currentlyDeferred: false))
         XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hysteresis, currentlyDeferred: true))
+        XCTAssertEqual(hysteresis.recommendedPacingMicroseconds, 3_000)
 
-        // 严重过热时即便 CPU 只有 20% 也必须推迟错峰
+        // 严重过热时即便 CPU 只有 20% 也先触发错峰，但受兜底上限约束不会无限饿死
         let hot = SystemLoadSnapshot(cpuUsageRatio: 0.20, thermalState: .serious, isLowPowerMode: false)
         XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hot, currentlyDeferred: false))
         XCTAssertTrue(BurstRadarMonitorSession.shouldDeferAutoRescan(load: hot, currentlyDeferred: true))
         XCTAssertEqual(hot.recommendedPacingMicroseconds, 8_000)
+
+        // 验证连续错峰次数与累计时长兜底：达到任一上限即返回 forceCatchUp
+        XCTAssertEqual(
+            BurstRadarMonitorSession.evaluateAutoRescanDeferral(
+                load: busy,
+                currentlyDeferred: false,
+                consecutiveDeferrals: 0,
+                elapsedSinceFirstDeferral: .zero,
+                maxDeferralAttempts: 6,
+                maxDeferralDuration: .seconds(90)
+            ),
+            .deferWait(nextAttemptCount: 1)
+        )
+        XCTAssertEqual(
+            BurstRadarMonitorSession.evaluateAutoRescanDeferral(
+                load: busy,
+                currentlyDeferred: true,
+                consecutiveDeferrals: 5,
+                elapsedSinceFirstDeferral: .seconds(50),
+                maxDeferralAttempts: 6,
+                maxDeferralDuration: .seconds(90)
+            ),
+            .deferWait(nextAttemptCount: 6)
+        )
+        XCTAssertEqual(
+            BurstRadarMonitorSession.evaluateAutoRescanDeferral(
+                load: busy,
+                currentlyDeferred: true,
+                consecutiveDeferrals: 6,
+                elapsedSinceFirstDeferral: .seconds(60),
+                maxDeferralAttempts: 6,
+                maxDeferralDuration: .seconds(90)
+            ),
+            .forceCatchUp
+        )
+        // 即使错峰次数未满，只要累计等待达到 maxDeferralDuration（含热节流）也必定兜底复扫
+        XCTAssertEqual(
+            BurstRadarMonitorSession.evaluateAutoRescanDeferral(
+                load: hot,
+                currentlyDeferred: true,
+                consecutiveDeferrals: 2,
+                elapsedSinceFirstDeferral: .seconds(90),
+                maxDeferralAttempts: 6,
+                maxDeferralDuration: .seconds(90)
+            ),
+            .forceCatchUp
+        )
 
         // 真实内核采样器不应崩溃，返回合法区间
         let live = SystemLoadMonitor().sample()
@@ -196,6 +244,119 @@ final class BurstRadarMonitorTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(ratio, 0.0)
             XCTAssertLessThanOrEqual(ratio, 1.0)
         }
+    }
+
+    func testSustainedHighCPUDefersUpToCapThenForcesCatchUpScan() async throws {
+        struct ConstantLoadSampler: SystemLoadSampling {
+            let snapshot: SystemLoadSnapshot
+            func sample() -> SystemLoadSnapshot { snapshot }
+        }
+        actor ScanCounter {
+            var incrementalCalls = 0
+            func recordIncremental() { incrementalCalls += 1 }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SpaceGuardDeferralCapTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let counter = ScanCounter()
+        let makeSnapshot: @Sendable (VolumeScanTarget, Int) -> CompactVolumeSnapshot = { target, depth in
+            CompactVolumeSnapshot(
+                volumeUUID: target.volumeUUID,
+                rootIdentity: target.rootIdentity,
+                rootPath: target.rootPath,
+                depth: depth,
+                startedAt: Date(),
+                finishedAt: Date(),
+                rootObservedBytes: 1_000_000,
+                directoryBytes: ["Sub": 1_000_000],
+                visitedEntries: 10
+            )
+        }
+
+        let store = InMemoryRadarPreferencesStore()
+        let prefs = RadarPreferences(store: store)
+        let session = BurstRadarMonitorSession(
+            preferences: prefs,
+            supportURL: nil,
+            stateStore: InMemoryBurstRadarStateStore(),
+            debounceSeconds: .seconds(5),
+            minIncrementalCooldownSeconds: .zero,
+            minFullRescanCooldownSeconds: .zero,
+            highLoadRetryInterval: .seconds(10),
+            maxDeferralAttempts: 3,
+            maxDeferralDuration: .seconds(90),
+            systemLoadMonitor: ConstantLoadSampler(
+                snapshot: SystemLoadSnapshot(cpuUsageRatio: 0.88, thermalState: .nominal, isLowPowerMode: false)
+            ),
+            captureScan: { target, depth, _ in
+                makeSnapshot(target, depth)
+            },
+            captureIncrementalScan: { target, previous, branches, _ in
+                await counter.recordIncremental()
+                return .updated(snapshot: makeSnapshot(target, previous.depth), rescannedBranchCount: branches.count)
+            }
+        )
+
+        session.chooseVolume(tempDir)
+        session.start()
+        for _ in 0..<50 where session.phase != .monitoring {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.phase, .monitoring)
+
+        let t0 = ContinuousClock.now
+        session.enqueueDirtyBranchForTesting("Sub", at: t0)
+
+        // 连续 3 次高负载检测均应错峰等待并累计次数，尚不触发复扫
+        session.tick(now: t0.advanced(by: .seconds(10)))
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 1)
+        XCTAssertEqual(session.deferReasonMessage?.key, "radar.defer.cpu_percent_bounded")
+
+        session.tick(now: t0.advanced(by: .seconds(20)))
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 2)
+
+        session.tick(now: t0.advanced(by: .seconds(30)))
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 3)
+        let beforeCatchUp = await counter.incrementalCalls
+        XCTAssertEqual(beforeCatchUp, 0)
+
+        // 第 4 次检查（已满 3 次连续错峰上限）必须解除等待并执行一轮温和兜底复扫
+        session.tick(now: t0.advanced(by: .seconds(40)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 0)
+
+        for _ in 0..<50 {
+            let calls = await counter.incrementalCalls
+            if calls >= 1 && session.phase == .monitoring { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterCatchUp = await counter.incrementalCalls
+        XCTAssertEqual(afterCatchUp, 1)
+
+        // 验证时长兜底：即使只有 1 次错峰记录，累计等待满 90 秒后也立即触发兜底复扫
+        let t1 = t0.advanced(by: .seconds(100))
+        session.enqueueDirtyBranchForTesting("Sub", at: t1)
+        session.tick(now: t1.advanced(by: .seconds(10)))
+        XCTAssertTrue(session.deferredDueToHighLoad)
+        XCTAssertEqual(session.deferredAttemptCount, 1)
+
+        session.tick(now: t1.advanced(by: .seconds(105)))
+        XCTAssertFalse(session.deferredDueToHighLoad)
+        for _ in 0..<50 {
+            let calls = await counter.incrementalCalls
+            if calls >= 2 && session.phase == .monitoring { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterDurationCap = await counter.incrementalCalls
+        XCTAssertEqual(afterDurationCap, 2)
+
+        session.stop()
     }
 
     func testMergeAndPruneDirtyBranchesCollapsesNestedAndSiblingBurstsToAvoidFullRescan() {

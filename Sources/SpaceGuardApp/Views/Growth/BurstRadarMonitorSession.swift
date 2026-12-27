@@ -117,6 +117,18 @@ final class BurstRadarMonitorSession {
         case deleted
     }
 
+    /// 后台自动复扫的错峰判定结果：正常放行、继续错峰等待，或触达上限后强制温和兜底复扫。
+    enum AutoRescanDeferralDecision: Equatable, Sendable {
+        case proceed
+        case deferWait(nextAttemptCount: Int)
+        case forceCatchUp
+    }
+
+    /// 连续错峰等待的最大次数（超过后必须执行一轮温和复扫，防止高负载下无限饿死）。
+    static let defaultMaxDeferralAttempts: Int = 6
+    /// 单轮待扫变更累计错峰等待的最长时长（90 秒，满时必扫一轮）。
+    static let defaultMaxDeferralDuration: Duration = .seconds(90)
+
     typealias CompactScanCapture = @Sendable (VolumeScanTarget, Int, @escaping @Sendable (Int) -> Void) async throws -> CompactVolumeSnapshot
     typealias IncrementalScanCapture = @Sendable (VolumeScanTarget, CompactVolumeSnapshot, Set<String>, @escaping @Sendable (Int) -> Void) async throws -> IncrementalVolumeScanOutcome
 
@@ -137,8 +149,9 @@ final class BurstRadarMonitorSession {
     private(set) var eventGapOccurred: Bool = false
     private(set) var lastScanMode: ScanMode?
     private(set) var lastScanElapsedMilliseconds: Int?
-    /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，绝不与其他前台重负载程序抢 CPU。
+    /// 当系统 CPU 较忙或过热时自动延期错峰等待空闲，但触达次数或时长上限后必定温和兜底复扫一轮，防止长期饿死。
     private(set) var deferredDueToHighLoad: Bool = false
+    private(set) var deferredAttemptCount: Int = 0
     private(set) var lastSystemCPUPercent: Int?
     private(set) var deferReasonMessage: LocalizedMessage?
     /// 当前会话基线与历史记录是否来自本地落盘恢复。
@@ -153,6 +166,8 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private let minIncrementalCooldownSeconds: Duration
     @ObservationIgnored private let minFullRescanCooldownSeconds: Duration
     @ObservationIgnored private let highLoadRetryInterval: Duration
+    @ObservationIgnored private let maxDeferralAttempts: Int
+    @ObservationIgnored private let maxDeferralDuration: Duration
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var signals: VolumeRootSignals?
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -162,6 +177,7 @@ final class BurstRadarMonitorSession {
     @ObservationIgnored private var lastDirtyAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanFinishedAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastHighLoadCheckAt: ContinuousClock.Instant?
+    @ObservationIgnored private var deferredSince: ContinuousClock.Instant?
     @ObservationIgnored private var lastScanDuration: Duration = .zero
     @ObservationIgnored private var pendingDirtyBranches = Set<String>()
     @ObservationIgnored private var lastAlertDeltaByPath: [String: Int64] = [:]
@@ -178,7 +194,9 @@ final class BurstRadarMonitorSession {
         debounceSeconds: Duration = .seconds(8),
         minIncrementalCooldownSeconds: Duration = .seconds(15),
         minFullRescanCooldownSeconds: Duration = .seconds(180),
-        highLoadRetryInterval: Duration = .seconds(6),
+        highLoadRetryInterval: Duration = .seconds(10),
+        maxDeferralAttempts: Int = BurstRadarMonitorSession.defaultMaxDeferralAttempts,
+        maxDeferralDuration: Duration = BurstRadarMonitorSession.defaultMaxDeferralDuration,
         systemLoadMonitor: any SystemLoadSampling = SystemLoadMonitor.shared,
         captureScan: @escaping CompactScanCapture = { target, depth, progress in
             try await BurstVolumeScanner.capture(
@@ -210,6 +228,8 @@ final class BurstRadarMonitorSession {
         self.minIncrementalCooldownSeconds = minIncrementalCooldownSeconds
         self.minFullRescanCooldownSeconds = minFullRescanCooldownSeconds
         self.highLoadRetryInterval = highLoadRetryInterval
+        self.maxDeferralAttempts = max(1, maxDeferralAttempts)
+        self.maxDeferralDuration = max(Duration.zero, maxDeferralDuration)
         self.systemLoadMonitor = systemLoadMonitor
         self.captureScan = captureScan
         self.captureIncrementalScan = captureIncrementalScan
@@ -390,8 +410,7 @@ final class BurstRadarMonitorSession {
     /// 立即执行一次复扫（用户主动点击时绕过错峰等待；若已有脏分支且无事件丢失则优先局部增量复扫）。
     func rescanNow() {
         guard isRunning, !isBusyScanning, phase != .paused else { return }
-        deferredDueToHighLoad = false
-        deferReasonMessage = nil
+        clearHighLoadDeferralState()
         if baselineSnapshot == nil {
             triggerFullScan(isBaseline: true)
         } else if !eventGapOccurred, !pendingDirtyBranches.isEmpty, let previous = latestSnapshot {
@@ -530,6 +549,7 @@ final class BurstRadarMonitorSession {
         scanTask?.cancel()
         scanTask = nil
         pendingChangeDetected = false
+        clearHighLoadDeferralState()
         firstDirtyAt = nil
         lastDirtyAt = nil
         phase = .paused
@@ -566,6 +586,14 @@ final class BurstRadarMonitorSession {
         alertTimeline.removeAll()
         lastAlertDeltaByPath.removeAll()
         persistCurrentState(synchronously: false)
+    }
+
+    /// 供单元测试注入待复扫脏分支，直接驱动调度状态机而不依赖真实 FSEvents 延迟。
+    func enqueueDirtyBranchForTesting(_ relativePath: String, at timestamp: ContinuousClock.Instant = .now) {
+        pendingDirtyBranches.insert(relativePath)
+        pendingChangeDetected = true
+        if firstDirtyAt == nil { firstDirtyAt = timestamp }
+        lastDirtyAt = timestamp
     }
 
     // MARK: - 纯确定性对比引擎（供单测直接调用）
@@ -779,11 +807,9 @@ final class BurstRadarMonitorSession {
         scanTask?.cancel()
         scanTask = nil
         pendingChangeDetected = false
-        deferredDueToHighLoad = false
-        deferReasonMessage = nil
+        clearHighLoadDeferralState()
         firstDirtyAt = nil
         lastDirtyAt = nil
-        lastHighLoadCheckAt = nil
         pendingDirtyBranches.removeAll(keepingCapacity: true)
         visitedEntries = 0
         if resetData {
@@ -847,6 +873,10 @@ final class BurstRadarMonitorSession {
     }
 
     private func tick() {
+        tick(now: ContinuousClock.now)
+    }
+
+    func tick(now: ContinuousClock.Instant) {
         guard isRunning, phase != .paused, let target else { return }
         if let signals {
             let pulse = signals.take()
@@ -868,7 +898,6 @@ final class BurstRadarMonitorSession {
                     }
                 }
             }
-            let now = ContinuousClock.now
             switch pulse {
             case .clean:
                 break
@@ -893,7 +922,6 @@ final class BurstRadarMonitorSession {
             return
         }
 
-        let now = ContinuousClock.now
         let canRunIncremental = !eventGapOccurred && !pendingDirtyBranches.isEmpty && latestSnapshot != nil
         let maxWait: Duration = canRunIncremental ? .seconds(15) : .seconds(45)
         let settled = (now - last) >= debounceSeconds || (now - first) >= maxWait
@@ -905,32 +933,57 @@ final class BurstRadarMonitorSession {
             return
         }
 
-        // 高负载错峰门禁：若其他程序正在吃紧 CPU（≥55%）或设备热节流，保留脏分支并自动延期等待空闲
+        // 高负载错峰门禁：默认 CPU ≥ 75%（恢复阈值 < 65%）或热节流时礼让前台程序；
+        // 但最多连续错峰 maxDeferralAttempts 次（默认 6 次）或累计等待 maxDeferralDuration（默认 90 秒），
+        // 触达任一上限后必须执行一轮低优先级温和兜底复扫，防止长期高负载下雷达一直不扫。
         if deferredDueToHighLoad,
            let lastCheck = lastHighLoadCheckAt,
-           (now - lastCheck) < highLoadRetryInterval {
+           (now - lastCheck) < highLoadRetryInterval,
+           deferredSince.map({ (now - $0) < maxDeferralDuration }) ?? true {
             return
         }
         lastHighLoadCheckAt = now
         let load = systemLoadMonitor.sample()
         lastSystemCPUPercent = load.cpuUsagePercent
-        let mustDefer = deferredDueToHighLoad
-            ? !load.shouldResumeDeferredRescan()
-            : load.shouldDeferBackgroundRescan()
-        if mustDefer {
+        let elapsedSinceDefer = deferredSince.map { now - $0 } ?? .zero
+        let decision = Self.evaluateAutoRescanDeferral(
+            load: load,
+            currentlyDeferred: deferredDueToHighLoad,
+            consecutiveDeferrals: deferredAttemptCount,
+            elapsedSinceFirstDeferral: elapsedSinceDefer,
+            maxDeferralAttempts: maxDeferralAttempts,
+            maxDeferralDuration: maxDeferralDuration
+        )
+        if case let .deferWait(nextAttemptCount) = decision {
+            if deferredSince == nil {
+                deferredSince = now
+            }
             deferredDueToHighLoad = true
+            deferredAttemptCount = nextAttemptCount
+            let maxWaitSeconds = max(1, Int(maxDeferralDuration.components.seconds))
             if load.thermalState == .serious || load.thermalState == .critical {
-                deferReasonMessage = LocalizedMessage(key: "radar.defer.thermal", fallback: "设备散热负载较高，已自动错峰等待降温后再复扫")
+                deferReasonMessage = LocalizedMessage(
+                    key: "radar.defer.thermal_bounded",
+                    arguments: ["\(nextAttemptCount)", "\(maxDeferralAttempts)", "\(maxWaitSeconds)"],
+                    fallback: "设备散热负载较高，已错峰等待（第 \(nextAttemptCount)/\(maxDeferralAttempts) 次），降温或满 \(maxWaitSeconds) 秒将自动温和复扫"
+                )
             } else if let pct = load.cpuUsagePercent {
-                deferReasonMessage = LocalizedMessage(key: "radar.defer.cpu_percent", arguments: ["\(pct)"], fallback: "当前系统 CPU 较忙（\(pct)%），已自动错峰等待空闲后再复扫")
+                deferReasonMessage = LocalizedMessage(
+                    key: "radar.defer.cpu_percent_bounded",
+                    arguments: ["\(pct)", "\(nextAttemptCount)", "\(maxDeferralAttempts)", "\(maxWaitSeconds)"],
+                    fallback: "当前系统 CPU 较忙（\(pct)%），已错峰等待（第 \(nextAttemptCount)/\(maxDeferralAttempts) 次），空闲或满 \(maxWaitSeconds) 秒将自动温和复扫"
+                )
             } else {
-                deferReasonMessage = LocalizedMessage(key: "radar.defer.busy", fallback: "当前系统较忙，已自动错峰等待空闲后再复扫")
+                deferReasonMessage = LocalizedMessage(
+                    key: "radar.defer.busy_bounded",
+                    arguments: ["\(nextAttemptCount)", "\(maxDeferralAttempts)", "\(maxWaitSeconds)"],
+                    fallback: "当前系统较忙，已错峰等待（第 \(nextAttemptCount)/\(maxDeferralAttempts) 次），空闲或满 \(maxWaitSeconds) 秒将自动温和复扫"
+                )
             }
             return
         }
 
-        deferredDueToHighLoad = false
-        deferReasonMessage = nil
+        clearHighLoadDeferralState()
         pendingChangeDetected = false
         firstDirtyAt = nil
         lastDirtyAt = nil
@@ -944,6 +997,14 @@ final class BurstRadarMonitorSession {
             eventGapOccurred = false
             triggerFullScan(isBaseline: false)
         }
+    }
+
+    private func clearHighLoadDeferralState() {
+        deferredDueToHighLoad = false
+        deferredAttemptCount = 0
+        deferReasonMessage = nil
+        deferredSince = nil
+        lastHighLoadCheckAt = nil
     }
 
     private func mergeHotPaths(_ counts: [String: Int], rootPath: String) {
@@ -978,9 +1039,28 @@ final class BurstRadarMonitorSession {
             .map { $0 }
     }
 
-    /// 判断给定系统负载下是否允许自动复扫（供单元测试直接验证错峰与迟滞恢复逻辑）。
+    /// 判断给定系统负载下是否应先错峰等待（单次负载维度，供单元测试验证阈值与迟滞恢复逻辑）。
     static func shouldDeferAutoRescan(load: SystemLoadSnapshot, currentlyDeferred: Bool) -> Bool {
         currentlyDeferred ? !load.shouldResumeDeferredRescan() : load.shouldDeferBackgroundRescan()
+    }
+
+    /// 综合系统负载、已连续错峰次数与累计等待时长，判定本次自动复扫应立即放行、继续错峰，还是强制兜底执行一轮。
+    static func evaluateAutoRescanDeferral(
+        load: SystemLoadSnapshot,
+        currentlyDeferred: Bool,
+        consecutiveDeferrals: Int,
+        elapsedSinceFirstDeferral: Duration,
+        maxDeferralAttempts: Int = defaultMaxDeferralAttempts,
+        maxDeferralDuration: Duration = defaultMaxDeferralDuration
+    ) -> AutoRescanDeferralDecision {
+        guard shouldDeferAutoRescan(load: load, currentlyDeferred: currentlyDeferred) else {
+            return .proceed
+        }
+        let attemptCap = max(1, maxDeferralAttempts)
+        if currentlyDeferred && (consecutiveDeferrals >= attemptCap || elapsedSinceFirstDeferral >= maxDeferralDuration) {
+            return .forceCatchUp
+        }
+        return .deferWait(nextAttemptCount: max(0, consecutiveDeferrals) + 1)
     }
 
     /// 局部增量复扫（在 `.background` 能效核上温和运行）：仅重扫 `FSEvents` 捕获的脏目录分支。

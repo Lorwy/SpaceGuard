@@ -6033,6 +6033,22 @@
         }
       }
     },
+    "radar.defer.busy_bounded": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前系统较忙，已错峰等待（第 {0}/{1} 次），空闲或满 {2} 秒将自动温和复扫"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System is busy; deferred ({0}/{1}) — will auto-scan gently once idle or within {2}s"
+          }
+        }
+      }
+    },
     "radar.defer.cpu_percent": {
       "localizations": {
         "zh-Hans": {
@@ -6049,6 +6065,22 @@
         }
       }
     },
+    "radar.defer.cpu_percent_bounded": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前系统 CPU 较忙（{0}%），已错峰等待（第 {1}/{2} 次），空闲或满 {3} 秒将自动温和复扫"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System CPU is busy ({0}%); deferred ({1}/{2}) — will auto-scan gently once idle or within {3}s"
+          }
+        }
+      }
+    },
     "radar.defer.thermal": {
       "localizations": {
         "zh-Hans": {
@@ -6061,6 +6093,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Device thermal load is elevated; auto-rescan deferred until cooler"
+          }
+        }
+      }
+    },
+    "radar.defer.thermal_bounded": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备散热负载较高，已错峰等待（第 {0}/{1} 次），降温或满 {2} 秒将自动温和复扫"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device thermal load is elevated; deferred ({0}/{1}) — will auto-scan gently once cooler or within {2}s"
           }
         }
       }
