@@ -9334,13 +9334,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ days"
+            "value": "{0} days"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 天"
+            "value": "{0} 天"
           }
         }
       }
@@ -9382,13 +9382,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ authorized scan folders enabled"
+            "value": "{0} authorized scan folders enabled"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前已启用 %@ 个授权开发目录"
+            "value": "当前已启用 {0} 个授权开发目录"
           }
         }
       }
@@ -9446,13 +9446,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saved securely to Keychain for %@"
+            "value": "Saved securely to Keychain for {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已安全存入钥匙串：%@"
+            "value": "已安全存入钥匙串：{0}"
           }
         }
       }
@@ -11558,13 +11558,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Remote Branch %@"
+            "value": "Delete Remote Branch {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "独立删除远端分支 %@"
+            "value": "独立删除远端分支 {0}"
           }
         }
       }
@@ -11654,13 +11654,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore Ignored (%@)"
+            "value": "Restore Ignored ({0})"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "恢复已忽略 (%@)"
+            "value": "恢复已忽略 ({0})"
           }
         }
       }
@@ -11718,13 +11718,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ · Idle"
+            "value": "{0} · Idle"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ · 闲置"
+            "value": "{0} · 闲置"
           }
         }
       }
@@ -11766,13 +11766,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved %@ worktrees to Trash and pruned metadata (est. %@)"
+            "value": "Moved {0} worktrees to Trash and pruned metadata (est. {1})"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入废纸篓并同步清理 %@ 个工作区，预计释放 %@"
+            "value": "已移入废纸篓并同步清理 {0} 个工作区，预计释放 {1}"
           }
         }
       }
@@ -11782,13 +11782,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cleaned %@ worktrees (est. %@) and deleted %@ merged local branches"
+            "value": "Cleaned {0} worktrees (est. {1}) and deleted {2} merged local branches"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已清理 %@ 个工作区（预计释放 %@），并删除 %@ 个已合入本地分支"
+            "value": "已清理 {0} 个工作区（预计释放 {1}），并删除 {2} 个已合入本地分支"
           }
         }
       }
@@ -11798,13 +11798,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Completed %@, skipped/failed %@: %@"
+            "value": "Completed {0}, skipped/failed {1}: {2}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已完成 %@ 项，跳过/失败 %@ 项：%@"
+            "value": "已完成 {0} 项，跳过/失败 {1} 项：{2}"
           }
         }
       }
@@ -11814,13 +11814,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Blocked: process %@ is currently using this worktree"
+            "value": "Blocked: process {0} is currently using this worktree"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "检测到进程 %@ 正在使用该工作区，已拦截跳过"
+            "value": "检测到进程 {0} 正在使用该工作区，已拦截跳过"
           }
         }
       }
@@ -11910,13 +11910,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Refused to delete protected default branch: %@"
+            "value": "Refused to delete protected default branch: {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "禁止删除受保护默认分支：%@"
+            "value": "禁止删除受保护默认分支：{0}"
           }
         }
       }
@@ -11942,13 +11942,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Failed to delete remote branch: %@"
+            "value": "Failed to delete remote branch: {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除远端分支失败：%@"
+            "value": "删除远端分支失败：{0}"
           }
         }
       }
@@ -11974,13 +11974,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Failed to move worktree to Trash: %@"
+            "value": "Failed to move worktree to Trash: {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "移入系统废纸篓失败：%@"
+            "value": "移入系统废纸篓失败：{0}"
           }
         }
       }
@@ -12006,13 +12006,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deleted remote branch %@"
+            "value": "Deleted remote branch {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已删除远端分支 %@"
+            "value": "已删除远端分支 {0}"
           }
         }
       }
@@ -12054,13 +12054,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ unique commits"
+            "value": "{0} unique commits"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 个独有提交"
+            "value": "{0} 个独有提交"
           }
         }
       }
@@ -12070,13 +12070,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ unique commits (%@ unpushed)"
+            "value": "{0} unique commits ({1} unpushed)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 个独有提交（%@ 个未推送）"
+            "value": "{0} 个独有提交（{1} 个未推送）"
           }
         }
       }
@@ -12118,13 +12118,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Warning: %@ selected items are not auto-recommended (dirty, unmerged, or unverified online). Please double-check."
+            "value": "Warning: {0} selected items are not auto-recommended (dirty, unmerged, or unverified online). Please double-check."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "注意：其中包含 %@ 个非智能推荐项（存在未提交修改、未合入提交或无法联网核验），请再次确认无需保留。"
+            "value": "注意：其中包含 {0} 个非智能推荐项（存在未提交修改、未合入提交或无法联网核验），请再次确认无需保留。"
           }
         }
       }
@@ -12150,13 +12150,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ local branches were Squash-merged via verified PR/MR (matching SHA) and will be deleted with git branch -D."
+            "value": "{0} local branches were Squash-merged via verified PR/MR (matching SHA) and will be deleted with git branch -D."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "其中 %@ 个本地分支已通过 PR/MR Squash 合入且 SHA 一致，将执行 git branch -D 清理。"
+            "value": "其中 {0} 个本地分支已通过 PR/MR Squash 合入且 SHA 一致，将执行 git branch -D 清理。"
           }
         }
       }
@@ -12166,13 +12166,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Estimated %@ moved to Trash with automatic git worktree prune"
+            "value": "Estimated {0} moved to Trash with automatic git worktree prune"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "预计移入废纸篓释放 %@，并自动同步主仓库元数据"
+            "value": "预计移入废纸篓释放 {0}，并自动同步主仓库元数据"
           }
         }
       }
@@ -12182,13 +12182,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Clean %@ Git Worktrees?"
+            "value": "Clean {0} Git Worktrees?"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "确认清理 %@ 个 Git Worktree？"
+            "value": "确认清理 {0} 个 Git Worktree？"
           }
         }
       }
@@ -12310,13 +12310,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Also delete matching merged local branches (%@ eligible; remote branches untouched)"
+            "value": "Also delete matching merged local branches ({0} eligible; remote branches untouched)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "同时清理对应已合入的本地分支（符合条件 %@ 个；远端分支默认不动）"
+            "value": "同时清理对应已合入的本地分支（符合条件 {0} 个；远端分支默认不动）"
           }
         }
       }
@@ -12342,13 +12342,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ selected · Est. %@ to Trash"
+            "value": "{0} selected · Est. {1} to Trash"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已选 %@ 个工作区 · 预计移入废纸篓释放 %@"
+            "value": "已选 {0} 个工作区 · 预计移入废纸篓释放 {1}"
           }
         }
       }
@@ -12358,13 +12358,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ worktrees · %@ recommended"
+            "value": "{0} worktrees · {1} recommended"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 个工作区 · %@ 个推荐清理"
+            "value": "{0} 个工作区 · {1} 个推荐清理"
           }
         }
       }
@@ -12406,13 +12406,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Found %@ ready-to-clean worktrees (est. %@ reclaimable) and %@ idle items to review. Reminder only — never auto-deleted."
+            "value": "Found {0} ready-to-clean worktrees (est. {1} reclaimable) and {2} idle items to review. Reminder only — never auto-deleted."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发现 %@ 个可安全清理 Worktree（预计可释放 %@），另有 %@ 个长期闲置项待核对；仅提醒，绝不自动删除。"
+            "value": "发现 {0} 个可安全清理 Worktree（预计可释放 {1}），另有 {2} 个长期闲置项待核对；仅提醒，绝不自动删除。"
           }
         }
       }
@@ -12438,13 +12438,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ more idle worktrees to review"
+            "value": "{0} more idle worktrees to review"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "另有 %@ 个闲置工作区待核对"
+            "value": "另有 {0} 个闲置工作区待核对"
           }
         }
       }
@@ -12454,13 +12454,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ Worktrees to clean · ~%@"
+            "value": "{0} Worktrees to clean · ~{1}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可清理 %@ 个 Worktree · 约 %@"
+            "value": "可清理 {0} 个 Worktree · 约 {1}"
           }
         }
       }
@@ -12470,13 +12470,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ New"
+            "value": "{0} New"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新增 %@"
+            "value": "新增 {0}"
           }
         }
       }
@@ -12486,13 +12486,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Worktree Guardian found %@ cleanable worktrees (est. %@)"
+            "value": "Worktree Guardian found {0} cleanable worktrees (est. {1})"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "定期守护发现 %@ 个已合入/可清理 Worktree，预计可释放 %@"
+            "value": "定期守护发现 {0} 个已合入/可清理 Worktree，预计可释放 {1}"
           }
         }
       }
@@ -12662,13 +12662,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Idle over %@ days"
+            "value": "Idle over {0} days"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "超过 %@ 天未活动"
+            "value": "超过 {0} 天未活动"
           }
         }
       }
@@ -12726,13 +12726,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ repositories"
+            "value": "{0} repositories"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 个项目"
+            "value": "{0} 个项目"
           }
         }
       }
@@ -12838,13 +12838,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In use by process %@"
+            "value": "In use by process {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "进程 %@ 正在占用目录"
+            "value": "进程 {0} 正在占用目录"
           }
         }
       }
@@ -12886,13 +12886,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Locked: %@"
+            "value": "Locked: {0}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已锁定：%@"
+            "value": "已锁定：{0}"
           }
         }
       }
@@ -13046,13 +13046,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This will delete remote branch %@ in repository %@. This independent action affects the remote server. Continue?"
+            "value": "This will delete remote branch {0} in repository {1}. This independent action affects the remote server. Continue?"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "即将向远端仓库 %@ 推送删除分支 %@。此操作独立于本地 Worktree 清理且会影响远端协作，确认继续？"
+            "value": "即将向远端仓库 {1} 推送删除分支 {0}。此操作独立于本地 Worktree 清理且会影响远端协作，确认继续？"
           }
         }
       }
@@ -13254,13 +13254,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Includes build cache %@%@"
+            "value": "Includes build cache {0}{1}"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "含构建产物 %@%@"
+            "value": "含构建产物 {0}{1}"
           }
         }
       }
@@ -13366,13 +13366,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ modified · %@ staged · %@ untracked"
+            "value": "{0} modified · {1} staged · {2} untracked"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 修改 · %@ 暂存 · %@ 未跟踪"
+            "value": "{0} 修改 · {1} 暂存 · {2} 未跟踪"
           }
         }
       }

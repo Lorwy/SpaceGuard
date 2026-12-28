@@ -228,22 +228,36 @@ final class GitWorktreeGovernanceTests: XCTestCase {
 
     func testWorktreeLocalizationKeysExistInBothChineseAndEnglish() {
         let catalog = LocalizedCatalog.load()
-        let requiredKeys = [
-            "dev.section.tools",
-            "dev.section.worktrees",
-            "worktree.title",
-            "worktree.guardian.card_title",
-            "worktree.guardian.menubar_title",
-            "worktree.guardian.radar_banner",
-            "worktree.confirm.title",
-            "worktree.remote_delete.alert_title",
-            "settings.section.worktree",
-            "settings.worktree.token_section_title"
-        ]
-        for key in requiredKeys {
-            XCTAssertNotEqual(catalog.string(forKey: key, localeIdentifier: "zh-Hans"), key, "缺少中文词条：\(key)")
-            XCTAssertNotEqual(catalog.string(forKey: key, localeIdentifier: "en"), key, "缺少英文词条：\(key)")
+        let worktreeKeys = catalog.allKeys.filter {
+            $0.hasPrefix("worktree.") || $0.hasPrefix("settings.worktree.") || $0.hasPrefix("dev.section.")
         }
+        XCTAssertGreaterThan(worktreeKeys.count, 80)
+        for key in worktreeKeys {
+            let zh = catalog.string(forKey: key, localeIdentifier: "zh-Hans")
+            let en = catalog.string(forKey: key, localeIdentifier: "en")
+            XCTAssertNotEqual(zh, key, "缺少中文词条：\(key)")
+            XCTAssertNotEqual(en, key, "缺少英文词条：\(key)")
+            XCTAssertFalse(zh.contains("%@"), "中文词条不得使用 %@，应使用 {0} 占位符：\(key)")
+            XCTAssertFalse(en.contains("%@"), "英文词条不得使用 %@，应使用 {0} 占位符：\(key)")
+        }
+
+        // 验证多参数占位符正确替换且顺序准确
+        let zhSummary = catalog.format(
+            key: "worktree.group.summary",
+            arguments: ["4", "2"],
+            localeIdentifier: "zh-Hans"
+        )
+        XCTAssertEqual(zhSummary, "4 个工作区 · 2 个推荐清理")
+
+        let zhRemoteAlert = catalog.format(
+            key: "worktree.remote_delete.alert_message",
+            arguments: ["origin/feat-demo", "SpaceGuard"],
+            localeIdentifier: "zh-Hans"
+        )
+        XCTAssertTrue(zhRemoteAlert.contains("远端仓库 SpaceGuard"))
+        XCTAssertTrue(zhRemoteAlert.contains("分支 origin/feat-demo"))
+        XCTAssertFalse(zhRemoteAlert.contains("{0}"))
+        XCTAssertFalse(zhRemoteAlert.contains("{1}"))
     }
 
     // MARK: - Helper
