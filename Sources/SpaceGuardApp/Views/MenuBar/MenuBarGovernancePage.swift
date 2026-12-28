@@ -37,11 +37,11 @@ struct MenuBarGovernancePage: View {
             case .all:
                 break
             case .visible:
-                guard item.isGovernable && item.currentSection == .visible else { return false }
+                guard item.isGovernable && item.actualSection == .visible else { return false }
             case .hidden:
-                guard item.isGovernable && item.currentSection == .hidden else { return false }
+                guard item.isGovernable && item.actualSection == .hidden else { return false }
             case .alwaysHidden:
-                guard item.isGovernable && item.currentSection == .alwaysHidden else { return false }
+                guard item.isGovernable && item.actualSection == .alwaysHidden else { return false }
             case .system:
                 guard !item.isGovernable else { return false }
             }
@@ -362,23 +362,33 @@ struct MenuBarGovernancePage: View {
 
                     Spacer(minLength: 4)
 
-                    if controller.pendingReconcileCount > 0 && controller.accessibilityChecker.isGranted {
+                    if controller.isReconciling {
+                        Button {
+                            controller.cancelActiveOperation(
+                                reasonFeedback: MenuBarGovernanceFeedback(
+                                    tone: .info,
+                                    message: localization.text("menubar_gov.feedback.move_cancelled")
+                                )
+                            )
+                        } label: {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text(localization.text("menubar_gov.action.cancel_move"))
+                            }
+                        }
+                        .buttonStyle(.fresh(.softDestructive, size: .compact))
+                    } else if controller.pendingReconcileCount > 0 && controller.accessibilityChecker.isGranted {
                         Button {
                             Task {
                                 await controller.applyAllPendingRules()
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                if controller.isReconciling {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "wand.and.stars")
-                                }
+                                Image(systemName: "wand.and.stars")
                                 Text(localization.text("menubar_gov.action.apply_pending", "\(controller.pendingReconcileCount)"))
                             }
                         }
                         .buttonStyle(.fresh(.primary, size: .compact))
-                        .disabled(controller.isReconciling)
                     }
                 }
 
@@ -419,10 +429,19 @@ struct MenuBarGovernancePage: View {
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
 
-                    if item.siblingCount > 1 {
+                    if item.isMultiIconApp {
                         FreshPillBadge(
-                            title: "#\(item.slotIndex + 1)",
-                            color: .secondary
+                            title: localization.text("menubar_gov.badge.multi_icon_group", "\(item.siblingCount)"),
+                            color: SpaceGuardTheme.softIndigo
+                        )
+                        .help(localization.text("menubar_gov.badge.multi_icon_group_help"))
+                    }
+
+                    if item.visibility == .obscuredByNotchOrOverflow {
+                        FreshPillBadge(
+                            title: localization.text("menubar_gov.visibility.obscured"),
+                            color: SpaceGuardTheme.warmAmber,
+                            systemImage: "exclamationmark.triangle.fill"
                         )
                     }
 
@@ -447,9 +466,25 @@ struct MenuBarGovernancePage: View {
                         Text("·")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                        Text(localization.text("menubar_gov.row.current_prefix", localization.text(item.currentSection.titleKey)))
+                        if let actualSection = item.actualSection {
+                            Text(localization.text("menubar_gov.row.current_prefix", localization.text(actualSection.titleKey)))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(localization.text("menubar_gov.row.section_unavailable"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("·")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
+                        Text(localization.text(item.visibility.titleKey))
+                            .font(.caption2)
+                            .foregroundStyle(
+                                item.visibility == .obscuredByNotchOrOverflow
+                                    ? SpaceGuardTheme.warmAmber
+                                    : .secondary
+                            )
                     }
                 }
             }

@@ -5377,6 +5377,22 @@
         }
       }
     },
+    "menubar_gov.action.cancel_move": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中止移动"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        }
+      }
+    },
     "menubar_gov.action.collapse_all": {
       "localizations": {
         "zh-Hans": {
@@ -5453,6 +5469,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "Off"
+          }
+        }
+      }
+    },
+    "menubar_gov.badge.multi_icon_group": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多图标整组 ({0})"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Multi-Icon App ({0})"
+          }
+        }
+      }
+    },
+    "menubar_gov.badge.multi_icon_group_help": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该应用在菜单栏有多个图标，为避免移动后序号互换串位，规则将按应用整组管理，也可按住 ⌘ 手动逐个微调"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This app has multiple menu bar icons. Rules apply at the app level to prevent index swaps, or Command-drag individually"
           }
         }
       }
@@ -5665,6 +5713,22 @@
         }
       }
     },
+    "menubar_gov.feedback.busy": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在执行状态栏移动，请稍候或先点击中止"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A menu bar move is already in progress; wait or stop it first"
+          }
+        }
+      }
+    },
     "menubar_gov.feedback.disabled": {
       "localizations": {
         "zh-Hans": {
@@ -5702,13 +5766,29 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "状态栏治理已开启，展开箭头已固定在 SpaceGuard 哨兵左侧"
+            "value": "状态栏治理已开启，分隔线当前处于展开态（未隐藏任何图标），整理完后点哨兵旁箭头或「立即收起」即可收纳"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menu bar governance enabled; toggle arrow added beside SpaceGuard Sentinel"
+            "value": "Menu bar governance enabled with dividers revealed (no icons hidden yet). Click the arrow beside Sentinel or Collapse All when ready"
+          }
+        }
+      }
+    },
+    "menubar_gov.feedback.move_cancelled": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安全中止自动移动，当前未修改其余图标"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-move stopped safely; remaining icons were left untouched"
           }
         }
       }
@@ -5725,6 +5805,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Failed to auto-move {0}; rule was kept so you can retry or Command-drag manually"
+          }
+        }
+      }
+    },
+    "menubar_gov.feedback.move_insufficient_space": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刘海右侧菜单栏安全空间不足，无法安全移动「{0}」（已中止，避免误拖）。请先收起部分常显图标，或点击「临时全部显露」后按住 ⌘ 手动调整"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough safe space right of the notch to move {0} safely (aborted to avoid mis-dragging). Collapse some items or Command-drag manually"
           }
         }
       }
@@ -5869,6 +5965,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cleared all rules and revealed every menu bar icon"
+          }
+        }
+      }
+    },
+    "menubar_gov.feedback.screen_changed_cancelled": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到显示器配置变化，已安全中止进行中的自动移动并刷新列表"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Display configuration changed; active auto-move stopped safely and list refreshed"
           }
         }
       }
@@ -6173,6 +6285,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Now: {0}"
+          }
+        }
+      }
+    },
+    "menubar_gov.row.section_unavailable": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分区：暂不可用"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Section: Unavailable"
           }
         }
       }
@@ -6525,6 +6653,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "Click to collapse hidden icons · Option-click to reveal always-hidden · Right-click for menu"
+          }
+        }
+      }
+    },
+    "menubar_gov.visibility.obscured": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刘海/空间遮挡"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obscured by Notch"
+          }
+        }
+      }
+    },
+    "menubar_gov.visibility.on_screen": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "屏幕可见"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On Screen"
+          }
+        }
+      }
+    },
+    "menubar_gov.visibility.pushed_off": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已推出隐藏"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden Off-Screen"
+          }
+        }
+      }
+    },
+    "menubar_gov.visibility.unavailable": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不可定位"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable"
           }
         }
       }

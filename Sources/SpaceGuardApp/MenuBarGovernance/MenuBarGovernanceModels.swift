@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -39,12 +40,112 @@ enum MenuBarSection: String, CaseIterable, Identifiable, Codable, Sendable, Hash
     }
 }
 
+/// 菜单栏图标在当前屏幕上的真实可见性（与「目标规则」「实际分区」完全解耦）。
+enum MenuBarItemVisibility: String, Sendable, Hashable {
+    /// 位于主屏刘海右侧安全菜单栏区域内，真实可见且可交互。
+    case onScreen
+    /// 被治理分隔符推至主屏左边界之外（处于隐藏状态，原应用后台照常运行）。
+    case pushedOffScreen
+    /// 位于主屏菜单栏内，但落入刘海区域或左侧溢出区而被遮挡。
+    case obscuredByNotchOrOverflow
+    /// 窗口或分隔符暂不可定位（绝不猜测为已隐藏或已恢复）。
+    case unavailable
+
+    var titleKey: String {
+        switch self {
+        case .onScreen: return "menubar_gov.visibility.on_screen"
+        case .pushedOffScreen: return "menubar_gov.visibility.pushed_off"
+        case .obscuredByNotchOrOverflow: return "menubar_gov.visibility.obscured"
+        case .unavailable: return "menubar_gov.visibility.unavailable"
+        }
+    }
+}
+
+/// 主屏顶部菜单栏与刘海右侧安全操作区域的几何契约（Quartz 左上原点坐标系）。
+struct MenuBarSafeLayout: Sendable, Equatable {
+    /// 主屏顶部完整菜单栏矩形（例如 1470×37）。
+    let primaryMenuBarBounds: CGRect
+    /// 刘海右侧（或无刘海屏右侧避开应用菜单）的真实安全可见矩形。
+    let safeRightArea: CGRect
+    /// 当前主屏是否具有刘海（通过 `NSScreen.auxiliaryTopRightArea` 实时判定）。
+    let hasNotch: Bool
+
+    init(
+        primaryMenuBarBounds: CGRect,
+        safeRightArea: CGRect? = nil,
+        hasNotch: Bool = false
+    ) {
+        self.primaryMenuBarBounds = primaryMenuBarBounds
+        self.safeRightArea = safeRightArea ?? primaryMenuBarBounds
+        self.hasNotch = hasNotch
+    }
+
+    /// 离线测试默认布局（无刘海 1440×36）。
+    static let defaultFallback = MenuBarSafeLayout(
+        primaryMenuBarBounds: CGRect(x: 0, y: 0, width: 1440, height: 36),
+        safeRightArea: CGRect(x: 420, y: 0, width: 1020, height: 36),
+        hasNotch: false
+    )
+
+    /// 实时读取当前主屏的菜单栏与 `NSScreen.auxiliaryTopRightArea` 刘海右侧安全区。
+    @MainActor
+    static func currentPrimary() -> MenuBarSafeLayout {
+        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+        guard let primary else { return .defaultFallback }
+
+        let screenFrame = primary.frame
+        let topInset = screenFrame.maxY - primary.visibleFrame.maxY
+        let barHeight = max(topInset, NSStatusBar.system.thickness, 24)
+        let fullBar = CGRect(x: 0, y: 0, width: screenFrame.width, height: barHeight)
+
+        if let cocoaAuxRight = primary.auxiliaryTopRightArea, cocoaAuxRight.width > 0 {
+            let quartzY = max(0, screenFrame.height - cocoaAuxRight.maxY)
+            let safeRight = CGRect(
+                x: cocoaAuxRight.minX,
+                y: quartzY,
+                width: cocoaAuxRight.width,
+                height: max(cocoaAuxRight.height, barHeight)
+            )
+            return MenuBarSafeLayout(
+                primaryMenuBarBounds: fullBar,
+                safeRightArea: safeRight,
+                hasNotch: true
+            )
+        }
+
+        // 无刘海屏：保守为左侧应用菜单栏预留空间，避免把图标拖入左侧应用菜单区
+        let reservedLeft = min(screenFrame.width * 0.35, 420)
+        let safeRight = CGRect(
+            x: reservedLeft,
+            y: 0,
+            width: max(screenFrame.width - reservedLeft, 200),
+            height: barHeight
+        )
+        return MenuBarSafeLayout(
+            primaryMenuBarBounds: fullBar,
+            safeRightArea: safeRight,
+            hasNotch: false
+        )
+    }
+
+    /// 判断某点是否严格处于刘海右侧安全菜单栏区域内。
+    func containsSafePoint(_ point: CGPoint, horizontalInset: CGFloat = 4) -> Bool {
+        let minX = safeRightArea.minX + horizontalInset
+        let maxX = safeRightArea.maxX - horizontalInset
+        guard minX < maxX else { return false }
+        return point.x >= minX
+            && point.x <= maxX
+            && point.y >= primaryMenuBarBounds.minY
+            && point.y <= primaryMenuBarBounds.maxY
+    }
+}
+
 /// 状态栏治理持久化配置与规则。
 struct MenuBarGovernanceSettings: Codable, Sendable, Equatable {
     static let allowedAutoHideDelayRange: ClosedRange<Int> = 3...60
     static let defaultAutoHideDelaySeconds = 6
 
-    /// 是否开启状态栏治理（关闭后立即移除分隔符并恢复全部图标显示）。
+    /// 是否开启状态栏治理（默认 `false`：绝不在用户明确开启前擅自推走任何未设规则的图标）。
     var isEnabled: Bool
     /// 是否启用「彻底隐藏区」分隔符。
     var isAlwaysHiddenSectionEnabled: Bool
@@ -52,13 +153,13 @@ struct MenuBarGovernanceSettings: Codable, Sendable, Equatable {
     var autoHideEnabled: Bool
     /// 自动收起延迟秒数（3–60 秒）。
     var autoHideDelaySeconds: Int
-    /// 已授权辅助功能时，是否在扫描发现偏离规则时自动触发归位。
+    /// 已授权辅助功能时，是否在启动/新应用出现时自动按已存规则整理。
     var autoReconcileEnabled: Bool
-    /// 用户保存的目标分区规则：`slotKey -> MenuBarSection`。
+    /// 用户保存的应用级目标分区规则：`ruleKey -> MenuBarSection`（稳定键，不依赖易互换的坐标序号）。
     var rules: [String: MenuBarSection]
 
     init(
-        isEnabled: Bool = true,
+        isEnabled: Bool = false,
         isAlwaysHiddenSectionEnabled: Bool = true,
         autoHideEnabled: Bool = true,
         autoHideDelaySeconds: Int = MenuBarGovernanceSettings.defaultAutoHideDelaySeconds,
@@ -70,11 +171,34 @@ struct MenuBarGovernanceSettings: Codable, Sendable, Equatable {
         self.autoHideEnabled = autoHideEnabled
         self.autoHideDelaySeconds = Self.clampedDelay(autoHideDelaySeconds)
         self.autoReconcileEnabled = autoReconcileEnabled
-        self.rules = rules
+        self.rules = Self.normalizedRules(rules)
     }
 
     static func clampedDelay(_ seconds: Int) -> Int {
         min(max(seconds, allowedAutoHideDelayRange.lowerBound), allowedAutoHideDelayRange.upperBound)
+    }
+
+    /// 将历史遗留的坐标序键（如 `com.foo.app#0`）无痛规范化为稳定的应用级键（`app:com.foo.app`）。
+    static func normalizedRules(_ raw: [String: MenuBarSection]) -> [String: MenuBarSection] {
+        var result: [String: MenuBarSection] = [:]
+        result.reserveCapacity(raw.count)
+        for (key, value) in raw {
+            if key.hasPrefix("app:") || key.hasPrefix("owner:") {
+                result[key] = value
+            } else if let hashIndex = key.lastIndex(of: "#") {
+                let base = String(key[..<hashIndex])
+                if !base.isEmpty {
+                    let normalized = base.contains(".") ? "app:\(base)" : "owner:\(base)"
+                    if result[normalized] == nil {
+                        result[normalized] = value
+                    }
+                }
+            } else if !key.isEmpty {
+                let normalized = key.contains(".") ? "app:\(key)" : "owner:\(key)"
+                result[normalized] = value
+            }
+        }
+        return result
     }
 }
 
@@ -86,10 +210,12 @@ protocol MenuBarGovernancePreferencesStore: Sendable {
 
 /// 基于 `UserDefaults` 的状态栏治理配置持久化实现。
 struct UserDefaultsMenuBarGovernanceStore: MenuBarGovernancePreferencesStore {
-    private let key = "spaceguard.menubar.governance.settings.v1"
+    private let key = "spaceguard.menubar.governance.settings.v2"
+    private let legacyKey = "spaceguard.menubar.governance.settings.v1"
 
     func load() -> MenuBarGovernanceSettings {
-        guard let data = UserDefaults.standard.data(forKey: key),
+        let data = UserDefaults.standard.data(forKey: key) ?? UserDefaults.standard.data(forKey: legacyKey)
+        guard let data,
               let decoded = try? JSONDecoder().decode(MenuBarGovernanceSettings.self, from: data) else {
             return MenuBarGovernanceSettings()
         }
@@ -169,7 +295,7 @@ struct MenuBarWindowRecord: Sendable, Hashable {
     }
 }
 
-/// SpaceGuard 治理控制项在屏幕上的实时窗口号与坐标（Quartz 坐标系）。
+/// SpaceGuard 治理控制项在主屏上的实时窗口号与坐标（Quartz 坐标系）。
 struct MenuBarSeparatorFrames: Sendable, Equatable {
     let toggleWindowID: CGWindowID?
     let toggleFrame: CGRect?
@@ -209,10 +335,13 @@ struct MenuBarSeparatorFrames: Sendable, Equatable {
     }
 }
 
-/// 识别并归一化后的单个菜单栏图标槽位。
+/// 识别并归一化后的单个菜单栏图标项（拆分目标规则、实际分区与屏幕可见性三个独立状态）。
 struct MenuBarItemSlot: Identifiable, Sendable, Hashable {
-    /// 稳定规则键（例如 `com.example.app#0`），同一应用多图标按从右到左顺序编号。
+    /// 当次视图列表唯一 ID：单图标应用直接使用稳定 `ruleKey`；多图标应用附加实时 `windowID` 以防列表 ID 碰撞。
     let id: String
+    /// 持久化规则键（应用级稳定键：`app:<bundleID>` 或 `owner:<ownerName>`），不依赖易互换的坐标序号。
+    let ruleKey: String
+    /// 当前会话中用于精确命中与复核的系统窗口号。
     let windowID: CGWindowID
     let ownerPID: pid_t
     let ownerName: String
@@ -220,58 +349,82 @@ struct MenuBarItemSlot: Identifiable, Sendable, Hashable {
     let displayName: String
     let bundlePath: String?
     let frame: CGRect
-    /// 同一应用内按从右到左的 0-based 序号。
-    let slotIndex: Int
-    /// 同一应用当前总图标数（大于 1 时界面补充展示槽位序号）。
+    /// 同一应用当前在主屏菜单栏的总图标数（> 1 时采用应用整组规则，避免坐标互换导致规则串位）。
     let siblingCount: Int
-    /// 根据分隔符实时位置判定出的当前实际分区。
-    let currentSection: MenuBarSection
+    /// 根据分隔符实时位置判定出的**实际分区**；若治理未开启或分隔符不可定位则为 `nil`（不猜测）。
+    let actualSection: MenuBarSection?
+    /// 图标当前的**真实屏幕可见性**。
+    let visibility: MenuBarItemVisibility
     /// 系统固定不可移动项（如控制中心、时钟、Siri、Spotlight 等）。
     let isSystemFixed: Bool
     /// 是否为 SpaceGuard 自身状态栏图标（哨兵）。
     let isSpaceGuardItem: Bool
-    /// 用户保存的期望目标分区（为空表示跟随当前现状）。
+    /// 用户保存的**目标规则分区**（为空表示未设规则，保持现状）。
     var desiredSection: MenuBarSection?
 
-    /// 是否允许用户通过治理界面修改目标分区。
+    /// 是否为同应用多图标项（无稳定独立槽位 ID 时整组按应用规则治理）。
+    var isMultiIconApp: Bool {
+        siblingCount > 1
+    }
+
+    /// 是否允许用户通过治理界面设定目标分区。
     var isGovernable: Bool {
         !isSystemFixed && !isSpaceGuardItem
     }
 
-    /// 目标分区（未设规则时默认为当前实际分区）。
-    var effectiveTargetSection: MenuBarSection {
-        desiredSection ?? currentSection
+    /// 兼容视图展示的有效分区（优先取实际分区；不可定位时按可见性安全展示）。
+    var currentSection: MenuBarSection {
+        actualSection ?? .visible
     }
 
-    /// 是否存在尚未归位的分区偏差。
+    /// 界面三段按钮高亮的目标分区（已设规则优先显示规则，否则显示实际分区）。
+    var effectiveTargetSection: MenuBarSection? {
+        desiredSection ?? actualSection
+    }
+
+    /// 是否存在尚未生效的分区偏差（仅当实际分区可定位且与已存规则不一致时才标记）。
     var needsReconcile: Bool {
-        guard isGovernable, let desiredSection else { return false }
-        return desiredSection != currentSection
+        guard isGovernable,
+              let desiredSection,
+              let actualSection else {
+            return false
+        }
+        return desiredSection != actualSection
     }
 
-    /// 生成稳定的槽位规则键。
-    static func makeSlotKey(bundleIdentifier: String?, ownerName: String, slotIndex: Int) -> String {
-        let base: String
+    /// 生成稳定的应用级规则键（绝不使用易随拖动互换的 `#0/#1` 坐标序）。
+    static func makeAppRuleKey(bundleIdentifier: String?, ownerName: String) -> String {
         if let bundleIdentifier, !bundleIdentifier.isEmpty {
-            base = bundleIdentifier
-        } else {
-            base = ownerName.isEmpty ? "unknown" : ownerName
+            return "app:\(bundleIdentifier)"
         }
-        return "\(base)#\(slotIndex)"
+        let fallback = ownerName.isEmpty ? "unknown" : ownerName
+        return "owner:\(fallback)"
     }
 }
 
-/// 方案 B 自动移动图标的执行结果。
+/// 拖拽与自动移动执行结果（区分权限、刘海空间不足、窗口不匹配、用户打断等所有真实失败原因）。
 enum MenuBarMoveOutcome: Sendable, Equatable {
     case moved
     case alreadyInTargetSection
     case permissionRequired
     case itemNotMovable
     case separatorUnavailable
-    case targetOutOfVisibleBounds
+    case insufficientSafeSpace
     case sourceWindowMismatch
+    case cancelledByUser
     case eventCreationFailed
-    case verificationFailed(actualSection: MenuBarSection)
+    case verificationFailed(actualSection: MenuBarSection?)
+}
+
+/// 当前正在运行的串行治理事务状态。
+enum MenuBarOperationPhase: Sendable, Equatable {
+    case idle
+    case moving(displayName: String)
+    case batchReconciling(completed: Int, total: Int)
+
+    var isBusy: Bool {
+        self != .idle
+    }
 }
 
 /// 治理页面顶部的轻量操作反馈提示。

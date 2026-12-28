@@ -40,20 +40,18 @@ protocol MenuBarStatusItemDriver: AnyObject {
 
 /// 方案 A 生产实现：管理紧挨着 SpaceGuard 哨兵左侧的「展开箭头 + 折叠分隔符 + 彻底隐藏分隔符」。
 ///
-/// 在 macOS `NSStatusBar` 中，新建状态项默认插入当前最左侧，并由系统按 `autosaveName` 记住用户手动调整后的相对顺序：
-/// - 启动时 `MenuBarExtra` 哨兵最先就位；
-/// - 随后依次创建 `toggleItem` → `hiddenSeparatorItem` → `alwaysHiddenSeparatorItem`，
-///   首次默认从右到左排列即为：`[彻底隐藏图标] [彻底隐藏分隔符] [折叠图标] [折叠分隔符] [‹ 箭头] [SpaceGuard 哨兵]`。
+/// 展开态三个控制项拥有互不相同的固定宽度（箭头 `22pt`、折叠分隔符 `14pt`、彻底隐藏分隔符 `20pt`），
+/// 收起态撑宽分隔符则通过 `width >= 500` 与主屏 `maxX` 顺序精确识别，彻底避免多屏下按同宽猜测导致的误判。
 @MainActor
 final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
     /// 收起时分隔符宽度：足以将左侧图标平滑推出任意超宽或高分屏幕可视区。
     static let collapsedSpacerLength: CGFloat = 10_000
     /// 展开箭头宽度（紧凑贴合哨兵）。
     static let toggleButtonLength: CGFloat = 22
-    /// 展开态折叠分隔符宽度。
+    /// 展开态折叠分隔符宽度（与彻底隐藏分隔符保持明显区分）。
     static let expandedHiddenSeparatorLength: CGFloat = 14
     /// 全部显露态彻底隐藏分隔符宽度。
-    static let expandedAlwaysHiddenSeparatorLength: CGFloat = 18
+    static let expandedAlwaysHiddenSeparatorLength: CGFloat = 20
 
     private static let toggleAutosaveName = "com.lorwy.spaceguard.menubar.toggle.v1"
     private static let hiddenSeparatorAutosaveName = "com.lorwy.spaceguard.menubar.hiddenSeparator.v1"
@@ -64,6 +62,7 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
     private var toggleItem: NSStatusItem?
     private var hiddenSeparatorItem: NSStatusItem?
     private var alwaysHiddenSeparatorItem: NSStatusItem?
+    private var lastVisualState: MenuBarToggleVisualState = .collapsed
 
     var isInstalled: Bool {
         toggleItem != nil && hiddenSeparatorItem != nil
@@ -115,6 +114,7 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
 
     func updateLayout(alwaysHiddenEnabled: Bool, visualState: MenuBarToggleVisualState) {
         guard isInstalled else { return }
+        lastVisualState = visualState
         ensureAlwaysHiddenItem(enabled: alwaysHiddenEnabled)
 
         let localization = delegate?.statusItemsContextMenuLocalization()
@@ -188,8 +188,6 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
         let rawHidden = Self.windowMeta(for: hiddenSeparatorItem, primaryScreenHeight: primaryHeight)
         let rawAlways = Self.windowMeta(for: alwaysHiddenSeparatorItem, primaryScreenHeight: primaryHeight)
 
-        // 多屏环境下，NSStatusItem.button.window 可能指向副屏镜像窗口（minY != 0）；
-        // 若检测到任一分隔符不在主屏顶部，直接从当前进程主屏状态栏窗口按宽度与位置精准对齐主屏窗口。
         let needsPrimaryAlignment = [rawToggle, rawHidden, rawAlways]
             .compactMap { $0 }
             .contains { abs($0.quartzFrame.minY) > 4 }
@@ -205,27 +203,72 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
             )
         }
 
+        // 多屏兜底：将主屏自身状态栏窗口按「撑宽分隔符 (>=500pt)」与「紧凑图标 (<500pt)」分类精确匹配，
+        // 避免收起态两个同宽分隔符误匹配；若无法唯一定位则宁可返回 nil 拒绝盲拖。
         let primaryOwnWindows = Self.primaryScreenOwnStatusWindows()
+        let collapsedSpacers = primaryOwnWindows
+            .filter { $0.quartzFrame.width >= 500 }
+            .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
+        let compactItems = primaryOwnWindows
+            .filter { $0.quartzFrame.width < 500 }
+
         var usedIDs = Set<CGWindowID>()
 
-        let resolvedToggle = Self.resolvePrimaryMeta(
-            fallback: rawToggle,
-            candidates: primaryOwnWindows,
-            usedIDs: &usedIDs,
-            preferRightmost: true
-        )
-        let resolvedHidden = Self.resolvePrimaryMeta(
-            fallback: rawHidden,
-            candidates: primaryOwnWindows,
-            usedIDs: &usedIDs,
-            preferRightmost: true
-        )
-        let resolvedAlways = Self.resolvePrimaryMeta(
-            fallback: rawAlways,
-            candidates: primaryOwnWindows,
-            usedIDs: &usedIDs,
-            preferRightmost: false
-        )
+        let resolvedToggle: (id: CGWindowID, quartzFrame: CGRect)?
+        if let rawToggle, abs(rawToggle.quartzFrame.minY) <= 4 {
+            usedIDs.insert(rawToggle.id)
+            resolvedToggle = rawToggle
+        } else if let rawToggle {
+            let match = compactItems
+                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawToggle.quartzFrame.width) <= 2.0 }
+                .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
+                .first
+            if let match { usedIDs.insert(match.id) }
+            resolvedToggle = match
+        } else {
+            resolvedToggle = nil
+        }
+
+        let isHiddenCollapsed = (lastVisualState == .collapsed)
+        let isAlwaysCollapsed = (alwaysHiddenSeparatorItem != nil && lastVisualState != .allRevealed)
+
+        let resolvedHidden: (id: CGWindowID, quartzFrame: CGRect)?
+        if let rawHidden, abs(rawHidden.quartzFrame.minY) <= 4 {
+            usedIDs.insert(rawHidden.id)
+            resolvedHidden = rawHidden
+        } else if isHiddenCollapsed {
+            let match = collapsedSpacers.first { !usedIDs.contains($0.id) }
+            if let match { usedIDs.insert(match.id) }
+            resolvedHidden = match
+        } else if let rawHidden {
+            let match = compactItems
+                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawHidden.quartzFrame.width) <= 2.0 }
+                .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
+                .first
+            if let match { usedIDs.insert(match.id) }
+            resolvedHidden = match
+        } else {
+            resolvedHidden = nil
+        }
+
+        let resolvedAlways: (id: CGWindowID, quartzFrame: CGRect)?
+        if let rawAlways, abs(rawAlways.quartzFrame.minY) <= 4 {
+            usedIDs.insert(rawAlways.id)
+            resolvedAlways = rawAlways
+        } else if isAlwaysCollapsed {
+            let match = collapsedSpacers.first { !usedIDs.contains($0.id) }
+            if let match { usedIDs.insert(match.id) }
+            resolvedAlways = match
+        } else if let rawAlways {
+            let match = compactItems
+                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawAlways.quartzFrame.width) <= 2.0 }
+                .sorted { $0.quartzFrame.maxX < $1.quartzFrame.maxX }
+                .first
+            if let match { usedIDs.insert(match.id) }
+            resolvedAlways = match
+        } else {
+            resolvedAlways = nil
+        }
 
         return MenuBarSeparatorFrames(
             toggleWindowID: resolvedToggle?.id,
@@ -237,61 +280,10 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
         )
     }
 
-    private static func primaryScreenOwnStatusWindows() -> [(id: CGWindowID, quartzFrame: CGRect)] {
-        guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        var results: [(id: CGWindowID, quartzFrame: CGRect)] = []
-
-        for entry in rawList {
-            guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == statusLayer,
-                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pid_t(pid) == myPID,
-                  let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
-                continue
-            }
-            var rect = CGRect.zero
-            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
-            guard abs(rect.minY) <= 4, rect.width >= 1, rect.height >= 1, rect.height <= 64 else {
-                continue
-            }
-            results.append((CGWindowID(wid), rect))
-        }
-        return results
-    }
-
-    private static func resolvePrimaryMeta(
-        fallback: (id: CGWindowID, quartzFrame: CGRect)?,
-        candidates: [(id: CGWindowID, quartzFrame: CGRect)],
-        usedIDs: inout Set<CGWindowID>,
-        preferRightmost: Bool
-    ) -> (id: CGWindowID, quartzFrame: CGRect)? {
-        guard let fallback else { return nil }
-        if abs(fallback.quartzFrame.minY) <= 4 {
-            usedIDs.insert(fallback.id)
-            return fallback
-        }
-        let matchingWidth = candidates.filter { candidate in
-            !usedIDs.contains(candidate.id) && abs(candidate.quartzFrame.width - fallback.quartzFrame.width) <= 2.5
-        }
-        let sorted = matchingWidth.sorted { lhs, rhs in
-            preferRightmost ? (lhs.quartzFrame.maxX > rhs.quartzFrame.maxX) : (lhs.quartzFrame.maxX < rhs.quartzFrame.maxX)
-        }
-        if let matched = sorted.first {
-            usedIDs.insert(matched.id)
-            return matched
-        }
-        return fallback
-    }
-
     private func ensureAlwaysHiddenItem(enabled: Bool) {
         if enabled {
             if alwaysHiddenSeparatorItem == nil {
-                let item = NSStatusBar.system.statusItem(withLength: Self.collapsedSpacerLength)
+                let item = NSStatusBar.system.statusItem(withLength: Self.expandedAlwaysHiddenSeparatorLength)
                 item.autosaveName = Self.alwaysHiddenSeparatorAutosaveName
                 item.behavior = []
                 if let button = item.button {
@@ -403,7 +395,33 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
         delegate?.statusItemsDidRequestDisableGovernance()
     }
 
-    /// 将 Cocoa 坐标系（左下原点）转换为 Quartz 坐标系（左上原点）。
+    private static func primaryScreenOwnStatusWindows() -> [(id: CGWindowID, quartzFrame: CGRect)] {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var results: [(id: CGWindowID, quartzFrame: CGRect)] = []
+
+        for entry in rawList {
+            guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == statusLayer,
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid_t(pid) == myPID,
+                  let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
+                continue
+            }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
+            guard abs(rect.minY) <= 4, rect.width >= 1, rect.height >= 1, rect.height <= 64 else {
+                continue
+            }
+            results.append((CGWindowID(wid), rect))
+        }
+        return results
+    }
+
     private static func primaryScreenHeight() -> CGFloat {
         if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) {
             return primary.frame.height
@@ -430,7 +448,6 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
         return (CGWindowID(window.windowNumber), quartzFrame)
     }
 
-    /// 绘制极简柔和的菜单栏竖向分隔线模板图（自动适配浅色与深色菜单栏）。
     private static func makeSubtleDividerImage(doubleLine: Bool) -> NSImage {
         let size = NSSize(width: doubleLine ? 12 : 8, height: 16)
         let image = NSImage(size: size, flipped: false) { rect in

@@ -3,16 +3,20 @@ import CoreGraphics
 import Foundation
 import Observation
 
-/// 状态栏治理核心会话控制器：统一编排方案 A（零权限双分隔符 + 哨兵旁箭头）与方案 B（辅助功能一键归位）。
+/// 状态栏治理核心会话控制器：
+/// - 方案 A：零权限双分隔符 + 挨着哨兵的展开箭头（默认关闭，绝不擅自隐藏未设规则图标）；
+/// - 方案 B：串行、可取消的状态机自动移动（接入 `NSScreen.auxiliaryTopRightArea` 刘海安全区守卫与防抢鼠标）；
+/// - 系统同步：监听应用启停、屏幕变化、睡眠唤醒及展开/收起后自动刷新页面真实状态。
 @MainActor
 @Observable
 final class MenuBarGovernanceController {
     private(set) var settings: MenuBarGovernanceSettings
-    private(set) var visualState: MenuBarToggleVisualState = .collapsed
+    private(set) var visualState: MenuBarToggleVisualState = .allRevealed
     private(set) var items: [MenuBarItemSlot] = []
     private(set) var lastScanDate: Date?
-    private(set) var isReconciling: Bool = false
+    private(set) var operationPhase: MenuBarOperationPhase = .idle
     private(set) var isSeparatorOrderValid: Bool = true
+    private(set) var currentSafeLayout: MenuBarSafeLayout = .defaultFallback
     var feedback: MenuBarGovernanceFeedback?
 
     let accessibilityChecker: AccessibilityPermissionChecker
@@ -23,13 +27,18 @@ final class MenuBarGovernanceController {
     private let arranger: MenuBarItemArranger
     private let localization: LocalizationController
     private let settleDelayNanoseconds: UInt64
-    private let menuBarBoundsProvider: @MainActor () -> CGRect
+    private let safeLayoutProvider: @MainActor () -> MenuBarSafeLayout
+    private let observeSystemNotifications: Bool
 
     /// 从右键快捷菜单打开主窗口「状态栏治理」页的回调。
     var onRequestOpenGovernancePage: (@MainActor () -> Void)?
 
     private var autoHideTask: Task<Void, Never>?
+    private var delayedRefreshTask: Task<Void, Never>?
+    private var activeOperationTask: Task<Void, Never>?
     private var hasStarted = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var notificationCenterObservers: [NSObjectProtocol] = []
 
     init(
         store: any MenuBarGovernancePreferencesStore = UserDefaultsMenuBarGovernanceStore(),
@@ -38,8 +47,9 @@ final class MenuBarGovernanceController {
         arranger: MenuBarItemArranger = MenuBarItemArranger(),
         accessibilityChecker: AccessibilityPermissionChecker = AccessibilityPermissionChecker(),
         localization: LocalizationController = LocalizationController(),
-        settleDelayNanoseconds: UInt64 = 160_000_000,
-        menuBarBoundsProvider: (@MainActor () -> CGRect)? = nil
+        settleDelayNanoseconds: UInt64 = 180_000_000,
+        safeLayoutProvider: (@MainActor () -> MenuBarSafeLayout)? = nil,
+        observeSystemNotifications: Bool? = nil
     ) {
         self.store = store
         self.settings = store.load()
@@ -53,33 +63,39 @@ final class MenuBarGovernanceController {
         self.accessibilityChecker = accessibilityChecker
         self.localization = localization
         self.settleDelayNanoseconds = settleDelayNanoseconds
-        self.menuBarBoundsProvider = menuBarBoundsProvider ?? { Self.defaultPrimaryMenuBarBounds() }
+        self.safeLayoutProvider = safeLayoutProvider ?? { MenuBarSafeLayout.currentPrimary() }
+        self.observeSystemNotifications = observeSystemNotifications ?? !LocalStateStorageLayout.isRunningUnderUnitTests
         self.statusDriver.delegate = self
     }
 
     // MARK: - 统计计算属性
+
+    /// 是否正在执行串行移动或批量整理事务。
+    var isReconciling: Bool {
+        operationPhase.isBusy
+    }
 
     /// 第三方可治理项（排除系统固定项与 SpaceGuard 自身）。
     var governableItems: [MenuBarItemSlot] {
         items.filter(\.isGovernable)
     }
 
-    /// 实际位于常显区的可治理图标数量。
+    /// 实际位于常显区的可治理图标数量（治理关闭时仅统计可观测的常显数）。
     var visibleCount: Int {
-        governableItems.filter { $0.currentSection == .visible }.count
+        governableItems.filter { $0.actualSection == .visible }.count
     }
 
     /// 实际位于折叠收纳区的可治理图标数量。
     var hiddenCount: Int {
-        governableItems.filter { $0.currentSection == .hidden }.count
+        governableItems.filter { $0.actualSection == .hidden }.count
     }
 
     /// 实际位于彻底隐藏区的可治理图标数量。
     var alwaysHiddenCount: Int {
-        governableItems.filter { $0.currentSection == .alwaysHidden }.count
+        governableItems.filter { $0.actualSection == .alwaysHidden }.count
     }
 
-    /// 已设定规则但当前位置偏离规则的图标数量。
+    /// 已设定规则但实际分区尚未一致的图标数量。
     var pendingReconcileCount: Int {
         governableItems.filter(\.needsReconcile).count
     }
@@ -89,22 +105,29 @@ final class MenuBarGovernanceController {
         statusDriver.isInstalled
     }
 
-    // MARK: - 生命周期
+    // MARK: - 生命周期与系统事件监听
 
-    /// 应用启动后按持久化偏好装配状态栏箭头与分隔符。
+    /// 应用启动后按持久化偏好装配状态栏箭头与分隔符，并挂载系统事件监听。
     func startIfNeeded() {
         guard !hasStarted else { return }
         hasStarted = true
         accessibilityChecker.refresh()
+
         if settings.isEnabled {
+            // 仅当用户曾明确开启治理且已有保存规则时才默认收起；无规则时保持展开不擅自推走图标
+            visualState = settings.rules.isEmpty ? .allRevealed : .collapsed
             statusDriver.install(
                 alwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
                 visualState: visualState
             )
         }
+
+        if observeSystemNotifications {
+            registerSystemObservers()
+        }
+
         refreshItems()
 
-        // 仅在非单元测试态且用户主动启用「自动归位」并已授权辅助功能时，延迟待系统状态栏稳定后自动归位
         if !LocalStateStorageLayout.isRunningUnderUnitTests,
            settings.isEnabled,
            settings.autoReconcileEnabled,
@@ -115,7 +138,8 @@ final class MenuBarGovernanceController {
                 guard let self,
                       self.settings.isEnabled,
                       self.settings.autoReconcileEnabled,
-                      self.accessibilityChecker.isGranted else {
+                      self.accessibilityChecker.isGranted,
+                      !self.isReconciling else {
                     return
                 }
                 await self.applyAllPendingRules()
@@ -123,9 +147,13 @@ final class MenuBarGovernanceController {
         }
     }
 
-    /// 应用退出前立即移除所有治理分隔符，确保系统恢复全部状态栏图标显示。
+    /// 应用退出前立即取消全部事务、卸载监听并移除所有治理分隔符，确保恢复全部状态栏图标显示。
     func prepareForTermination() {
+        cancelActiveOperation(reasonFeedback: nil)
         cancelAutoHideTimer()
+        delayedRefreshTask?.cancel()
+        delayedRefreshTask = nil
+        unregisterSystemObservers()
         statusDriver.uninstall()
     }
 
@@ -138,15 +166,27 @@ final class MenuBarGovernanceController {
         )
     }
 
+    /// 外部主动中止当前正在执行的自动移动事务（切屏、关闭治理、手动展开/收起等均先调用）。
+    func cancelActiveOperation(reasonFeedback: MenuBarGovernanceFeedback? = nil) {
+        activeOperationTask?.cancel()
+        activeOperationTask = nil
+        operationPhase = .idle
+        if let reasonFeedback {
+            feedback = reasonFeedback
+        }
+    }
+
     // MARK: - 方案 A：展开 / 收起 / 配置切换
 
     func setEnabled(_ enabled: Bool) {
         guard settings.isEnabled != enabled else { return }
+        cancelActiveOperation()
         settings.isEnabled = enabled
         persistSettings()
 
         if enabled {
-            visualState = .collapsed
+            // 首次开启治理时默认以展开态呈现分隔线，绝不擅自立即推走未设置规则的常用图标
+            visualState = .allRevealed
             statusDriver.install(
                 alwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
                 visualState: visualState
@@ -157,7 +197,7 @@ final class MenuBarGovernanceController {
             )
         } else {
             cancelAutoHideTimer()
-            visualState = .collapsed
+            visualState = .allRevealed
             statusDriver.uninstall()
             feedback = MenuBarGovernanceFeedback(
                 tone: .info,
@@ -165,13 +205,14 @@ final class MenuBarGovernanceController {
             )
         }
         refreshItems()
+        scheduleDelayedRefresh(milliseconds: 220)
     }
 
     func setAlwaysHiddenSectionEnabled(_ enabled: Bool) {
         guard settings.isAlwaysHiddenSectionEnabled != enabled else { return }
+        cancelActiveOperation()
         settings.isAlwaysHiddenSectionEnabled = enabled
         if !enabled {
-            // 关闭彻底隐藏区时，将原本指派为彻底隐藏的规则降级为折叠区，避免规则悬空
             for (key, value) in settings.rules where value == .alwaysHidden {
                 settings.rules[key] = .hidden
             }
@@ -187,6 +228,7 @@ final class MenuBarGovernanceController {
             )
         }
         refreshItems()
+        scheduleDelayedRefresh(milliseconds: 200)
     }
 
     func setAutoHideEnabled(_ enabled: Bool) {
@@ -194,7 +236,7 @@ final class MenuBarGovernanceController {
         persistSettings()
         if !enabled {
             cancelAutoHideTimer()
-        } else if visualState == .hiddenExpanded {
+        } else if visualState == .hiddenExpanded && !isReconciling {
             scheduleAutoHideIfNeeded()
         }
     }
@@ -202,7 +244,7 @@ final class MenuBarGovernanceController {
     func setAutoHideDelaySeconds(_ seconds: Int) {
         settings.autoHideDelaySeconds = MenuBarGovernanceSettings.clampedDelay(seconds)
         persistSettings()
-        if visualState == .hiddenExpanded && settings.autoHideEnabled {
+        if visualState == .hiddenExpanded && settings.autoHideEnabled && !isReconciling {
             scheduleAutoHideIfNeeded()
         }
     }
@@ -212,60 +254,70 @@ final class MenuBarGovernanceController {
         persistSettings()
     }
 
-    /// 切换常规折叠区展开/收起（若当前为全部显露态则先收起）。
+    /// 切换常规折叠区展开/收起（若当前有自动移动任务先安全中止）。
     func toggleHiddenSection() {
         guard settings.isEnabled else { return }
+        cancelActiveOperation()
         switch visualState {
         case .collapsed:
             setVisualState(.hiddenExpanded, allowAutoHide: true)
         case .hiddenExpanded, .allRevealed:
             setVisualState(.collapsed, allowAutoHide: false)
         }
+        scheduleDelayedRefresh(milliseconds: 180)
     }
 
-    /// 切换「临时全部显露（含彻底隐藏区）」，用于查看彻底隐藏图标或手动 `⌘ + 拖动` 整理。
+    /// 切换「临时全部显露（含彻底隐藏区）」。
     func toggleRevealAll() {
         guard settings.isEnabled else { return }
+        cancelActiveOperation()
         if visualState == .allRevealed {
             setVisualState(.collapsed, allowAutoHide: false)
         } else {
             setVisualState(.allRevealed, allowAutoHide: false)
         }
+        scheduleDelayedRefresh(milliseconds: 180)
     }
 
     /// 立即收起全部隐藏区域。
     func collapseAll() {
         guard settings.isEnabled else { return }
+        cancelActiveOperation()
         setVisualState(.collapsed, allowAutoHide: false)
+        scheduleDelayedRefresh(milliseconds: 180)
     }
 
-    // MARK: - 盘点与方案 B 自动归位
+    // MARK: - 盘点与方案 B 串行可取消自动移动
 
-    /// 扫描并更新当前菜单栏图标列表与实时分区状态。
+    /// 扫描并更新当前主屏安全区、菜单栏图标列表与真实拆分状态。
     func refreshItems() {
         accessibilityChecker.refresh()
+        let safeLayout = safeLayoutProvider()
+        currentSafeLayout = safeLayout
         let frames = statusDriver.currentSeparatorFrames()
-        let bounds = menuBarBoundsProvider()
         isSeparatorOrderValid = frames.isSeparatorOrderValid
         items = scanner.scan(
             separatorFrames: frames,
             rules: settings.rules,
             isGovernanceEnabled: settings.isEnabled,
             isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
-            menuBarBounds: bounds
+            safeLayout: safeLayout
         )
         lastScanDate = Date()
     }
 
-    /// 用户在治理页面为指定图标选择目标分区：
-    /// - 立即持久化规则；
-    /// - 若已开启治理并已授权辅助功能：自动通过方案 B 移入目标分区并复核；
-    /// - 若未授权辅助功能：保持方案 A 零权限降级并给出清晰操作指引。
+    /// 用户在治理页面为指定图标选择目标分区（应用级稳定规则，进入单一串行可取消事务门禁）。
     @discardableResult
     func setTargetSection(_ section: MenuBarSection, for item: MenuBarItemSlot) async -> MenuBarMoveOutcome {
         guard item.isGovernable else { return .itemNotMovable }
+        guard !isReconciling else {
+            feedback = MenuBarGovernanceFeedback(
+                tone: .info,
+                message: localization.text("menubar_gov.feedback.busy")
+            )
+            return .cancelledByUser
+        }
 
-        // 若用户选择了彻底隐藏但尚未启用彻底隐藏区，自动启用它
         if section == .alwaysHidden && !settings.isAlwaysHiddenSectionEnabled {
             settings.isAlwaysHiddenSectionEnabled = true
             if settings.isEnabled {
@@ -276,7 +328,7 @@ final class MenuBarGovernanceController {
             }
         }
 
-        settings.rules[item.id] = section
+        settings.rules[item.ruleKey] = section
         persistSettings()
         refreshItems()
 
@@ -288,7 +340,10 @@ final class MenuBarGovernanceController {
             return .separatorUnavailable
         }
 
-        if let latest = items.first(where: { $0.id == item.id }), latest.currentSection == section {
+        // 查找同一应用规则键对应的所有当前未达目标的实时窗口（单图标 1 项，多图标整组处理）
+        let targetSlots = items.filter { $0.ruleKey == item.ruleKey && $0.isGovernable }
+        let slotsToMove = targetSlots.filter { $0.actualSection != section }
+        if !targetSlots.isEmpty && slotsToMove.isEmpty {
             feedback = MenuBarGovernanceFeedback(
                 tone: .success,
                 message: localization.text(
@@ -313,18 +368,26 @@ final class MenuBarGovernanceController {
             return .permissionRequired
         }
 
-        return await performAutomaticMove(slotID: item.id, displayName: item.displayName, to: section)
+        let targetWindowIDs = slotsToMove.isEmpty ? [item.windowID] : slotsToMove.map(\.windowID)
+        return await runSerializedMoveTransaction(
+            windowIDs: targetWindowIDs,
+            ruleKey: item.ruleKey,
+            displayName: item.displayName,
+            to: section
+        )
     }
 
-    /// 清除单个图标的自定义规则（保持当前位置不变）。
+    /// 清除单个应用的自定义规则（保持当前位置不变）。
     func clearRule(for item: MenuBarItemSlot) {
-        settings.rules.removeValue(forKey: item.id)
+        settings.rules.removeValue(forKey: item.ruleKey)
         persistSettings()
         refreshItems()
     }
 
-    /// 对当前全部偏离已存规则的图标执行批量自动归位。
+    /// 对当前全部未生效的规则执行单一串行、可取消的批量自动整理。
     func applyAllPendingRules() async {
+        guard !isReconciling else { return }
+
         guard settings.isEnabled else {
             feedback = MenuBarGovernanceFeedback(
                 tone: .warning,
@@ -352,76 +415,162 @@ final class MenuBarGovernanceController {
             return
         }
 
-        var movedCount = 0
-        var failedCount = 0
         let previousState = visualState
-
-        isReconciling = true
         cancelAutoHideTimer()
-        defer {
-            isReconciling = false
-            setVisualState(previousState, allowAutoHide: previousState == .hiddenExpanded)
-            refreshItems()
-        }
+        operationPhase = .batchReconciling(completed: 0, total: pending.count)
 
-        for targetItem in pending {
-            guard let desired = targetItem.desiredSection else { continue }
-            let outcome = await executeSingleMoveWithinSession(slotID: targetItem.id, to: desired)
-            switch outcome {
-            case .moved, .alreadyInTargetSection:
-                movedCount += 1
-            default:
-                failedCount += 1
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var movedCount = 0
+            var failedCount = 0
+            var interrupted = false
+
+            for (index, targetItem) in pending.enumerated() {
+                if Task.isCancelled {
+                    interrupted = true
+                    break
+                }
+                guard let desired = targetItem.desiredSection else { continue }
+                self.operationPhase = .batchReconciling(completed: index, total: pending.count)
+
+                let outcome = await self.executeSingleWindowMove(
+                    windowID: targetItem.windowID,
+                    ruleKey: targetItem.ruleKey,
+                    to: desired
+                )
+                switch outcome {
+                case .moved, .alreadyInTargetSection:
+                    movedCount += 1
+                case .cancelledByUser:
+                    interrupted = true
+                default:
+                    failedCount += 1
+                }
+                if interrupted { break }
+            }
+
+            self.operationPhase = .idle
+            self.activeOperationTask = nil
+
+            if self.settings.isEnabled {
+                let restoreState: MenuBarToggleVisualState = (previousState == .allRevealed && movedCount == 0)
+                    ? .allRevealed
+                    : .collapsed
+                self.setVisualState(restoreState, allowAutoHide: false)
+            }
+            self.refreshItems()
+
+            if interrupted {
+                self.feedback = MenuBarGovernanceFeedback(
+                    tone: .info,
+                    message: self.localization.text("menubar_gov.feedback.move_cancelled")
+                )
+            } else if failedCount == 0 {
+                self.feedback = MenuBarGovernanceFeedback(
+                    tone: .success,
+                    message: self.localization.text("menubar_gov.feedback.reconcile_success", "\(movedCount)")
+                )
+            } else {
+                self.feedback = MenuBarGovernanceFeedback(
+                    tone: .warning,
+                    message: self.localization.text("menubar_gov.feedback.reconcile_partial", "\(movedCount)", "\(failedCount)")
+                )
             }
         }
 
-        if failedCount == 0 {
-            feedback = MenuBarGovernanceFeedback(
-                tone: .success,
-                message: localization.text("menubar_gov.feedback.reconcile_success", "\(movedCount)")
-            )
-        } else {
-            feedback = MenuBarGovernanceFeedback(
-                tone: .warning,
-                message: localization.text("menubar_gov.feedback.reconcile_partial", "\(movedCount)", "\(failedCount)")
-            )
-        }
+        activeOperationTask = task
+        await task.value
     }
 
     /// 清空全部治理规则并临时展开所有图标，方便用户从头整理。
     func resetAllRulesAndReveal() {
+        cancelActiveOperation()
         settings.rules.removeAll()
         persistSettings()
         if settings.isEnabled {
             setVisualState(.allRevealed, allowAutoHide: false)
         }
         refreshItems()
+        scheduleDelayedRefresh(milliseconds: 180)
         feedback = MenuBarGovernanceFeedback(
             tone: .info,
             message: localization.text("menubar_gov.feedback.rules_reset")
         )
     }
 
-    // MARK: - 内部实现
+    // MARK: - 串行可取消事务内部实现
 
-    private func performAutomaticMove(
-        slotID: String,
+    private func runSerializedMoveTransaction(
+        windowIDs: [CGWindowID],
+        ruleKey: String,
         displayName: String,
         to targetSection: MenuBarSection
     ) async -> MenuBarMoveOutcome {
-        guard !isReconciling else { return .separatorUnavailable }
         let previousState = visualState
-        isReconciling = true
         cancelAutoHideTimer()
+        operationPhase = .moving(displayName: displayName)
 
-        let outcome = await executeSingleMoveWithinSession(slotID: slotID, to: targetSection)
+        var finalOutcome: MenuBarMoveOutcome = .moved
 
-        isReconciling = false
-        // 移动后若原为收起态且刚把图标隐藏，恢复收起态让用户直观看到“立刻隐藏”效果
-        let restoredState: MenuBarToggleVisualState = (previousState == .allRevealed) ? .allRevealed : .collapsed
-        setVisualState(restoredState, allowAutoHide: false)
-        refreshItems()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var overallOutcome: MenuBarMoveOutcome = .alreadyInTargetSection
 
+            for windowID in windowIDs {
+                if Task.isCancelled {
+                    overallOutcome = .cancelledByUser
+                    break
+                }
+                let singleOutcome = await self.executeSingleWindowMove(
+                    windowID: windowID,
+                    ruleKey: ruleKey,
+                    to: targetSection
+                )
+                switch singleOutcome {
+                case .moved:
+                    if overallOutcome == .alreadyInTargetSection {
+                        overallOutcome = .moved
+                    }
+                case .alreadyInTargetSection:
+                    break
+                default:
+                    overallOutcome = singleOutcome
+                    break
+                }
+                if overallOutcome != .moved && overallOutcome != .alreadyInTargetSection {
+                    break
+                }
+            }
+
+            finalOutcome = overallOutcome
+            self.operationPhase = .idle
+            self.activeOperationTask = nil
+
+            if self.settings.isEnabled {
+                let restoredState: MenuBarToggleVisualState
+                if overallOutcome == .cancelledByUser {
+                    restoredState = previousState
+                } else if previousState == .allRevealed && overallOutcome != .moved {
+                    restoredState = .allRevealed
+                } else {
+                    restoredState = .collapsed
+                }
+                self.setVisualState(restoredState, allowAutoHide: false)
+            }
+            self.refreshItems()
+            self.publishMoveFeedback(outcome: overallOutcome, displayName: displayName, targetSection: targetSection)
+        }
+
+        activeOperationTask = task
+        await task.value
+        return finalOutcome
+    }
+
+    private func publishMoveFeedback(
+        outcome: MenuBarMoveOutcome,
+        displayName: String,
+        targetSection: MenuBarSection
+    ) {
         switch outcome {
         case .moved:
             feedback = MenuBarGovernanceFeedback(
@@ -441,20 +590,25 @@ final class MenuBarGovernanceController {
                     localization.text(targetSection.titleKey)
                 )
             )
-        case .verificationFailed:
+        case .insufficientSafeSpace:
             feedback = MenuBarGovernanceFeedback(
                 tone: .warning,
-                message: localization.text("menubar_gov.feedback.move_verify_failed", displayName)
-            )
-        case .targetOutOfVisibleBounds:
-            feedback = MenuBarGovernanceFeedback(
-                tone: .warning,
-                message: localization.text("menubar_gov.feedback.move_out_of_bounds", displayName)
+                message: localization.text("menubar_gov.feedback.move_insufficient_space", displayName)
             )
         case .sourceWindowMismatch:
             feedback = MenuBarGovernanceFeedback(
                 tone: .warning,
                 message: localization.text("menubar_gov.feedback.move_source_mismatch", displayName)
+            )
+        case .cancelledByUser:
+            feedback = MenuBarGovernanceFeedback(
+                tone: .info,
+                message: localization.text("menubar_gov.feedback.move_cancelled")
+            )
+        case .verificationFailed:
+            feedback = MenuBarGovernanceFeedback(
+                tone: .warning,
+                message: localization.text("menubar_gov.feedback.move_verify_failed", displayName)
             )
         default:
             feedback = MenuBarGovernanceFeedback(
@@ -462,87 +616,107 @@ final class MenuBarGovernanceController {
                 message: localization.text("menubar_gov.feedback.move_failed", displayName)
             )
         }
-
-        return outcome
     }
 
-    private func executeSingleMoveWithinSession(
-        slotID: String,
+    private func executeSingleWindowMove(
+        windowID: CGWindowID,
+        ruleKey: String,
         to targetSection: MenuBarSection
     ) async -> MenuBarMoveOutcome {
-        // 1. 按需展开目标涉及的区域：若源与目标都不涉及彻底隐藏区，仅展开折叠区以减少刘海屏溢出压力
-        let currentSectionHint = items.first(where: { $0.id == slotID })?.currentSection
-        let needsAlwaysHiddenRevealed = (targetSection == .alwaysHidden) || (currentSectionHint == .alwaysHidden)
+        guard !Task.isCancelled else { return .cancelledByUser }
+
+        let currentSlotHint = items.first(where: { $0.windowID == windowID })
+        let needsAlwaysHiddenRevealed = (targetSection == .alwaysHidden) || (currentSlotHint?.actualSection == .alwaysHidden)
         let revealMode: MenuBarToggleVisualState = needsAlwaysHiddenRevealed ? .allRevealed : .hiddenExpanded
+
         statusDriver.updateLayout(
             alwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
             visualState: revealMode
         )
-        let bounds = menuBarBoundsProvider()
-        guard let (framesBefore, targetSlot) = await waitForStableTargetSlot(
-            slotID: slotID,
+
+        let safeLayout = safeLayoutProvider()
+        currentSafeLayout = safeLayout
+
+        guard let (framesBefore, targetSlot) = await waitForStableTargetWindow(
+            windowID: windowID,
+            ruleKey: ruleKey,
             targetSection: targetSection,
-            menuBarBounds: bounds
+            safeLayout: safeLayout
         ) else {
+            if Task.isCancelled { return .cancelledByUser }
             let framesCheck = statusDriver.currentSeparatorFrames()
-            if framesCheck.hiddenSeparatorFrame == nil
+            if !framesCheck.isSeparatorOrderValid
+                || framesCheck.hiddenSeparatorFrame == nil
                 || (targetSection == .alwaysHidden && framesCheck.alwaysHiddenSeparatorFrame == nil) {
                 return .separatorUnavailable
             }
             return .itemNotMovable
         }
 
-        if targetSlot.currentSection == targetSection {
+        if targetSlot.actualSection == targetSection {
             return .alreadyInTargetSection
         }
 
-        // 2. 执行平滑 ⌘ + 拖拽（内置拖动前实时顶层 windowID 归属复核，防止抓错相邻 App）
+        // 执行受刘海安全区 + 顶层 windowID 双重校验的可取消拖拽
         let moveResult = await arranger.moveItem(
             windowID: targetSlot.windowID,
             itemFrame: targetSlot.frame,
             to: targetSection,
             separatorFrames: framesBefore,
-            menuBarBounds: bounds,
+            safeLayout: safeLayout,
             windowListProvider: scanner.provider
         )
         guard moveResult == .moved else {
             return moveResult
         }
 
-        // 3. 等待 WindowServer 完成重排并复核最终落位
-        await sleepForLayoutSettle()
+        // 等待 WindowServer 布局稳定后按同一 windowID 复核最终实际分区
+        do {
+            try await sleepForLayoutSettle()
+            try Task.checkCancellation()
+        } catch {
+            return .cancelledByUser
+        }
+
         let framesAfter = statusDriver.currentSeparatorFrames()
         let snapshotAfter = scanner.scan(
             separatorFrames: framesAfter,
             rules: settings.rules,
             isGovernanceEnabled: settings.isEnabled,
             isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
-            menuBarBounds: bounds
+            safeLayout: safeLayout
         )
-        guard let verifiedSlot = snapshotAfter.first(where: { $0.windowID == targetSlot.windowID })
-            ?? snapshotAfter.first(where: { $0.id == slotID }) else {
-            return .verificationFailed(actualSection: targetSlot.currentSection)
+        guard let verifiedSlot = snapshotAfter.first(where: { $0.windowID == targetSlot.windowID }) else {
+            return .verificationFailed(actualSection: nil)
         }
-        if verifiedSlot.currentSection == targetSection {
+        if verifiedSlot.actualSection == targetSection {
             return .moved
         }
-        return .verificationFailed(actualSection: verifiedSlot.currentSection)
+        return .verificationFailed(actualSection: verifiedSlot.actualSection)
     }
 
-    /// 展开后轮询等待目标图标与分隔符在主屏可视菜单栏中稳定落位（连续两次采样坐标一致即放行）。
-    private func waitForStableTargetSlot(
-        slotID: String,
+    /// 展开后轮询等待目标窗口在主屏刘海右侧安全区稳定落位（连续两次坐标变化 <= 1pt 即放行）。
+    private func waitForStableTargetWindow(
+        windowID: CGWindowID,
+        ruleKey: String,
         targetSection: MenuBarSection,
-        menuBarBounds: CGRect
+        safeLayout: MenuBarSafeLayout
     ) async -> (MenuBarSeparatorFrames, MenuBarItemSlot)? {
-        await sleepForLayoutSettle()
+        do {
+            try await sleepForLayoutSettle()
+        } catch {
+            return nil
+        }
 
         var previousMidX: CGFloat?
         let maxAttempts = (settleDelayNanoseconds == 0) ? 1 : 4
 
         for attempt in 0..<maxAttempts {
+            guard !Task.isCancelled else { return nil }
+
             let frames = statusDriver.currentSeparatorFrames()
-            let hasRequiredSeparators = frames.hiddenSeparatorFrame != nil
+            let separatorsReady = frames.isSeparatorOrderValid
+                && frames.hiddenSeparatorFrame != nil
                 && (targetSection != .alwaysHidden || frames.alwaysHiddenSeparatorFrame != nil)
 
             let snapshot = scanner.scan(
@@ -550,38 +724,166 @@ final class MenuBarGovernanceController {
                 rules: settings.rules,
                 isGovernanceEnabled: settings.isEnabled,
                 isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
-                menuBarBounds: menuBarBounds
+                safeLayout: safeLayout
             )
-            if hasRequiredSeparators, let slot = snapshot.first(where: { $0.id == slotID }) {
-                let inVisibleX = slot.frame.midX >= menuBarBounds.minX + 1
-                    && slot.frame.midX <= menuBarBounds.maxX - 1
+            if separatorsReady,
+               let slot = snapshot.first(where: { $0.windowID == windowID })
+                ?? snapshot.first(where: { $0.ruleKey == ruleKey && !$0.isMultiIconApp }) {
                 if maxAttempts == 1 {
                     return (frames, slot)
                 }
-                if inVisibleX, let previousMidX, abs(previousMidX - slot.frame.midX) <= 1.0 {
+                if slot.visibility == .onScreen,
+                   let previousMidX,
+                   abs(previousMidX - slot.frame.midX) <= 1.0 {
                     return (frames, slot)
                 }
                 previousMidX = slot.frame.midX
             }
 
             if attempt + 1 < maxAttempts {
-                try? await Task.sleep(nanoseconds: max(settleDelayNanoseconds / 2, 70_000_000))
+                do {
+                    try await Task.sleep(nanoseconds: max(settleDelayNanoseconds / 2, 75_000_000))
+                } catch {
+                    return nil
+                }
             }
         }
 
-        // 最后兜底读取一次最新快照交由外层进一步做严格 windowID 复核
+        guard !Task.isCancelled else { return nil }
         let finalFrames = statusDriver.currentSeparatorFrames()
         let finalSnapshot = scanner.scan(
             separatorFrames: finalFrames,
             rules: settings.rules,
             isGovernanceEnabled: settings.isEnabled,
             isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
-            menuBarBounds: menuBarBounds
+            safeLayout: safeLayout
         )
-        guard let slot = finalSnapshot.first(where: { $0.id == slotID }) else {
+        guard let slot = finalSnapshot.first(where: { $0.windowID == windowID })
+            ?? finalSnapshot.first(where: { $0.ruleKey == ruleKey && !$0.isMultiIconApp }) else {
             return nil
         }
         return (finalFrames, slot)
+    }
+
+    // MARK: - 系统事件监听与自动刷新
+
+    private func registerSystemObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+
+        let launchObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWorkspaceAppTopologyChanged(delayMs: 650, allowAutoReconcile: true)
+            }
+        }
+
+        let terminateObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWorkspaceAppTopologyChanged(delayMs: 350, allowAutoReconcile: false)
+            }
+        }
+
+        let wakeObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWorkspaceAppTopologyChanged(delayMs: 1_000, allowAutoReconcile: true)
+            }
+        }
+
+        let sleepObs = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cancelActiveOperation()
+            }
+        }
+
+        workspaceObservers = [launchObs, terminateObs, wakeObs, sleepObs]
+
+        let screenObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // 显示器插拔或分辨率变化时立刻中止任何进行中的拖拽，防止坐标错乱
+                if self.isReconciling {
+                    self.cancelActiveOperation(
+                        reasonFeedback: MenuBarGovernanceFeedback(
+                            tone: .info,
+                            message: self.localization.text("menubar_gov.feedback.screen_changed_cancelled")
+                        )
+                    )
+                }
+                self.scheduleDelayedRefresh(milliseconds: 400)
+            }
+        }
+
+        notificationCenterObservers = [screenObs]
+    }
+
+    private func unregisterSystemObservers() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+
+        for observer in notificationCenterObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        notificationCenterObservers.removeAll()
+    }
+
+    private func handleWorkspaceAppTopologyChanged(delayMs: Int, allowAutoReconcile: Bool) {
+        delayedRefreshTask?.cancel()
+        delayedRefreshTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            } catch {
+                return
+            }
+            guard let self, !self.isReconciling else { return }
+            self.refreshItems()
+
+            if allowAutoReconcile,
+               self.settings.isEnabled,
+               self.settings.autoReconcileEnabled,
+               self.accessibilityChecker.isGranted,
+               self.pendingReconcileCount > 0 {
+                await self.applyAllPendingRules()
+            }
+        }
+    }
+
+    private func scheduleDelayedRefresh(milliseconds: Int) {
+        guard settleDelayNanoseconds > 0 else {
+            refreshItems()
+            return
+        }
+        delayedRefreshTask?.cancel()
+        delayedRefreshTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(milliseconds))
+            } catch {
+                return
+            }
+            guard let self, !self.isReconciling else { return }
+            self.refreshItems()
+        }
     }
 
     private func setVisualState(_ newState: MenuBarToggleVisualState, allowAutoHide: Bool) {
@@ -600,7 +902,7 @@ final class MenuBarGovernanceController {
 
     private func scheduleAutoHideIfNeeded() {
         cancelAutoHideTimer()
-        guard settings.autoHideEnabled, visualState == .hiddenExpanded else { return }
+        guard settings.autoHideEnabled, visualState == .hiddenExpanded, !isReconciling else { return }
         let delay = settings.autoHideDelaySeconds
         autoHideTask = Task { @MainActor [weak self] in
             do {
@@ -608,10 +910,14 @@ final class MenuBarGovernanceController {
             } catch {
                 return
             }
-            guard let self, self.settings.autoHideEnabled, self.visualState == .hiddenExpanded, !self.isReconciling else {
+            guard let self,
+                  self.settings.autoHideEnabled,
+                  self.visualState == .hiddenExpanded,
+                  !self.isReconciling else {
                 return
             }
             self.setVisualState(.collapsed, allowAutoHide: false)
+            self.scheduleDelayedRefresh(milliseconds: 180)
         }
     }
 
@@ -624,13 +930,9 @@ final class MenuBarGovernanceController {
         store.save(settings)
     }
 
-    private func sleepForLayoutSettle() async {
+    private func sleepForLayoutSettle() async throws {
         guard settleDelayNanoseconds > 0 else { return }
-        try? await Task.sleep(nanoseconds: settleDelayNanoseconds)
-    }
-
-    private static func defaultPrimaryMenuBarBounds() -> CGRect {
-        LiveMenuBarWindowListProvider.primaryScreenMenuBarBounds()
+        try await Task.sleep(nanoseconds: settleDelayNanoseconds)
     }
 }
 
@@ -676,6 +978,6 @@ extension MenuBarGovernanceController: MenuBarStatusItemsDelegate {
     }
 
     func statusItemsCanAutoReconcile() -> Bool {
-        accessibilityChecker.isGranted && pendingReconcileCount > 0
+        accessibilityChecker.isGranted && pendingReconcileCount > 0 && !isReconciling
     }
 }

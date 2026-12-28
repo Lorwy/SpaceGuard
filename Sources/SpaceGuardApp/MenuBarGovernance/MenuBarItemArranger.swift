@@ -2,17 +2,56 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 底层菜单栏 `⌘ + 拖拽` 事件执行协议（生产使用 `CGEvent`，单测注入可控替身）。
-protocol MenuBarDragDriver: Sendable {
-    func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> Bool
+/// 底层 `⌘ + 拖拽` 驱动执行结果。
+enum MenuBarDragOutcome: Sendable, Equatable {
+    case completed
+    case cancelled
+    case interruptedByUser
+    case failed
 }
 
-/// 方案 B 生产事件驱动：通过平滑插值的 `⌘ + 拖拽` 移动菜单栏图标，并在完成后将光标精准还原。
+/// 底层菜单栏 `⌘ + 拖拽` 事件执行协议（生产使用 `CGEvent`，单测注入可控替身）。
+protocol MenuBarDragDriver: Sendable {
+    func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> MenuBarDragOutcome
+}
+
+/// 方案 B 生产事件驱动：
+/// - 全程响应 `Task` 取消（绝不吞掉取消信号）；
+/// - 每一步检测用户是否正在操作鼠标（偏离预期坐标 > 14pt 即刻释放 `leftMouseUp` 中止，绝不抢鼠标）；
+/// - 任何中止路径均保证释放按下的左键，避免系统残留拖拽态。
 struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
-    func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> Bool {
+    private static let userInterruptDistanceThreshold: CGFloat = 14
+
+    func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> MenuBarDragOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+
         let originalLocation = CGEvent(source: nil)?.location
         guard let eventSource = CGEventSource(stateID: .hidSystemState) else {
-            return false
+            return .failed
+        }
+
+        var isMouseDown = false
+        var lastPostedPoint = source
+
+        func releaseMouseIfNeeded(at point: CGPoint) {
+            guard isMouseDown else { return }
+            isMouseDown = false
+            if let mouseUp = CGEvent(
+                mouseEventSource: eventSource,
+                mouseType: .leftMouseUp,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            ) {
+                mouseUp.flags = .maskCommand
+                mouseUp.post(tap: .cghidEventTap)
+            }
+        }
+
+        func hasUserMovedCursor(awayFrom expected: CGPoint) -> Bool {
+            guard let current = CGEvent(source: nil)?.location else { return false }
+            let dx = current.x - expected.x
+            let dy = current.y - expected.y
+            return hypot(dx, dy) > Self.userInterruptDistanceThreshold
         }
 
         // 1. 移动到源图标中心
@@ -22,10 +61,21 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             mouseCursorPosition: source,
             mouseButton: .left
         ) else {
-            return false
+            return .failed
         }
         moveToSource.post(tap: .cghidEventTap)
-        try? await Task.sleep(for: .milliseconds(30))
+        lastPostedPoint = source
+
+        do {
+            try await Task.sleep(for: .milliseconds(30))
+            try Task.checkCancellation()
+        } catch {
+            return .cancelled
+        }
+
+        if hasUserMovedCursor(awayFrom: lastPostedPoint) {
+            return .interruptedByUser
+        }
 
         // 2. 按住 Command + 左键按下进入系统菜单栏重排模式
         guard let mouseDown = CGEvent(
@@ -35,13 +85,27 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             mouseButton: .left
         ) else {
             restoreCursor(to: originalLocation, eventSource: eventSource)
-            return false
+            return .failed
         }
         mouseDown.flags = .maskCommand
         mouseDown.post(tap: .cghidEventTap)
-        try? await Task.sleep(for: .milliseconds(65))
+        isMouseDown = true
 
-        // 3. 先微移 2pt 触发 macOS 菜单栏图标重排态，再分步插值平滑拖动到目标落点
+        do {
+            try await Task.sleep(for: .milliseconds(65))
+            try Task.checkCancellation()
+        } catch {
+            releaseMouseIfNeeded(at: lastPostedPoint)
+            return .cancelled
+        }
+
+        if hasUserMovedCursor(awayFrom: lastPostedPoint) {
+            let current = CGEvent(source: nil)?.location ?? lastPostedPoint
+            releaseMouseIfNeeded(at: current)
+            return .interruptedByUser
+        }
+
+        // 3. 微移 2pt 激活系统菜单栏拖拽会话，再 8 步插值平滑拖至落点
         let nudgePoint = CGPoint(
             x: source.x + (destination.x >= source.x ? 2 : -2),
             y: source.y
@@ -54,11 +118,29 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
         ) {
             nudgeEvent.flags = .maskCommand
             nudgeEvent.post(tap: .cghidEventTap)
+            lastPostedPoint = nudgePoint
         }
-        try? await Task.sleep(for: .milliseconds(25))
+
+        do {
+            try await Task.sleep(for: .milliseconds(25))
+            try Task.checkCancellation()
+        } catch {
+            releaseMouseIfNeeded(at: lastPostedPoint)
+            return .cancelled
+        }
 
         let stepCount = 8
         for step in 1...stepCount {
+            if Task.isCancelled {
+                releaseMouseIfNeeded(at: lastPostedPoint)
+                return .cancelled
+            }
+            if hasUserMovedCursor(awayFrom: lastPostedPoint) {
+                let current = CGEvent(source: nil)?.location ?? lastPostedPoint
+                releaseMouseIfNeeded(at: current)
+                return .interruptedByUser
+            }
+
             let progress = CGFloat(step) / CGFloat(stepCount)
             let intermediate = CGPoint(
                 x: source.x + (destination.x - source.x) * progress,
@@ -72,28 +154,39 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             ) {
                 dragEvent.flags = .maskCommand
                 dragEvent.post(tap: .cghidEventTap)
+                lastPostedPoint = intermediate
             }
-            try? await Task.sleep(for: .milliseconds(18))
+
+            do {
+                try await Task.sleep(for: .milliseconds(18))
+                try Task.checkCancellation()
+            } catch {
+                releaseMouseIfNeeded(at: lastPostedPoint)
+                return .cancelled
+            }
         }
 
-        try? await Task.sleep(for: .milliseconds(45))
+        do {
+            try await Task.sleep(for: .milliseconds(45))
+            try Task.checkCancellation()
+        } catch {
+            releaseMouseIfNeeded(at: lastPostedPoint)
+            return .cancelled
+        }
 
         // 4. 在目标点释放鼠标完成落位
-        if let mouseUp = CGEvent(
-            mouseEventSource: eventSource,
-            mouseType: .leftMouseUp,
-            mouseCursorPosition: destination,
-            mouseButton: .left
-        ) {
-            mouseUp.flags = .maskCommand
-            mouseUp.post(tap: .cghidEventTap)
+        releaseMouseIfNeeded(at: destination)
+
+        do {
+            try await Task.sleep(for: .milliseconds(45))
+            try Task.checkCancellation()
+        } catch {
+            return .cancelled
         }
 
-        try? await Task.sleep(for: .milliseconds(50))
-
-        // 5. 将鼠标光标恢复至用户操作前位置，尽量减少打扰
+        // 5. 仅在正常完成且用户未接管鼠标时，才把光标平滑还原到原位
         restoreCursor(to: originalLocation, eventSource: eventSource)
-        return true
+        return .completed
     }
 
     private func restoreCursor(to location: CGPoint?, eventSource: CGEventSource) {
@@ -110,7 +203,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
     }
 }
 
-/// 方案 B 目标落点计算、拖拽前 `windowID` 命中复核与事件调度器。
+/// 方案 B 目标落点计算（强制受 `NSScreen.auxiliaryTopRightArea` 刘海右侧安全区约束）与拖拽前 `windowID` 命中复核。
 struct MenuBarItemArranger: Sendable {
     let dragDriver: any MenuBarDragDriver
 
@@ -118,23 +211,33 @@ struct MenuBarItemArranger: Sendable {
         self.dragDriver = dragDriver
     }
 
-    /// 根据目标分区与分隔符坐标，计算安全的目标拖放坐标（Quartz 坐标系）。
+    /// 根据目标分区、分隔符坐标与刘海右侧安全区，计算安全拖放落点；
+    /// 源图标或目标落点任一超出刘海右侧安全区，立即返回 `nil` 拒绝盲拖。
     static func targetDropPoint(
         for targetSection: MenuBarSection,
         itemFrame: CGRect,
         separatorFrames: MenuBarSeparatorFrames,
-        menuBarBounds: CGRect
+        safeLayout: MenuBarSafeLayout
     ) -> CGPoint? {
-        guard let hiddenFrame = separatorFrames.hiddenSeparatorFrame else {
+        guard separatorFrames.isSeparatorOrderValid,
+              let hiddenFrame = separatorFrames.hiddenSeparatorFrame else {
             return nil
         }
 
-        let targetY = min(max(hiddenFrame.midY, menuBarBounds.minY + 4), menuBarBounds.maxY - 4)
+        // 源图标必须严格处于刘海右侧安全可见区，否则可能被刘海或左侧应用菜单遮挡
+        let sourceCenter = CGPoint(x: itemFrame.midX, y: itemFrame.midY)
+        guard safeLayout.containsSafePoint(sourceCenter, horizontalInset: 2) else {
+            return nil
+        }
+
+        let targetY = min(
+            max(hiddenFrame.midY, safeLayout.primaryMenuBarBounds.minY + 4),
+            safeLayout.primaryMenuBarBounds.maxY - 4
+        )
         let targetX: CGFloat
 
         switch targetSection {
         case .visible:
-            // 紧贴折叠分隔符右侧落位，确保始终处于刘海右侧可见区
             if let toggleFrame = separatorFrames.toggleFrame,
                toggleFrame.minX > hiddenFrame.maxX,
                (toggleFrame.minX - hiddenFrame.maxX) < 20 {
@@ -144,7 +247,6 @@ struct MenuBarItemArranger: Sendable {
             }
 
         case .hidden:
-            // 紧贴折叠分隔符左边缘落位，避免当折叠区图标较多时取两分隔符中点一头扎进刘海或屏外
             let nearHiddenLeft = hiddenFrame.minX - 10
             if let alwaysFrame = separatorFrames.alwaysHiddenSeparatorFrame,
                alwaysFrame.maxX < hiddenFrame.minX,
@@ -161,20 +263,15 @@ struct MenuBarItemArranger: Sendable {
             targetX = alwaysFrame.minX - 10
         }
 
-        // 确保落点在屏幕可见菜单栏横坐标范围内（避免拖到屏外导致无效）
-        let clampedX = min(max(targetX, menuBarBounds.minX + 6), menuBarBounds.maxX - 6)
-        guard abs(clampedX - targetX) <= 24 || targetSection == .alwaysHidden else {
+        let candidate = CGPoint(x: targetX, y: targetY)
+        // 目标落点同样必须严格处于刘海右侧安全可见区，绝不向刘海或屏外盲拖
+        guard safeLayout.containsSafePoint(candidate, horizontalInset: 4) else {
             return nil
         }
-        guard itemFrame.midX >= menuBarBounds.minX + 1, itemFrame.midX <= menuBarBounds.maxX - 1 else {
-            return nil
-        }
-
-        return CGPoint(x: clampedX, y: targetY)
+        return candidate
     }
 
-    /// 拖拽前强制核验：确认 `sourcePoint` 处最顶层可见状态栏窗口精确归属 `expectedWindowID`，
-    /// 彻底避免展开尚未稳定或被相邻图标遮挡时误抓隔壁应用。
+    /// 拖拽前强制核验：确认 `sourcePoint` 处最顶层可见状态栏窗口精确归属 `expectedWindowID`。
     static func verifySourceHitWindow(
         at sourcePoint: CGPoint,
         expectedWindowID: CGWindowID,
@@ -186,22 +283,30 @@ struct MenuBarItemArranger: Sendable {
         return topmostID == expectedWindowID
     }
 
-    /// 执行单次图标移动（含拖拽前 `windowID` 顶层命中复核）。
+    /// 执行单次受安全区与窗口 ID 双重守卫的图标移动。
     func moveItem(
         windowID: CGWindowID,
         itemFrame: CGRect,
         to targetSection: MenuBarSection,
         separatorFrames: MenuBarSeparatorFrames,
-        menuBarBounds: CGRect,
+        safeLayout: MenuBarSafeLayout,
         windowListProvider: any MenuBarWindowListProvider
     ) async -> MenuBarMoveOutcome {
+        guard !Task.isCancelled else { return .cancelledByUser }
+
+        guard separatorFrames.isSeparatorOrderValid,
+              separatorFrames.hiddenSeparatorFrame != nil,
+              (targetSection != .alwaysHidden || separatorFrames.alwaysHiddenSeparatorFrame != nil) else {
+            return .separatorUnavailable
+        }
+
         guard let dropPoint = Self.targetDropPoint(
             for: targetSection,
             itemFrame: itemFrame,
             separatorFrames: separatorFrames,
-            menuBarBounds: menuBarBounds
+            safeLayout: safeLayout
         ) else {
-            return .targetOutOfVisibleBounds
+            return .insufficientSafeSpace
         }
 
         let sourcePoint = CGPoint(x: itemFrame.midX, y: itemFrame.midY)
@@ -213,7 +318,14 @@ struct MenuBarItemArranger: Sendable {
             return .sourceWindowMismatch
         }
 
-        let posted = await dragDriver.performCommandDrag(from: sourcePoint, to: dropPoint)
-        return posted ? .moved : .eventCreationFailed
+        let dragOutcome = await dragDriver.performCommandDrag(from: sourcePoint, to: dropPoint)
+        switch dragOutcome {
+        case .completed:
+            return .moved
+        case .cancelled, .interruptedByUser:
+            return .cancelledByUser
+        case .failed:
+            return .eventCreationFailed
+        }
     }
 }

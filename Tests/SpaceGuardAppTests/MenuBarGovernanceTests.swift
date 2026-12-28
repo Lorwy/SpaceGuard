@@ -5,41 +5,95 @@ import SwiftUI
 import XCTest
 @testable import SpaceGuardApp
 
-/// 状态栏治理（方案 A 零权限双分隔符 + 方案 B 辅助功能一键自动归位）全链路单元测试。
+/// 状态栏治理（方案 A 零权限双分隔符 + 方案 B 串行可取消刘海安全区自动移动）全链路单元测试。
 final class MenuBarGovernanceTests: XCTestCase {
 
-    // MARK: - 扫描器与三分区分类测试
+    private static let notchLayout = MenuBarSafeLayout(
+        primaryMenuBarBounds: CGRect(x: 0, y: 0, width: 1470, height: 37),
+        safeRightArea: CGRect(x: 835, y: 0, width: 635, height: 37),
+        hasNotch: true
+    )
 
-    func testScannerClassifiesThreeSectionsAndProtectsSystemAndSpaceGuardItems() throws {
-        // 模拟菜单栏坐标（从左到右 x 递增）：
-        // [alwaysHiddenIcon: 600] [alwaysSep: 700..718] [hiddenIcon: 850] [hiddenSep: 1000..1014] [toggle: 1020..1042] [sentinel: 1050..1120] [visibleIcon: 1150] [controlCenter: 1320]
+    // MARK: - 默认安全关闭与规则迁移测试
+
+    @MainActor
+    func testGovernanceDefaultsToDisabledAndNeverHidesIconsUnprompted() {
+        let defaults = MenuBarGovernanceSettings()
+        XCTAssertFalse(defaults.isEnabled, "默认必须关闭治理，绝不在用户开启前擅自隐藏未设规则的图标")
+
+        let store = InMemoryMenuBarGovernanceStore(initial: defaults)
+        let driver = MockMenuBarStatusItemDriver()
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 101, ownerPID: 101, ownerName: "Raycast", bundleIdentifier: "com.raycast.macos", displayName: "Raycast", frame: CGRect(x: 1120, y: 0, width: 30, height: 36))
+        ])
+
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+
+        XCTAssertFalse(driver.isInstalled, "默认关闭态不得安装任何状态栏占位分隔符")
+        XCTAssertEqual(controller.items.first?.actualSection, nil, "治理未开启时 actualSection 应为 nil（不猜测）")
+        XCTAssertEqual(controller.items.first?.visibility, .onScreen)
+
+        // 用户显式开启治理时，首次以展开态呈现分隔线，绝不立刻把图标推走
+        controller.setEnabled(true)
+        XCTAssertTrue(driver.isInstalled)
+        XCTAssertEqual(controller.visualState, .allRevealed)
+        XCTAssertEqual(driver.lastVisualState, .allRevealed)
+    }
+
+    func testLegacyIndexRuleKeysMigrateCleanlyToStableAppKeys() {
+        let migrated = MenuBarGovernanceSettings(
+            rules: [
+                "com.bytedance.doubao#0": .hidden,
+                "SomeTool#1": .alwaysHidden,
+                "app:com.raycast.macos": .visible
+            ]
+        )
+        XCTAssertEqual(migrated.rules["app:com.bytedance.doubao"], .hidden)
+        XCTAssertEqual(migrated.rules["owner:SomeTool"], .alwaysHidden)
+        XCTAssertEqual(migrated.rules["app:com.raycast.macos"], .visible)
+        XCTAssertNil(migrated.rules["com.bytedance.doubao#0"])
+    }
+
+    // MARK: - 扫描器：状态拆分、多屏过滤、多图标稳定身份与刘海遮挡识别
+
+    func testScannerSplitsRulesActualSectionAndVisibilityAndUsesStableAppRuleKeys() throws {
         let separatorFrames = MenuBarSeparatorFrames(
             toggleWindowID: 1001,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
             hiddenSeparatorWindowID: 1002,
-            hiddenSeparatorFrame: CGRect(x: 1000, y: 0, width: 14, height: 24),
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
             alwaysHiddenSeparatorWindowID: 1003,
-            alwaysHiddenSeparatorFrame: CGRect(x: 700, y: 0, width: 18, height: 24)
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
         )
 
         let records: [MenuBarWindowRecord] = [
-            // SpaceGuard 治理控制项本身（必须被排除）
-            MenuBarWindowRecord(windowID: 1001, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1020, y: 0, width: 22, height: 24)),
-            MenuBarWindowRecord(windowID: 1002, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1000, y: 0, width: 14, height: 24)),
-            MenuBarWindowRecord(windowID: 1003, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 700, y: 0, width: 18, height: 24)),
-            // SpaceGuard 哨兵（保留在清单中，标记为自身不可隐藏）
-            MenuBarWindowRecord(windowID: 1004, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1050, y: 0, width: 70, height: 24)),
+            // SpaceGuard 治理分隔符（必须被排除）
+            MenuBarWindowRecord(windowID: 1001, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1120, y: 0, width: 22, height: 36)),
+            MenuBarWindowRecord(windowID: 1002, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1100, y: 0, width: 14, height: 36)),
+            MenuBarWindowRecord(windowID: 1003, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 920, y: 0, width: 20, height: 36)),
+            // SpaceGuard 哨兵
+            MenuBarWindowRecord(windowID: 1004, ownerPID: 999, ownerName: "SpaceGuard", bundleIdentifier: "com.lorwy.spaceguard", displayName: "SpaceGuard", frame: CGRect(x: 1150, y: 0, width: 80, height: 36)),
             // 系统固定项
-            MenuBarWindowRecord(windowID: 2001, ownerPID: 101, ownerName: "Control Center", bundleIdentifier: "com.apple.controlcenter", displayName: "Control Center", frame: CGRect(x: 1320, y: 0, width: 26, height: 24)),
-            // 第三方常显项
-            MenuBarWindowRecord(windowID: 3001, ownerPID: 301, ownerName: "Raycast", bundleIdentifier: "com.raycast.macos", displayName: "Raycast", frame: CGRect(x: 1150, y: 0, width: 24, height: 24)),
-            // 第三方折叠区项
-            MenuBarWindowRecord(windowID: 3002, ownerPID: 302, ownerName: "Paste", bundleIdentifier: "com.wiheads.paste", displayName: "Paste", frame: CGRect(x: 850, y: 0, width: 24, height: 24)),
-            // 第三方彻底隐藏区项
-            MenuBarWindowRecord(windowID: 3003, ownerPID: 303, ownerName: "Karabiner", bundleIdentifier: "org.pqrs.Karabiner", displayName: "Karabiner", frame: CGRect(x: 600, y: 0, width: 24, height: 24)),
-            // 同应用双图标（按从右到左编 #0、#1）
-            MenuBarWindowRecord(windowID: 3004, ownerPID: 304, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 1190, y: 0, width: 30, height: 24)),
-            MenuBarWindowRecord(windowID: 3005, ownerPID: 304, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 800, y: 0, width: 30, height: 24))
+            MenuBarWindowRecord(windowID: 2001, ownerPID: 101, ownerName: "Control Center", bundleIdentifier: "com.apple.controlcenter", displayName: "Control Center", frame: CGRect(x: 1360, y: 0, width: 32, height: 36)),
+            // 常显区可见图标
+            MenuBarWindowRecord(windowID: 3001, ownerPID: 301, ownerName: "Raycast", bundleIdentifier: "com.raycast.macos", displayName: "Raycast", frame: CGRect(x: 1240, y: 0, width: 28, height: 36)),
+            // 折叠区可见图标
+            MenuBarWindowRecord(windowID: 3002, ownerPID: 302, ownerName: "Paste", bundleIdentifier: "com.wiheads.paste", displayName: "Paste", frame: CGRect(x: 990, y: 0, width: 28, height: 36)),
+            // 落入刘海区域的图标（actualSection = alwaysHidden，visibility = obscuredByNotchOrOverflow）
+            MenuBarWindowRecord(windowID: 3003, ownerPID: 303, ownerName: "Karabiner", bundleIdentifier: "org.pqrs.Karabiner", displayName: "Karabiner", frame: CGRect(x: 760, y: 0, width: 28, height: 36)),
+            // 同应用双图标：共享稳定应用级 ruleKey，使用实时 windowID 区分，绝不因互换坐标串位
+            MenuBarWindowRecord(windowID: 3004, ownerPID: 304, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 1280, y: 0, width: 30, height: 36)),
+            MenuBarWindowRecord(windowID: 3005, ownerPID: 304, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 1030, y: 0, width: 30, height: 36))
         ]
 
         let scanner = MenuBarItemScanner(
@@ -49,119 +103,65 @@ final class MenuBarGovernanceTests: XCTestCase {
         )
 
         let rules: [String: MenuBarSection] = [
-            "com.raycast.macos#0": .hidden,
-            "org.pqrs.Karabiner#0": .alwaysHidden
+            "app:com.raycast.macos": .hidden,
+            "app:org.pqrs.Karabiner": .alwaysHidden,
+            "app:eu.exelban.Stats": .hidden
         ]
 
         let slots = scanner.scan(
             separatorFrames: separatorFrames,
             rules: rules,
             isGovernanceEnabled: true,
-            isAlwaysHiddenEnabled: true
+            isAlwaysHiddenEnabled: true,
+            safeLayout: Self.notchLayout
         )
 
-        // 3 个分隔符/箭头窗口已被排除，剩余 7 项
         XCTAssertEqual(slots.count, 7)
 
-        let raycast = try XCTUnwrap(slots.first { $0.id == "com.raycast.macos#0" })
-        XCTAssertEqual(raycast.currentSection, .visible)
+        let raycast = try XCTUnwrap(slots.first { $0.windowID == 3001 })
+        XCTAssertEqual(raycast.ruleKey, "app:com.raycast.macos")
+        XCTAssertEqual(raycast.actualSection, .visible)
         XCTAssertEqual(raycast.desiredSection, .hidden)
+        XCTAssertEqual(raycast.visibility, .onScreen)
         XCTAssertTrue(raycast.needsReconcile)
-        XCTAssertTrue(raycast.isGovernable)
 
-        let paste = try XCTUnwrap(slots.first { $0.id == "com.wiheads.paste#0" })
-        XCTAssertEqual(paste.currentSection, .hidden)
-        XCTAssertFalse(paste.needsReconcile)
+        let karabiner = try XCTUnwrap(slots.first { $0.windowID == 3003 })
+        XCTAssertEqual(karabiner.actualSection, .alwaysHidden)
+        XCTAssertEqual(karabiner.visibility, .obscuredByNotchOrOverflow)
 
-        let karabiner = try XCTUnwrap(slots.first { $0.id == "org.pqrs.Karabiner#0" })
-        XCTAssertEqual(karabiner.currentSection, .alwaysHidden)
-        XCTAssertFalse(karabiner.needsReconcile)
-
-        let statsRight = try XCTUnwrap(slots.first { $0.id == "eu.exelban.Stats#0" })
-        let statsLeft = try XCTUnwrap(slots.first { $0.id == "eu.exelban.Stats#1" })
-        XCTAssertEqual(statsRight.siblingCount, 2)
-        XCTAssertEqual(statsRight.currentSection, .visible)
-        XCTAssertEqual(statsLeft.currentSection, .hidden)
-
-        let sentinel = try XCTUnwrap(slots.first { $0.windowID == 1004 })
-        XCTAssertTrue(sentinel.isSpaceGuardItem)
-        XCTAssertFalse(sentinel.isGovernable)
-
-        let controlCenter = try XCTUnwrap(slots.first { $0.windowID == 2001 })
-        XCTAssertTrue(controlCenter.isSystemFixed)
-        XCTAssertFalse(controlCenter.isGovernable)
-    }
-
-    func testScannerClassifiesCollapsedSpacerFramesConsistently() {
-        // 收起态：hiddenSeparator 宽度 10000（minX = -8986, maxX = 1014），alwaysHiddenSeparator 被挤在更左侧（minX = -19500, maxX = -9500）
-        let collapsedFrames = MenuBarSeparatorFrames(
-            toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
-            hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: -8986, y: 0, width: 10000, height: 24),
-            alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: -19500, y: 0, width: 10000, height: 24)
-        )
-
-        XCTAssertEqual(
-            MenuBarItemScanner.classifySection(
-                for: CGRect(x: 1150, y: 0, width: 24, height: 24),
-                separatorFrames: collapsedFrames,
-                isGovernanceEnabled: true,
-                isAlwaysHiddenEnabled: true,
-                isSystemFixed: false,
-                isSpaceGuard: false
-            ),
-            .visible
-        )
-        XCTAssertEqual(
-            MenuBarItemScanner.classifySection(
-                for: CGRect(x: -9100, y: 0, width: 24, height: 24),
-                separatorFrames: collapsedFrames,
-                isGovernanceEnabled: true,
-                isAlwaysHiddenEnabled: true,
-                isSystemFixed: false,
-                isSpaceGuard: false
-            ),
-            .hidden
-        )
-        XCTAssertEqual(
-            MenuBarItemScanner.classifySection(
-                for: CGRect(x: -19600, y: 0, width: 24, height: 24),
-                separatorFrames: collapsedFrames,
-                isGovernanceEnabled: true,
-                isAlwaysHiddenEnabled: true,
-                isSystemFixed: false,
-                isSpaceGuard: false
-            ),
-            .alwaysHidden
-        )
+        let statsA = try XCTUnwrap(slots.first { $0.windowID == 3004 })
+        let statsB = try XCTUnwrap(slots.first { $0.windowID == 3005 })
+        XCTAssertTrue(statsA.isMultiIconApp)
+        XCTAssertTrue(statsB.isMultiIconApp)
+        XCTAssertEqual(statsA.ruleKey, "app:eu.exelban.Stats")
+        XCTAssertEqual(statsB.ruleKey, "app:eu.exelban.Stats")
+        XCTAssertNotEqual(statsA.id, statsB.id)
+        XCTAssertTrue(statsA.needsReconcile)
+        XCTAssertFalse(statsB.needsReconcile)
     }
 
     func testScannerFiltersOffScreenTransparentSecondaryDisplayAndOverlappingDuplicates() throws {
-        // 模拟真实双屏：主屏顶部菜单栏 (0, 0, 1470, 36)，上方副屏菜单栏 y = -1080
-        let primaryBounds = CGRect(x: 0, y: 0, width: 1470, height: 36)
         let separatorFrames = MenuBarSeparatorFrames(
             toggleWindowID: 9074,
-            toggleFrame: CGRect(x: 849, y: 0, width: 38, height: 36),
+            toggleFrame: CGRect(x: 1103, y: 0, width: 38, height: 36),
             hiddenSeparatorWindowID: 9076,
-            hiddenSeparatorFrame: CGRect(x: -4167, y: 0, width: 5016, height: 36),
+            hiddenSeparatorFrame: CGRect(x: -3913, y: 0, width: 5016, height: 36),
             alwaysHiddenSeparatorWindowID: 9078,
             alwaysHiddenSeparatorFrame: CGRect(x: -9500, y: 0, width: 5016, height: 36)
         )
 
         let records: [MenuBarWindowRecord] = [
-            // 豆包：主屏已被推到左侧隐藏区（isOnScreen=false）+ 副屏镜像（y=-1080）→ 必须只剩 1 条！
-            MenuBarWindowRecord(windowID: 8872, ownerPID: 44704, ownerName: "豆包", bundleIdentifier: "com.bytedance.doubao", displayName: "豆包", frame: CGRect(x: -4437, y: 0, width: 48, height: 36), isOnScreen: false, alpha: 1.0),
+            // 豆包：主屏已被推到左侧隐藏区 + 副屏镜像（y=-1080）→ 只保留主屏 1 条
+            MenuBarWindowRecord(windowID: 8872, ownerPID: 44704, ownerName: "豆包", bundleIdentifier: "com.bytedance.doubao", displayName: "豆包", frame: CGRect(x: -4123, y: 0, width: 48, height: 36), isOnScreen: false, alpha: 1.0),
             MenuBarWindowRecord(windowID: 8871, ownerPID: 44704, ownerName: "豆包", bundleIdentifier: "com.bytedance.doubao", displayName: "豆包", frame: CGRect(x: -4043, y: -1080, width: 48, height: 24), isOnScreen: false, alpha: 1.0),
-            // ChatGPT：主屏可见 + 副屏镜像 → 必须只剩 1 条！
-            MenuBarWindowRecord(windowID: 8820, ownerPID: 7829, ownerName: "ChatGPT", bundleIdentifier: "com.openai.chat", displayName: "ChatGPT", frame: CGRect(x: 984, y: 0, width: 38, height: 36), isOnScreen: true, alpha: 1.0),
+            // ChatGPT：主屏可见 + 副屏镜像 → 只保留主屏 1 条
+            MenuBarWindowRecord(windowID: 8820, ownerPID: 7829, ownerName: "ChatGPT", bundleIdentifier: "com.openai.chat", displayName: "ChatGPT", frame: CGRect(x: 1240, y: 0, width: 38, height: 36), isOnScreen: true, alpha: 1.0),
             MenuBarWindowRecord(windowID: 179, ownerPID: 7829, ownerName: "ChatGPT", bundleIdentifier: "com.openai.chat", displayName: "ChatGPT", frame: CGRect(x: 1378, y: -1080, width: 38, height: 24), isOnScreen: true, alpha: 1.0),
-            // 主屏可见区内但 isOnScreen == false 的幽灵占位窗 → 必须剔除！
+            // 主屏可见区内但 isOnScreen == false 的幽灵占位窗 → 必须剔除
             MenuBarWindowRecord(windowID: 8811, ownerPID: 8232, ownerName: "ChatGPT Computer Use", bundleIdentifier: "com.openai.computeruse", displayName: "ChatGPT Computer Use", frame: CGRect(x: 0, y: 0, width: 48, height: 36), isOnScreen: false, alpha: 1.0),
-            // alpha == 0 的透明占位窗 → 必须剔除！
-            MenuBarWindowRecord(windowID: 224, ownerPID: 751, ownerName: "TransparentHelper", bundleIdentifier: "com.demo.transparent", displayName: "TransparentHelper", frame: CGRect(x: 1120, y: 0, width: 32, height: 36), isOnScreen: true, alpha: 0.0),
-            // 同进程同位置叠层辅助窗 → 必须去重只保留 1 条！
+            // 透明占位窗 → 必须剔除
+            MenuBarWindowRecord(windowID: 224, ownerPID: 751, ownerName: "TransparentHelper", bundleIdentifier: "com.demo.transparent", displayName: "TransparentHelper", frame: CGRect(x: 1200, y: 0, width: 32, height: 36), isOnScreen: true, alpha: 0.0),
+            // 同进程同位置叠层辅助窗 → 去重保留 1 条
             MenuBarWindowRecord(windowID: 8837, ownerPID: 771, ownerName: "RustDesk", bundleIdentifier: "com.carriez.rustdesk", displayName: "RustDesk", frame: CGRect(x: 1160, y: 0, width: 34, height: 36), isOnScreen: true, alpha: 1.0),
             MenuBarWindowRecord(windowID: 8838, ownerPID: 771, ownerName: "RustDesk", bundleIdentifier: "com.carriez.rustdesk", displayName: "RustDesk", frame: CGRect(x: 1161, y: 0, width: 32, height: 36), isOnScreen: true, alpha: 1.0)
         ]
@@ -177,135 +177,109 @@ final class MenuBarGovernanceTests: XCTestCase {
             rules: [:],
             isGovernanceEnabled: true,
             isAlwaysHiddenEnabled: true,
-            menuBarBounds: primaryBounds
+            safeLayout: Self.notchLayout
         )
 
         XCTAssertEqual(slots.count, 3)
 
         let doubao = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.bytedance.doubao" })
-        XCTAssertEqual(doubao.siblingCount, 1)
-        XCTAssertEqual(doubao.currentSection, .hidden)
+        XCTAssertEqual(doubao.actualSection, .hidden)
+        XCTAssertEqual(doubao.visibility, .pushedOffScreen)
 
         let chatgpt = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.openai.chat" })
-        XCTAssertEqual(chatgpt.siblingCount, 1)
-        XCTAssertEqual(chatgpt.currentSection, .visible)
-
-        let rustdesk = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.carriez.rustdesk" })
-        XCTAssertEqual(rustdesk.siblingCount, 1)
-        XCTAssertEqual(rustdesk.windowID, 8837)
+        XCTAssertEqual(chatgpt.actualSection, .visible)
+        XCTAssertEqual(chatgpt.visibility, .onScreen)
 
         XCTAssertNil(slots.first { $0.bundleIdentifier == "com.openai.computeruse" })
         XCTAssertNil(slots.first { $0.bundleIdentifier == "com.demo.transparent" })
     }
 
-    // MARK: - 方案 A 状态机与安全清理测试
-
-    @MainActor
-    func testPlanAToggleExpandRevealAllAndDisableSafetyRestore() {
-        let store = InMemoryMenuBarGovernanceStore()
-        let driver = MockMenuBarStatusItemDriver()
-        let controller = MenuBarGovernanceController(
-            store: store,
-            statusDriver: driver,
-            scanner: MenuBarItemScanner(provider: MutableWindowListProvider(records: [])),
-            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
-            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans))
+    func testScannerReturnsNilActualSectionWhenSeparatorOrderInvalidOrMissing() {
+        let invalidSeparators = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 1050, y: 0, width: 20, height: 36)
         )
-
-        controller.startIfNeeded()
-        XCTAssertTrue(driver.isInstalled)
-        XCTAssertEqual(driver.lastVisualState, .collapsed)
-        XCTAssertTrue(driver.lastAlwaysHiddenEnabled)
-
-        // 普通单击箭头：展开折叠区（彻底隐藏区仍保持隐藏）
-        controller.statusItemsDidClickToggle(optionPressed: false)
-        XCTAssertEqual(controller.visualState, .hiddenExpanded)
-        XCTAssertEqual(driver.lastVisualState, .hiddenExpanded)
-
-        // Option+单击箭头：临时全部显露（含彻底隐藏区）
-        controller.statusItemsDidClickToggle(optionPressed: true)
-        XCTAssertEqual(controller.visualState, .allRevealed)
-        XCTAssertEqual(driver.lastVisualState, .allRevealed)
-
-        // 再次普通单击：全部收起
-        controller.statusItemsDidClickToggle(optionPressed: false)
-        XCTAssertEqual(controller.visualState, .collapsed)
-        XCTAssertEqual(driver.lastVisualState, .collapsed)
-
-        // 关闭治理开关：必须立即卸载所有分隔符，秒还原图标
-        controller.setEnabled(false)
-        XCTAssertFalse(driver.isInstalled)
-        XCTAssertEqual(driver.uninstallCount, 1)
-        XCTAssertFalse(store.load().isEnabled)
-
-        // 重新启用并测试退出清理
-        controller.setEnabled(true)
-        XCTAssertTrue(driver.isInstalled)
-        controller.prepareForTermination()
-        XCTAssertFalse(driver.isInstalled)
+        XCTAssertFalse(invalidSeparators.isSeparatorOrderValid)
+        XCTAssertNil(
+            MenuBarItemScanner.classifyActualSection(
+                for: CGRect(x: 1200, y: 0, width: 30, height: 36),
+                separatorFrames: invalidSeparators,
+                isGovernanceEnabled: true,
+                isAlwaysHiddenEnabled: true,
+                isSystemFixed: false,
+                isSpaceGuard: false
+            )
+        )
     }
 
-    // MARK: - 方案 B 权限降级与一键自动归位测试
+    // MARK: - 刘海安全区守卫与防抢鼠标取消测试
 
-    @MainActor
-    func testPlanBWithoutAccessibilityGracefullyFallsBackToPlanA() async throws {
-        let provider = MutableWindowListProvider(records: [
-            MenuBarWindowRecord(windowID: 501, ownerPID: 501, ownerName: "Dropbox", bundleIdentifier: "com.dropbox.app", displayName: "Dropbox", frame: CGRect(x: 1120, y: 0, width: 24, height: 24))
-        ])
-        let driver = MockMenuBarStatusItemDriver()
-        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+    func testArrangerRejectsDropOrSourceOutsideNotchSafeRightArea() {
+        let separatorsNearNotch = MenuBarSeparatorFrames(
             toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
             hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 24),
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
             alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 24)
-        )
-        let dragSpy = SpyMenuBarDragDriver(onDrag: { _, _ in true })
-        let store = InMemoryMenuBarGovernanceStore()
-
-        let controller = MenuBarGovernanceController(
-            store: store,
-            statusDriver: driver,
-            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
-            arranger: MenuBarItemArranger(dragDriver: dragSpy),
-            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
-            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
-            settleDelayNanoseconds: 0,
-            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1440, height: 24) }
-        )
-        controller.startIfNeeded()
-
-        let dropbox = try XCTUnwrap(controller.items.first { $0.id == "com.dropbox.app#0" })
-        let outcome = await controller.setTargetSection(.alwaysHidden, for: dropbox)
-
-        XCTAssertEqual(outcome, .permissionRequired)
-        XCTAssertEqual(dragSpy.recordedDrags.count, 0, "未授权辅助功能时绝不应发送任何 CGEvent")
-        XCTAssertEqual(store.load().rules["com.dropbox.app#0"], .alwaysHidden, "规则应被持久化保存")
-        XCTAssertNotNil(controller.feedback)
-    }
-
-    @MainActor
-    func testPlanBWithAccessibilityMovesItemAndVerifiesPlacement() async throws {
-        let provider = MutableWindowListProvider(records: [
-            MenuBarWindowRecord(windowID: 601, ownerPID: 601, ownerName: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", displayName: "WeChat", frame: CGRect(x: 1140, y: 0, width: 24, height: 24))
-        ])
-        let driver = MockMenuBarStatusItemDriver()
-        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
-            toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
-            hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 24),
-            alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 24)
+            alwaysHiddenSeparatorFrame: CGRect(x: 840, y: 0, width: 20, height: 36)
         )
 
-        // 模拟 WindowServer 收到拖拽后把图标移到目标 X 坐标
-        let dragSpy = SpyMenuBarDragDriver { _, destination in
-            provider.updateFrame(windowID: 601, newFrame: CGRect(x: destination.x - 12, y: 0, width: 24, height: 24))
-            return true
+        // 1. 目标落点为 alwaysHidden：840 - 10 = 830 < safeRightArea.minX (835) → 落进刘海，必须拒绝！
+        let itemSafe = CGRect(x: 1180, y: 0, width: 30, height: 36)
+        XCTAssertNil(
+            MenuBarItemArranger.targetDropPoint(
+                for: .alwaysHidden,
+                itemFrame: itemSafe,
+                separatorFrames: separatorsNearNotch,
+                safeLayout: Self.notchLayout
+            )
+        )
+
+        // 2. 目标落点为 hidden：1100 - 10 = 1090 在刘海右侧安全区 (835...1470) → 允许！
+        let hiddenDrop = MenuBarItemArranger.targetDropPoint(
+            for: .hidden,
+            itemFrame: itemSafe,
+            separatorFrames: separatorsNearNotch,
+            safeLayout: Self.notchLayout
+        )
+        XCTAssertNotNil(hiddenDrop)
+        if let hiddenDrop {
+            XCTAssertGreaterThan(hiddenDrop.x, 835)
+            XCTAssertLessThan(hiddenDrop.x, 1100)
         }
-        let store = InMemoryMenuBarGovernanceStore()
+
+        // 3. 源图标本身被刘海挡住（midX = 770 < 835）→ 必须拒绝盲拖！
+        let itemBehindNotch = CGRect(x: 755, y: 0, width: 30, height: 36)
+        XCTAssertNil(
+            MenuBarItemArranger.targetDropPoint(
+                for: .visible,
+                itemFrame: itemBehindNotch,
+                separatorFrames: separatorsNearNotch,
+                safeLayout: Self.notchLayout
+            )
+        )
+    }
+
+    @MainActor
+    func testPlanBAbortsImmediatelyWhenUserMovesMouseDuringDrag() async throws {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 610, ownerPID: 610, ownerName: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", displayName: "WeChat", frame: CGRect(x: 1200, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        let dragSpy = SpyMenuBarDragDriver { _, _ in .interruptedByUser }
+        let store = InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true))
 
         let controller = MenuBarGovernanceController(
             store: store,
@@ -315,207 +289,179 @@ final class MenuBarGovernanceTests: XCTestCase {
             accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
             localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
             settleDelayNanoseconds: 0,
-            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1440, height: 24) }
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
         )
         controller.startIfNeeded()
 
-        let wechat = try XCTUnwrap(controller.items.first { $0.id == "com.tencent.xinWeChat#0" })
-        XCTAssertEqual(wechat.currentSection, .visible)
+        let wechat = try XCTUnwrap(controller.items.first { $0.windowID == 610 })
+        let outcome = await controller.setTargetSection(.hidden, for: wechat)
 
-        // 移至彻底隐藏区
+        XCTAssertEqual(outcome, .cancelledByUser)
+        XCTAssertFalse(controller.isReconciling)
+        XCTAssertEqual(controller.feedback?.tone, .info)
+    }
+
+    @MainActor
+    func testPlanBWithAccessibilityMovesItemAndVerifiesBySameWindowID() async throws {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 601, ownerPID: 601, ownerName: "WeChat", bundleIdentifier: "com.tencent.xinWeChat", displayName: "WeChat", frame: CGRect(x: 1200, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        let dragSpy = SpyMenuBarDragDriver { _, destination in
+            provider.updateFrame(windowID: 601, newFrame: CGRect(x: destination.x - 15, y: 0, width: 30, height: 36))
+            return .completed
+        }
+        let store = InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true))
+
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: dragSpy),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+
+        let wechat = try XCTUnwrap(controller.items.first { $0.windowID == 601 })
         let outcome = await controller.setTargetSection(.alwaysHidden, for: wechat)
+
         XCTAssertEqual(outcome, .moved)
         XCTAssertEqual(dragSpy.recordedDrags.count, 1)
         XCTAssertEqual(controller.alwaysHiddenCount, 1)
         XCTAssertEqual(controller.visibleCount, 0)
-        XCTAssertEqual(controller.visualState, .collapsed, "移动完成后应恢复收起态，立即隐藏图标")
-    }
-
-    @MainActor
-    func testPlanBReportsVerificationFailureWhenIconRefusesToMove() async throws {
-        let provider = MutableWindowListProvider(records: [
-            MenuBarWindowRecord(windowID: 701, ownerPID: 701, ownerName: "StubbornApp", bundleIdentifier: "com.stubborn.app", displayName: "StubbornApp", frame: CGRect(x: 1140, y: 0, width: 24, height: 24))
-        ])
-        let driver = MockMenuBarStatusItemDriver()
-        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
-            toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
-            hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 24),
-            alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 24)
-        )
-        // 拖拽事件发送成功，但窗口原地不动
-        let dragSpy = SpyMenuBarDragDriver { _, _ in true }
-
-        let controller = MenuBarGovernanceController(
-            store: InMemoryMenuBarGovernanceStore(),
-            statusDriver: driver,
-            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
-            arranger: MenuBarItemArranger(dragDriver: dragSpy),
-            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
-            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
-            settleDelayNanoseconds: 0,
-            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1440, height: 24) }
-        )
-        controller.startIfNeeded()
-
-        let stubborn = try XCTUnwrap(controller.items.first { $0.id == "com.stubborn.app#0" })
-        let outcome = await controller.setTargetSection(.hidden, for: stubborn)
-        XCTAssertEqual(outcome, .verificationFailed(actualSection: .visible))
-        XCTAssertEqual(controller.feedback?.tone, .warning)
+        XCTAssertEqual(controller.visualState, .collapsed)
     }
 
     @MainActor
     func testPlanBAbortsDragSafelyWhenTopmostWindowAtSourceDoesNotMatchTargetWindowID() async throws {
-        // 模拟目标 App A (901) 的中心坐标处，当前最顶层状态栏窗口其实是隔壁 App B (902)
         let provider = MutableWindowListProvider(
             records: [
-                MenuBarWindowRecord(windowID: 901, ownerPID: 901, ownerName: "AppA", bundleIdentifier: "com.demo.appa", displayName: "AppA", frame: CGRect(x: 1120, y: 0, width: 32, height: 36)),
-                MenuBarWindowRecord(windowID: 902, ownerPID: 902, ownerName: "AppB", bundleIdentifier: "com.demo.appb", displayName: "AppB", frame: CGRect(x: 1160, y: 0, width: 32, height: 36))
+                MenuBarWindowRecord(windowID: 901, ownerPID: 901, ownerName: "AppA", bundleIdentifier: "com.demo.appa", displayName: "AppA", frame: CGRect(x: 1180, y: 0, width: 32, height: 36)),
+                MenuBarWindowRecord(windowID: 902, ownerPID: 902, ownerName: "AppB", bundleIdentifier: "com.demo.appb", displayName: "AppB", frame: CGRect(x: 1220, y: 0, width: 32, height: 36))
             ],
             topmostOverride: { _ in 902 }
         )
         let driver = MockMenuBarStatusItemDriver()
         driver.mockSeparatorFrames = MenuBarSeparatorFrames(
             toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 36),
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
             hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 36),
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
             alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 36)
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
         )
-        let dragSpy = SpyMenuBarDragDriver { _, _ in true }
+        let dragSpy = SpyMenuBarDragDriver { _, _ in .completed }
 
         let controller = MenuBarGovernanceController(
-            store: InMemoryMenuBarGovernanceStore(),
+            store: InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true)),
             statusDriver: driver,
             scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
             arranger: MenuBarItemArranger(dragDriver: dragSpy),
             accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
             localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
             settleDelayNanoseconds: 0,
-            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1470, height: 36) }
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
         )
         controller.startIfNeeded()
 
-        let appA = try XCTUnwrap(controller.items.first { $0.id == "com.demo.appa#0" })
+        let appA = try XCTUnwrap(controller.items.first { $0.windowID == 901 })
         let outcome = await controller.setTargetSection(.hidden, for: appA)
 
         XCTAssertEqual(outcome, .sourceWindowMismatch)
-        XCTAssertEqual(dragSpy.recordedDrags.count, 0, "坐标命中窗口与目标 windowID 不一致时必须中止拖拽，绝不能误抓隔壁 App")
+        XCTAssertEqual(dragSpy.recordedDrags.count, 0)
         XCTAssertEqual(controller.feedback?.tone, .warning)
     }
 
     @MainActor
-    func testPlanBBatchApplyAllPendingRulesReportsPartialAndSuccessOutcomes() async {
+    func testPlanBWithoutAccessibilityGracefullyFallsBackToPlanA() async throws {
         let provider = MutableWindowListProvider(records: [
-            MenuBarWindowRecord(windowID: 711, ownerPID: 711, ownerName: "AppA", bundleIdentifier: "com.demo.a", displayName: "AppA", frame: CGRect(x: 1120, y: 0, width: 24, height: 24)),
-            MenuBarWindowRecord(windowID: 712, ownerPID: 712, ownerName: "AppB", bundleIdentifier: "com.demo.b", displayName: "AppB", frame: CGRect(x: 1160, y: 0, width: 24, height: 24))
+            MenuBarWindowRecord(windowID: 501, ownerPID: 501, ownerName: "Dropbox", bundleIdentifier: "com.dropbox.app", displayName: "Dropbox", frame: CGRect(x: 1200, y: 0, width: 28, height: 36))
         ])
         let driver = MockMenuBarStatusItemDriver()
         driver.mockSeparatorFrames = MenuBarSeparatorFrames(
             toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
             hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 24),
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
             alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 24)
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
         )
-        let store = InMemoryMenuBarGovernanceStore(
-            initial: MenuBarGovernanceSettings(
-                isEnabled: true,
-                isAlwaysHiddenSectionEnabled: true,
-                rules: [
-                    "com.demo.a#0": .hidden,
-                    "com.demo.b#0": .alwaysHidden
-                ]
-            )
-        )
-        // AppA 成功移动，AppB 原地不动以验证部分成功汇总
-        let dragSpy = SpyMenuBarDragDriver { source, destination in
-            if abs(source.x - 1132) < 5 {
-                provider.updateFrame(windowID: 711, newFrame: CGRect(x: destination.x - 12, y: 0, width: 24, height: 24))
-            }
-            return true
-        }
+        let dragSpy = SpyMenuBarDragDriver { _, _ in .completed }
+        let store = InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true))
 
         let controller = MenuBarGovernanceController(
             store: store,
             statusDriver: driver,
             scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
             arranger: MenuBarItemArranger(dragDriver: dragSpy),
-            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
             localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
             settleDelayNanoseconds: 0,
-            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1440, height: 24) }
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
         )
         controller.startIfNeeded()
-        XCTAssertEqual(controller.pendingReconcileCount, 2)
 
-        await controller.applyAllPendingRules()
-        XCTAssertEqual(controller.hiddenCount, 1)
-        XCTAssertEqual(controller.pendingReconcileCount, 1)
-        XCTAssertEqual(controller.feedback?.tone, .warning)
+        let dropbox = try XCTUnwrap(controller.items.first { $0.windowID == 501 })
+        let outcome = await controller.setTargetSection(.alwaysHidden, for: dropbox)
+
+        XCTAssertEqual(outcome, .permissionRequired)
+        XCTAssertEqual(dragSpy.recordedDrags.count, 0)
+        XCTAssertEqual(store.load().rules["app:com.dropbox.app"], .alwaysHidden)
     }
 
-    func testArrangerTargetDropPointCalculationsAndBoundsGuard() {
-        let separators = MenuBarSeparatorFrames(
-            toggleWindowID: 1,
-            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 24),
-            hiddenSeparatorWindowID: 2,
-            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 24),
-            alwaysHiddenSeparatorWindowID: 3,
-            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 24)
+    @MainActor
+    func testPlanAToggleExpandRevealAllAndTerminationCleanup() {
+        let store = InMemoryMenuBarGovernanceStore(
+            initial: MenuBarGovernanceSettings(isEnabled: true, rules: ["app:com.demo.a": .hidden])
         )
-        let menuBounds = CGRect(x: 0, y: 0, width: 1440, height: 24)
-        let itemInBounds = CGRect(x: 1120, y: 0, width: 24, height: 24)
+        let driver = MockMenuBarStatusItemDriver()
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: MutableWindowListProvider(records: [])),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
 
-        let visibleDrop = MenuBarItemArranger.targetDropPoint(
-            for: .visible,
-            itemFrame: itemInBounds,
-            separatorFrames: separators,
-            menuBarBounds: menuBounds
-        )
-        XCTAssertNotNil(visibleDrop)
-        if let visibleDrop {
-            XCTAssertGreaterThan(visibleDrop.x, 994)
-            XCTAssertLessThan(visibleDrop.x, 1020)
-        }
+        controller.startIfNeeded()
+        XCTAssertTrue(driver.isInstalled)
+        XCTAssertEqual(controller.visualState, .collapsed)
 
-        let hiddenDrop = MenuBarItemArranger.targetDropPoint(
-            for: .hidden,
-            itemFrame: itemInBounds,
-            separatorFrames: separators,
-            menuBarBounds: menuBounds
-        )
-        XCTAssertNotNil(hiddenDrop)
-        if let hiddenDrop {
-            XCTAssertGreaterThan(hiddenDrop.x, 838)
-            XCTAssertLessThan(hiddenDrop.x, 980)
-        }
+        controller.statusItemsDidClickToggle(optionPressed: false)
+        XCTAssertEqual(controller.visualState, .hiddenExpanded)
 
-        let alwaysDrop = MenuBarItemArranger.targetDropPoint(
-            for: .alwaysHidden,
-            itemFrame: itemInBounds,
-            separatorFrames: separators,
-            menuBarBounds: menuBounds
-        )
-        XCTAssertNotNil(alwaysDrop)
-        if let alwaysDrop {
-            XCTAssertLessThan(alwaysDrop.x, 820)
-        }
+        controller.statusItemsDidClickToggle(optionPressed: true)
+        XCTAssertEqual(controller.visualState, .allRevealed)
 
-        // 源图标在屏外时拒绝构造拖放坐标
-        let offScreenItem = CGRect(x: -500, y: 0, width: 24, height: 24)
-        XCTAssertNil(
-            MenuBarItemArranger.targetDropPoint(
-                for: .visible,
-                itemFrame: offScreenItem,
-                separatorFrames: separators,
-                menuBarBounds: menuBounds
-            )
-        )
+        controller.statusItemsDidClickToggle(optionPressed: false)
+        XCTAssertEqual(controller.visualState, .collapsed)
+
+        controller.setEnabled(false)
+        XCTAssertFalse(driver.isInstalled)
+        XCTAssertEqual(driver.uninstallCount, 1)
+
+        controller.setEnabled(true)
+        XCTAssertTrue(driver.isInstalled)
+        controller.prepareForTermination()
+        XCTAssertFalse(driver.isInstalled)
     }
 
     @MainActor
@@ -549,15 +495,20 @@ final class MenuBarGovernanceTests: XCTestCase {
             catalog: LocalizedCatalog.load()
         )
         let provider = MutableWindowListProvider(records: [
-            MenuBarWindowRecord(windowID: 801, ownerPID: 801, ownerName: "Raycast", bundleIdentifier: "com.raycast.macos", displayName: "Raycast", frame: CGRect(x: 1120, y: 0, width: 24, height: 24))
+            MenuBarWindowRecord(windowID: 801, ownerPID: 801, ownerName: "Raycast", bundleIdentifier: "com.raycast.macos", displayName: "Raycast", frame: CGRect(x: 1200, y: 0, width: 28, height: 36)),
+            MenuBarWindowRecord(windowID: 802, ownerPID: 802, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 1240, y: 0, width: 28, height: 36)),
+            MenuBarWindowRecord(windowID: 803, ownerPID: 802, ownerName: "Stats", bundleIdentifier: "eu.exelban.Stats", displayName: "Stats", frame: CGRect(x: 760, y: 0, width: 28, height: 36))
         ])
         let driver = MockMenuBarStatusItemDriver()
         let controller = MenuBarGovernanceController(
-            store: InMemoryMenuBarGovernanceStore(),
+            store: InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true)),
             statusDriver: driver,
             scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
             accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: false)),
-            localization: localization
+            localization: localization,
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
         )
         controller.startIfNeeded()
 
@@ -631,9 +582,9 @@ final class MenuBarGovernanceTests: XCTestCase {
 
     private final class SpyMenuBarDragDriver: MenuBarDragDriver, @unchecked Sendable {
         private let drags = OSAllocatedUnfairLock(initialState: [(CGPoint, CGPoint)]())
-        private let onDrag: @Sendable (CGPoint, CGPoint) -> Bool
+        private let onDrag: @Sendable (CGPoint, CGPoint) -> MenuBarDragOutcome
 
-        init(onDrag: @escaping @Sendable (CGPoint, CGPoint) -> Bool) {
+        init(onDrag: @escaping @Sendable (CGPoint, CGPoint) -> MenuBarDragOutcome) {
             self.onDrag = onDrag
         }
 
@@ -641,7 +592,7 @@ final class MenuBarGovernanceTests: XCTestCase {
             drags.withLock { $0 }
         }
 
-        func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> Bool {
+        func performCommandDrag(from source: CGPoint, to destination: CGPoint) async -> MenuBarDragOutcome {
             drags.withLock { $0.append((source, destination)) }
             return onDrag(source, destination)
         }

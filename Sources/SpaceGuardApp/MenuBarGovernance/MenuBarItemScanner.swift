@@ -32,21 +32,6 @@ extension MenuBarWindowListProvider {
 struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
     private static let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
 
-    /// 计算主屏顶部菜单栏在 Quartz 坐标系（左上原点）下的真实矩形区域（兼容刘海屏 36–38pt 与标准屏 24pt）。
-    @MainActor
-    static func primaryScreenMenuBarBounds() -> CGRect {
-        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-        let width = primary?.frame.width ?? 1440
-        let computedHeight: CGFloat
-        if let primary {
-            let topInset = primary.frame.maxY - primary.visibleFrame.maxY
-            computedHeight = max(topInset, NSStatusBar.system.thickness, 24)
-        } else {
-            computedHeight = max(NSStatusBar.system.thickness, 24)
-        }
-        return CGRect(x: 0, y: 0, width: width, height: computedHeight)
-    }
-
     func fetchStatusWindowRecords() -> [MenuBarWindowRecord] {
         guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -167,7 +152,7 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
     }
 }
 
-/// 状态栏图标盘点与分区归类器（纯确定性算法，可离线全覆盖单测）。
+/// 状态栏图标盘点与状态拆分引擎（严格区分：目标规则、实际分区与屏幕可见性）。
 struct MenuBarItemScanner: Sendable {
     /// 常见不可由第三方移动的系统固定菜单栏进程 Bundle ID。
     static let systemFixedBundleIdentifiers: Set<String> = [
@@ -192,8 +177,6 @@ struct MenuBarItemScanner: Sendable {
 
     /// 忽略宽度过大的非图标系统背景/隐形推挤窗口（如其他菜单栏工具的超大隐形 spacer）。
     static let maximumIconWidth: CGFloat = 500
-    /// 默认主屏菜单栏矩形（仅用于未传显式屏幕边界时的兜底）。
-    static let defaultMenuBarBounds = CGRect(x: 0, y: 0, width: 1440, height: 38)
 
     let provider: any MenuBarWindowListProvider
     let currentPID: pid_t
@@ -209,16 +192,17 @@ struct MenuBarItemScanner: Sendable {
         self.currentBundleIdentifier = currentBundleIdentifier
     }
 
-    /// 采集并归类当前主屏顶部菜单栏图标列表（剔除副屏镜像、透明占位窗、可见区内离屏幽灵窗及同进程重叠辅助窗）。
+    /// 采集并归类主屏顶部菜单栏图标列表（剔除副屏镜像、透明占位窗、可见区内离屏幽灵窗及同进程重叠辅助窗）。
     func scan(
         separatorFrames: MenuBarSeparatorFrames,
         rules: [String: MenuBarSection],
         isGovernanceEnabled: Bool,
         isAlwaysHiddenEnabled: Bool,
-        menuBarBounds: CGRect = MenuBarItemScanner.defaultMenuBarBounds
+        safeLayout: MenuBarSafeLayout = .defaultFallback
     ) -> [MenuBarItemSlot] {
         let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
         let excludedIDs = separatorFrames.governanceWindowIDs
+        let menuBarBounds = safeLayout.primaryMenuBarBounds
         let maxAllowedHeight = max(menuBarBounds.height + 16, 56)
 
         // 1. 按主屏顶部菜单栏带 + 透明度 + 可见性/隐藏推挤区精确过滤
@@ -244,7 +228,7 @@ struct MenuBarItemScanner: Sendable {
             let isPushedOffLeftEdge = record.frame.maxX <= menuBarBounds.minX + 1
             if isPushedOffLeftEdge {
                 // 被治理分隔符推到主屏左边界之外的图标，WindowServer 会标为 isOnScreen == false；
-                // 仅在开启治理且确实位于折叠分隔符左侧时保留，以便在治理页盘点并控制已隐藏应用。
+                // 仅在开启治理且确实位于折叠分隔符左侧时保留。
                 guard isGovernanceEnabled,
                       let hiddenMaxX = separatorFrames.hiddenSeparatorFrame?.maxX,
                       record.frame.midX < hiddenMaxX - 1 else {
@@ -257,17 +241,20 @@ struct MenuBarItemScanner: Sendable {
             return record.isOnScreen
         }
 
-        // 2. 按所属应用分组，并做同进程重叠非真实状态项去重（避免同一图标出现 #1 / #2）
+        // 2. 按所属应用分组并做同进程重叠去重；使用稳定的应用级 ruleKey（不再用易互换的 #0/#1 坐标序存规则）
         var grouped: [String: [MenuBarWindowRecord]] = [:]
         for record in candidateRecords {
-            let groupKey = Self.appGroupKey(for: record)
-            grouped[groupKey, default: []].append(record)
+            let ruleKey = MenuBarItemSlot.makeAppRuleKey(
+                bundleIdentifier: record.bundleIdentifier,
+                ownerName: record.ownerName
+            )
+            grouped[ruleKey, default: []].append(record)
         }
 
         var slots: [MenuBarItemSlot] = []
         slots.reserveCapacity(candidateRecords.count)
 
-        for (_, groupRecords) in grouped {
+        for (ruleKey, groupRecords) in grouped {
             let deduplicatedGroup = Self.deduplicateOverlappingSameProcessRecords(groupRecords)
             let sortedGroup = deduplicatedGroup.sorted { lhs, rhs in
                 if abs(lhs.frame.midX - rhs.frame.midX) > 0.5 {
@@ -277,19 +264,15 @@ struct MenuBarItemScanner: Sendable {
             }
 
             let siblingCount = sortedGroup.count
-            for (index, record) in sortedGroup.enumerated() {
-                let slotKey = MenuBarItemSlot.makeSlotKey(
-                    bundleIdentifier: record.bundleIdentifier,
-                    ownerName: record.ownerName,
-                    slotIndex: index
-                )
+            for record in sortedGroup {
                 let isSpaceGuard = Self.isSpaceGuardProcess(
                     record: record,
                     currentPID: currentPID,
                     currentBundleID: currentBundleIdentifier
                 )
                 let isSystemFixed = !isSpaceGuard && Self.isSystemFixedProcess(record: record)
-                let section = Self.classifySection(
+
+                let actualSection = Self.classifyActualSection(
                     for: record.frame,
                     separatorFrames: separatorFrames,
                     isGovernanceEnabled: isGovernanceEnabled,
@@ -297,10 +280,16 @@ struct MenuBarItemScanner: Sendable {
                     isSystemFixed: isSystemFixed,
                     isSpaceGuard: isSpaceGuard
                 )
+                let visibility = Self.classifyVisibility(
+                    record: record,
+                    safeLayout: safeLayout
+                )
 
+                let slotID = (siblingCount == 1) ? ruleKey : "\(ruleKey)#wid:\(record.windowID)"
                 slots.append(
                     MenuBarItemSlot(
-                        id: slotKey,
+                        id: slotID,
+                        ruleKey: ruleKey,
                         windowID: record.windowID,
                         ownerPID: record.ownerPID,
                         ownerName: record.ownerName,
@@ -308,18 +297,18 @@ struct MenuBarItemScanner: Sendable {
                         displayName: record.displayName,
                         bundlePath: record.bundlePath,
                         frame: record.frame,
-                        slotIndex: index,
                         siblingCount: siblingCount,
-                        currentSection: section,
+                        actualSection: actualSection,
+                        visibility: visibility,
                         isSystemFixed: isSystemFixed,
                         isSpaceGuardItem: isSpaceGuard,
-                        desiredSection: (isSystemFixed || isSpaceGuard) ? nil : rules[slotKey]
+                        desiredSection: (isSystemFixed || isSpaceGuard) ? nil : rules[ruleKey]
                     )
                 )
             }
         }
 
-        // 3. 排序：可治理项优先（按展示名升序，同应用按 slotIndex），SpaceGuard 与系统固定项排在后方
+        // 3. 排序：可治理项优先（按展示名升序，同应用按窗口 ID 稳定排序），SpaceGuard 与系统固定项排在后方
         return slots.sorted { lhs, rhs in
             if lhs.isGovernable != rhs.isGovernable {
                 return lhs.isGovernable && !rhs.isGovernable
@@ -331,11 +320,58 @@ struct MenuBarItemScanner: Sendable {
             if nameOrder != .orderedSame {
                 return nameOrder == .orderedAscending
             }
-            if lhs.slotIndex != rhs.slotIndex {
-                return lhs.slotIndex < rhs.slotIndex
-            }
             return lhs.windowID < rhs.windowID
         }
+    }
+
+    /// 根据分隔符实时位置判定「实际分区」；治理关闭或分隔符不可定位/乱序时返回 `nil`（绝不猜测）。
+    static func classifyActualSection(
+        for frame: CGRect,
+        separatorFrames: MenuBarSeparatorFrames,
+        isGovernanceEnabled: Bool,
+        isAlwaysHiddenEnabled: Bool,
+        isSystemFixed: Bool,
+        isSpaceGuard: Bool
+    ) -> MenuBarSection? {
+        if isSystemFixed || isSpaceGuard {
+            return .visible
+        }
+        guard isGovernanceEnabled else {
+            return nil
+        }
+        guard separatorFrames.isSeparatorOrderValid,
+              let hiddenMaxX = separatorFrames.hiddenSeparatorFrame?.maxX else {
+            return nil
+        }
+
+        let midX = frame.midX
+        let alwaysMaxX = isAlwaysHiddenEnabled ? separatorFrames.alwaysHiddenSeparatorFrame?.maxX : nil
+
+        if let alwaysMaxX, midX < alwaysMaxX - 1 {
+            return .alwaysHidden
+        }
+        if midX < hiddenMaxX - 1 {
+            return .hidden
+        }
+        return .visible
+    }
+
+    /// 独立判定图标当前的「真实屏幕可见性」。
+    static func classifyVisibility(
+        record: MenuBarWindowRecord,
+        safeLayout: MenuBarSafeLayout
+    ) -> MenuBarItemVisibility {
+        if record.frame.maxX <= safeLayout.primaryMenuBarBounds.minX + 1 {
+            return .pushedOffScreen
+        }
+        guard record.isOnScreen else {
+            return .unavailable
+        }
+        let center = CGPoint(x: record.frame.midX, y: record.frame.midY)
+        if safeLayout.containsSafePoint(center, horizontalInset: 1) {
+            return .onScreen
+        }
+        return .obscuredByNotchOrOverflow
     }
 
     /// 合并同一应用在完全相同或高度重合水平位置产生的叠层辅助状态窗口，仅保留真实主图标窗口。
@@ -343,7 +379,6 @@ struct MenuBarItemScanner: Sendable {
         _ records: [MenuBarWindowRecord]
     ) -> [MenuBarWindowRecord] {
         guard records.count > 1 else { return records }
-        // 优先保留可见窗口与标准尺寸窗口
         let prioritized = records.sorted { lhs, rhs in
             if lhs.isOnScreen != rhs.isOnScreen {
                 return lhs.isOnScreen && !rhs.isOnScreen
@@ -368,56 +403,6 @@ struct MenuBarItemScanner: Sendable {
             }
         }
         return kept
-    }
-
-    /// 根据分隔符 Quartz 坐标判定某图标当前所处分区。
-    ///
-    /// 在展开态和收起撑宽态下，位于某分隔符右侧的图标均满足 `midX >= separator.maxX`，
-    /// 位于其左侧的图标均满足 `midX < separator.maxX`（已先按 windowID 排除分隔符自身）。
-    static func classifySection(
-        for frame: CGRect,
-        separatorFrames: MenuBarSeparatorFrames,
-        isGovernanceEnabled: Bool,
-        isAlwaysHiddenEnabled: Bool,
-        isSystemFixed: Bool,
-        isSpaceGuard: Bool
-    ) -> MenuBarSection {
-        guard isGovernanceEnabled, !isSystemFixed, !isSpaceGuard else {
-            return .visible
-        }
-
-        let midX = frame.midX
-        let hiddenMaxX = separatorFrames.hiddenSeparatorFrame?.maxX
-        let alwaysMaxX = isAlwaysHiddenEnabled ? separatorFrames.alwaysHiddenSeparatorFrame?.maxX : nil
-
-        if let alwaysMaxX, let hiddenMaxX {
-            let effectiveAlwaysMaxX = min(alwaysMaxX, hiddenMaxX)
-            let effectiveHiddenMaxX = max(alwaysMaxX, hiddenMaxX)
-            if midX < effectiveAlwaysMaxX - 1 {
-                return .alwaysHidden
-            }
-            if midX < effectiveHiddenMaxX - 1 {
-                return .hidden
-            }
-            return .visible
-        }
-
-        if let alwaysMaxX, midX < alwaysMaxX - 1 {
-            return .alwaysHidden
-        }
-
-        if let hiddenMaxX, midX < hiddenMaxX - 1 {
-            return .hidden
-        }
-
-        return .visible
-    }
-
-    private static func appGroupKey(for record: MenuBarWindowRecord) -> String {
-        if let bundleID = record.bundleIdentifier, !bundleID.isEmpty {
-            return bundleID
-        }
-        return record.ownerName.isEmpty ? "pid:\(record.ownerPID)" : record.ownerName
     }
 
     private static func isSpaceGuardProcess(
