@@ -112,8 +112,10 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
     public let coverageIssues: [String]
     /// 供界面展示的结构化多语言覆盖提示消息列表。
     public let coverageIssueMessages: [LocalizedMessage]
-    /// 扫描阶段已观测并向用户告知的未核验 `.app` 路径集合，供清理阶段比对是否新出现未知应用包。
-    public let unverifiedAppPaths: Set<String>
+    /// 扫描阶段已观测并向用户告知的未核验 `.app` 物理身份与状态证据集合，供清理阶段比对是否新增或发生覆盖更新。
+    public let unverifiedAppEvidence: Set<UnverifiedAppEvidence>
+    /// 扫描阶段已观测的未核验 `.app` 路径集合（由 `unverifiedAppEvidence` 派生）。
+    public var unverifiedAppPaths: Set<String> { Set(unverifiedAppEvidence.map(\.path)) }
     public let scannedAt: Date
 
     public init(
@@ -123,7 +125,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         hasIncompleteAppCoverage: Bool = false,
         coverageIssues: [String] = [],
         coverageIssueMessages: [LocalizedMessage] = [],
-        unverifiedAppPaths: Set<String> = [],
+        unverifiedAppEvidence: Set<UnverifiedAppEvidence> = [],
         scannedAt: Date
     ) {
         self.groups = groups
@@ -132,7 +134,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         self.hasIncompleteAppCoverage = hasIncompleteAppCoverage
         self.coverageIssues = coverageIssues
         self.coverageIssueMessages = coverageIssueMessages
-        self.unverifiedAppPaths = unverifiedAppPaths
+        self.unverifiedAppEvidence = unverifiedAppEvidence
         self.scannedAt = scannedAt
     }
 
@@ -181,7 +183,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
             coverageIssueMessages: coverageIssueMessages,
-            unverifiedAppPaths: unverifiedAppPaths,
+            unverifiedAppEvidence: unverifiedAppEvidence,
             scannedAt: scannedAt
         )
     }
@@ -687,7 +689,7 @@ public struct LocalLeftoverScanner: Sendable {
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
             coverageIssueMessages: coverageIssueMessages,
-            unverifiedAppPaths: installedSnapshot.unverifiedSkippedPaths,
+            unverifiedAppEvidence: installedSnapshot.unverifiedSkippedEvidence,
             scannedAt: Date()
         )
     }

@@ -79,8 +79,10 @@ package struct LocalInstalledAppCatalog: Sendable {
         /// 无法验证身份的跳过项数（扣除已核实的系统入口/Finder 替身引用）。
         package var unverifiedSkippedCount: Int { max(0, skippedCount - skippedReferences.count) }
         package var hasUnverifiedSkips: Bool { unverifiedSkippedCount > 0 }
-        /// 无法核验身份的具体 `.app` 路径集合（不含已核实的 `skippedReferences`，用于清理执行前识别扫描后新出现的未知应用包）。
-        package let unverifiedSkippedPaths: Set<String>
+        /// 无法核验身份的具体 `.app` 物理身份与状态证据集合（不含已核实的 `skippedReferences`，用于执行前核对新增或同路径变更）。
+        package let unverifiedSkippedEvidence: Set<UnverifiedAppEvidence>
+        /// 无法核验身份的具体 `.app` 路径集合（由 `unverifiedSkippedEvidence` 派生）。
+        package var unverifiedSkippedPaths: Set<String> { Set(unverifiedSkippedEvidence.map(\.path)) }
         /// 非目录 `.app` 替身文件的应用名（不含 `.app` 后缀），供残留扫描器与清理复核器保守保护同名应用数据。
         package let skippedAliasNames: Set<String>
         package let rootIssues: [RootIssue]
@@ -91,7 +93,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             apps: [Entry],
             skippedCount: Int,
             skippedReferences: Set<SkippedReference> = [],
-            unverifiedSkippedPaths: Set<String> = [],
+            unverifiedSkippedEvidence: Set<UnverifiedAppEvidence> = [],
             skippedAliasNames: Set<String> = [],
             rootIssues: [RootIssue],
             scannedRoots: [String],
@@ -100,7 +102,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             self.apps = apps
             self.skippedCount = skippedCount
             self.skippedReferences = skippedReferences
-            self.unverifiedSkippedPaths = unverifiedSkippedPaths
+            self.unverifiedSkippedEvidence = unverifiedSkippedEvidence
             self.skippedAliasNames = skippedAliasNames
             self.rootIssues = rootIssues
             self.scannedRoots = scannedRoots
@@ -351,7 +353,7 @@ package struct LocalInstalledAppCatalog: Sendable {
         var seenRootIdentities = Set<FileIdentity>()
         var skippedCount = 0
         var skippedReferences = Set<SkippedReference>()
-        var unverifiedSkippedPaths = Set<String>()
+        var unverifiedSkippedEvidence = Set<UnverifiedAppEvidence>()
         var skippedAliasNames = Set<String>()
         var rootIssues: [RootIssue] = []
         var scannedRoots: [String] = []
@@ -435,7 +437,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 entries: &entries,
                                 skippedCount: &skippedCount,
                                 skippedReferences: &skippedReferences,
-                                unverifiedSkippedPaths: &unverifiedSkippedPaths,
+                                unverifiedSkippedEvidence: &unverifiedSkippedEvidence,
                                 skippedAliasNames: &skippedAliasNames
                             )
                         }
@@ -495,7 +497,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 entries: &entries,
                                 skippedCount: &skippedCount,
                                 skippedReferences: &skippedReferences,
-                                unverifiedSkippedPaths: &unverifiedSkippedPaths,
+                                unverifiedSkippedEvidence: &unverifiedSkippedEvidence,
                                 skippedAliasNames: &skippedAliasNames
                             )
                         }
@@ -519,7 +521,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                 apps: entries,
                 skippedCount: skippedCount,
                 skippedReferences: skippedReferences,
-                unverifiedSkippedPaths: unverifiedSkippedPaths,
+                unverifiedSkippedEvidence: unverifiedSkippedEvidence,
                 skippedAliasNames: skippedAliasNames,
                 rootIssues: rootIssues,
                 scannedRoots: scannedRoots,
@@ -623,14 +625,17 @@ package struct LocalInstalledAppCatalog: Sendable {
         entries: inout [Entry],
         skippedCount: inout Int,
         skippedReferences: inout Set<SkippedReference>,
-        unverifiedSkippedPaths: inout Set<String>,
+        unverifiedSkippedEvidence: inout Set<UnverifiedAppEvidence>,
         skippedAliasNames: inout Set<String>
     ) {
         let appPath = parentPath + "/" + name
         var initial = stat()
         guard fstatat(parentFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
+            let err = errno
             skippedCount += 1
-            unverifiedSkippedPaths.insert(appPath)
+            unverifiedSkippedEvidence.insert(
+                UnverifiedAppEvidence(path: appPath, reason: .statFailed(errnoCode: err))
+            )
             return
         }
         guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
@@ -644,7 +649,15 @@ package struct LocalInstalledAppCatalog: Sendable {
                                                       root: rootPath, name: name, initial: initial) {
                 skippedReferences.insert(reference)
             } else {
-                unverifiedSkippedPaths.insert(appPath)
+                unverifiedSkippedEvidence.insert(
+                    Self.captureUnverifiedEvidence(
+                        parentFD: parentFD,
+                        name: name,
+                        appPath: appPath,
+                        initial: initial,
+                        reason: .nonDirectoryOrDataless
+                    )
+                )
             }
             return
         }
@@ -665,11 +678,27 @@ package struct LocalInstalledAppCatalog: Sendable {
                 return
             }
             skippedCount += 1
-            unverifiedSkippedPaths.insert(appPath)
+            unverifiedSkippedEvidence.insert(
+                Self.captureUnverifiedEvidence(
+                    parentFD: parentFD,
+                    name: name,
+                    appPath: appPath,
+                    initial: initial,
+                    reason: Self.unverifiedReason(for: error)
+                )
+            )
             return
         } catch {
             skippedCount += 1
-            unverifiedSkippedPaths.insert(appPath)
+            unverifiedSkippedEvidence.insert(
+                Self.captureUnverifiedEvidence(
+                    parentFD: parentFD,
+                    name: name,
+                    appPath: appPath,
+                    initial: initial,
+                    reason: .bundleUnknownError
+                )
+            )
             return
         }
         // 核对 fstatat 观察到的目录身份与句柄绑定读取结果完全一致，防替换竞态。
@@ -677,7 +706,9 @@ package struct LocalInstalledAppCatalog: Sendable {
               observed.installation.volumeID == entryIdentity.volumeID,
               observed.installation.fileID == entryIdentity.fileID else {
             skippedCount += 1
-            unverifiedSkippedPaths.insert(appPath)
+            unverifiedSkippedEvidence.insert(
+                UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            )
             return
         }
 
@@ -689,6 +720,111 @@ package struct LocalInstalledAppCatalog: Sendable {
                 info: observed.info,
                 installation: observed.installation
             )
+        )
+    }
+
+    private static func statStamp(from info: stat) -> UnverifiedAppEvidence.StatStamp? {
+        guard info.st_dev != 0, info.st_ino != 0 else { return nil }
+        return UnverifiedAppEvidence.StatStamp(
+            identity: FileIdentity(
+                volumeID: UInt64(UInt32(bitPattern: info.st_dev)),
+                fileID: UInt64(info.st_ino)
+            ),
+            mode: UInt16(info.st_mode),
+            flags: info.st_flags,
+            size: info.st_size,
+            ctimeSeconds: info.st_ctimespec.tv_sec,
+            ctimeNanoseconds: info.st_ctimespec.tv_nsec,
+            mtimeSeconds: info.st_mtimespec.tv_sec,
+            mtimeNanoseconds: info.st_mtimespec.tv_nsec
+        )
+    }
+
+    private static func unverifiedReason(for error: SpaceGuardError) -> UnverifiedAppEvidence.Reason {
+        switch error {
+        case .permissionDenied:
+            return .bundlePermissionDenied
+        case .invalidPath:
+            return .bundleInvalidStructure
+        case let .systemCallFailed(operation, _, errnoCode):
+            return .bundleSystemError(operation: operation, errnoCode: errnoCode)
+        default:
+            return .bundleUnknownError
+        }
+    }
+
+    /// 采集未核验 `.app` 的有界物理身份与子入口变更戳（严格 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`，不实体化云文件、不递归）。
+    private static func captureUnverifiedEvidence(
+        parentFD: Int32,
+        name: String,
+        appPath: String,
+        initial: stat,
+        reason: UnverifiedAppEvidence.Reason
+    ) -> UnverifiedAppEvidence {
+        guard let entryStamp = Self.statStamp(from: initial) else {
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+        }
+        var contentsStamp: UnverifiedAppEvidence.StatStamp?
+        var infoPlistStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperStamp: UnverifiedAppEvidence.StatStamp?
+
+        if let dirIdentity = Self.directDirectoryIdentity(initial) {
+            let appFD = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if appFD >= 0 {
+                defer { _ = Darwin.close(appFD) }
+                var openedStat = stat()
+                guard Darwin.fstat(appFD, &openedStat) == 0,
+                      Self.directDirectoryIdentity(openedStat) == dirIdentity,
+                      Self.statStamp(from: openedStat) == entryStamp else {
+                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                }
+
+                var childStat = stat()
+                if fstatat(appFD, "Contents", &childStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                    contentsStamp = Self.statStamp(from: childStat)
+                    if let contentsIdentity = Self.directDirectoryIdentity(childStat) {
+                        let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        if contentsFD >= 0 {
+                            defer { _ = Darwin.close(contentsFD) }
+                            var verifiedContents = stat()
+                            if Darwin.fstat(contentsFD, &verifiedContents) == 0,
+                               Self.directDirectoryIdentity(verifiedContents) == contentsIdentity {
+                                var plistStat = stat()
+                                if fstatat(contentsFD, "Info.plist", &plistStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                    infoPlistStamp = Self.statStamp(from: plistStat)
+                                }
+                            } else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                            }
+                        } else if errno != EACCES && errno != EPERM {
+                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                        }
+                    }
+                }
+
+                var rawWrapperStat = stat()
+                if fstatat(appFD, "Wrapper", &rawWrapperStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                    wrapperStamp = Self.statStamp(from: rawWrapperStat)
+                }
+            } else if errno != EACCES && errno != EPERM {
+                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            }
+        }
+
+        // 复核入口在采集期间未被并发替换或改写。
+        var finalStat = stat()
+        guard fstatat(parentFD, name, &finalStat, AT_SYMLINK_NOFOLLOW) == 0,
+              Self.statStamp(from: finalStat) == entryStamp else {
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+        }
+
+        return UnverifiedAppEvidence(
+            path: appPath,
+            reason: reason,
+            entryStamp: entryStamp,
+            contentsStamp: contentsStamp,
+            infoPlistStamp: infoPlistStamp,
+            wrapperStamp: wrapperStamp
         )
     }
 

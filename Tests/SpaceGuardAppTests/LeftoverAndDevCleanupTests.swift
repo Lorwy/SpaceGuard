@@ -346,7 +346,7 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         let (sameNameBrokenDir, sameNameBrokenItem) = try makeCacheItem(name: "KnownBroken", group: "knownbroken")
         let (aliasProtectedDir, aliasProtectedItem) = try makeCacheItem(name: "RebornTool", group: "reborntool")
 
-        // 先执行一次扫描，获取扫描期已确认的未核验路径集合
+        // 先执行一次扫描，获取扫描期已确认的未核验物理身份与状态证据集合
         let scanner = LocalLeftoverScanner(
             homeDirectory: homeURL,
             applicationRoots: [appsRoot],
@@ -354,6 +354,8 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         )
         let scanResult = scanner.scan(includeSizes: false)
         XCTAssertEqual(scanResult.unverifiedAppPaths, [knownBrokenApp.path])
+        XCTAssertEqual(scanResult.unverifiedAppEvidence.count, 1)
+        XCTAssertTrue(scanResult.unverifiedAppEvidence.allSatisfy(\.hasVerifiableIdentity))
 
         let cleaner = LocalLeftoverCleaner(
             denylist: HardcodedDenylist(homeDirectory: homeURL.path),
@@ -363,18 +365,18 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
             }
         )
 
-        // 1a. 已确认旧未核验应用包不锁死无关孤儿清理
+        // 1a. 身份与状态完全未变的旧未核验应用包不锁死无关孤儿清理
         let okReport = cleaner.remove(
             items: [unrelatedItem1],
-            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+            acknowledgedUnverifiedEvidence: scanResult.unverifiedAppEvidence
         )
         XCTAssertEqual(okReport.movedCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: unrelatedDir1.path))
 
-        // 1b. 但即使路径已确认，同名残留仍须被保护拦截
+        // 1b. 但即使证据已确认，同名残留仍须被保护拦截
         let sameNameReport = cleaner.remove(
             items: [sameNameBrokenItem],
-            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+            acknowledgedUnverifiedEvidence: scanResult.unverifiedAppEvidence
         )
         XCTAssertEqual(sameNameReport.movedCount, 0)
         XCTAssertEqual(sameNameReport.results.first?.message.key, "leftovers.error.app_now_active")
@@ -385,14 +387,14 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         try FileManager.default.createDirectory(at: postScanBrokenApp, withIntermediateDirectories: true)
         let blockedNewUnverifiedReport = cleaner.remove(
             items: [unrelatedItem2],
-            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+            acknowledgedUnverifiedEvidence: scanResult.unverifiedAppEvidence
         )
         XCTAssertEqual(blockedNewUnverifiedReport.movedCount, 0)
         XCTAssertEqual(blockedNewUnverifiedReport.results.first?.message.key, "leftovers.error.new_unverified_app")
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
         try FileManager.default.removeItem(at: postScanBrokenApp)
 
-        // 3. 扫描后出现一个合法 Finder 应用替身（fapaMACS + kIsAlias，进入 verified SkippedReference 而非 unverifiedSkippedPaths）：
+        // 3. 扫描后出现一个合法 Finder 应用替身（fapaMACS + kIsAlias，进入 verified SkippedReference 而非 unverifiedSkippedEvidence）：
         //    - 不锁死无关孤儿（unrelatedItem3 仍可清理）
         //    - 精准拦下同名残留（aliasProtectedItem 必须被 app_now_active 拦截）
         let finderAliasURL = appsRoot.appendingPathComponent("RebornTool.app")
@@ -410,7 +412,7 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
 
         let aliasReport = cleaner.remove(
             items: [aliasProtectedItem, unrelatedItem3],
-            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+            acknowledgedUnverifiedEvidence: scanResult.unverifiedAppEvidence
         )
         XCTAssertEqual(aliasReport.movedCount, 1)
         XCTAssertEqual(aliasReport.failedCount, 1)
@@ -418,6 +420,74 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: aliasProtectedDir.path))
         XCTAssertTrue(aliasReport.results[1].succeeded)
         XCTAssertFalse(FileManager.default.fileExists(atPath: unrelatedDir3.path))
+
+        // 4. 覆盖安装导致同路径旧未核验 `.app` 更换 inode（即便失败原因仍相同）-> 绝不能沿用原确认
+        try FileManager.default.removeItem(at: knownBrokenApp)
+        try FileManager.default.createDirectory(at: knownBrokenApp, withIntermediateDirectories: true)
+        let overwriteReport = cleaner.remove(
+            items: [unrelatedItem2],
+            acknowledgedUnverifiedEvidence: scanResult.unverifiedAppEvidence
+        )
+        XCTAssertEqual(overwriteReport.movedCount, 0)
+        XCTAssertEqual(overwriteReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
+
+        // 5. 重新扫描确认新身份后，若在同目录原地写入损坏 Contents/Info.plist（外层 inode 不变但状态与失败原因变化）-> 必须拦截
+        let rescanAfterOverwrite = scanner.scan(includeSizes: false)
+        XCTAssertEqual(rescanAfterOverwrite.unverifiedAppEvidence.count, 1)
+        let contentsDir = knownBrokenApp.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+        let plistURL = contentsDir.appendingPathComponent("Info.plist")
+        try Data("not-a-valid-plist".utf8).write(to: plistURL)
+
+        let inPlaceAddReport = cleaner.remove(
+            items: [unrelatedItem2],
+            acknowledgedUnverifiedEvidence: rescanAfterOverwrite.unverifiedAppEvidence
+        )
+        XCTAssertEqual(inPlaceAddReport.movedCount, 0)
+        XCTAssertEqual(inPlaceAddReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
+
+        // 6. 再次重扫确认后，原地改写 Contents/Info.plist（外层 .app 与 Contents inode 均不变，仅 Info.plist 体积/时间戳变更）-> 仍须拦截
+        let rescanAfterPlist = scanner.scan(includeSizes: false)
+        XCTAssertEqual(rescanAfterPlist.unverifiedAppEvidence.count, 1)
+        XCTAssertNotNil(rescanAfterPlist.unverifiedAppEvidence.first?.infoPlistStamp)
+        let handle = try FileHandle(forWritingTo: plistURL)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("updated-corrupted-plist-payload-longer".utf8))
+        try handle.close()
+
+        let inPlacePlistUpdateReport = cleaner.remove(
+            items: [unrelatedItem2],
+            acknowledgedUnverifiedEvidence: rescanAfterPlist.unverifiedAppEvidence
+        )
+        XCTAssertEqual(inPlacePlistUpdateReport.movedCount, 0)
+        XCTAssertEqual(inPlacePlistUpdateReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
+
+        // 7. 证据不可取得（statFailed 或 identityMismatch）时，即便传入相同记录也绝不允许沿用确认
+        let unverifiable = UnverifiedAppEvidence(
+            path: knownBrokenApp.path,
+            reason: .statFailed(errnoCode: EACCES)
+        )
+        XCTAssertFalse(unverifiable.hasVerifiableIdentity)
+        let unverifiableCleaner = LocalLeftoverCleaner(
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: mockTrash),
+            liveAppPresenceProvider: {
+                LiveAppPresenceSnapshot(
+                    activeBundleIDs: [],
+                    unverifiedSkippedEvidence: [unverifiable]
+                )
+            }
+        )
+        let unverifiableReport = unverifiableCleaner.remove(
+            items: [unrelatedItem2],
+            acknowledgedUnverifiedEvidence: [unverifiable]
+        )
+        XCTAssertEqual(unverifiableReport.movedCount, 0)
+        XCTAssertEqual(unverifiableReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
     }
 
     /// P1-7 回归测试：子进程持续输出超过 256 KiB（远超管道 64 KB 缓冲区）时并发排空不死锁；超长阻塞按超时终止。

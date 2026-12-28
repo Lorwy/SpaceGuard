@@ -34,25 +34,25 @@ struct LeftoverRemovalReport: Sendable, Equatable {
 }
 
 /// 清理残留前对本机已安装应用与运行中进程的实时核验快照：
-/// - 区分「根目录级不可读/截断（`hasIncompleteCoverage` 硬阻断）」与「个别未核验应用包（`unverifiedSkippedPaths`）」；
-/// - 完整携带已安装/运行应用 Bundle ID、应用名及替身名（`activeAppNames`），供逐目标复核拦截扫描后新增的同名替身或未知应用包。
+/// - 区分「根目录级不可读/截断（`hasIncompleteCoverage` 硬阻断）」与「个别未核验应用包身份证据（`unverifiedSkippedEvidence`）」；
+/// - 完整携带已安装/运行应用 Bundle ID、应用名及替身名（`activeAppNames`），供逐目标复核拦截新增或同路径变更的未知应用包及同名替身。
 struct LiveAppPresenceSnapshot: Sendable, Equatable {
     let activeBundleIDs: Set<String>
     let activeAppNames: Set<String>
-    let unverifiedSkippedPaths: Set<String>
+    let unverifiedSkippedEvidence: Set<UnverifiedAppEvidence>
     let hasIncompleteCoverage: Bool
     let coverageIssues: [String]
 
     init(
         activeBundleIDs: Set<String>,
         activeAppNames: Set<String> = [],
-        unverifiedSkippedPaths: Set<String> = [],
+        unverifiedSkippedEvidence: Set<UnverifiedAppEvidence> = [],
         hasIncompleteCoverage: Bool = false,
         coverageIssues: [String] = []
     ) {
         self.activeBundleIDs = Set(activeBundleIDs.map { $0.lowercased() })
         self.activeAppNames = Set(activeAppNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { $0.count >= 2 })
-        self.unverifiedSkippedPaths = unverifiedSkippedPaths
+        self.unverifiedSkippedEvidence = unverifiedSkippedEvidence
         self.hasIncompleteCoverage = hasIncompleteCoverage
         self.coverageIssues = coverageIssues
     }
@@ -114,7 +114,7 @@ struct LocalLeftoverCleaner: Sendable {
         return LiveAppPresenceSnapshot(
             activeBundleIDs: active,
             activeAppNames: activeNames,
-            unverifiedSkippedPaths: snapshot.unverifiedSkippedPaths,
+            unverifiedSkippedEvidence: snapshot.unverifiedSkippedEvidence,
             hasIncompleteCoverage: !issues.isEmpty,
             coverageIssues: issues
         )
@@ -134,14 +134,14 @@ struct LocalLeftoverCleaner: Sendable {
 
     func remove(
         items: [LocalLeftoverItem],
-        acknowledgedUnverifiedPaths: Set<String> = []
+        acknowledgedUnverifiedEvidence: Set<UnverifiedAppEvidence> = []
     ) -> LeftoverRemovalReport {
         var outcomes: [LeftoverRemovalOutcome] = []
         outcomes.reserveCapacity(items.count)
 
         for item in items {
             if Task.isCancelled { break }
-            // 逐目标实时复核：根目录完整性 + 扫描后新出现未核验应用包 + 复活/运行应用及同名替身
+            // 逐目标实时复核：根目录完整性 + 未核验应用包物理身份/状态变化 + 复活/运行应用及同名替身
             let presence = liveAppPresenceProvider()
             if presence.hasIncompleteCoverage {
                 outcomes.append(LeftoverRemovalOutcome(
@@ -158,8 +158,12 @@ struct LocalLeftoverCleaner: Sendable {
                 continue
             }
 
-            let newUnverifiedPaths = presence.unverifiedSkippedPaths.subtracting(acknowledgedUnverifiedPaths)
-            if !newUnverifiedPaths.isEmpty {
+            // 仅当未核验项具备可核实身份证据且与扫描期已确认证据完全一致时才允许放行无关孤儿；
+            // 证据不可取得、新增路径或同路径覆盖安装/更新导致身份或失败原因变更时一律暂停并要求重新扫描。
+            let unacknowledgedEvidence = presence.unverifiedSkippedEvidence.filter { evidence in
+                !evidence.hasVerifiableIdentity || !acknowledgedUnverifiedEvidence.contains(evidence)
+            }
+            if !unacknowledgedEvidence.isEmpty {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id,
                     path: item.path,
@@ -168,7 +172,7 @@ struct LocalLeftoverCleaner: Sendable {
                     succeeded: false,
                     message: LocalizedMessage(
                         key: "leftovers.error.new_unverified_app",
-                        fallback: "扫描后应用安装目录出现新的未核验应用包，已暂停清理，请重新扫描确认"
+                        fallback: "扫描后应用安装目录出现新增或已变更的未核验应用包，已暂停清理，请重新扫描确认"
                     )
                 ))
                 continue
@@ -506,11 +510,11 @@ final class AppLeftoverCleanupController {
         isCalculatingSizes = false
         phase = .cleaning
         let cleaner = self.cleaner
-        let acknowledgedUnverified = scanResult?.unverifiedAppPaths ?? []
+        let acknowledgedUnverified = scanResult?.unverifiedAppEvidence ?? []
 
         scanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                cleaner.remove(items: itemsToClean, acknowledgedUnverifiedPaths: acknowledgedUnverified)
+                cleaner.remove(items: itemsToClean, acknowledgedUnverifiedEvidence: acknowledgedUnverified)
             }
             let result = await withTaskCancellationHandler {
                 await worker.value
@@ -540,7 +544,7 @@ final class AppLeftoverCleanupController {
                     hasIncompleteAppCoverage: current.hasIncompleteAppCoverage,
                     coverageIssues: current.coverageIssues,
                     coverageIssueMessages: current.coverageIssueMessages,
-                    unverifiedAppPaths: current.unverifiedAppPaths,
+                    unverifiedAppEvidence: current.unverifiedAppEvidence,
                     scannedAt: current.scannedAt
                 )
             }
