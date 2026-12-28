@@ -1,12 +1,13 @@
 import Foundation
 import SpaceGuardCore
 
-/// Git Worktree 智能推荐判定引擎（纯函数，无 I/O，便于精确单测验证全部边界条件）。
+/// Git Worktree 智能推荐判定引擎（纯函数，无 I/O，便于精确单测验证全部安全与负向边界）。
 ///
 /// 核心铁律：
-/// 1. 失效元数据（目录已缺失且未锁定）默认勾选；
-/// 2. 绑定远端的仓库必须联网实锤 PR/MR `MERGED` 且 `HEAD` 与 PR/MR SHA 一致（防分支复用与合入后追加提交）；
-/// 3. 绑定远端但无法联网核验、PR/MR 处于 `OPEN` / `CLOSED`、有未提交修改、有独有未合入提交、活跃进程/锁定，一律绝不默认勾选。
+/// 1. 授权目录范围外、双向注册未闭合、含嵌套 Git 仓库/Worktree、路径不可核实（离线卷/无权限）、锁定或活跃占用，一律只读（`.protectedActive`），禁止整树清理；
+/// 2. 已确认缺失目录（`.confirmedMissing`）仍需校验 HEAD 确实无未合入独有提交，保护 detached 独有提交与 reflog；
+/// 3. 必须显式确认已合入（`.mergedByChangeRequest` 或 `.mergedLocally`）+ 工作区干净 + 无非缓存被忽略本地文件 + 提交计数已核实，才进入 `.recommendedClean`；
+/// 4. 绑定远端但无法联网核验（含分页截断）、PR/MR `OPEN`/`CLOSED` 未合入、合入后存在新提交（SHA 不一致）、提交计数未知，一律绝不默认勾选。
 public enum WorktreeRecommendationEngine {
     static func evaluate(
         record: GitWorktreeScanner.DiscoveredWorktreeRecord,
@@ -18,63 +19,12 @@ public enum WorktreeRecommendationEngine {
         now: Date,
         allocatedBytes: Int64?,
         buildArtifactBytes: Int64?,
-        topBuildArtifactNames: [String]
+        topBuildArtifactNames: [String],
+        isFootprintComplete: Bool
     ) -> GitWorktreeItem {
         let itemID = "\(record.mainRepoPath)::\(record.adminName)"
 
-        // 1. 最高优先级：Denylist 保护
-        if !record.isPrunable && denylist.isBlocked(path: record.worktreePath, isDirectory: true) {
-            return makeItem(
-                id: itemID,
-                record: record,
-                repoMeta: repoMeta,
-                local: local,
-                remoteVerification: remoteVerification,
-                mergeStatus: .unmerged,
-                recommendation: .protectedActive,
-                reasons: [.denylistProtected],
-                allocatedBytes: allocatedBytes,
-                buildArtifactBytes: buildArtifactBytes,
-                topBuildArtifactNames: topBuildArtifactNames,
-                idleThresholdDays: idleThresholdDays
-            )
-        }
-
-        // 2. 失效元数据（目录已不存在，仅清主仓 `.git/worktrees/<id>`）
-        if record.isPrunable {
-            if record.isLocked {
-                return makeItem(
-                    id: itemID,
-                    record: record,
-                    repoMeta: repoMeta,
-                    local: local,
-                    remoteVerification: .notApplicable,
-                    mergeStatus: .mergedLocally,
-                    recommendation: .protectedActive,
-                    reasons: [.locked(record.lockReason)],
-                    allocatedBytes: 0,
-                    buildArtifactBytes: 0,
-                    topBuildArtifactNames: [],
-                    idleThresholdDays: idleThresholdDays
-                )
-            }
-            return makeItem(
-                id: itemID,
-                record: record,
-                repoMeta: repoMeta,
-                local: local,
-                remoteVerification: .notApplicable,
-                mergeStatus: .mergedLocally,
-                recommendation: .recommendedClean,
-                reasons: [],
-                allocatedBytes: 0,
-                buildArtifactBytes: 0,
-                topBuildArtifactNames: [],
-                idleThresholdDays: idleThresholdDays
-            )
-        }
-
-        // 3. 计算综合合入状态（含 SHA 一致性校验，防同名分支复用与合入后追加提交）
+        // 1. 先计算综合合入状态（无论是否受保护，都保留真实合入状态供只读展示）
         let mergeStatus = resolveMergeStatus(
             hasRemote: repoMeta.remoteDescriptor != nil,
             headSHA: local.headSHA,
@@ -82,8 +32,23 @@ public enum WorktreeRecommendationEngine {
             remoteVerification: remoteVerification
         )
 
-        // 4. 活跃与锁定保护（不可选删）
+        // 2. 收集全部硬保护原因（命中任意一条即归为 .protectedActive，只读不可勾选整树清理）
         var protectionReasons: [GitWorktreeBlockReason] = []
+        if !record.isWithinAuthorizedRoots {
+            protectionReasons.append(.outsideAuthorizedRoots)
+        }
+        if record.pathExistenceState == .exists && denylist.isBlocked(path: record.worktreePath, isDirectory: true) {
+            protectionReasons.append(.denylistProtected)
+        }
+        if case let .unverifiable(reason) = record.pathExistenceState {
+            protectionReasons.append(.pathUnverifiable(reason))
+        }
+        if record.pathExistenceState == .exists && !record.isBidirectionalLinkVerified {
+            protectionReasons.append(.unverifiedBidirectionalLink)
+        }
+        if record.containsNestedGitRepos {
+            protectionReasons.append(.containsNestedGitRepos)
+        }
         if record.isLocked {
             protectionReasons.append(.locked(record.lockReason))
         }
@@ -93,6 +58,7 @@ public enum WorktreeRecommendationEngine {
         if local.isRecentlyActive {
             protectionReasons.append(.recentlyActive)
         }
+
         if !protectionReasons.isEmpty {
             return makeItem(
                 id: itemID,
@@ -106,11 +72,39 @@ public enum WorktreeRecommendationEngine {
                 allocatedBytes: allocatedBytes,
                 buildArtifactBytes: buildArtifactBytes,
                 topBuildArtifactNames: topBuildArtifactNames,
+                isFootprintComplete: isFootprintComplete,
                 idleThresholdDays: idleThresholdDays
             )
         }
 
-        // 5. 收集全部阻断默认勾选的原因
+        // 3. 已确认缺失目录（.confirmedMissing）：必须核实 HEAD 不存在未合入独有提交才允许默认推荐
+        if record.pathExistenceState == .confirmedMissing {
+            var missingReasons: [GitWorktreeBlockReason] = []
+            if !local.commitStatus.commitStatusVerified {
+                missingReasons.append(.commitStatusUnknown)
+            } else if !local.commitStatus.isAncestorOfBase || (local.commitStatus.uniqueAheadCount ?? 1) > 0 {
+                missingReasons.append(.missingWithUnmergedHead)
+            }
+
+            let rec: GitWorktreeRecommendation = missingReasons.isEmpty ? .recommendedClean : .highRiskDirty
+            return makeItem(
+                id: itemID,
+                record: record,
+                repoMeta: repoMeta,
+                local: local,
+                remoteVerification: remoteVerification,
+                mergeStatus: mergeStatus,
+                recommendation: rec,
+                reasons: missingReasons,
+                allocatedBytes: 0,
+                buildArtifactBytes: 0,
+                topBuildArtifactNames: [],
+                isFootprintComplete: true,
+                idleThresholdDays: idleThresholdDays
+            )
+        }
+
+        // 4. 常规存在目录：收集全部阻断默认勾选的原因
         var reasons: [GitWorktreeBlockReason] = []
         if local.workingTree.statusCheckFailed {
             reasons.append(.statusCheckFailed)
@@ -118,9 +112,26 @@ public enum WorktreeRecommendationEngine {
             reasons.append(.uncommittedChanges(local.workingTree.totalDirtyCount))
         }
 
+        if local.workingTree.hasNonRebuildableIgnoredFiles {
+            reasons.append(
+                .ignoredNonCacheFiles(
+                    count: local.workingTree.ignoredNonCacheCount,
+                    samples: local.workingTree.ignoredNonCacheSamples
+                )
+            )
+        }
+
+        if !local.commitStatus.commitStatusVerified {
+            reasons.append(.commitStatusUnknown)
+        }
+
         switch mergeStatus {
         case .mergedByChangeRequest, .mergedLocally:
             break
+        case .unknownCommitStatus:
+            if !reasons.contains(.commitStatusUnknown) {
+                reasons.append(.commitStatusUnknown)
+            }
         case .mergedWithNewCommits:
             reasons.append(.mergedWithNewCommits)
         case .openChangeRequest:
@@ -130,8 +141,8 @@ public enum WorktreeRecommendationEngine {
         case let .unverifiedRemote(reason):
             reasons.append(.remoteUnverified(reason))
         case .unmerged:
-            if local.commitStatus.uniqueAheadCount > 0 {
-                reasons.append(.unmergedUniqueCommits(local.commitStatus.uniqueAheadCount))
+            if let ahead = local.commitStatus.uniqueAheadCount, ahead > 0 {
+                reasons.append(.unmergedUniqueCommits(ahead))
             }
         }
 
@@ -142,14 +153,20 @@ public enum WorktreeRecommendationEngine {
             idleDays = nil
         }
 
-        // 6. 最终分级
+        // 5. 最终推荐分级：显式要求 mergeStatus.isConfirmedMerged（绝不因 reasons 为空误放行未合入项）
         let recommendation: GitWorktreeRecommendation
-        if local.workingTree.isClean && reasons.isEmpty {
+        if mergeStatus.isConfirmedMerged
+            && local.workingTree.isClean
+            && !local.workingTree.hasNonRebuildableIgnoredFiles
+            && local.commitStatus.commitStatusVerified
+            && reasons.isEmpty {
             recommendation = .recommendedClean
         } else if !local.workingTree.isClean
                     || local.workingTree.statusCheckFailed
+                    || !local.commitStatus.commitStatusVerified
                     || mergeStatus == .mergedWithNewCommits
-                    || (mergeStatus == .unmerged && local.commitStatus.uniqueAheadCount > 0) {
+                    || mergeStatus == .unknownCommitStatus
+                    || (mergeStatus == .unmerged && (local.commitStatus.uniqueAheadCount ?? 1) > 0) {
             recommendation = .highRiskDirty
         } else if let days = idleDays, days >= idleThresholdDays {
             if case .unmerged = mergeStatus {
@@ -172,6 +189,7 @@ public enum WorktreeRecommendationEngine {
             allocatedBytes: allocatedBytes,
             buildArtifactBytes: buildArtifactBytes,
             topBuildArtifactNames: topBuildArtifactNames,
+            isFootprintComplete: isFootprintComplete,
             idleThresholdDays: idleThresholdDays
         )
     }
@@ -183,21 +201,33 @@ public enum WorktreeRecommendationEngine {
         commitStatus: GitCommitStatus,
         remoteVerification: RemoteVerificationStatus
     ) -> GitWorktreeMergeStatus {
+        guard commitStatus.commitStatusVerified else {
+            // 若远端已明确不可用，优先保留 unverifiedRemote 提示，否则显式标记 unknownCommitStatus
+            if hasRemote, case let .unavailable(reason) = remoteVerification {
+                return .unverifiedRemote(reason)
+            }
+            return .unknownCommitStatus
+        }
+
         guard hasRemote else {
-            return commitStatus.isAncestorOfBase ? .mergedLocally : .unmerged
+            return (commitStatus.isAncestorOfBase && commitStatus.uniqueAheadCount == 0)
+                ? .mergedLocally
+                : .unmerged
         }
 
         switch remoteVerification {
         case .notApplicable:
-            return commitStatus.isAncestorOfBase ? .mergedLocally : .unmerged
+            return (commitStatus.isAncestorOfBase && commitStatus.uniqueAheadCount == 0)
+                ? .mergedLocally
+                : .unmerged
 
         case let .unavailable(reason):
-            // 严控口径：绑定远端但无法联网核验时，绝不默认放行
+            // 严控口径：绑定远端但无法联网核验（含分页截断）时，绝不默认放行
             return .unverifiedRemote(reason)
 
         case let .verified(changeRequest):
             guard let cr = changeRequest else {
-                // 已成功联网但该分支/Detached HEAD 无关联 PR/MR：若已合入主分支且无独有提交，视为已合入
+                // 已完整联网检索且无关联 PR/MR：仅当提交计数核实为 0 且已为默认主分支祖先时，归为本地已合入
                 if commitStatus.isAncestorOfBase && commitStatus.uniqueAheadCount == 0 {
                     return .mergedLocally
                 }
@@ -230,7 +260,7 @@ public enum WorktreeRecommendationEngine {
         commitStatus: GitCommitStatus,
         changeRequest: ChangeRequestInfo
     ) -> Bool {
-        if commitStatus.isAncestorOfBase {
+        if commitStatus.isAncestorOfBase && commitStatus.uniqueAheadCount == 0 {
             return true
         }
         guard let local = localHeadSHA?.lowercased(), !local.isEmpty else {
@@ -259,18 +289,28 @@ public enum WorktreeRecommendationEngine {
         allocatedBytes: Int64?,
         buildArtifactBytes: Int64?,
         topBuildArtifactNames: [String],
+        isFootprintComplete: Bool,
         idleThresholdDays: Int
     ) -> GitWorktreeItem {
         GitWorktreeItem(
             id: id,
             worktreeAdminName: record.adminName,
+            adminDirPath: record.adminDirPath,
+            adminDirIdentity: record.adminDirIdentity,
             mainRepoPath: record.mainRepoPath,
+            mainGitDirPath: record.mainGitDirPath,
+            mainGitDirIdentity: record.mainGitDirIdentity,
             mainRepoName: repoMeta.repoName,
             path: record.worktreePath,
+            authorizedRootPath: record.authorizedRootPath,
+            isWithinAuthorizedRoots: record.isWithinAuthorizedRoots,
+            dotGitPointerIdentity: record.dotGitPointerIdentity,
+            isBidirectionalLinkVerified: record.isBidirectionalLinkVerified,
+            containsNestedGitRepos: record.containsNestedGitRepos,
+            pathExistenceState: record.pathExistenceState,
             branchName: local.branchName,
             headSHA: local.headSHA,
             isDetachedHead: local.isDetachedHead,
-            isPrunable: record.isPrunable,
             isLocked: record.isLocked,
             lockReason: record.lockReason,
             activeProcessName: local.activeProcessName,
@@ -287,6 +327,7 @@ public enum WorktreeRecommendationEngine {
             allocatedBytes: allocatedBytes,
             buildArtifactBytes: buildArtifactBytes,
             topBuildArtifactNames: topBuildArtifactNames,
+            isFootprintComplete: isFootprintComplete,
             idleThresholdDays: idleThresholdDays
         )
     }

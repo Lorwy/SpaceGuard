@@ -3,16 +3,17 @@ import Foundation
 import SpaceGuardCore
 import SpaceGuardUninstaller
 
-/// Git Worktree 安全清理执行器：
-/// 1. 绝不硬删，所有真实目录先经 `SafeTrashPathVerifier` + `HardcodedDenylist` + 实时 Git TOCTOU 复核后移入系统废纸篓；
-/// 2. 移入废纸篓成功后对所属主仓库执行 `git worktree prune` 清除 `.git/worktrees/<id>` 元数据；
-/// 3. 可选清理对应已合入本地分支（常规合入 `branch -d`，已联网实锤 Squash 合入且经用户确认后允许 `branch -D`）；
-/// 4. 远端分支删除完全独立于批量清理，默认绝不动。
+/// Git Worktree 安全清理执行器（Fail-Closed 契约）：
+/// 1. 强依赖本机真实 `git`，缺失或任一前置复核失败一律中止跳过；
+/// 2. 清理前重新闭合校验：授权目录范围、双向 `.git`/`commondir` 归属、`adminDirIdentity`/`mainGitDirIdentity`/`dotGitPointerIdentity`、无嵌套 `.git`、无锁与无活跃进程、实时 `HEAD`/分支 ref 与完整 `status --ignored=matching`（TOCTOU 防篡改）；
+/// 3. 绝不执行全仓 `git worktree prune`（防止误清其他未选注册）：先将工作区目录移入系统废纸篓，再将确切 `.git/worktrees/<adminName>` 单条元数据目录安全移入废纸篓，确保零波及且双方均保留于废纸篓；
+/// 4. 可选清理对应已合入本地分支严格使用 Git 原子 CAS `update-ref -d refs/heads/<branch> <expectedHeadSHA>`；
+/// 5. 首版彻底禁用远端分支删除，并提供「仅清理可重建构建缓存」安全独立通道。
 struct GitWorktreeCleaner: Sendable {
     struct CleanupOptions: Sendable, Equatable {
         /// 是否在移除工作区后同步清理对应已合入本地分支（默认关闭）。
         let deleteMergedLocalBranches: Bool
-        /// 是否允许对已联网核验为 `MERGED` 且 SHA 一致的 Squash 合入分支执行 `git branch -D`。
+        /// 是否允许对已联网核验为 `MERGED` 且 SHA 一致的 Squash 合入分支执行原子 SHA 删除。
         let allowSquashForceDelete: Bool
 
         init(
@@ -30,7 +31,7 @@ struct GitWorktreeCleaner: Sendable {
         let path: String
         let branchName: String?
         let succeeded: Bool
-        let reclaimedBytes: Int64
+        let estimatedTrashBytes: Int64
         let localBranchDeleted: Bool
         let message: LocalizedMessage
     }
@@ -50,8 +51,8 @@ struct GitWorktreeCleaner: Sendable {
             outcomes.count - succeededCount
         }
 
-        var totalReclaimedBytes: Int64 {
-            outcomes.filter(\.succeeded).reduce(0) { $0 + max(0, $1.reclaimedBytes) }
+        var totalEstimatedTrashBytes: Int64 {
+            outcomes.filter(\.succeeded).reduce(0) { $0 + max(0, $1.estimatedTrashBytes) }
         }
 
         var deletedLocalBranchCount: Int {
@@ -81,7 +82,7 @@ struct GitWorktreeCleaner: Sendable {
         self.subprocessTimeoutSeconds = max(1, subprocessTimeoutSeconds)
     }
 
-    /// 批量清理用户确认选中的 Worktree（绝不触碰远端分支）。
+    /// 批量清理冻结确认清单中的 Worktree（绝不执行全仓 prune，绝不触碰远端分支）。
     func cleanBatch(
         items: [GitWorktreeItem],
         options: CleanupOptions = CleanupOptions()
@@ -91,7 +92,6 @@ struct GitWorktreeCleaner: Sendable {
 
         var outcomes: [ItemOutcome] = []
         outcomes.reserveCapacity(items.count)
-        var reposToPrune = Set<String>()
 
         for item in items {
             if Task.isCancelled {
@@ -102,7 +102,7 @@ struct GitWorktreeCleaner: Sendable {
                         path: item.path,
                         branchName: item.branchName,
                         succeeded: false,
-                        reclaimedBytes: 0,
+                        estimatedTrashBytes: 0,
                         localBranchDeleted: false,
                         message: LocalizedMessage(key: "cleaner.error.cancelled", fallback: "清理已取消，未执行")
                     )
@@ -114,199 +114,246 @@ struct GitWorktreeCleaner: Sendable {
                 item: item,
                 options: options,
                 gitExecutable: gitExecutable,
-                activeProcesses: activeProcesses,
-                reposToPrune: &reposToPrune
+                activeProcesses: activeProcesses
             )
             outcomes.append(outcome)
-        }
-
-        // 若有主仓库在逐项处理后仍有残余元数据，统一补跑一次幂等 prune
-        if let gitExecutable {
-            for repoPath in reposToPrune {
-                _ = try? BoundedSubprocessRunner.run(
-                    executable: gitExecutable,
-                    arguments: ["-C", repoPath, "worktree", "prune"],
-                    environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                    timeoutSeconds: subprocessTimeoutSeconds
-                )
-            }
         }
 
         return BatchOutcome(outcomes: outcomes)
     }
 
-    /// 独立操作：显式删除单条 Worktree 对应的远端分支（默认绝不自动触发，禁止删除默认主分支）。
-    func deleteRemoteBranch(
-        for item: GitWorktreeItem,
-        defaultBranchName: String?
-    ) -> ItemOutcome {
-        guard let branch = item.branchName, !branch.isEmpty, !item.isDetachedHead,
-              let remote = item.remoteDescriptor else {
+    /// 安全通道：仅将指定 Worktree 内已识别的可重建构建缓存目录（如 `.build`、`node_modules`、`target`）移入废纸篓，
+    /// 保留工作区源码、`.env` 等本地文件及全部 Git 注册元数据。
+    func cleanBuildCachesOnly(for item: GitWorktreeItem) -> ItemOutcome {
+        guard item.canCleanBuildCachesOnly else {
+            return failure(item, key: "worktree.clean.error.no_build_cache", fallback: "当前工作区无可安全单独清理的可重建构建缓存")
+        }
+        guard let authorizedRoot = item.authorizedRootPath,
+              FileManager.default.fileExists(atPath: authorizedRoot),
+              GitWorktreeScanner.matchingAuthorizedRoot(forPath: item.path, authorizedRoots: [authorizedRoot]) != nil else {
+            return failure(item, key: "worktree.clean.error.outside_authorized", fallback: "工作区超出已授权扫描目录，已拒绝清理")
+        }
+        guard let expectedWTIdentity = item.identity else {
+            return failure(item, key: "cleaner.error.missing_identity", fallback: "缺少扫描期物理身份快照，已按安全原则跳过")
+        }
+        if case let .blocked(msg) = SafeTrashPathVerifier.verify(
+            path: item.path,
+            expectedIdentity: expectedWTIdentity,
+            expectDirectory: true,
+            denylist: denylist,
+            allowLeafSymlink: false
+        ) {
+            return ItemOutcome(
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false, message: msg
+            )
+        }
+
+        var trashedCount = 0
+        var totalEstimated: Int64 = 0
+        var firstError: LocalizedMessage?
+
+        for relPath in item.workingTree.rebuildableCacheRelativePaths {
+            let components = relPath.split(separator: "/").map(String.init)
+            guard !components.isEmpty,
+                  !components.contains(".."),
+                  let last = components.last,
+                  GitWorktreeScanner.rebuildableBuildArtifactNames.contains(last) else {
+                continue
+            }
+            let fullCachePath = (item.path as NSString).appendingPathComponent(relPath)
+            guard let liveID = GitWorktreeScanner.readFileIdentity(atPath: fullCachePath) else { continue }
+            let verification = SafeTrashPathVerifier.verify(
+                path: fullCachePath,
+                expectedIdentity: liveID,
+                expectDirectory: true,
+                denylist: denylist,
+                allowLeafSymlink: false
+            )
+            switch verification {
+            case let .verified(target):
+                let measured = GitWorktreeScanner.measureWorktreeFootprint(atPath: target.realPath).allocated ?? 0
+                do {
+                    _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: target.realPath, isDirectory: true))
+                    trashedCount += 1
+                    totalEstimated += max(0, measured)
+                } catch {
+                    if firstError == nil {
+                        firstError = LocalizedMessage(
+                            key: "worktree.clean.error.trash_failed",
+                            arguments: [error.localizedDescription],
+                            fallback: "移入系统废纸篓失败：\(error.localizedDescription)"
+                        )
+                    }
+                }
+            case let .blocked(msg):
+                if firstError == nil { firstError = msg }
+            }
+        }
+
+        guard trashedCount > 0 else {
             return ItemOutcome(
                 id: item.id,
                 itemID: item.id,
                 path: item.path,
                 branchName: item.branchName,
                 succeeded: false,
-                reclaimedBytes: 0,
+                estimatedTrashBytes: 0,
                 localBranchDeleted: false,
-                message: LocalizedMessage(
-                    key: "worktree.clean.error.no_remote_branch",
-                    fallback: "当前条目无对应远端分支可删除"
+                message: firstError ?? LocalizedMessage(
+                    key: "worktree.clean.error.no_build_cache",
+                    fallback: "当前工作区无可安全单独清理的可重建构建缓存"
                 )
             )
         }
 
-        let protectedDefaults = Set([defaultBranchName, "main", "master"].compactMap { $0?.lowercased() })
-        if protectedDefaults.contains(branch.lowercased()) {
-            return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: branch,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
-                message: LocalizedMessage(
-                    key: "worktree.clean.error.protected_default_branch",
-                    arguments: [branch],
-                    fallback: "禁止删除受保护默认分支：\(branch)"
-                )
+        return ItemOutcome(
+            id: item.id,
+            itemID: item.id,
+            path: item.path,
+            branchName: item.branchName,
+            succeeded: true,
+            estimatedTrashBytes: totalEstimated,
+            localBranchDeleted: false,
+            message: LocalizedMessage(
+                key: "worktree.clean.success.caches_trashed",
+                arguments: ["\(trashedCount)"],
+                fallback: "已将 \(trashedCount) 个可重建构建缓存目录移入系统废纸篓（工作区与本地配置保持完整）"
             )
-        }
-
-        guard let gitExecutable = gitExecutableOverride ?? BoundedSubprocessRunner.resolveRealGitExecutable() else {
-            return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: branch,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
-                message: LocalizedMessage(
-                    key: "worktree.clean.error.git_missing",
-                    fallback: "未检测到本机可用 git，无法执行远端分支删除"
-                )
-            )
-        }
-
-        do {
-            let result = try BoundedSubprocessRunner.run(
-                executable: gitExecutable,
-                arguments: ["-C", item.mainRepoPath, "push", remote.remoteName, "--delete", branch],
-                environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                timeoutSeconds: subprocessTimeoutSeconds
-            )
-            if result.exitCode == 0 && !result.timedOut && !result.cancelled {
-                return ItemOutcome(
-                    id: item.id,
-                    itemID: item.id,
-                    path: item.path,
-                    branchName: branch,
-                    succeeded: true,
-                    reclaimedBytes: 0,
-                    localBranchDeleted: false,
-                    message: LocalizedMessage(
-                        key: "worktree.clean.success.remote_deleted",
-                        arguments: ["\(remote.remoteName)/\(branch)"],
-                        fallback: "已删除远端分支 \(remote.remoteName)/\(branch)"
-                    )
-                )
-            }
-            let detail = result.combinedOutput.split(separator: "\n").last.map(String.init) ?? "exit \(result.exitCode)"
-            return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: branch,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
-                message: LocalizedMessage(
-                    key: "worktree.clean.error.remote_delete_failed",
-                    arguments: [detail],
-                    fallback: "删除远端分支失败：\(detail)"
-                )
-            )
-        } catch {
-            return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: branch,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
-                message: LocalizedMessage(
-                    key: "worktree.clean.error.remote_delete_failed",
-                    arguments: [error.localizedDescription],
-                    fallback: "删除远端分支失败：\(error.localizedDescription)"
-                )
-            )
-        }
+        )
     }
 
-    // MARK: - 单条 Worktree 安全移除流程
+    // MARK: - 单条 Worktree Fail-Closed 安全移除流程
 
     private func cleanSingle(
         item: GitWorktreeItem,
         options: CleanupOptions,
         gitExecutable: String?,
-        activeProcesses: ActiveProcessDirectorySnapshot,
-        reposToPrune: inout Set<String>
+        activeProcesses: ActiveProcessDirectorySnapshot
     ) -> ItemOutcome {
-        // 1. 主工作区与受保护/锁定项硬拦截
-        if item.path == item.mainRepoPath {
+        // 1. Fail-Closed：无本机真实 git 绝不继续清理
+        guard let gitExecutable else {
+            return failure(item, key: "worktree.clean.error.git_missing", fallback: "未检测到本机可用 git，已按 Fail-Closed 原则中止清理")
+        }
+
+        // 2. 主工作区、受保护/锁定项、授权目录范围、双向注册与嵌套仓库硬拦截
+        let canonWorktree = GitWorktreeScanner.canonicalPath(item.path)
+        let canonMainRepo = GitWorktreeScanner.canonicalPath(item.mainRepoPath)
+        if canonWorktree == canonMainRepo {
             return failure(item, key: "worktree.clean.error.main_repo_protected", fallback: "主工作区本体受保护，禁止移除")
         }
         if item.isLocked || item.recommendation == .protectedActive {
             return failure(item, key: "worktree.clean.error.protected", fallback: "该工作区处于锁定、活跃占用或受保护状态，已跳过")
         }
+        guard item.isWithinAuthorizedRoots,
+              let authorizedRoot = item.authorizedRootPath,
+              FileManager.default.fileExists(atPath: authorizedRoot),
+              GitWorktreeScanner.matchingAuthorizedRoot(forPath: item.path, authorizedRoots: [authorizedRoot]) != nil else {
+            return failure(item, key: "worktree.clean.error.outside_authorized", fallback: "工作区超出已授权扫描目录，已拒绝清理")
+        }
+        guard item.isBidirectionalLinkVerified,
+              !item.adminDirPath.isEmpty,
+              !item.mainGitDirPath.isEmpty,
+              let expectedAdminID = item.adminDirIdentity,
+              let expectedMainGitID = item.mainGitDirIdentity else {
+            return failure(item, key: "worktree.clean.error.unverified_link", fallback: "Worktree 与主仓库双向注册证据不完整，已拒绝清理")
+        }
+        guard !item.containsNestedGitRepos else {
+            return failure(item, key: "worktree.clean.error.nested_git", fallback: "工作区内包含嵌套 Git 仓库或子 Worktree，禁止整树清理")
+        }
 
-        // 实时再次检查 .git/worktrees/<admin>/locked 锁文件
-        let adminLockCandidates = [
-            "\(item.mainRepoPath)/.git/worktrees/\(item.worktreeAdminName)/locked",
-            "\(item.mainRepoPath)/worktrees/\(item.worktreeAdminName)/locked"
-        ]
-        if adminLockCandidates.contains(where: { FileManager.default.fileExists(atPath: $0) }) {
+        // 3. 实时核验主仓库 `.git` 与单条 `.git/worktrees/<admin>` 物理身份、直接父子关系及 `commondir`
+        guard let liveMainGitID = GitWorktreeScanner.readFileIdentity(atPath: item.mainGitDirPath),
+              liveMainGitID == expectedMainGitID,
+              let liveAdminID = GitWorktreeScanner.readFileIdentity(atPath: item.adminDirPath),
+              liveAdminID == expectedAdminID else {
+            return failure(item, key: "worktree.clean.error.admin_identity_changed", fallback: "主仓库或 Worktree 管理元数据身份已变更，已自动拦截")
+        }
+
+        let expectedWorktreesParent = GitWorktreeScanner.canonicalPath("\(item.mainGitDirPath)/worktrees")
+        let actualAdminParent = GitWorktreeScanner.canonicalPath((item.adminDirPath as NSString).deletingLastPathComponent)
+        guard actualAdminParent == expectedWorktreesParent else {
+            return failure(item, key: "worktree.clean.error.unverified_link", fallback: "管理目录不位于主仓库 .git/worktrees 下，已拒绝清理")
+        }
+        guard GitWorktreeScanner.verifyAdminCommondir(adminDirPath: item.adminDirPath, expectedMainGitDir: item.mainGitDirPath) else {
+            return failure(item, key: "worktree.clean.error.unverified_link", fallback: "管理目录 commondir 校验未通过，已拒绝清理")
+        }
+
+        // 实时检查锁定文件
+        if FileManager.default.fileExists(atPath: "\(item.adminDirPath)/locked") {
             return failure(item, key: "worktree.clean.error.locked_now", fallback: "工作区已被 git worktree lock 锁定，已跳过")
         }
 
-        // 2. 失效元数据（目录已不存在）：仅运行 git worktree prune
+        // 实时核验主仓库注册列表：确保该路径确为已注册 Worktree，且不是其他任何已注册 Worktree 的父目录
+        guard let registeredPaths = GitWorktreeScanner.listGitRegisteredWorktreePaths(
+            mainRepoPath: item.mainRepoPath,
+            gitExecutable: gitExecutable
+        ), registeredPaths.contains(canonWorktree) else {
+            return failure(item, key: "worktree.clean.error.registration_changed", fallback: "主仓库 Worktree 注册表已变更，已拦截跳过")
+        }
+        let targetPrefix = canonWorktree == "/" ? "/" : canonWorktree + "/"
+        if registeredPaths.contains(where: { $0 != canonWorktree && $0.hasPrefix(targetPrefix) }) {
+            return failure(item, key: "worktree.clean.error.nested_git", fallback: "该目录下嵌套了其他已注册 Worktree，禁止整树清理")
+        }
+
+        // 预先校验确切 `.git/worktrees/<adminName>` 元数据目录本身也通过 SafeTrashPathVerifier
+        let adminVerification = SafeTrashPathVerifier.verify(
+            path: item.adminDirPath,
+            expectedIdentity: expectedAdminID,
+            expectDirectory: true,
+            denylist: denylist,
+            allowLeafSymlink: false
+        )
+        let verifiedAdminTarget: SafeTrashPathVerifier.VerifiedTarget
+        switch adminVerification {
+        case let .verified(target):
+            verifiedAdminTarget = target
+        case let .blocked(message):
+            return ItemOutcome(
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false, message: message
+            )
+        }
+
+        // 4. 已确认缺失目录（.confirmedMissing）：二次确认仍为真实缺失，仅将确切单条管理目录移入废纸篓（绝不全仓 prune！）
         if item.isPrunable {
-            guard let gitExecutable else {
-                return failure(item, key: "worktree.clean.error.git_missing", fallback: "未检测到本机可用 git，无法清理失效元数据")
+            guard GitWorktreeScanner.evaluatePathExistence(atPath: item.path) == .confirmedMissing else {
+                return failure(item, key: "worktree.clean.error.path_state_changed", fallback: "目标路径状态已变化或无法确认真实缺失，已跳过")
             }
-            guard pruneRepository(repoPath: item.mainRepoPath, gitExecutable: gitExecutable) else {
-                return failure(item, key: "worktree.clean.error.prune_failed", fallback: "执行 git worktree prune 失败")
+            do {
+                _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedAdminTarget.realPath, isDirectory: true))
+            } catch {
+                return failure(
+                    item,
+                    key: "worktree.clean.error.metadata_trash_failed",
+                    fallback: "移除单条 Git 注册元数据失败：\(error.localizedDescription)"
+                )
             }
-            let branchDeleted = deleteMergedLocalBranchIfRequested(item: item, options: options, gitExecutable: gitExecutable)
+            let branchDeleted = deleteMergedLocalBranchAtomicallyIfRequested(
+                item: item,
+                options: options,
+                gitExecutable: gitExecutable
+            )
             return ItemOutcome(
                 id: item.id,
                 itemID: item.id,
                 path: item.path,
                 branchName: item.branchName,
                 succeeded: true,
-                reclaimedBytes: 0,
+                estimatedTrashBytes: 0,
                 localBranchDeleted: branchDeleted,
                 message: LocalizedMessage(
                     key: "worktree.clean.success.pruned",
-                    fallback: "已清理失效 Worktree 元数据"
+                    fallback: "已将该条失效注册元数据移入废纸篓（未影响其他未选工作区）"
                 )
             )
         }
 
-        // 3. 实时活跃进程复核
+        // 5. 常规存在工作区：完整 Fail-Closed 实时复核（进程 + 双向指针 + 嵌套仓 + HEAD/分支 + 完整状态 + 物理身份）
         if let activeProc = activeProcesses.activeProcess(inWorktreePath: item.path) {
             return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: item.branchName,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false,
                 message: LocalizedMessage(
                     key: "worktree.clean.error.active_process",
                     arguments: [activeProc],
@@ -315,31 +362,76 @@ struct GitWorktreeCleaner: Sendable {
             )
         }
 
-        // 4. Git 级 TOCTOU 复核：扫描时判定为干净的工作区，若此刻出现未提交修改立即拦截
-        if item.workingTree.isClean, let gitExecutable {
-            if let liveStatus = try? BoundedSubprocessRunner.run(
+        // 复核 `<wt>/.git` 双向指针与物理身份
+        let dotGitPath = "\(item.path)/.git"
+        guard let expectedDotGitID = item.dotGitPointerIdentity,
+              let liveDotGitID = GitWorktreeScanner.readFileIdentity(atPath: dotGitPath),
+              liveDotGitID == expectedDotGitID,
+              GitWorktreeScanner.verifyWorktreeReversePointer(
+                dotGitFilePath: dotGitPath,
+                worktreePath: item.path,
+                expectedAdminDir: item.adminDirPath
+              ) else {
+            return failure(item, key: "worktree.clean.error.unverified_link", fallback: "工作区 .git 反向指针已变化，已自动拦截")
+        }
+
+        // 复核无新增嵌套仓库
+        if GitWorktreeScanner.hasShallowNestedGitRepository(atPath: item.path, maxDepth: 4) {
+            return failure(item, key: "worktree.clean.error.nested_git", fallback: "检测到嵌套 Git 仓库，已拦截整树清理")
+        }
+
+        // 复核实时 HEAD SHA 与分支 ref 一致（Fail-Closed）
+        guard let expectedHeadSHA = item.headSHA, !expectedHeadSHA.isEmpty,
+              let headRes = try? BoundedSubprocessRunner.run(
                 executable: gitExecutable,
-                arguments: ["-C", item.path, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"],
+                arguments: ["-C", item.path, "--no-optional-locks", "rev-parse", "HEAD"],
                 environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                timeoutSeconds: 8
-            ) {
-                if liveStatus.exitCode != 0 || liveStatus.timedOut || !liveStatus.stdout.isEmpty {
-                    return failure(
-                        item,
-                        key: "worktree.clean.error.toctou_dirty",
-                        fallback: "清理前复核发现该工作区刚产生了新的未提交改动，已自动拦截"
-                    )
-                }
+                timeoutSeconds: 6
+              ), headRes.exitCode == 0, !headRes.timedOut,
+              headRes.stdout.lowercased() == expectedHeadSHA.lowercased() else {
+            return failure(item, key: "worktree.clean.error.toctou_head_changed", fallback: "清理前复核发现 HEAD 提交已变化或无法读取，已自动拦截")
+        }
+
+        let liveRefRes = try? BoundedSubprocessRunner.run(
+            executable: gitExecutable,
+            arguments: ["-C", item.path, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+            timeoutSeconds: 6
+        )
+        if item.isDetachedHead {
+            if let liveRefRes, liveRefRes.exitCode == 0, !liveRefRes.stdout.isEmpty {
+                return failure(item, key: "worktree.clean.error.toctou_head_changed", fallback: "清理前复核发现分支指向已变化，已自动拦截")
+            }
+        } else {
+            guard let liveRefRes, liveRefRes.exitCode == 0, liveRefRes.stdout == item.branchName else {
+                return failure(item, key: "worktree.clean.error.toctou_head_changed", fallback: "清理前复核发现当前分支已切换或变化，已自动拦截")
             }
         }
 
-        // 5. 路径防逃逸、Denylist 与物理 FileIdentity 复核
+        // Fail-Closed 复核完整工作区状态（无论扫描时是干净还是人工确认的脏项，都必须实时复核且不得新增改动或忽略文件）
+        guard let liveStatusRes = try? BoundedSubprocessRunner.run(
+            executable: gitExecutable,
+            arguments: [
+                "-C", item.path, "--no-optional-locks",
+                "status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching"
+            ],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+            timeoutSeconds: 10,
+            maxOutputBytes: 256 * 1024
+        ), liveStatusRes.exitCode == 0, !liveStatusRes.timedOut else {
+            return failure(item, key: "worktree.clean.error.status_recheck_failed", fallback: "清理前无法复核最新 Git 工作区状态，已按 Fail-Closed 原则中止")
+        }
+        let liveStatus = GitWorktreeScanner.parsePorcelainStatus(liveStatusRes.stdout)
+        if liveStatus.stagedCount > item.workingTree.stagedCount
+            || liveStatus.modifiedCount > item.workingTree.modifiedCount
+            || liveStatus.untrackedCount > item.workingTree.untrackedCount
+            || liveStatus.ignoredNonCacheCount > item.workingTree.ignoredNonCacheCount {
+            return failure(item, key: "worktree.clean.error.toctou_dirty", fallback: "清理前复核发现该工作区产生了新的改动或未跟踪/本地文件，已自动拦截")
+        }
+
+        // 复核目录本身路径防逃逸、Denylist 与物理 FileIdentity
         guard let expectedIdentity = item.identity else {
-            return failure(
-                item,
-                key: "cleaner.error.missing_identity",
-                fallback: "缺少扫描期物理身份快照，已按安全原则跳过"
-            )
+            return failure(item, key: "cleaner.error.missing_identity", fallback: "缺少扫描期物理身份快照，已按安全原则跳过")
         }
         let verification = SafeTrashPathVerifier.verify(
             path: item.path,
@@ -354,29 +446,18 @@ struct GitWorktreeCleaner: Sendable {
             verifiedTarget = target
         case let .blocked(message):
             return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: item.branchName,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
-                message: message
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false, message: message
             )
         }
 
-        // 6. 移入系统废纸篓（绝不硬删）
+        // 6. 将工作区目录移入系统废纸篓（绝不硬删）
         do {
             _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedTarget.realPath, isDirectory: true))
         } catch {
             return ItemOutcome(
-                id: item.id,
-                itemID: item.id,
-                path: item.path,
-                branchName: item.branchName,
-                succeeded: false,
-                reclaimedBytes: 0,
-                localBranchDeleted: false,
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false,
                 message: LocalizedMessage(
                     key: "worktree.clean.error.trash_failed",
                     arguments: [error.localizedDescription],
@@ -385,22 +466,27 @@ struct GitWorktreeCleaner: Sendable {
             )
         }
 
-        // 7. 立即清理主仓库 `.git/worktrees/<id>` 元数据，释放分支占用
-        var branchDeleted = false
-        if let gitExecutable {
-            if !pruneRepository(repoPath: item.mainRepoPath, gitExecutable: gitExecutable) {
-                reposToPrune.insert(item.mainRepoPath)
-            }
-            branchDeleted = deleteMergedLocalBranchIfRequested(
-                item: item,
-                options: options,
-                gitExecutable: gitExecutable
+        // 7. 仅将确切单条 `.git/worktrees/<adminName>` 元数据移入废纸篓（绝不跑全仓 prune，不波及其他注册）
+        do {
+            _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedAdminTarget.realPath, isDirectory: true))
+        } catch {
+            return failure(
+                item,
+                key: "worktree.clean.error.metadata_trash_failed",
+                fallback: "工作区已移入废纸篓，但单条 Git 元数据移入废纸篓失败：\(error.localizedDescription)"
             )
         }
 
+        // 8. 可选：按期望 SHA 原子删除对应已合入本地分支
+        let branchDeleted = deleteMergedLocalBranchAtomicallyIfRequested(
+            item: item,
+            options: options,
+            gitExecutable: gitExecutable
+        )
+
         let message: LocalizedMessage = branchDeleted
-            ? LocalizedMessage(key: "worktree.clean.success.trashed_with_branch", fallback: "已移入废纸篓、清理元数据并删除已合入本地分支")
-            : LocalizedMessage(key: "worktree.clean.success.trashed", fallback: "已移入系统废纸篓并同步清理 Git 元数据")
+            ? LocalizedMessage(key: "worktree.clean.success.trashed_with_branch", fallback: "已移入废纸篓（含单条注册元数据），并按期望 SHA 原子清理已合入本地分支")
+            : LocalizedMessage(key: "worktree.clean.success.trashed", fallback: "已将工作区与对应单条 Git 元数据移入系统废纸篓")
 
         return ItemOutcome(
             id: item.id,
@@ -408,25 +494,14 @@ struct GitWorktreeCleaner: Sendable {
             path: item.path,
             branchName: item.branchName,
             succeeded: true,
-            reclaimedBytes: item.allocatedBytes ?? 0,
+            estimatedTrashBytes: item.allocatedBytes ?? 0,
             localBranchDeleted: branchDeleted,
             message: message
         )
     }
 
-    private func pruneRepository(repoPath: String, gitExecutable: String) -> Bool {
-        guard let result = try? BoundedSubprocessRunner.run(
-            executable: gitExecutable,
-            arguments: ["-C", repoPath, "worktree", "prune"],
-            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-            timeoutSeconds: subprocessTimeoutSeconds
-        ) else {
-            return false
-        }
-        return result.exitCode == 0 && !result.timedOut && !result.cancelled
-    }
-
-    private func deleteMergedLocalBranchIfRequested(
+    /// 原子 CAS 清理已合入本地分支：利用 `git update-ref -d refs/heads/<branch> <expectedHeadSHA>` 确保分支 ref 未在扫描后前进。
+    private func deleteMergedLocalBranchAtomicallyIfRequested(
         item: GitWorktreeItem,
         options: CleanupOptions,
         gitExecutable: String
@@ -434,22 +509,49 @@ struct GitWorktreeCleaner: Sendable {
         guard options.deleteMergedLocalBranches,
               item.canCleanMergedLocalBranch,
               let branch = item.branchName,
-              !branch.isEmpty else {
+              !branch.isEmpty,
+              let expectedSHA = item.headSHA,
+              !expectedSHA.isEmpty else {
             return false
         }
 
-        let flag: String
+        let refName = "refs/heads/\(branch)"
+
+        // 禁止删除默认主分支
+        let protectedNames = Set([item.commitStatus.baseBranchName, "main", "master"].compactMap { $0?.lowercased() })
+        if protectedNames.contains(branch.lowercased()) {
+            return false
+        }
+
+        // 先实时复核当前分支引用 SHA 与冻结快照完全一致
+        guard let currentRefRes = try? BoundedSubprocessRunner.run(
+            executable: gitExecutable,
+            arguments: ["-C", item.mainRepoPath, "--no-optional-locks", "rev-parse", "--verify", refName],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+            timeoutSeconds: 6
+        ), currentRefRes.exitCode == 0,
+              currentRefRes.stdout.lowercased() == expectedSHA.lowercased() else {
+            return false
+        }
+
         if item.commitStatus.isAncestorOfBase {
-            flag = "-d"
-        } else if item.isSquashMergedBranch && options.allowSquashForceDelete {
-            flag = "-D"
-        } else {
+            guard let baseRef = item.commitStatus.baseBranchRef, !baseRef.isEmpty,
+                  let ancRes = try? BoundedSubprocessRunner.run(
+                    executable: gitExecutable,
+                    arguments: ["-C", item.mainRepoPath, "--no-optional-locks", "merge-base", "--is-ancestor", expectedSHA, baseRef],
+                    environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+                    timeoutSeconds: 6
+                  ), ancRes.exitCode == 0 else {
+                return false
+            }
+        } else if !(item.isSquashMergedBranch && options.allowSquashForceDelete) {
             return false
         }
 
+        // 使用 Git 原生原子比较并删除（Compare-And-Delete）：若期间有人向该分支追加了提交，Git 自动拒绝删除
         guard let result = try? BoundedSubprocessRunner.run(
             executable: gitExecutable,
-            arguments: ["-C", item.mainRepoPath, "branch", flag, branch],
+            arguments: ["-C", item.mainRepoPath, "update-ref", "-d", refName, expectedSHA],
             environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
             timeoutSeconds: subprocessTimeoutSeconds
         ) else {
@@ -465,7 +567,7 @@ struct GitWorktreeCleaner: Sendable {
             path: item.path,
             branchName: item.branchName,
             succeeded: false,
-            reclaimedBytes: 0,
+            estimatedTrashBytes: 0,
             localBranchDeleted: false,
             message: LocalizedMessage(key: key, fallback: fallback)
         )

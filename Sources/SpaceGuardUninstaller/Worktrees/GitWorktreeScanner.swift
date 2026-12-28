@@ -18,7 +18,7 @@ public struct GitWorktreeScanConfiguration: Sendable, Equatable {
         roots: [GitWorktreeScanRoot] = GitWorktreeScanRoot.defaultRoots(),
         idleThresholdDays: Int = 7,
         recentlyActiveWindowSeconds: TimeInterval = 15 * 60,
-        enableRemoteVerification: Bool = true,
+        enableRemoteVerification: Bool = false,
         hostMappings: [GitHostPlatformMapping] = [],
         maxTraversalDepth: Int = 8,
         maxTraversalEntries: Int = 120_000,
@@ -37,7 +37,7 @@ public struct GitWorktreeScanConfiguration: Sendable, Equatable {
 
 /// 活跃进程工作目录探测快照（零子进程，直接读取 Darwin `proc_pidinfo`）。
 public struct ActiveProcessDirectorySnapshot: Sendable {
-    /// 规范化目录路径 → 进程名集合。
+    /// 规范化目录路径 → 进程名。
     public let directoryToProcessName: [String: String]
 
     public init(directoryToProcessName: [String: String] = [:]) {
@@ -122,16 +122,18 @@ public struct ActiveProcessDirectorySnapshot: Sendable {
     }
 }
 
-/// Git Worktree 发现与只读状态扫描引擎。
-/// - 严格区分 linked worktree 与 Git submodule；
-/// - 绝不把主仓库共享 `.git/objects` 计入任何关联 Worktree 独立占用体积；
-/// - 使用 `--no-optional-locks` 与真实 `git` 探测，零锁冲突、零 CLT 安装弹窗。
+/// Git Worktree 发现与只读状态扫描引擎：
+/// - 严格闭合授权目录范围、双向 `.git`/commondir 注册归属与嵌套仓库排除；
+/// - 严格区分 `exists` / `confirmedMissing` / `unverifiable`（离线外置卷或无权限）；
+/// - 识别被 `.gitignore` 忽略的非缓存本地文件（如 `.env`、验收包）与可重建构建缓存；
+/// - 绝不把主仓库共享 `.git/objects` 计入任何关联 Worktree 独立占用体积。
 public struct GitWorktreeScanner: Sendable {
     /// 远端 PR/MR 批量核验协议（由 `RemoteChangeRequestVerifier` 提供生产实现，单测可注入离线替身）。
     public protocol RemoteVerifying: Sendable {
         func verifyRepository(
             remote: GitRemoteDescriptor,
-            branches: Set<String>
+            branches: Set<String>,
+            defaultBaseBranch: String?
         ) async -> [String: RemoteVerificationStatus]
     }
 
@@ -142,7 +144,8 @@ public struct GitWorktreeScanner: Sendable {
         "Carthage", "vendor", ".mypy_cache", ".pytest_cache", ".tox"
     ]
 
-    private static let buildArtifactDirectoryNames: Set<String> = [
+    /// 已知可重建的构建与包依赖缓存目录名（用于区分可安全单独清理的缓存与不可重建的本地忽略文件）。
+    public static let rebuildableBuildArtifactNames: Set<String> = [
         ".build", "node_modules", "target", "DerivedData", "Pods", ".venv", "venv",
         "dist", "build", ".next", ".nuxt", ".gradle", ".turbo", ".parcel-cache",
         "__pycache__", ".swiftpm"
@@ -191,7 +194,7 @@ public struct GitWorktreeScanner: Sendable {
                     maxDepth: configuration.maxTraversalDepth,
                     maxEntries: configuration.maxTraversalEntries
                 )
-            }) ?? DiscoveryOutput(recordsByRepo: [:], skippedDirectories: 0)
+            }) ?? DiscoveryOutput(recordsByRepo: [:], skippedDirectories: 0, wasTruncated: true)
         }
 
         let effectiveMappings = Self.mergedHostMappings(
@@ -218,8 +221,16 @@ public struct GitWorktreeScanner: Sendable {
                 hostMappings: effectiveMappings
             )
 
-            // 收集本次该仓库内所有分支名，用于按仓单次批量远端 PR/MR 核验
-            let localInspections = discoveredRecords.map { record in
+            // 二次结合 `git worktree list --porcelain` 与授权根闭包校验每条记录
+            let verifiedRecords = discoveredRecords.map { raw -> DiscoveredWorktreeRecord in
+                Self.finalizeRecordOwnership(
+                    raw,
+                    authorizedRoots: uniqueRoots,
+                    gitRegisteredPaths: repoMeta.registeredWorktreePaths
+                )
+            }
+
+            let localInspections = verifiedRecords.map { record in
                 inspectWorktreeLocally(
                     record: record,
                     repoMeta: repoMeta,
@@ -231,7 +242,7 @@ public struct GitWorktreeScanner: Sendable {
             }
 
             let branchesToVerify = Set(localInspections.compactMap { inspection -> String? in
-                guard !inspection.record.isPrunable, !inspection.isDetachedHead else { return nil }
+                guard inspection.record.pathExistenceState == .exists, !inspection.isDetachedHead else { return nil }
                 return inspection.branchName
             })
 
@@ -239,7 +250,11 @@ public struct GitWorktreeScanner: Sendable {
             if let remote = repoMeta.remoteDescriptor {
                 if configuration.enableRemoteVerification, let verifier = remoteVerifier {
                     anyRemoteVerified = true
-                    remoteResults = await verifier.verifyRepository(remote: remote, branches: branchesToVerify)
+                    remoteResults = await verifier.verifyRepository(
+                        remote: remote,
+                        branches: branchesToVerify,
+                        defaultBaseBranch: repoMeta.defaultBranchName
+                    )
                 } else if !configuration.enableRemoteVerification {
                     remoteResults = Dictionary(uniqueKeysWithValues: branchesToVerify.map { ($0, .unavailable(.disabled)) })
                 } else {
@@ -249,7 +264,6 @@ public struct GitWorktreeScanner: Sendable {
                 remoteResults = [:]
             }
 
-            // 所有已知 linked worktree 路径集合，用于计算独立体积时跳过嵌套的子 worktree
             let allWorktreePaths = Set(localInspections.map(\.record.worktreePath))
 
             var items: [GitWorktreeItem] = []
@@ -260,12 +274,11 @@ public struct GitWorktreeScanner: Sendable {
                 let verification: RemoteVerificationStatus
                 if repoMeta.remoteDescriptor == nil {
                     verification = .notApplicable
-                } else if local.record.isPrunable {
+                } else if local.record.pathExistenceState != .exists {
                     verification = .notApplicable
                 } else if let branch = local.branchName, !local.isDetachedHead {
                     verification = remoteResults[branch] ?? .unavailable(.unsupportedPlatform)
                 } else {
-                    // Detached HEAD 且绑定远端：若未联网或无对应分支 PR，按严控口径走远端状态或离线降级
                     if !configuration.enableRemoteVerification {
                         verification = .unavailable(.disabled)
                     } else if let firstStatus = remoteResults.values.first,
@@ -276,8 +289,8 @@ public struct GitWorktreeScanner: Sendable {
                     }
                 }
 
-                let footprint: (allocated: Int64?, buildBytes: Int64?, topArtifacts: [String])
-                if includeSizes && !local.record.isPrunable {
+                let footprint: (allocated: Int64?, buildBytes: Int64?, topArtifacts: [String], isComplete: Bool, hasNestedGit: Bool)
+                if includeSizes && local.record.pathExistenceState == .exists {
                     let excludedNested = allWorktreePaths.subtracting([local.record.worktreePath])
                     footprint = Self.measureWorktreeFootprint(
                         atPath: local.record.worktreePath,
@@ -285,11 +298,17 @@ public struct GitWorktreeScanner: Sendable {
                         throttleDiskIO: configuration.throttleDiskIO
                     )
                 } else {
-                    footprint = (local.record.isPrunable ? 0 : nil, local.record.isPrunable ? 0 : nil, [])
+                    let isMissing = (local.record.pathExistenceState == .confirmedMissing)
+                    footprint = (isMissing ? 0 : nil, isMissing ? 0 : nil, [], isMissing, local.record.containsNestedGitRepos)
+                }
+
+                var finalRecord = local.record
+                if footprint.hasNestedGit {
+                    finalRecord.containsNestedGitRepos = true
                 }
 
                 let evaluated = WorktreeRecommendationEngine.evaluate(
-                    record: local.record,
+                    record: finalRecord,
                     repoMeta: repoMeta,
                     local: local,
                     remoteVerification: verification,
@@ -298,7 +317,8 @@ public struct GitWorktreeScanner: Sendable {
                     now: now,
                     allocatedBytes: footprint.allocated,
                     buildArtifactBytes: footprint.buildBytes,
-                    topBuildArtifactNames: footprint.topArtifacts
+                    topBuildArtifactNames: footprint.topArtifacts,
+                    isFootprintComplete: footprint.isComplete
                 )
                 items.append(evaluated)
             }
@@ -340,18 +360,19 @@ public struct GitWorktreeScanner: Sendable {
             groups: groups,
             scannedRoots: uniqueRoots,
             skippedDirectoryCount: discovery.skippedDirectories,
+            wasDiscoveryTruncated: discovery.wasTruncated,
             scannedAt: now,
             gitExecutableAvailable: gitPath != nil,
             remoteVerificationPerformed: anyRemoteVerified
         )
     }
 
-    /// 后台单独计量单个 Worktree 的独立磁盘占用（不计入主仓共享 `.git` 对象库，并排除嵌套子 Worktree）。
+    /// 后台单独计量单个 Worktree 的独立磁盘占用（不计入主仓共享 `.git` 对象库，排除嵌套子 Worktree，并汇报截断与嵌套仓库标志）。
     public static func measureWorktreeFootprint(
         atPath path: String,
         excludingSubpaths: Set<String> = [],
         throttleDiskIO: Bool = false
-    ) -> (allocated: Int64?, buildBytes: Int64?, topArtifacts: [String]) {
+    ) -> (allocated: Int64?, buildBytes: Int64?, topArtifacts: [String], isComplete: Bool, hasNestedGit: Bool) {
         let normalizedRoot = canonicalPath(path)
         let normalizedExclusions = Set(excludingSubpaths.map(canonicalPath))
 
@@ -362,35 +383,63 @@ public struct GitWorktreeScanner: Sendable {
                 var buildBytesTotal: Int64 = 0
                 var buildCategoryBytes: [String: Int64] = [:]
                 var visitedEntries = 0
+                var isComplete = true
+                var hasNestedGit = false
                 let maxEntries = 200_000
+                let maxDepth = 24
 
                 var stack: [(path: String, depth: Int, activeBuildArtifact: String?)] = [(normalizedRoot, 0, nil)]
 
                 while let current = stack.popLast() {
-                    if Task.isCancelled || visitedEntries >= maxEntries { break }
-                    guard let entries = listDirectoryEntries(atPath: current.path) else { continue }
+                    if Task.isCancelled {
+                        isComplete = false
+                        break
+                    }
+                    if visitedEntries >= maxEntries {
+                        isComplete = false
+                        break
+                    }
+                    guard let entries = listDirectoryEntries(atPath: current.path) else {
+                        isComplete = false
+                        continue
+                    }
 
                     for entry in entries {
-                        if Task.isCancelled || visitedEntries >= maxEntries { break }
+                        if Task.isCancelled || visitedEntries >= maxEntries {
+                            isComplete = false
+                            break
+                        }
                         visitedEntries += 1
 
                         let childPath = current.path == "/" ? "/\(entry.name)" : "\(current.path)/\(entry.name)"
-                        if normalizedExclusions.contains(childPath) { continue }
+                        if normalizedExclusions.contains(childPath) {
+                            // 工作区目录内部包含另一个已注册的嵌套 Worktree：标记为含嵌套仓库
+                            hasNestedGit = true
+                            continue
+                        }
                         if entry.isDataless { continue }
 
+                        if entry.name == ".git" {
+                            // 顶层 depth == 0 的 `.git` 为当前 worktree 指针文件；更深层出现 `.git` 代表包含嵌套仓库或子工作区
+                            if current.depth > 0 {
+                                hasNestedGit = true
+                            }
+                            continue
+                        }
+
                         if entry.isDirectory {
-                            // 绝不把任意外部或共享 `.git/objects` 重复计入
-                            if entry.name == ".git" { continue }
-                            if current.depth < 24 {
+                            if current.depth < maxDepth {
                                 let artifactBucket: String?
                                 if let existing = current.activeBuildArtifact {
                                     artifactBucket = existing
-                                } else if buildArtifactDirectoryNames.contains(entry.name) {
+                                } else if rebuildableBuildArtifactNames.contains(entry.name) {
                                     artifactBucket = entry.name
                                 } else {
                                     artifactBucket = nil
                                 }
                                 stack.append((childPath, current.depth + 1, artifactBucket))
+                            } else {
+                                isComplete = false
                             }
                         } else if entry.isRegularFile {
                             if let identity = entry.identity {
@@ -414,8 +463,8 @@ public struct GitWorktreeScanner: Sendable {
                     .prefix(2)
                     .map(\.key)
 
-                return (totalBytes, buildBytesTotal, Array(topArtifacts))
-            }) ?? (nil, nil, [])
+                return (totalBytes, buildBytesTotal, Array(topArtifacts), isComplete, hasNestedGit)
+            }) ?? (nil, nil, [], false, false)
         }
     }
 
@@ -424,10 +473,17 @@ public struct GitWorktreeScanner: Sendable {
     struct DiscoveredWorktreeRecord: Sendable, Hashable {
         let adminName: String
         let adminDirPath: String
+        let adminDirIdentity: FileIdentity?
         let mainGitDirPath: String
+        let mainGitDirIdentity: FileIdentity?
         let mainRepoPath: String
         let worktreePath: String
-        let isPrunable: Bool
+        var authorizedRootPath: String?
+        var isWithinAuthorizedRoots: Bool
+        var dotGitPointerIdentity: FileIdentity?
+        var isBidirectionalLinkVerified: Bool
+        var containsNestedGitRepos: Bool
+        let pathExistenceState: WorktreePathExistenceState
         let isLocked: Bool
         let lockReason: String?
     }
@@ -441,6 +497,8 @@ public struct GitWorktreeScanner: Sendable {
         let remoteDescriptor: GitRemoteDescriptor?
         /// 分支名 → `(upstreamGone, aheadOfUpstream)`
         let branchUpstreamMap: [String: (gone: Bool, unpushed: Int)]
+        /// `git worktree list --porcelain` 返回的真实已注册规范路径集合（为 `nil` 表示命令不可用/失败）
+        let registeredWorktreePaths: Set<String>?
     }
 
     struct LocalWorktreeInspection: Sendable {
@@ -459,6 +517,7 @@ public struct GitWorktreeScanner: Sendable {
     private struct DiscoveryOutput {
         var recordsByRepo: [String: [DiscoveredWorktreeRecord]]
         var skippedDirectories: Int
+        var wasTruncated: Bool
     }
 
     // MARK: - POSIX 快速发现（支持主仓 `.git/worktrees`、bare repo、AI Agent 目录并排除 Submodule）
@@ -472,18 +531,26 @@ public struct GitWorktreeScanner: Sendable {
         var visitedDirs = Set<FileIdentity>()
         var skippedDirectories = 0
         var scannedEntries = 0
+        var wasTruncated = false
 
         var stack: [(path: String, depth: Int)] = roots.reversed().map { ($0, 0) }
 
         while let current = stack.popLast() {
-            if Task.isCancelled || scannedEntries >= maxEntries { break }
+            if Task.isCancelled {
+                wasTruncated = true
+                break
+            }
+            if scannedEntries >= maxEntries {
+                wasTruncated = true
+                break
+            }
 
             var dirStat = stat()
             guard Darwin.lstat(current.path, &dirStat) == 0,
                   (dirStat.st_mode & S_IFMT) == S_IFDIR else {
                 continue
             }
-            let dirID = FileIdentity(volumeID: UInt64(dirStat.st_dev), fileID: UInt64(dirStat.st_ino))
+            let dirID = FileIdentity(volumeID: UInt64(UInt32(bitPattern: dirStat.st_dev)), fileID: UInt64(dirStat.st_ino))
             guard visitedDirs.insert(dirID).inserted else { continue }
 
             guard let entries = listDirectoryEntries(atPath: current.path) else {
@@ -493,7 +560,6 @@ public struct GitWorktreeScanner: Sendable {
 
             let entryNames = Set(entries.map(\.name))
 
-            // 1. 检测普通 Git 主仓库（`.git` 目录）
             if let gitEntry = entries.first(where: { $0.name == ".git" }) {
                 let dotGitPath = "\(current.path)/.git"
                 if gitEntry.isDirectory {
@@ -503,9 +569,7 @@ public struct GitWorktreeScanner: Sendable {
                         mainRepoPath: current.path,
                         into: &recordsByKey
                     )
-                    // 继续允许进入 `.worktrees` / `worktrees` / `.claude` 以外的嵌套子仓，但跳过 `.git` 本体
                 } else if gitEntry.isRegularFile {
-                    // 2. 检测 linked worktree 的 `.git` 指针文件（严格排除 submodule）
                     if let record = parseLinkedWorktreePointerFile(
                         dotGitFilePath: dotGitPath,
                         worktreePath: current.path
@@ -513,11 +577,9 @@ public struct GitWorktreeScanner: Sendable {
                         let key = "\(record.mainRepoPath)::\(record.adminName)"
                         recordsByKey[key] = record
                     }
-                    // 已进入某 linked worktree 根目录，不再向下遍历其内部代码树
                     continue
                 }
             } else if entryNames.contains("HEAD"), entryNames.contains("objects"), entryNames.contains("worktrees") {
-                // 3. 检测 bare repo（含 HEAD + objects/ + worktrees/）
                 collectFromWorktreesAdminDir(
                     worktreesDir: "\(current.path)/worktrees",
                     mainGitDirPath: current.path,
@@ -527,10 +589,18 @@ public struct GitWorktreeScanner: Sendable {
                 continue
             }
 
-            guard current.depth < maxDepth else { continue }
+            guard current.depth < maxDepth else {
+                if entries.contains(where: { $0.isDirectory && $0.name != ".git" && !prunedTraversalNames.contains($0.name) }) {
+                    wasTruncated = true
+                }
+                continue
+            }
 
             for entry in entries {
-                if Task.isCancelled || scannedEntries >= maxEntries { break }
+                if Task.isCancelled || scannedEntries >= maxEntries {
+                    wasTruncated = true
+                    break
+                }
                 scannedEntries += 1
                 guard entry.isDirectory, !entry.isDataless else { continue }
                 if entry.name == ".git" || prunedTraversalNames.contains(entry.name) {
@@ -545,7 +615,7 @@ public struct GitWorktreeScanner: Sendable {
         for record in recordsByKey.values {
             grouped[record.mainRepoPath, default: []].append(record)
         }
-        return DiscoveryOutput(recordsByRepo: grouped, skippedDirectories: skippedDirectories)
+        return DiscoveryOutput(recordsByRepo: grouped, skippedDirectories: skippedDirectories, wasTruncated: wasTruncated)
     }
 
     private static func collectFromWorktreesAdminDir(
@@ -555,8 +625,12 @@ public struct GitWorktreeScanner: Sendable {
         into recordsByKey: inout [String: DiscoveredWorktreeRecord]
     ) {
         guard let adminEntries = listDirectoryEntries(atPath: worktreesDir) else { return }
+        let canonMainGit = canonicalPath(mainGitDirPath)
+        let canonMainRepo = canonicalPath(mainRepoPath)
+        let mainGitID = readFileIdentity(atPath: canonMainGit)
+
         for admin in adminEntries where admin.isDirectory {
-            let adminDirPath = "\(worktreesDir)/\(admin.name)"
+            let adminDirPath = canonicalPath("\(worktreesDir)/\(admin.name)")
             let gitdirFile = "\(adminDirPath)/gitdir"
             guard let rawGitdir = readSmallTextFile(atPath: gitdirFile) else { continue }
 
@@ -572,13 +646,13 @@ public struct GitWorktreeScanner: Sendable {
 
             let worktreePath: String
             if (dotGitFilePath as NSString).lastPathComponent == ".git" {
-                worktreePath = (dotGitFilePath as NSString).deletingLastPathComponent
+                worktreePath = canonicalPath((dotGitFilePath as NSString).deletingLastPathComponent)
             } else {
-                worktreePath = dotGitFilePath
+                worktreePath = canonicalPath(dotGitFilePath)
             }
-            guard !worktreePath.isEmpty, worktreePath != mainRepoPath else { continue }
+            guard !worktreePath.isEmpty, worktreePath != canonMainRepo else { continue }
 
-            let isPrunable = !FileManager.default.fileExists(atPath: worktreePath)
+            let existence = evaluatePathExistence(atPath: worktreePath)
             let lockPath = "\(adminDirPath)/locked"
             let isLocked = FileManager.default.fileExists(atPath: lockPath)
             let lockReason = isLocked ? readSmallTextFile(atPath: lockPath)?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
@@ -586,10 +660,17 @@ public struct GitWorktreeScanner: Sendable {
             let record = DiscoveredWorktreeRecord(
                 adminName: admin.name,
                 adminDirPath: adminDirPath,
-                mainGitDirPath: canonicalPath(mainGitDirPath),
-                mainRepoPath: canonicalPath(mainRepoPath),
-                worktreePath: canonicalPath(worktreePath),
-                isPrunable: isPrunable,
+                adminDirIdentity: readFileIdentity(atPath: adminDirPath),
+                mainGitDirPath: canonMainGit,
+                mainGitDirIdentity: mainGitID,
+                mainRepoPath: canonMainRepo,
+                worktreePath: worktreePath,
+                authorizedRootPath: nil,
+                isWithinAuthorizedRoots: false,
+                dotGitPointerIdentity: nil,
+                isBidirectionalLinkVerified: false,
+                containsNestedGitRepos: false,
+                pathExistenceState: existence,
                 isLocked: isLocked,
                 lockReason: lockReason?.isEmpty == true ? nil : lockReason
             )
@@ -629,18 +710,16 @@ public struct GitWorktreeScanner: Sendable {
         }
         let adminName = components[worktreesIdx + 1]
 
-        // 核验存在 commondir 或 gitdir，防止误伤伪造文件
         let commondirFile = "\(resolvedAdminDir)/commondir"
+        guard let rawCommon = readSmallTextFile(atPath: commondirFile)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCommon.isEmpty else {
+            return nil
+        }
         let mainGitDirPath: String
-        if let rawCommon = readSmallTextFile(atPath: commondirFile)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawCommon.isEmpty {
-            if rawCommon.hasPrefix("/") {
-                mainGitDirPath = canonicalPath(rawCommon)
-            } else {
-                mainGitDirPath = canonicalPath((resolvedAdminDir as NSString).appendingPathComponent(rawCommon))
-            }
+        if rawCommon.hasPrefix("/") {
+            mainGitDirPath = canonicalPath(rawCommon)
         } else {
-            mainGitDirPath = canonicalPath((resolvedAdminDir as NSString).deletingLastPathComponent.deletingLastPathComponentIfWorktrees())
+            mainGitDirPath = canonicalPath((resolvedAdminDir as NSString).appendingPathComponent(rawCommon))
         }
 
         let mainRepoPath: String
@@ -649,7 +728,8 @@ public struct GitWorktreeScanner: Sendable {
         } else {
             mainRepoPath = mainGitDirPath
         }
-        guard !mainRepoPath.isEmpty, canonicalPath(worktreePath) != mainRepoPath else {
+        let canonWorktree = canonicalPath(worktreePath)
+        guard !mainRepoPath.isEmpty, canonWorktree != mainRepoPath else {
             return nil
         }
 
@@ -660,13 +740,219 @@ public struct GitWorktreeScanner: Sendable {
         return DiscoveredWorktreeRecord(
             adminName: adminName,
             adminDirPath: resolvedAdminDir,
+            adminDirIdentity: readFileIdentity(atPath: resolvedAdminDir),
             mainGitDirPath: mainGitDirPath,
+            mainGitDirIdentity: readFileIdentity(atPath: mainGitDirPath),
             mainRepoPath: mainRepoPath,
-            worktreePath: canonicalPath(worktreePath),
-            isPrunable: false,
+            worktreePath: canonWorktree,
+            authorizedRootPath: nil,
+            isWithinAuthorizedRoots: false,
+            dotGitPointerIdentity: readFileIdentity(atPath: dotGitFilePath),
+            isBidirectionalLinkVerified: false,
+            containsNestedGitRepos: false,
+            pathExistenceState: evaluatePathExistence(atPath: canonWorktree),
             isLocked: isLocked,
             lockReason: lockReason?.isEmpty == true ? nil : lockReason
         )
+    }
+
+    // MARK: - 授权目录闭包、双向指针核验、离线卷识别与嵌套仓库检查
+
+    /// 判断给定路径是否严格位于任意已启用授权扫描根目录之内。
+    public static func matchingAuthorizedRoot(
+        forPath path: String,
+        authorizedRoots: [String]
+    ) -> String? {
+        let canon = canonicalPath(path)
+        for root in authorizedRoots {
+            let canonRoot = canonicalPath(root)
+            guard !canonRoot.isEmpty, canonRoot != "/" else { continue }
+            if canon == canonRoot || canon.hasPrefix(canonRoot + "/") {
+                return canonRoot
+            }
+        }
+        return nil
+    }
+
+    /// 精确区分目录存在、已确认真实缺失（卷已挂载且父目录可读）与不可确认（离线外置卷 / `EACCES` / 非目录）。
+    public static func evaluatePathExistence(atPath rawPath: String) -> WorktreePathExistenceState {
+        let path = (rawPath as NSString).standardizingPath
+        var st = stat()
+        if Darwin.lstat(path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                return .exists
+            }
+            return .unverifiable("目标路径并非普通目录")
+        }
+
+        let err = errno
+        if err == EACCES || err == EPERM {
+            return .unverifiable("无权限访问目标目录（errno \(err)）")
+        }
+        guard err == ENOENT else {
+            return .unverifiable("无法读取目录状态（errno \(err)）")
+        }
+
+        // 外置卷检查：若位于 `/Volumes/<Name>/...`，确认该外置卷确实已挂载而非离线
+        let components = path.split(separator: "/").map(String.init)
+        if components.count >= 2 && components[0] == "Volumes" {
+            let volumeMountPath = "/Volumes/\(components[1])"
+            var volRootStat = stat()
+            var volumesDirStat = stat()
+            guard Darwin.lstat("/Volumes", &volumesDirStat) == 0,
+                  Darwin.lstat(volumeMountPath, &volRootStat) == 0,
+                  (volRootStat.st_mode & S_IFMT) == S_IFDIR,
+                  volRootStat.st_dev != volumesDirStat.st_dev else {
+                return .unverifiable("所在外置卷 \(volumeMountPath) 当前未挂载")
+            }
+        }
+
+        // 向上查找最近存在的祖先目录（最多 6 级），确认父路径可读且非权限受阻
+        var ancestor = (path as NSString).deletingLastPathComponent
+        var steps = 0
+        while !ancestor.isEmpty && ancestor != "/" && ancestor != "/Volumes" && steps < 6 {
+            var parentStat = stat()
+            if Darwin.lstat(ancestor, &parentStat) == 0 {
+                guard (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+                    return .unverifiable("上层路径并非目录")
+                }
+                if Darwin.access(ancestor, R_OK | X_OK) == 0 {
+                    return .confirmedMissing
+                }
+                return .unverifiable("上层目录缺少读取/遍历权限")
+            }
+            let pErr = errno
+            if pErr == EACCES || pErr == EPERM {
+                return .unverifiable("上层目录无访问权限（errno \(pErr)）")
+            }
+            if pErr != ENOENT {
+                return .unverifiable("上层目录状态异常（errno \(pErr)）")
+            }
+            ancestor = (ancestor as NSString).deletingLastPathComponent
+            steps += 1
+        }
+        return .unverifiable("无法确认缺失目录所属父目录状态")
+    }
+
+    /// 闭合核验 Worktree 的授权范围、双向 `.git` / `commondir` 归属、Git 注册表与浅层嵌套仓库。
+    private static func finalizeRecordOwnership(
+        _ raw: DiscoveredWorktreeRecord,
+        authorizedRoots: [String],
+        gitRegisteredPaths: Set<String>?
+    ) -> DiscoveredWorktreeRecord {
+        var record = raw
+
+        // 1. 授权目录范围判定：工作区路径必须落在用户已启用的授权根之内
+        if let matchedRoot = matchingAuthorizedRoot(forPath: record.worktreePath, authorizedRoots: authorizedRoots) {
+            record.authorizedRootPath = matchedRoot
+            record.isWithinAuthorizedRoots = true
+        } else {
+            record.authorizedRootPath = nil
+            record.isWithinAuthorizedRoots = false
+        }
+
+        // 2. 双向注册核验
+        let commondirValid = verifyAdminCommondir(adminDirPath: record.adminDirPath, expectedMainGitDir: record.mainGitDirPath)
+        let adminIsDirectChildOfMain = canonicalPath((record.adminDirPath as NSString).deletingLastPathComponent)
+            == canonicalPath("\(record.mainGitDirPath)/worktrees")
+        let gitListConfirms = gitRegisteredPaths?.contains(record.worktreePath) ?? false
+
+        if record.pathExistenceState == .exists {
+            let dotGitPath = "\(record.worktreePath)/.git"
+            let dotGitID = readFileIdentity(atPath: dotGitPath)
+            record.dotGitPointerIdentity = dotGitID
+            let reversePointsToAdmin = verifyWorktreeReversePointer(
+                dotGitFilePath: dotGitPath,
+                worktreePath: record.worktreePath,
+                expectedAdminDir: record.adminDirPath
+            )
+            record.isBidirectionalLinkVerified = commondirValid
+                && adminIsDirectChildOfMain
+                && reversePointsToAdmin
+                && gitListConfirms
+                && (dotGitID != nil)
+                && (record.adminDirIdentity != nil)
+                && (record.mainGitDirIdentity != nil)
+
+            // 浅层快速检查嵌套仓库（最多 4 层，避免 `includeSizes: false` 阶段漏报嵌套仓库）
+            record.containsNestedGitRepos = hasShallowNestedGitRepository(atPath: record.worktreePath, maxDepth: 4)
+        } else {
+            record.isBidirectionalLinkVerified = commondirValid
+                && adminIsDirectChildOfMain
+                && gitListConfirms
+                && (record.adminDirIdentity != nil)
+                && (record.mainGitDirIdentity != nil)
+        }
+
+        return record
+    }
+
+    /// 供扫描器与清理器共同复用的双向指针校验：验证 `<wt>/.git`（无符号链接跟随）指回确切 `adminDirPath`。
+    public static func verifyWorktreeReversePointer(
+        dotGitFilePath: String,
+        worktreePath: String,
+        expectedAdminDir: String
+    ) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(dotGitFilePath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        guard let content = readSmallTextFile(atPath: dotGitFilePath),
+              let firstLine = content.split(separator: "\n").first else {
+            return false
+        }
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("gitdir:") else { return false }
+        let targetRaw = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetRaw.isEmpty else { return false }
+        let resolved: String
+        if targetRaw.hasPrefix("/") {
+            resolved = canonicalPath(targetRaw)
+        } else {
+            resolved = canonicalPath((worktreePath as NSString).appendingPathComponent(targetRaw))
+        }
+        return resolved == canonicalPath(expectedAdminDir)
+    }
+
+    /// 供扫描器与清理器共同复用的 `commondir` 核验：验证管理目录指回确切主仓 `.git`。
+    public static func verifyAdminCommondir(
+        adminDirPath: String,
+        expectedMainGitDir: String
+    ) -> Bool {
+        guard let rawCommon = readSmallTextFile(atPath: "\(adminDirPath)/commondir")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCommon.isEmpty else {
+            return false
+        }
+        let resolved: String
+        if rawCommon.hasPrefix("/") {
+            resolved = canonicalPath(rawCommon)
+        } else {
+            resolved = canonicalPath((adminDirPath as NSString).appendingPathComponent(rawCommon))
+        }
+        return resolved == canonicalPath(expectedMainGitDir)
+    }
+
+    /// 快速检测工作区内部是否包含嵌套 `.git`（子仓库或嵌套 Worktree），防止整树移动误带其他仓库。
+    public static func hasShallowNestedGitRepository(atPath rootPath: String, maxDepth: Int = 4) -> Bool {
+        var stack: [(path: String, depth: Int)] = [(canonicalPath(rootPath), 0)]
+        var visited = 0
+        while let current = stack.popLast() {
+            guard visited < 10_000 else { return false }
+            guard let entries = listDirectoryEntries(atPath: current.path) else { continue }
+            for entry in entries {
+                visited += 1
+                if entry.name == ".git" {
+                    if current.depth > 0 { return true }
+                    continue
+                }
+                guard entry.isDirectory, !entry.isDataless, current.depth < maxDepth else { continue }
+                if prunedTraversalNames.contains(entry.name) { continue }
+                stack.append(("\(current.path)/\(entry.name)", current.depth + 1))
+            }
+        }
+        return false
     }
 
     // MARK: - 仓库与单条 Worktree 的只读 Git 探测
@@ -688,7 +974,8 @@ public struct GitWorktreeScanner: Sendable {
                 defaultBranchName: nil,
                 defaultBranchRef: nil,
                 remoteDescriptor: nil,
-                branchUpstreamMap: [:]
+                branchUpstreamMap: [:],
+                registeredWorktreePaths: nil
             )
         }
 
@@ -705,6 +992,10 @@ public struct GitWorktreeScanner: Sendable {
             mainRepoPath: mainRepoPath,
             gitExecutable: git
         )
+        let registeredPaths = Self.listGitRegisteredWorktreePaths(
+            mainRepoPath: mainRepoPath,
+            gitExecutable: git
+        )
 
         return RepoMetadata(
             repoName: repoName,
@@ -713,8 +1004,35 @@ public struct GitWorktreeScanner: Sendable {
             defaultBranchName: defaultName,
             defaultBranchRef: defaultRef,
             remoteDescriptor: remote,
-            branchUpstreamMap: upstreamMap
+            branchUpstreamMap: upstreamMap,
+            registeredWorktreePaths: registeredPaths
         )
+    }
+
+    /// 解析 `git worktree list --porcelain`，获取主仓库真实已注册的所有规范工作区路径集合。
+    public static func listGitRegisteredWorktreePaths(
+        mainRepoPath: String,
+        gitExecutable: String
+    ) -> Set<String>? {
+        guard let res = try? BoundedSubprocessRunner.run(
+            executable: gitExecutable,
+            arguments: ["-C", mainRepoPath, "--no-optional-locks", "worktree", "list", "--porcelain"],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+            timeoutSeconds: 6
+        ), res.exitCode == 0, !res.timedOut else {
+            return nil
+        }
+
+        var paths = Set<String>()
+        for line in res.stdout.split(separator: "\n") {
+            if line.hasPrefix("worktree ") {
+                let raw = String(line.dropFirst("worktree ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    paths.insert(canonicalPath(raw))
+                }
+            }
+        }
+        return paths
     }
 
     private func inspectWorktreeLocally(
@@ -744,7 +1062,27 @@ public struct GitWorktreeScanner: Sendable {
             }
         }
 
-        if record.isPrunable {
+        // 目录缺失或不可确认时，依然必须校验管理目录中 HEAD 的提交合入情况（保护独有 detached 提交！）
+        if record.pathExistenceState != .exists {
+            if let git = gitExecutable {
+                if headSHA == nil, let branch = branchName, !isDetachedHead {
+                    if let shaRes = try? BoundedSubprocessRunner.run(
+                        executable: git,
+                        arguments: ["-C", record.mainRepoPath, "--no-optional-locks", "rev-parse", "--verify", "refs/heads/\(branch)"],
+                        environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+                        timeoutSeconds: 5
+                    ), shaRes.exitCode == 0, !shaRes.stdout.isEmpty {
+                        headSHA = shaRes.stdout
+                    }
+                }
+            }
+
+            let commitStatus = inspectCommitStatusAgainstBase(
+                headSHA: headSHA,
+                branchName: branchName,
+                repoMeta: repoMeta,
+                gitExecutable: gitExecutable
+            )
             let adminMtime = Self.fileModificationDate(atPath: "\(record.adminDirPath)/HEAD")
                 ?? Self.fileModificationDate(atPath: record.adminDirPath)
             return LocalWorktreeInspection(
@@ -756,7 +1094,7 @@ public struct GitWorktreeScanner: Sendable {
                 lastActivityAt: adminMtime,
                 isRecentlyActive: false,
                 workingTree: GitWorkingTreeStatus(),
-                commitStatus: GitCommitStatus(baseBranchName: repoMeta.defaultBranchName),
+                commitStatus: commitStatus,
                 identity: nil
             )
         }
@@ -766,11 +1104,8 @@ public struct GitWorktreeScanner: Sendable {
 
         var workingTree = GitWorkingTreeStatus(statusCheckFailed: gitExecutable == nil)
         var commitDate: Date?
-        var isAncestorOfBase = false
-        var uniqueAheadCount = 0
 
         if let git = gitExecutable {
-            // 1. 解析真实 HEAD SHA
             if let shaResult = try? BoundedSubprocessRunner.run(
                 executable: git,
                 arguments: ["-C", record.worktreePath, "--no-optional-locks", "rev-parse", "HEAD"],
@@ -780,19 +1115,22 @@ public struct GitWorktreeScanner: Sendable {
                 headSHA = shaResult.stdout
             }
 
-            // 2. 只读工作区脏状态
+            // 带 `--ignored=matching`，同时识别被忽略的非缓存本地文件（如 `.env`、验收包）与可重建构建缓存
             if let statusResult = try? BoundedSubprocessRunner.run(
                 executable: git,
-                arguments: ["-C", record.worktreePath, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"],
+                arguments: [
+                    "-C", record.worktreePath, "--no-optional-locks",
+                    "status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching"
+                ],
                 environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                timeoutSeconds: 10
+                timeoutSeconds: 10,
+                maxOutputBytes: 256 * 1024
             ), statusResult.exitCode == 0, !statusResult.timedOut {
                 workingTree = Self.parsePorcelainStatus(statusResult.stdout)
             } else {
                 workingTree = GitWorkingTreeStatus(statusCheckFailed: true)
             }
 
-            // 3. 最近一次提交时间
             if let logResult = try? BoundedSubprocessRunner.run(
                 executable: git,
                 arguments: ["-C", record.worktreePath, "--no-optional-locks", "log", "-1", "--format=%ct"],
@@ -801,50 +1139,14 @@ public struct GitWorktreeScanner: Sendable {
             ), logResult.exitCode == 0, let ts = TimeInterval(logResult.stdout) {
                 commitDate = Date(timeIntervalSince1970: ts)
             }
-
-            // 4. 相对默认主分支的合入与独有提交数
-            if let sha = headSHA, let baseRef = repoMeta.defaultBranchRef {
-                if let ancResult = try? BoundedSubprocessRunner.run(
-                    executable: git,
-                    arguments: ["-C", record.mainRepoPath, "--no-optional-locks", "merge-base", "--is-ancestor", sha, baseRef],
-                    environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                    timeoutSeconds: 6
-                ), !ancResult.timedOut {
-                    isAncestorOfBase = (ancResult.exitCode == 0)
-                }
-
-                if !isAncestorOfBase {
-                    if let countResult = try? BoundedSubprocessRunner.run(
-                        executable: git,
-                        arguments: ["-C", record.mainRepoPath, "--no-optional-locks", "rev-list", "--count", "\(baseRef)..\(sha)"],
-                        environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                        timeoutSeconds: 6
-                    ), countResult.exitCode == 0, let count = Int(countResult.stdout) {
-                        uniqueAheadCount = max(0, count)
-                    }
-                }
-            }
         }
 
-        let upstreamInfo = branchName.flatMap { repoMeta.branchUpstreamMap[$0] }
-        let unpushedCount: Int
-        if let upstreamInfo {
-            unpushedCount = upstreamInfo.unpushed
-        } else if let git = gitExecutable, let sha = headSHA, repoMeta.remoteDescriptor != nil {
-            // 无上游跟踪分支时，统计尚未被任何远端引用覆盖的本地独有提交
-            if let unpushedResult = try? BoundedSubprocessRunner.run(
-                executable: git,
-                arguments: ["-C", record.mainRepoPath, "--no-optional-locks", "rev-list", "--count", sha, "--not", "--remotes"],
-                environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                timeoutSeconds: 6
-            ), unpushedResult.exitCode == 0, let count = Int(unpushedResult.stdout) {
-                unpushedCount = max(0, count)
-            } else {
-                unpushedCount = uniqueAheadCount
-            }
-        } else {
-            unpushedCount = 0
-        }
+        let commitStatus = inspectCommitStatusAgainstBase(
+            headSHA: headSHA,
+            branchName: branchName,
+            repoMeta: repoMeta,
+            gitExecutable: gitExecutable
+        )
 
         let mtimeCandidates = [
             Self.fileModificationDate(atPath: "\(record.adminDirPath)/index"),
@@ -870,14 +1172,96 @@ public struct GitWorktreeScanner: Sendable {
             lastActivityAt: lastActivityAt,
             isRecentlyActive: isRecentlyActive,
             workingTree: workingTree,
-            commitStatus: GitCommitStatus(
-                uniqueAheadCount: uniqueAheadCount,
-                unpushedCount: unpushedCount,
-                isAncestorOfBase: isAncestorOfBase,
-                upstreamGone: upstreamInfo?.gone ?? false,
-                baseBranchName: repoMeta.defaultBranchName
-            ),
+            commitStatus: commitStatus,
             identity: identity
+        )
+    }
+
+    private func inspectCommitStatusAgainstBase(
+        headSHA: String?,
+        branchName: String?,
+        repoMeta: RepoMetadata,
+        gitExecutable: String?
+    ) -> GitCommitStatus {
+        let upstreamInfo = branchName.flatMap { repoMeta.branchUpstreamMap[$0] }
+
+        guard let git = gitExecutable,
+              let sha = headSHA, !sha.isEmpty,
+              let baseRef = repoMeta.defaultBranchRef else {
+            return GitCommitStatus(
+                uniqueAheadCount: nil,
+                unpushedCount: upstreamInfo?.unpushed,
+                isAncestorOfBase: false,
+                commitStatusVerified: false,
+                upstreamGone: upstreamInfo?.gone ?? false,
+                baseBranchName: repoMeta.defaultBranchName,
+                baseBranchRef: repoMeta.defaultBranchRef
+            )
+        }
+
+        guard let ancResult = try? BoundedSubprocessRunner.run(
+            executable: git,
+            arguments: ["-C", repoMeta.mainRepoPath, "--no-optional-locks", "merge-base", "--is-ancestor", sha, baseRef],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+            timeoutSeconds: 6
+        ), !ancResult.timedOut, (ancResult.exitCode == 0 || ancResult.exitCode == 1) else {
+            return GitCommitStatus(
+                uniqueAheadCount: nil,
+                unpushedCount: upstreamInfo?.unpushed,
+                isAncestorOfBase: false,
+                commitStatusVerified: false,
+                upstreamGone: upstreamInfo?.gone ?? false,
+                baseBranchName: repoMeta.defaultBranchName,
+                baseBranchRef: baseRef
+            )
+        }
+
+        let isAncestor = (ancResult.exitCode == 0)
+        var uniqueAhead: Int?
+        var verified = true
+
+        if isAncestor {
+            uniqueAhead = 0
+        } else {
+            if let countResult = try? BoundedSubprocessRunner.run(
+                executable: git,
+                arguments: ["-C", repoMeta.mainRepoPath, "--no-optional-locks", "rev-list", "--count", "\(baseRef)..\(sha)"],
+                environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+                timeoutSeconds: 6
+            ), countResult.exitCode == 0, !countResult.timedOut, let count = Int(countResult.stdout) {
+                uniqueAhead = max(0, count)
+            } else {
+                uniqueAhead = nil
+                verified = false
+            }
+        }
+
+        let unpushedCount: Int?
+        if let upstreamInfo {
+            unpushedCount = upstreamInfo.unpushed
+        } else if repoMeta.remoteDescriptor != nil {
+            if let unpushedResult = try? BoundedSubprocessRunner.run(
+                executable: git,
+                arguments: ["-C", repoMeta.mainRepoPath, "--no-optional-locks", "rev-list", "--count", sha, "--not", "--remotes"],
+                environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
+                timeoutSeconds: 6
+            ), unpushedResult.exitCode == 0, !unpushedResult.timedOut, let count = Int(unpushedResult.stdout) {
+                unpushedCount = max(0, count)
+            } else {
+                unpushedCount = nil
+            }
+        } else {
+            unpushedCount = 0
+        }
+
+        return GitCommitStatus(
+            uniqueAheadCount: uniqueAhead,
+            unpushedCount: unpushedCount,
+            isAncestorOfBase: isAncestor,
+            commitStatusVerified: verified,
+            upstreamGone: upstreamInfo?.gone ?? false,
+            baseBranchName: repoMeta.defaultBranchName,
+            baseBranchRef: baseRef
         )
     }
 
@@ -923,7 +1307,6 @@ public struct GitWorktreeScanner: Sendable {
             host = parsedHost.lowercased()
             rawPath = components.path
         } else if let colonIndex = trimmed.firstIndex(of: ":"), !trimmed.hasPrefix("/") {
-            // SCP 风格：git@host:group/sub/repo.git
             let left = String(trimmed[..<colonIndex])
             rawPath = String(trimmed[trimmed.index(after: colonIndex)...])
             if let atIndex = left.lastIndex(of: "@") {
@@ -935,7 +1318,6 @@ public struct GitWorktreeScanner: Sendable {
             return nil
         }
 
-        // 规范化仓库路径：去前后斜杠与 `.git` 后缀
         var projectPath = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if projectPath.hasSuffix(".git") {
             projectPath = String(projectPath.dropLast(4))
@@ -952,7 +1334,6 @@ public struct GitWorktreeScanner: Sendable {
         )
     }
 
-    /// 按优先级判定主机平台：精确匹配内置域名 → 用户/CLI 自动发现映射 → 域名关键字兜底。
     public static func classifyHost(
         _ host: String,
         mappings: [GitHostPlatformMapping]
@@ -970,26 +1351,22 @@ public struct GitWorktreeScanner: Sendable {
         return .unknown
     }
 
-    /// 合并用户自定义域名映射与本机 `gh` / `glab` 配置文件中的自建实例域名（零手工配置）。
     public static func mergedHostMappings(
         userMappings: [GitHostPlatformMapping],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [GitHostPlatformMapping] {
         var result: [String: GitHostPlatformMapping] = [:]
 
-        // 1. 读取 ~/.config/gh/hosts.yml 中的自建 GitHub Enterprise 主机
         let ghHostsPath = (homeDirectory as NSString).appendingPathComponent(".config/gh/hosts.yml")
         for host in parseTopLevelYAMLHosts(atPath: ghHostsPath) {
             result[host] = GitHostPlatformMapping(host: host, kind: .github)
         }
 
-        // 2. 读取 ~/.config/glab-cli/config.yml 中的自建 GitLab 主机
         let glabConfigPath = (homeDirectory as NSString).appendingPathComponent(".config/glab-cli/config.yml")
         for host in parseGlabHosts(atPath: glabConfigPath) {
             result[host] = GitHostPlatformMapping(host: host, kind: .gitlab)
         }
 
-        // 3. 用户显式配置拥有最高优先级
         for mapping in userMappings where !mapping.host.isEmpty {
             result[mapping.host.lowercased()] = mapping
         }
@@ -1041,7 +1418,6 @@ public struct GitWorktreeScanner: Sendable {
         mainRepoPath: String,
         gitExecutable: String
     ) -> (name: String?, ref: String?) {
-        // 1. 优先读取 origin/HEAD 符号引用
         if let res = try? BoundedSubprocessRunner.run(
             executable: gitExecutable,
             arguments: ["-C", mainRepoPath, "--no-optional-locks", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
@@ -1052,7 +1428,6 @@ public struct GitWorktreeScanner: Sendable {
             return (short, "refs/remotes/origin/\(short)")
         }
 
-        // 2. 尝试常见默认分支（优先远端跟踪分支，其次本地分支）
         let candidates: [(name: String, ref: String)] = [
             ("main", "refs/remotes/origin/main"),
             ("master", "refs/remotes/origin/master"),
@@ -1072,7 +1447,6 @@ public struct GitWorktreeScanner: Sendable {
             }
         }
 
-        // 3. 回退到主工作区当前分支
         if let res = try? BoundedSubprocessRunner.run(
             executable: gitExecutable,
             arguments: ["-C", mainRepoPath, "--no-optional-locks", "symbolic-ref", "--short", "--quiet", "HEAD"],
@@ -1118,14 +1492,43 @@ public struct GitWorktreeScanner: Sendable {
         return map
     }
 
-    static func parsePorcelainStatus(_ output: String) -> GitWorkingTreeStatus {
+    /// 解析 `git status --porcelain=v1 --ignored=matching`，同时区分脏文件、可重建构建缓存与非缓存本地忽略文件。
+    public static func parsePorcelainStatus(_ output: String) -> GitWorkingTreeStatus {
         guard !output.isEmpty else { return GitWorkingTreeStatus() }
         var staged = 0
         var modified = 0
         var untracked = 0
+        var ignoredNonCacheCount = 0
+        var ignoredSamples: [String] = []
+        var rebuildableCaches: [String] = []
+        var seenCaches = Set<String>()
+
         for line in output.split(separator: "\n") {
-            guard line.count >= 2 else { continue }
+            guard line.count >= 3 else { continue }
             let chars = Array(line.prefix(2))
+            if chars[0] == "!" && chars[1] == "!" {
+                let rawRel = String(line.dropFirst(3))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                let trimmedRel = rawRel.hasSuffix("/") ? String(rawRel.dropLast()) : rawRel
+                guard !trimmedRel.isEmpty else { continue }
+
+                let segments = trimmedRel.split(separator: "/").map(String.init)
+                if let first = segments.first, rebuildableBuildArtifactNames.contains(first) {
+                    if seenCaches.insert(first).inserted {
+                        rebuildableCaches.append(first)
+                    }
+                } else if segments.count >= 2, let last = segments.last, rebuildableBuildArtifactNames.contains(last) {
+                    if seenCaches.insert(trimmedRel).inserted {
+                        rebuildableCaches.append(trimmedRel)
+                    }
+                } else {
+                    ignoredNonCacheCount += 1
+                    if ignoredSamples.count < 3 {
+                        ignoredSamples.append(trimmedRel)
+                    }
+                }
+                continue
+            }
             if chars[0] == "?" && chars[1] == "?" {
                 untracked += 1
                 continue
@@ -1141,6 +1544,9 @@ public struct GitWorktreeScanner: Sendable {
             stagedCount: staged,
             modifiedCount: modified,
             untrackedCount: untracked,
+            ignoredNonCacheCount: ignoredNonCacheCount,
+            ignoredNonCacheSamples: ignoredSamples,
+            rebuildableCacheRelativePaths: rebuildableCaches,
             statusCheckFailed: false
         )
     }
@@ -1274,7 +1680,7 @@ public struct GitWorktreeScanner: Sendable {
         return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
     }
 
-    private static func readFileIdentity(atPath path: String) -> FileIdentity? {
+    public static func readFileIdentity(atPath path: String) -> FileIdentity? {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0 else { return nil }
         return FileIdentity(
@@ -1283,7 +1689,7 @@ public struct GitWorktreeScanner: Sendable {
         )
     }
 
-    static func canonicalPath(_ rawPath: String) -> String {
+    public static func canonicalPath(_ rawPath: String) -> String {
         let standardized = (rawPath as NSString).standardizingPath
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         if Darwin.realpath(standardized, &buffer) != nil {
@@ -1302,14 +1708,5 @@ public struct GitWorktreeScanner: Sendable {
             output.append(item)
         }
         return output
-    }
-}
-
-private extension String {
-    func deletingLastPathComponentIfWorktrees() -> String {
-        if (self as NSString).lastPathComponent == "worktrees" {
-            return (self as NSString).deletingLastPathComponent
-        }
-        return self
     }
 }

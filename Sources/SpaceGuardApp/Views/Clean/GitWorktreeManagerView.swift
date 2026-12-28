@@ -26,9 +26,8 @@ struct GitWorktreeManagerView: View {
 
     @State private var expandedRepos: Set<String> = []
     @State private var isShowingRootsSheet = false
-    @State private var isShowingCleanConfirm = false
+    @State private var pendingCleanupPlan: WorktreeMonitorController.PendingCleanupPlan?
     @State private var deleteMergedLocalBranches = false
-    @State private var pendingRemoteDeleteTarget: (item: GitWorktreeItem, defaultBranch: String?)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -42,6 +41,11 @@ struct GitWorktreeManagerView: View {
 
             if let result = controller.scanResult, !result.gitExecutableAvailable {
                 gitUnavailableBanner
+            }
+
+            if let result = controller.scanResult,
+               result.wasDiscoveryTruncated || result.skippedDirectoryCount > 0 || result.hasIncompleteFootprints {
+                coverageNoticeBanner(result)
             }
 
             listBody
@@ -67,41 +71,9 @@ struct GitWorktreeManagerView: View {
             )
             .environment(\.locale, localization.locale)
         }
-        .sheet(isPresented: $isShowingCleanConfirm) {
-            cleanupConfirmationSheet
+        .sheet(item: $pendingCleanupPlan) { frozenPlan in
+            cleanupConfirmationSheet(plan: frozenPlan)
                 .environment(\.locale, localization.locale)
-        }
-        .alert(
-            localization.text("worktree.remote_delete.alert_title"),
-            isPresented: Binding(
-                get: { pendingRemoteDeleteTarget != nil },
-                set: { if !$0 { pendingRemoteDeleteTarget = nil } }
-            )
-        ) {
-            Button(localization.text("common.cancel"), role: .cancel) {
-                pendingRemoteDeleteTarget = nil
-            }
-            Button(localization.text("worktree.remote_delete.confirm_button"), role: .destructive) {
-                if let target = pendingRemoteDeleteTarget {
-                    pendingRemoteDeleteTarget = nil
-                    controller.executeIndependentRemoteBranchDelete(
-                        item: target.item,
-                        defaultBranchName: target.defaultBranch
-                    )
-                }
-            }
-        } message: {
-            if let target = pendingRemoteDeleteTarget,
-               let remote = target.item.remoteDescriptor,
-               let branch = target.item.branchName {
-                Text(
-                    localization.text(
-                        "worktree.remote_delete.alert_message",
-                        "\(remote.remoteName)/\(branch)",
-                        target.item.mainRepoName
-                    )
-                )
-            }
         }
     }
 
@@ -157,6 +129,7 @@ struct GitWorktreeManagerView: View {
         let recommended = visible.filter(\.isDefaultSelected)
         let recommendedBytes = recommended.reduce(Int64(0)) { $0 + ($1.allocatedBytes ?? 0) }
         let independentBytes = visible.reduce(Int64(0)) { $0 + ($1.allocatedBytes ?? 0) }
+        let hasIncomplete = visible.contains { !$0.isFootprintComplete }
         let idleReviewCount = visible.filter { $0.recommendation == .idleReviewRequired }.count
 
         return HStack(spacing: 10) {
@@ -169,7 +142,7 @@ struct GitWorktreeManagerView: View {
             )
             FreshMetricTile(
                 title: localization.text("worktree.metric.independent_size"),
-                value: ByteFormatters.formatBytes(independentBytes),
+                value: (hasIncomplete ? "≥ " : "") + ByteFormatters.formatBytes(independentBytes),
                 subtitle: localization.text("worktree.metric.excludes_shared_git"),
                 accent: SpaceGuardTheme.brandTeal,
                 systemImage: "internaldrive"
@@ -278,6 +251,24 @@ struct GitWorktreeManagerView: View {
         }
     }
 
+    private func coverageNoticeBanner(_ result: GitWorktreeScanResult) -> some View {
+        FreshCard(padding: 9, cornerRadius: 11, tint: SpaceGuardTheme.brandSky) {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(SpaceGuardTheme.brandSky)
+                Text(
+                    localization.text(
+                        "worktree.notice.coverage_boundary",
+                        "\(result.skippedDirectoryCount)"
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+    }
+
     // MARK: - 按项目分组的 Worktree 列表
 
     @ViewBuilder
@@ -338,7 +329,7 @@ struct GitWorktreeManagerView: View {
                 VStack(spacing: 8) {
                     Divider().opacity(0.4).padding(.top, 6)
                     ForEach(group.worktrees) { item in
-                        worktreeRow(item, group: group)
+                        worktreeRow(item)
                     }
                 }
             } label: {
@@ -404,7 +395,7 @@ struct GitWorktreeManagerView: View {
         }
     }
 
-    private func worktreeRow(_ item: GitWorktreeItem, group: GitWorktreeRepoGroup) -> some View {
+    private func worktreeRow(_ item: GitWorktreeItem) -> some View {
         let isSelected = controller.selectedItemIDs.contains(item.id)
         return HStack(alignment: .top, spacing: 10) {
             Button {
@@ -426,7 +417,6 @@ struct GitWorktreeManagerView: View {
             .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 5) {
-                // 第一行：分支 + 推荐分级 + 关联 PR/MR + 合入状态
                 HStack(spacing: 6) {
                     Image(systemName: item.isPrunable ? "exclamationmark.triangle" : "arrow.triangle.branch")
                         .font(.caption)
@@ -450,7 +440,6 @@ struct GitWorktreeManagerView: View {
                     )
                 }
 
-                // 第二行：本地路径 + 最后活动时间
                 HStack(spacing: 8) {
                     Text(verbatim: item.path)
                         .font(.caption2.monospaced())
@@ -464,17 +453,18 @@ struct GitWorktreeManagerView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // 第三行：未提交修改 + 独有提交 + 非默认勾选/拦截说明
                 HStack(spacing: 10) {
                     Label(workingTreeText(item), systemImage: item.workingTree.isClean ? "checkmark.circle" : "pencil.circle.fill")
                         .font(.caption2)
                         .foregroundStyle(item.workingTree.isClean ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
 
-                    if !item.isPrunable {
-                        Label(uniqueCommitsText(item), systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                            .font(.caption2)
-                            .foregroundStyle(item.commitStatus.uniqueAheadCount > 0 ? SpaceGuardTheme.warmAmber : .secondary)
-                    }
+                    Label(uniqueCommitsText(item), systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                        .font(.caption2)
+                        .foregroundStyle(
+                            (!item.commitStatus.commitStatusVerified || (item.commitStatus.uniqueAheadCount ?? 0) > 0)
+                                ? SpaceGuardTheme.warmAmber
+                                : .secondary
+                        )
 
                     if let reasonText = primaryBlockReasonText(item) {
                         Text(reasonText)
@@ -487,14 +477,14 @@ struct GitWorktreeManagerView: View {
 
             Spacer(minLength: 8)
 
-            // 右侧独立占用大小 + 构建产物占比 + 快捷操作
             VStack(alignment: .trailing, spacing: 3) {
                 if item.isPrunable {
                     Text(localization.text("worktree.size.metadata_only"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 } else if let bytes = item.allocatedBytes {
-                    Text(ByteFormatters.formatBytes(bytes))
+                    let prefix = item.isFootprintComplete ? "" : "≥ "
+                    Text(prefix + ByteFormatters.formatBytes(bytes))
                         .font(.callout.monospacedDigit().weight(.semibold))
                     if let buildBytes = item.buildArtifactBytes, buildBytes > 1_000_000 {
                         let names = item.topBuildArtifactNames.isEmpty ? "" : " (\(item.topBuildArtifactNames.joined(separator: "/")))"
@@ -509,7 +499,7 @@ struct GitWorktreeManagerView: View {
                 }
 
                 HStack(spacing: 4) {
-                    if !item.isPrunable {
+                    if item.pathExistenceState == .exists {
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                         } label: {
@@ -521,6 +511,13 @@ struct GitWorktreeManagerView: View {
                     }
 
                     Menu {
+                        if item.canCleanBuildCachesOnly {
+                            Button {
+                                controller.executeBuildCacheCleanup(for: item)
+                            } label: {
+                                Label(localization.text("worktree.action.clean_caches_only"), systemImage: "sparkles")
+                            }
+                        }
                         if let urlStr = item.remoteVerification.changeRequest?.webURL,
                            let url = URL(string: urlStr) {
                             Button {
@@ -540,20 +537,6 @@ struct GitWorktreeManagerView: View {
                         } label: {
                             Label(localization.text("worktree.action.ignore_item"), systemImage: "eye.slash")
                         }
-                        if let remote = item.remoteDescriptor,
-                           let branch = item.branchName,
-                           !branch.isEmpty,
-                           !item.isDetachedHead {
-                            Divider()
-                            Button(role: .destructive) {
-                                pendingRemoteDeleteTarget = (item, group.defaultBranchName)
-                            } label: {
-                                Label(
-                                    localization.text("worktree.action.delete_remote_branch", "\(remote.remoteName)/\(branch)"),
-                                    systemImage: "icloud.slash"
-                                )
-                            }
-                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.caption)
@@ -572,7 +555,7 @@ struct GitWorktreeManagerView: View {
         )
     }
 
-    // MARK: - 底部批量清理条与确认弹层
+    // MARK: - 底部批量清理条与冻结确认弹层
 
     private var bottomActionBar: some View {
         let selected = controller.selectedItems
@@ -609,7 +592,9 @@ struct GitWorktreeManagerView: View {
                 .buttonStyle(.fresh(.secondary, size: .compact))
 
                 Button {
-                    isShowingCleanConfirm = true
+                    pendingCleanupPlan = controller.freezeCleanupPlan(
+                        deleteMergedLocalBranches: deleteMergedLocalBranches
+                    )
                 } label: {
                     Label(localization.text("worktree.action.clean_selected"), systemImage: "trash")
                 }
@@ -619,10 +604,10 @@ struct GitWorktreeManagerView: View {
         }
     }
 
-    private var cleanupConfirmationSheet: some View {
-        let selected = controller.selectedItems
+    private func cleanupConfirmationSheet(plan: WorktreeMonitorController.PendingCleanupPlan) -> some View {
+        let selected = plan.items
         let nonRecommended = selected.filter { !$0.isDefaultSelected }
-        let squashBranches = deleteMergedLocalBranches
+        let squashBranches = plan.deleteMergedLocalBranches
             ? selected.filter { $0.canCleanMergedLocalBranch && $0.isSquashMergedBranch }
             : []
 
@@ -640,7 +625,7 @@ struct GitWorktreeManagerView: View {
                     Text(
                         localization.text(
                             "worktree.confirm.subtitle",
-                            ByteFormatters.formatBytes(controller.selectedReclaimableBytes)
+                            ByteFormatters.formatBytes(plan.estimatedTrashBytes)
                         )
                     )
                     .font(.caption)
@@ -698,24 +683,20 @@ struct GitWorktreeManagerView: View {
             HStack {
                 Spacer()
                 Button(localization.text("common.cancel")) {
-                    isShowingCleanConfirm = false
+                    pendingCleanupPlan = nil
                 }
                 .buttonStyle(.fresh(.secondary, size: .regular))
 
                 Button(localization.text("worktree.confirm.execute")) {
-                    isShowingCleanConfirm = false
-                    controller.executeCleanup(
-                        options: GitWorktreeCleaner.CleanupOptions(
-                            deleteMergedLocalBranches: deleteMergedLocalBranches,
-                            allowSquashForceDelete: true
-                        )
-                    )
+                    let frozen = plan
+                    pendingCleanupPlan = nil
+                    controller.executeCleanup(plan: frozen)
                 }
                 .buttonStyle(.fresh(.destructive, size: .regular))
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 540)
     }
 
     // MARK: - 文案与徽章映射辅助
@@ -799,6 +780,8 @@ struct GitWorktreeManagerView: View {
             return localization.text("worktree.merge.closed_unmerged")
         case .unmerged:
             return localization.text("worktree.merge.unmerged")
+        case .unknownCommitStatus:
+            return localization.text("worktree.merge.unknown_commits")
         case .unverifiedRemote:
             return localization.text("worktree.merge.unverified")
         }
@@ -810,7 +793,7 @@ struct GitWorktreeManagerView: View {
             return SpaceGuardTheme.healthyGreen
         case .openChangeRequest:
             return SpaceGuardTheme.brandSky
-        case .mergedWithNewCommits, .closedUnmerged:
+        case .mergedWithNewCommits, .closedUnmerged, .unknownCommitStatus:
             return SpaceGuardTheme.alertCoral
         case .unmerged, .unverifiedRemote:
             return SpaceGuardTheme.warmAmber
@@ -820,6 +803,9 @@ struct GitWorktreeManagerView: View {
     private func workingTreeText(_ item: GitWorktreeItem) -> String {
         if item.isPrunable {
             return localization.text("worktree.status.missing_dir")
+        }
+        if case .unverifiable = item.pathExistenceState {
+            return localization.text("worktree.status.path_unverifiable")
         }
         if item.workingTree.statusCheckFailed {
             return localization.text("worktree.status.check_failed")
@@ -836,17 +822,17 @@ struct GitWorktreeManagerView: View {
     }
 
     private func uniqueCommitsText(_ item: GitWorktreeItem) -> String {
-        if item.commitStatus.uniqueAheadCount == 0 {
+        guard item.commitStatus.commitStatusVerified,
+              let ahead = item.commitStatus.uniqueAheadCount else {
+            return localization.text("worktree.commits.unknown")
+        }
+        if ahead == 0 {
             return localization.text("worktree.commits.none")
         }
-        if item.commitStatus.unpushedCount > 0 {
-            return localization.text(
-                "worktree.commits.ahead_unpushed",
-                "\(item.commitStatus.uniqueAheadCount)",
-                "\(item.commitStatus.unpushedCount)"
-            )
+        if let unpushed = item.commitStatus.unpushedCount, unpushed > 0 {
+            return localization.text("worktree.commits.ahead_unpushed", "\(ahead)", "\(unpushed)")
         }
-        return localization.text("worktree.commits.ahead_only", "\(item.commitStatus.uniqueAheadCount)")
+        return localization.text("worktree.commits.ahead_only", "\(ahead)")
     }
 
     private func lastActivityText(_ item: GitWorktreeItem) -> String {
@@ -866,6 +852,21 @@ struct GitWorktreeManagerView: View {
     private func primaryBlockReasonText(_ item: GitWorktreeItem) -> String? {
         guard let first = item.nonDefaultReasons.first else { return nil }
         switch first {
+        case .outsideAuthorizedRoots:
+            return localization.text("worktree.reason.outside_authorized")
+        case .unverifiedBidirectionalLink:
+            return localization.text("worktree.reason.unverified_link")
+        case .containsNestedGitRepos:
+            return localization.text("worktree.reason.nested_git")
+        case let .pathUnverifiable(detail):
+            return localization.text("worktree.reason.path_unverifiable", detail)
+        case .commitStatusUnknown:
+            return localization.text("worktree.reason.commit_unknown")
+        case let .ignoredNonCacheFiles(count, samples):
+            let sampleStr = samples.isEmpty ? "" : "（\(samples.joined(separator: ", "))）"
+            return localization.text("worktree.reason.ignored_non_cache", "\(count)", sampleStr)
+        case .missingWithUnmergedHead:
+            return localization.text("worktree.reason.missing_unmerged_head")
         case let .activeProcess(name):
             return localization.text("worktree.reason.active_process", name)
         case let .locked(reason):

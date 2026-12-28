@@ -378,13 +378,28 @@ final class DevEnvironmentManagerController {
 /// 顶部并列切换「开发工具与环境（Homebrew / 独立 CLI / 语言运行时）」与「Git Worktree 治理」。
 struct DevEnvironmentManagerPage: View {
     let localization: LocalizationController
-    var worktreeController: WorktreeMonitorController? = nil
-    var externalSection: Binding<DevEnvironmentSection>? = nil
-    var onOpenSettings: () -> Void = {}
+    private let worktreeController: WorktreeMonitorController?
+    private let externalSection: Binding<DevEnvironmentSection>?
+    private let onOpenSettings: () -> Void
 
     @State private var controller = DevEnvironmentManagerController()
     @State private var localSection: DevEnvironmentSection = .tools
-    @State private var fallbackWorktreeController = WorktreeMonitorController()
+    @State private var fallbackWorktreeController: WorktreeMonitorController
+
+    init(
+        localization: LocalizationController,
+        worktreeController: WorktreeMonitorController? = nil,
+        externalSection: Binding<DevEnvironmentSection>? = nil,
+        onOpenSettings: @escaping () -> Void = {}
+    ) {
+        self.localization = localization
+        self.worktreeController = worktreeController
+        self.externalSection = externalSection
+        self.onOpenSettings = onOpenSettings
+        self._fallbackWorktreeController = State(
+            initialValue: worktreeController ?? WorktreeMonitorController.makeDefault()
+        )
+    }
 
     private var activeSection: Binding<DevEnvironmentSection> {
         externalSection ?? $localSection

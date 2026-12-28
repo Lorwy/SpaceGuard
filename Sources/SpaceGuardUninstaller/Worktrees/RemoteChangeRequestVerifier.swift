@@ -62,15 +62,15 @@ public struct SystemChangeRequestCLIRunner: ChangeRequestCLIRunning {
             arguments: arguments,
             environmentOverrides: environment,
             timeoutSeconds: timeout,
-            maxOutputBytes: 512 * 1024
+            maxOutputBytes: 1024 * 1024
         )
     }
 }
 
 /// GitHub + GitLab（含自建实例）双通道 PR/MR 联网核验器：
-/// 1. 优先复用本地已登录的 `gh`（GitHub）或 `glab`（GitLab）CLI 按仓单次批量查询；
-/// 2. 未安装或未登录 CLI 时，自动回退到原生 `URLSession` + 按域名配置的 Keychain 只读 Token；
-/// 3. 内置仓库级短 TTL 缓存防止触发 API 限流；任何离线/鉴权失败均返回 `.unavailable`，绝不误判已合入。
+/// 1. 优先复用本地已登录的 `gh`（GitHub）或 `glab`（GitLab）CLI 按仓分页查询；
+/// 2. 未安装或未登录 CLI 时，自动回退原生 `URLSession` + 按域名配置的 Keychain 只读 Token；
+/// 3. 绑定来源仓库（排除跨 Fork 同名分支）与目标主分支，并显式识别分页截断（截断未命中返回 `.unavailable(.paginationTruncated)`，绝不假装核验通过）。
 public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifying, @unchecked Sendable {
     private struct CacheEntry {
         let fetchedAt: Date
@@ -78,7 +78,7 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
     }
 
     private enum RepoFetchOutcome {
-        case fetched([ChangeRequestInfo])
+        case fetched(requests: [ChangeRequestInfo], isTruncated: Bool)
         case failed(RemoteVerificationUnavailableReason)
     }
 
@@ -87,6 +87,8 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
     private let cliRunner: any ChangeRequestCLIRunning
     private let cacheTTLSeconds: TimeInterval
     private let cliTimeoutSeconds: TimeInterval
+    private let maxPages: Int
+    private let pageSize: Int
     private let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
 
     public init(
@@ -94,13 +96,17 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
         httpFetcher: any ChangeRequestHTTPFetching = SystemChangeRequestHTTPFetcher(),
         cliRunner: any ChangeRequestCLIRunning = SystemChangeRequestCLIRunner(),
         cacheTTLSeconds: TimeInterval = 15 * 60,
-        cliTimeoutSeconds: TimeInterval = 8
+        cliTimeoutSeconds: TimeInterval = 8,
+        maxPages: Int = 5,
+        pageSize: Int = 100
     ) {
         self.tokenProvider = tokenProvider
         self.httpFetcher = httpFetcher
         self.cliRunner = cliRunner
         self.cacheTTLSeconds = max(0, cacheTTLSeconds)
         self.cliTimeoutSeconds = max(1, cliTimeoutSeconds)
+        self.maxPages = max(1, min(maxPages, 10))
+        self.pageSize = max(1, min(pageSize, 100))
     }
 
     /// 清空内存缓存（例如用户修改 Token 或手动强制刷新时调用）。
@@ -110,7 +116,8 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
 
     public func verifyRepository(
         remote: GitRemoteDescriptor,
-        branches: Set<String>
+        branches: Set<String>,
+        defaultBaseBranch: String?
     ) async -> [String: RemoteVerificationStatus] {
         guard remote.kind != .unknown else {
             return Dictionary(uniqueKeysWithValues: branches.map { ($0, .unavailable(.unsupportedPlatform)) })
@@ -120,18 +127,29 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
         switch outcome {
         case let .failed(reason):
             return Dictionary(uniqueKeysWithValues: branches.map { ($0, .unavailable(reason)) })
-        case let .fetched(allRequests):
+        case let .fetched(allRequests, isTruncated):
             var result: [String: RemoteVerificationStatus] = [:]
             result.reserveCapacity(branches.count)
             for branch in branches {
-                let matched = Self.selectBestChangeRequest(forBranch: branch, from: allRequests)
-                result[branch] = .verified(matched)
+                let matched = Self.selectBestChangeRequest(
+                    forBranch: branch,
+                    expectedBaseBranch: defaultBaseBranch,
+                    from: allRequests
+                )
+                if let matched {
+                    result[branch] = .verified(matched)
+                } else if isTruncated {
+                    // 分页已截断且未在已取页中命中：绝不可误判为「无关联 PR/MR」，按未完整核验处理
+                    result[branch] = .unavailable(.paginationTruncated)
+                } else {
+                    result[branch] = .verified(nil)
+                }
             }
             return result
         }
     }
 
-    // MARK: - 双通道查询（CLI 优先 + REST API/Keychain Token 兜底）
+    // MARK: - 双通道分页查询（CLI 优先 + REST API/Keychain Token 兜底）
 
     private func fetchRepositoryChangeRequests(remote: GitRemoteDescriptor) async -> RepoFetchOutcome {
         let now = Date()
@@ -162,37 +180,57 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
     private func fetchGitHubPullRequests(remote: GitRemoteDescriptor) async -> RepoFetchOutcome {
         var cliFailureReason: RemoteVerificationUnavailableReason = .cliNotInstalled
 
-        // 通道 1：本地 `gh` CLI
         if let ghPath = cliRunner.resolveExecutable(named: "gh") {
-            let apiEndpoint = "repos/\(remote.projectPath)/pulls?state=all&per_page=100&sort=updated&direction=desc"
-            var args = ["api"]
-            if remote.host.lowercased() != "github.com" {
-                args.append(contentsOf: ["--hostname", remote.host])
-            }
-            args.append(apiEndpoint)
+            var accumulated: [ChangeRequestInfo] = []
+            var page = 1
+            var succeededAllPages = true
+            var isTruncated = false
 
-            do {
-                let result = try cliRunner.run(
-                    executable: ghPath,
-                    arguments: args,
-                    environment: ["GH_PROMPT_DISABLED": "1"],
-                    timeout: cliTimeoutSeconds
-                )
-                if result.exitCode == 0, !result.timedOut, !result.cancelled {
-                    if let data = result.stdout.data(using: .utf8),
-                       let parsed = Self.parseGitHubPullRequestsJSON(data) {
-                        return .fetched(parsed)
-                    }
-                    cliFailureReason = .apiError("GitHub CLI 返回无法解析的 JSON")
-                } else {
-                    cliFailureReason = Self.classifyCLIError(result)
+            while page <= maxPages {
+                let apiEndpoint = "repos/\(remote.projectPath)/pulls?state=all&per_page=\(pageSize)&page=\(page)&sort=updated&direction=desc"
+                var args = ["api"]
+                if remote.host.lowercased() != "github.com" {
+                    args.append(contentsOf: ["--hostname", remote.host])
                 }
-            } catch {
-                cliFailureReason = .apiError(error.localizedDescription)
+                args.append(apiEndpoint)
+
+                do {
+                    let result = try cliRunner.run(
+                        executable: ghPath,
+                        arguments: args,
+                        environment: ["GH_PROMPT_DISABLED": "1"],
+                        timeout: cliTimeoutSeconds
+                    )
+                    if result.exitCode == 0, !result.timedOut, !result.cancelled,
+                       let data = result.stdout.data(using: .utf8),
+                       let parsed = Self.parseGitHubPullRequestsJSON(data, expectedProjectPath: remote.projectPath) {
+                        accumulated.append(contentsOf: parsed)
+                        if parsed.count < pageSize {
+                            break
+                        }
+                        if page == maxPages {
+                            isTruncated = true
+                        }
+                        page += 1
+                    } else {
+                        cliFailureReason = (result.exitCode == 0)
+                            ? .apiError("GitHub CLI 返回无法解析的 JSON")
+                            : Self.classifyCLIError(result)
+                        succeededAllPages = false
+                        break
+                    }
+                } catch {
+                    cliFailureReason = .apiError(error.localizedDescription)
+                    succeededAllPages = false
+                    break
+                }
+            }
+
+            if succeededAllPages {
+                return .fetched(requests: accumulated, isTruncated: isTruncated)
             }
         }
 
-        // 通道 2：原生 URLSession + Keychain 只读 Token
         if let token = tokenProvider?.token(forHost: remote.host), !token.isEmpty {
             return await fetchGitHubViaREST(remote: remote, token: token)
         }
@@ -201,68 +239,100 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
     }
 
     private func fetchGitHubViaREST(remote: GitRemoteDescriptor, token: String) async -> RepoFetchOutcome {
-        let baseURL: String
-        if remote.host.lowercased() == "github.com" {
-            baseURL = "https://api.github.com/repos/\(remote.projectPath)/pulls?state=all&per_page=100&sort=updated&direction=desc"
-        } else {
-            baseURL = "https://\(remote.host)/api/v3/repos/\(remote.projectPath)/pulls?state=all&per_page=100&sort=updated&direction=desc"
-        }
-        guard let url = URL(string: baseURL) else {
-            return .failed(.apiError("无效的 GitHub API URL"))
-        }
+        var accumulated: [ChangeRequestInfo] = []
+        var isTruncated = false
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("SpaceGuard", forHTTPHeaderField: "User-Agent")
-
-        do {
-            let (data, statusCode) = try await httpFetcher.fetch(request: request)
-            if statusCode == 200 {
-                if let parsed = Self.parseGitHubPullRequestsJSON(data) {
-                    return .fetched(parsed)
-                }
-                return .failed(.apiError("GitHub REST API JSON 解析失败"))
+        for page in 1...maxPages {
+            let baseURL: String
+            if remote.host.lowercased() == "github.com" {
+                baseURL = "https://api.github.com/repos/\(remote.projectPath)/pulls?state=all&per_page=\(pageSize)&page=\(page)&sort=updated&direction=desc"
+            } else {
+                baseURL = "https://\(remote.host)/api/v3/repos/\(remote.projectPath)/pulls?state=all&per_page=\(pageSize)&page=\(page)&sort=updated&direction=desc"
             }
-            return .failed(Self.classifyHTTPStatus(statusCode))
-        } catch {
-            return .failed(Self.classifyNetworkError(error))
+            guard let url = URL(string: baseURL) else {
+                return .failed(.apiError("无效的 GitHub API URL"))
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("SpaceGuard", forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (data, statusCode) = try await httpFetcher.fetch(request: request)
+                guard statusCode == 200 else {
+                    return .failed(Self.classifyHTTPStatus(statusCode))
+                }
+                guard let parsed = Self.parseGitHubPullRequestsJSON(data, expectedProjectPath: remote.projectPath) else {
+                    return .failed(.apiError("GitHub REST API JSON 解析失败"))
+                }
+                accumulated.append(contentsOf: parsed)
+                if parsed.count < pageSize {
+                    return .fetched(requests: accumulated, isTruncated: false)
+                }
+                if page == maxPages {
+                    isTruncated = true
+                }
+            } catch {
+                return .failed(Self.classifyNetworkError(error))
+            }
         }
+        return .fetched(requests: accumulated, isTruncated: isTruncated)
     }
 
     private func fetchGitLabMergeRequests(remote: GitRemoteDescriptor) async -> RepoFetchOutcome {
         var cliFailureReason: RemoteVerificationUnavailableReason = .cliNotInstalled
         let encodedProject = Self.encodeGitLabProjectPath(remote.projectPath)
 
-        // 通道 1：本地 `glab` CLI（支持 gitlab.com 与自建 GitLab 实例）
         if let glabPath = cliRunner.resolveExecutable(named: "glab") {
-            let endpoint = "projects/\(encodedProject)/merge_requests?state=all&per_page=100&order_by=updated_at&sort=desc"
-            do {
-                let result = try cliRunner.run(
-                    executable: glabPath,
-                    arguments: ["api", endpoint],
-                    environment: [
-                        "GITLAB_HOST": remote.host,
-                        "NO_PROMPT": "1"
-                    ],
-                    timeout: cliTimeoutSeconds
-                )
-                if result.exitCode == 0, !result.timedOut, !result.cancelled {
-                    if let data = result.stdout.data(using: .utf8),
+            var accumulated: [ChangeRequestInfo] = []
+            var page = 1
+            var succeededAllPages = true
+            var isTruncated = false
+
+            while page <= maxPages {
+                let endpoint = "projects/\(encodedProject)/merge_requests?state=all&per_page=\(pageSize)&page=\(page)&order_by=updated_at&sort=desc"
+                do {
+                    let result = try cliRunner.run(
+                        executable: glabPath,
+                        arguments: ["api", endpoint],
+                        environment: [
+                            "GITLAB_HOST": remote.host,
+                            "NO_PROMPT": "1"
+                        ],
+                        timeout: cliTimeoutSeconds
+                    )
+                    if result.exitCode == 0, !result.timedOut, !result.cancelled,
+                       let data = result.stdout.data(using: .utf8),
                        let parsed = Self.parseGitLabMergeRequestsJSON(data) {
-                        return .fetched(parsed)
+                        accumulated.append(contentsOf: parsed)
+                        if parsed.count < pageSize {
+                            break
+                        }
+                        if page == maxPages {
+                            isTruncated = true
+                        }
+                        page += 1
+                    } else {
+                        cliFailureReason = (result.exitCode == 0)
+                            ? .apiError("GitLab CLI 返回无法解析的 JSON")
+                            : Self.classifyCLIError(result)
+                        succeededAllPages = false
+                        break
                     }
-                    cliFailureReason = .apiError("GitLab CLI 返回无法解析的 JSON")
-                } else {
-                    cliFailureReason = Self.classifyCLIError(result)
+                } catch {
+                    cliFailureReason = .apiError(error.localizedDescription)
+                    succeededAllPages = false
+                    break
                 }
-            } catch {
-                cliFailureReason = .apiError(error.localizedDescription)
+            }
+
+            if succeededAllPages {
+                return .fetched(requests: accumulated, isTruncated: isTruncated)
             }
         }
 
-        // 通道 2：原生 URLSession 直连 GitLab REST API v4 + Keychain `read_api` Token
         if let token = tokenProvider?.token(forHost: remote.host), !token.isEmpty {
             return await fetchGitLabViaREST(remote: remote, encodedProject: encodedProject, token: token)
         }
@@ -275,32 +345,44 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
         encodedProject: String,
         token: String
     ) async -> RepoFetchOutcome {
-        let urlString = "https://\(remote.host)/api/v4/projects/\(encodedProject)/merge_requests?state=all&per_page=100&order_by=updated_at&sort=desc"
-        guard let url = URL(string: urlString) else {
-            return .failed(.apiError("无效的 GitLab API URL"))
-        }
+        var accumulated: [ChangeRequestInfo] = []
+        var isTruncated = false
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("SpaceGuard", forHTTPHeaderField: "User-Agent")
-
-        do {
-            let (data, statusCode) = try await httpFetcher.fetch(request: request)
-            if statusCode == 200 {
-                if let parsed = Self.parseGitLabMergeRequestsJSON(data) {
-                    return .fetched(parsed)
-                }
-                return .failed(.apiError("GitLab API v4 JSON 解析失败"))
+        for page in 1...maxPages {
+            let urlString = "https://\(remote.host)/api/v4/projects/\(encodedProject)/merge_requests?state=all&per_page=\(pageSize)&page=\(page)&order_by=updated_at&sort=desc"
+            guard let url = URL(string: urlString) else {
+                return .failed(.apiError("无效的 GitLab API URL"))
             }
-            return .failed(Self.classifyHTTPStatus(statusCode))
-        } catch {
-            return .failed(Self.classifyNetworkError(error))
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("SpaceGuard", forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (data, statusCode) = try await httpFetcher.fetch(request: request)
+                guard statusCode == 200 else {
+                    return .failed(Self.classifyHTTPStatus(statusCode))
+                }
+                guard let parsed = Self.parseGitLabMergeRequestsJSON(data) else {
+                    return .failed(.apiError("GitLab API v4 JSON 解析失败"))
+                }
+                accumulated.append(contentsOf: parsed)
+                if parsed.count < pageSize {
+                    return .fetched(requests: accumulated, isTruncated: false)
+                }
+                if page == maxPages {
+                    isTruncated = true
+                }
+            } catch {
+                return .failed(Self.classifyNetworkError(error))
+            }
         }
+        return .fetched(requests: accumulated, isTruncated: isTruncated)
     }
 
-    // MARK: - JSON 解析与最佳匹配选择
+    // MARK: - JSON 解析与同仓/目标分支严格匹配
 
     /// 将 GitLab 多级子组路径（如 `org/team/sub/repo`）编码为 API v4 所需的 `%2F` 形式。
     public static func encodeGitLabProjectPath(_ projectPath: String) -> String {
@@ -310,8 +392,11 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
             ?? projectPath.replacingOccurrences(of: "/", with: "%2F")
     }
 
-    /// 解析 GitHub `/pulls` REST JSON 响应。
-    public static func parseGitHubPullRequestsJSON(_ data: Data) -> [ChangeRequestInfo]? {
+    /// 解析 GitHub `/pulls` REST JSON 响应，同时提取目标分支 `base.ref` 并校验来源仓库归属。
+    public static func parseGitHubPullRequestsJSON(
+        _ data: Data,
+        expectedProjectPath: String? = nil
+    ) -> [ChangeRequestInfo]? {
         guard let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return nil
         }
@@ -325,6 +410,21 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                   let headBranch = head["ref"] as? String else {
                 return nil
             }
+            let base = obj["base"] as? [String: Any]
+            let baseBranch = base?["ref"] as? String
+            let headRepo = head["repo"] as? [String: Any]
+            let headRepoFullName = (headRepo?["full_name"] as? String)?.lowercased()
+            let baseRepo = base?["repo"] as? [String: Any]
+            let baseRepoFullName = (baseRepo?["full_name"] as? String)?.lowercased() ?? expectedProjectPath?.lowercased()
+
+            let isSameRepo: Bool
+            if let headRepoFullName, let baseRepoFullName {
+                isSameRepo = (headRepoFullName == baseRepoFullName)
+            } else {
+                // 若 head.repo 已被删或未返回，保守仅在未显式指向其他仓库时允许进一步比对 SHA
+                isSameRepo = (headRepoFullName == nil)
+            }
+
             let title = (obj["title"] as? String) ?? ""
             let rawState = ((obj["state"] as? String) ?? "").lowercased()
             let mergedAtStr = obj["merged_at"] as? String
@@ -347,6 +447,8 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                 title: title,
                 state: state,
                 headBranch: headBranch,
+                baseBranch: baseBranch,
+                isSameRepositoryHead: isSameRepo,
                 headSHA: headSHA,
                 mergeCommitSHA: mergeCommitSHA,
                 squashCommitSHA: nil,
@@ -357,7 +459,7 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
         }
     }
 
-    /// 解析 GitLab `/merge_requests` API v4 JSON 响应。
+    /// 解析 GitLab `/merge_requests` API v4 JSON 响应，同时提取 `target_branch` 与来源项目匹配状态。
     public static func parseGitLabMergeRequestsJSON(_ data: Data) -> [ChangeRequestInfo]? {
         guard let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return nil
@@ -371,6 +473,16 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                   let sourceBranch = obj["source_branch"] as? String else {
                 return nil
             }
+            let targetBranch = obj["target_branch"] as? String
+            let sourceProjectID = obj["source_project_id"] as? Int
+            let targetProjectID = obj["target_project_id"] as? Int
+            let isSameRepo: Bool
+            if let sourceProjectID, let targetProjectID {
+                isSameRepo = (sourceProjectID == targetProjectID)
+            } else {
+                isSameRepo = true
+            }
+
             let title = (obj["title"] as? String) ?? ""
             let rawState = ((obj["state"] as? String) ?? "").lowercased()
             let state: ChangeRequestState
@@ -397,6 +509,8 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                 title: title,
                 state: state,
                 headBranch: sourceBranch,
+                baseBranch: targetBranch,
+                isSameRepositoryHead: isSameRepo,
                 headSHA: headSHA,
                 mergeCommitSHA: mergeCommitSHA,
                 squashCommitSHA: squashCommitSHA,
@@ -407,20 +521,27 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
         }
     }
 
-    /// 同分支名存在多条历史 PR/MR 时，优先选仍打开的，其次选最新已合入的，最后选最新已关闭的。
+    /// 严格按同源仓库 + 分支名 + 目标分支筛选最佳匹配 PR/MR（排除跨 Fork 或指向非默认目标分支的误匹配）。
     public static func selectBestChangeRequest(
         forBranch branch: String,
+        expectedBaseBranch: String? = nil,
         from requests: [ChangeRequestInfo]
     ) -> ChangeRequestInfo? {
-        let matching = requests.filter { $0.headBranch == branch }
-        guard !matching.isEmpty else { return nil }
-        if let openOne = matching.first(where: { $0.state == .open }) {
+        let sameRepoMatching = requests.filter { req in
+            guard req.headBranch == branch, req.isSameRepositoryHead else { return false }
+            if let expected = expectedBaseBranch, let base = req.baseBranch, !expected.isEmpty, !base.isEmpty {
+                return base == expected
+            }
+            return true
+        }
+        guard !sameRepoMatching.isEmpty else { return nil }
+        if let openOne = sameRepoMatching.first(where: { $0.state == .open }) {
             return openOne
         }
-        if let mergedOne = matching.first(where: { $0.state == .merged }) {
+        if let mergedOne = sameRepoMatching.first(where: { $0.state == .merged }) {
             return mergedOne
         }
-        return matching.first
+        return sameRepoMatching.first
     }
 
     // MARK: - 错误归类

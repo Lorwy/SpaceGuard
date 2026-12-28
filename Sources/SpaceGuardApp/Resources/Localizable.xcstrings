@@ -11521,6 +11521,22 @@
         }
       }
     },
+    "worktree.action.clean_caches_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clean Rebuildable Caches Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅清理可重建构建缓存"
+          }
+        }
+      }
+    },
     "worktree.action.clean_selected": {
       "localizations": {
         "en": {
@@ -11766,13 +11782,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved {0} worktrees to Trash and pruned metadata (est. {1})"
+            "value": "Moved {0} worktrees & metadata entries to Trash (est. {1})"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入废纸篓并同步清理 {0} 个工作区，预计释放 {1}"
+            "value": "已将 {0} 个工作区及对应单条元数据移入废纸篓（预计移入 {1}）"
           }
         }
       }
@@ -11782,13 +11798,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cleaned {0} worktrees (est. {1}) and deleted {2} merged local branches"
+            "value": "Moved {0} worktrees to Trash (est. {1}) and atomically deleted {2} merged local branches"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已清理 {0} 个工作区（预计释放 {1}），并删除 {2} 个已合入本地分支"
+            "value": "已移入废纸篓 {0} 个工作区（预计移入 {1}），并原子清理 {2} 个已合入本地分支"
           }
         }
       }
@@ -11821,6 +11837,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "检测到进程 {0} 正在使用该工作区，已拦截跳过"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.admin_identity_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main repo or admin metadata identity changed; blocked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主仓库或 Worktree 管理元数据身份已变更，已自动拦截"
           }
         }
       }
@@ -11873,6 +11905,54 @@
         }
       }
     },
+    "worktree.clean.error.metadata_trash_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to move single Git registration metadata entry to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单条 Git 注册元数据移入废纸篓失败"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.nested_git": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contains nested Git repo or worktree; whole-tree cleanup blocked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区内包含嵌套 Git 仓库或子 Worktree，禁止整树清理"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.no_build_cache": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No safe rebuildable build caches found in this worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前工作区无可安全单独清理的可重建构建缓存"
+          }
+        }
+      }
+    },
     "worktree.clean.error.no_remote_branch": {
       "localizations": {
         "en": {
@@ -11885,6 +11965,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前条目无对应远端分支可删除"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.outside_authorized": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree is outside authorized scan folders; cleanup refused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区超出已授权扫描目录，已拒绝清理"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.path_state_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target path existence state changed or unverifiable; skipped"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标路径状态已变化或无法确认真实缺失，已跳过"
           }
         }
       }
@@ -11937,6 +12049,22 @@
         }
       }
     },
+    "worktree.clean.error.registration_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository worktree registration changed; blocked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主仓库 Worktree 注册表已变更，已拦截跳过"
+          }
+        }
+      }
+    },
     "worktree.clean.error.remote_delete_failed": {
       "localizations": {
         "en": {
@@ -11949,6 +12077,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除远端分支失败：{0}"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.status_recheck_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aborted fail-closed: could not re-verify live git status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理前无法复核最新 Git 工作区状态，已按 Fail-Closed 原则中止"
           }
         }
       }
@@ -11969,6 +12113,22 @@
         }
       }
     },
+    "worktree.clean.error.toctou_head_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked: HEAD commit or branch changed since scan"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理前复核发现 HEAD 提交或分支指向已变化，已自动拦截"
+          }
+        }
+      }
+    },
     "worktree.clean.error.trash_failed": {
       "localizations": {
         "en": {
@@ -11985,18 +12145,50 @@
         }
       }
     },
-    "worktree.clean.success.pruned": {
+    "worktree.clean.error.unverified_link": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pruned missing worktree metadata"
+            "value": "Bidirectional Git registration could not be verified; cleanup refused"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已清理失效 Worktree 元数据"
+            "value": "Worktree 与主仓库双向注册证据不完整，已拒绝清理"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.caches_trashed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved {0} rebuildable build cache folders to Trash (worktree & local configs kept intact)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 {0} 个可重建构建缓存目录移入系统废纸篓（工作区与本地配置保持完整）"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.pruned": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved missing registration metadata to Trash without affecting other worktrees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将该条失效注册元数据移入废纸篓（未影响其他未选工作区）"
           }
         }
       }
@@ -12022,13 +12214,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved to Trash and pruned Git metadata"
+            "value": "Moved worktree and its single Git metadata dir to Trash"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入系统废纸篓并同步清理 Git 元数据"
+            "value": "已将工作区与对应单条 Git 元数据移入系统废纸篓"
           }
         }
       }
@@ -12038,13 +12230,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved to Trash, pruned metadata, and deleted merged local branch"
+            "value": "Moved to Trash (including metadata) and atomically deleted merged local branch"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入废纸篓、清理元数据并删除已合入本地分支"
+            "value": "已移入废纸篓（含单条注册元数据），并按期望 SHA 原子清理已合入本地分支"
           }
         }
       }
@@ -12097,6 +12289,22 @@
         }
       }
     },
+    "worktree.commits.unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unique commits unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独有提交数未知"
+          }
+        }
+      }
+    },
     "worktree.confirm.execute": {
       "localizations": {
         "en": {
@@ -12134,13 +12342,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Safety guarantee: live TOCTOU re-check runs before cleanup; directories only move to macOS Trash; remote branches remain untouched."
+            "value": "Safety: Fail-closed re-check verifies scope, bidirectional link, HEAD/ref, and full status. Both the worktree folder and its single .git/worktrees metadata entry move to Trash (no repo-wide prune). Restoring from Trash requires re-attaching metadata. Remote branches are never modified."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "安全保障：清理前会实时复核工作区状态；所有目录仅移入系统废纸篓可随时撤销；远端分支不会被修改。"
+            "value": "安全保障：清理前按 Fail-Closed 复核授权范围、双向注册、HEAD/分支与完整状态；工作区目录与对应单条 .git/worktrees 元数据目录均移入废纸篓（绝不执行全仓 prune，不波及其他未选工作区）；若从废纸篓恢复，需手动放回或重新附加注册元数据；本版本绝不触碰远端分支。"
           }
         }
       }
@@ -12150,13 +12358,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "{0} local branches were Squash-merged via verified PR/MR (matching SHA) and will be deleted with git branch -D."
+            "value": "{0} local branches were Squash-merged via verified PR/MR (matching SHA) and will be deleted atomically with git update-ref -d."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "其中 {0} 个本地分支已通过 PR/MR Squash 合入且 SHA 一致，将执行 git branch -D 清理。"
+            "value": "其中 {0} 个本地分支已通过 PR/MR Squash 合入且 SHA 一致，将按期望 SHA 原子执行 git update-ref -d 清理。"
           }
         }
       }
@@ -12166,13 +12374,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Estimated {0} moved to Trash with automatic git worktree prune"
+            "value": "Est. {0} moved to Trash (actual physical space freed depends on emptying Trash and APFS clones/hardlinks)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "预计移入废纸篓释放 {0}，并自动同步主仓库元数据"
+            "value": "预计移入废纸篓 {0}（实际物理释放取决于废纸篓清空与硬链接/APFS 克隆共享）"
           }
         }
       }
@@ -12326,13 +12534,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Worktrees move to Trash with git worktree prune; remote branches are never touched."
+            "value": "Moves worktree + its single metadata dir to Trash (no repo-wide prune; remote branches never touched)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清理操作仅移入系统废纸篓并同步 git worktree prune，远端分支保持不动"
+            "value": "仅移入系统废纸篓并同步移走对应单条元数据（不跑全仓 prune，本版本绝不触碰远端分支）"
           }
         }
       }
@@ -12593,6 +12801,22 @@
         }
       }
     },
+    "worktree.merge.unknown_commits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Commit Status Unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交状态未知"
+          }
+        }
+      }
+    },
     "worktree.merge.unmerged": {
       "localizations": {
         "en": {
@@ -12737,6 +12961,22 @@
         }
       }
     },
+    "worktree.notice.coverage_boundary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coverage notice: traversal hit depth/entry caps or skipped {0} restricted folders; sizes prefixed with ≥ are lower bounds."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖提示：扫描触发深度/条目上限或跳过 {0} 个受限目录，标有 ≥ 的体积为下界估算。"
+          }
+        }
+      }
+    },
     "worktree.notice.git_unavailable": {
       "localizations": {
         "en": {
@@ -12849,6 +13089,22 @@
         }
       }
     },
+    "worktree.reason.commit_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to verify commits against base branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法核实相对主分支的提交关系"
+          }
+        }
+      }
+    },
     "worktree.reason.denylist": {
       "localizations": {
         "en": {
@@ -12861,6 +13117,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "命中系统安全保护名单"
+          }
+        }
+      }
+    },
+    "worktree.reason.ignored_non_cache": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contains {0} ignored local files{1}; skipped by default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含 {0} 个被忽略的本地文件{1}，默认不整树清理"
           }
         }
       }
@@ -12913,6 +13185,70 @@
         }
       }
     },
+    "worktree.reason.missing_unmerged_head": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing worktree HEAD has unmerged commits; metadata protected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺失工作区的 HEAD 存在未合入独有提交，已保护元数据"
+          }
+        }
+      }
+    },
+    "worktree.reason.nested_git": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contains nested Git repo or worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录内包含嵌套 Git 仓库或子 Worktree，禁止整树清理"
+          }
+        }
+      }
+    },
+    "worktree.reason.outside_authorized": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Outside authorized scan folders (read-only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位于已授权扫描目录之外，仅只读展示"
+          }
+        }
+      }
+    },
+    "worktree.reason.path_unverifiable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Path unverifiable: {0}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "路径状态不可确认：{0}"
+          }
+        }
+      }
+    },
     "worktree.reason.recently_active": {
       "localizations": {
         "en": {
@@ -12941,6 +13277,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法联网核验 PR/MR，默认不勾选"
+          }
+        }
+      }
+    },
+    "worktree.reason.unverified_link": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bidirectional Git registration unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "双向 Git 注册指针未闭合，禁止整树清理"
           }
         }
       }
@@ -13389,6 +13741,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "目录已缺失（仅剩 Git 记录）"
+          }
+        }
+      }
+    },
+    "worktree.status.path_unverifiable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Path unverifiable (offline volume / permission)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "路径不可核实（离线卷/无权限）"
           }
         }
       }

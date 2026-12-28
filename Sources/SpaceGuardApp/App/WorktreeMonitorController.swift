@@ -119,6 +119,29 @@ final class WorktreeMonitorController {
         let message: LocalizedMessage
     }
 
+    /// 冻结的清理确认计划快照：确认弹层与实际执行严格操作同一批不可变条目，绝不在点击后重取 live 选择。
+    struct PendingCleanupPlan: Identifiable, Equatable {
+        let id = UUID()
+        let items: [GitWorktreeItem]
+        let deleteMergedLocalBranches: Bool
+
+        var estimatedTrashBytes: Int64 {
+            items.reduce(0) { $0 + ($1.allocatedBytes ?? 0) }
+        }
+    }
+
+    /// 供视图初始化调用的无默认参数工厂，避免 Xcode 16.4 / Swift 6.1.2 `@State` 默认参数 SILGen 崩溃。
+    static func makeDefault() -> WorktreeMonitorController {
+        WorktreeMonitorController(
+            preferences: WorktreePreferences(),
+            remoteVerifier: nil,
+            scannerFactory: nil,
+            cleaner: GitWorktreeCleaner(),
+            stateStore: nil,
+            loadMonitor: SystemLoadMonitor.shared
+        )
+    }
+
     let preferences: WorktreePreferences
     private(set) var phase: Phase = .idle
     private(set) var scanResult: GitWorktreeScanResult?
@@ -321,10 +344,10 @@ final class WorktreeMonitorController {
             self.isCalculatingSizes = true
             self.sizingTask = Task { [weak self] in
                 let sizeWorker = Task.detached(priority: .background) {
-                    () -> [String: (allocatedBytes: Int64?, buildArtifactBytes: Int64?, topBuildArtifactNames: [String])] in
+                    () -> [String: (allocatedBytes: Int64?, buildArtifactBytes: Int64?, topBuildArtifactNames: [String], isComplete: Bool)] in
                     defer { MemoryFootprintRelief.releaseUnusedHeapPages() }
                     return await withTaskGroup(
-                        of: (String, Int64?, Int64?, [String]).self
+                        of: (String, Int64?, Int64?, [String], Bool).self
                     ) { group in
                         var nextIndex = 0
                         let concurrency = min(3, pendingWorktrees.count)
@@ -334,20 +357,20 @@ final class WorktreeMonitorController {
                             nextIndex += 1
                             let nestedExclusions = (allPathsByRepo[wt.mainRepoPath] ?? []).subtracting([wt.path])
                             group.addTask(priority: .background) {
-                                guard !Task.isCancelled else { return (wt.id, nil, nil, []) }
+                                guard !Task.isCancelled else { return (wt.id, nil, nil, [], false) }
                                 let measured = GitWorktreeScanner.measureWorktreeFootprint(
                                     atPath: wt.path,
                                     excludingSubpaths: nestedExclusions,
                                     throttleDiskIO: false
                                 )
-                                return (wt.id, measured.allocated, measured.buildBytes, measured.topArtifacts)
+                                return (wt.id, measured.allocated, measured.buildBytes, measured.topArtifacts, measured.isComplete)
                             }
                         }
                         for _ in 0..<concurrency { enqueue() }
-                        var map: [String: (allocatedBytes: Int64?, buildArtifactBytes: Int64?, topBuildArtifactNames: [String])] = [:]
-                        while let (id, alloc, build, top) = await group.next() {
+                        var map: [String: (allocatedBytes: Int64?, buildArtifactBytes: Int64?, topBuildArtifactNames: [String], isComplete: Bool)] = [:]
+                        while let (id, alloc, build, top, complete) = await group.next() {
                             enqueue()
-                            map[id] = (alloc, build, top)
+                            map[id] = (alloc, build, top, complete)
                         }
                         return map
                     }
@@ -404,10 +427,24 @@ final class WorktreeMonitorController {
         selectedItems.reduce(0) { $0 + ($1.allocatedBytes ?? 0) }
     }
 
-    /// 执行用户确认后的批量清理（绝不触碰远端分支）。
-    func executeCleanup(options: GitWorktreeCleaner.CleanupOptions) {
+    /// 冻结当前勾选条目为不可变确认计划。
+    func freezeCleanupPlan(deleteMergedLocalBranches: Bool) -> PendingCleanupPlan? {
         let targets = selectedItems
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return nil }
+        return PendingCleanupPlan(
+            items: targets,
+            deleteMergedLocalBranches: deleteMergedLocalBranches
+        )
+    }
+
+    /// 严格按冻结后的确认计划执行清理（不重取实时勾选集合，绝不触碰远端分支）。
+    func executeCleanup(plan: PendingCleanupPlan) {
+        guard !plan.items.isEmpty else { return }
+        let targets = plan.items
+        let options = GitWorktreeCleaner.CleanupOptions(
+            deleteMergedLocalBranches: plan.deleteMergedLocalBranches,
+            allowSquashForceDelete: true
+        )
 
         let token = UUID()
         generation = token
@@ -441,10 +478,10 @@ final class WorktreeMonitorController {
                             key: "worktree.banner.clean_all_with_branches",
                             arguments: [
                                 "\(batch.succeededCount)",
-                                ByteFormatters.formatBytes(batch.totalReclaimedBytes),
+                                ByteFormatters.formatBytes(batch.totalEstimatedTrashBytes),
                                 "\(batch.deletedLocalBranchCount)"
                             ],
-                            fallback: "已清理 \(batch.succeededCount) 个工作区（预计释放 \(ByteFormatters.formatBytes(batch.totalReclaimedBytes))），并清理 \(batch.deletedLocalBranchCount) 个已合入本地分支"
+                            fallback: "已移入废纸篓 \(batch.succeededCount) 个工作区（预计移入 \(ByteFormatters.formatBytes(batch.totalEstimatedTrashBytes))），并原子清理 \(batch.deletedLocalBranchCount) 个已合入本地分支"
                         )
                     )
                 } else {
@@ -454,9 +491,9 @@ final class WorktreeMonitorController {
                             key: "worktree.banner.clean_all_success",
                             arguments: [
                                 "\(batch.succeededCount)",
-                                ByteFormatters.formatBytes(batch.totalReclaimedBytes)
+                                ByteFormatters.formatBytes(batch.totalEstimatedTrashBytes)
                             ],
-                            fallback: "已移入废纸篓并同步清理 \(batch.succeededCount) 个工作区，预计释放 \(ByteFormatters.formatBytes(batch.totalReclaimedBytes))"
+                            fallback: "已将 \(batch.succeededCount) 个工作区及对应单条元数据移入废纸篓（预计移入 \(ByteFormatters.formatBytes(batch.totalEstimatedTrashBytes))）"
                         )
                     )
                 }
@@ -477,8 +514,8 @@ final class WorktreeMonitorController {
         }
     }
 
-    /// 独立操作：显式删除单条的远端分支（默认绝不触发）。
-    func executeIndependentRemoteBranchDelete(item: GitWorktreeItem, defaultBranchName: String?) {
+    /// 独立安全通道：仅清理某工作区内可重建构建缓存（保留工作区目录、源码、`.env` 与 Git 注册）。
+    func executeBuildCacheCleanup(for item: GitWorktreeItem) {
         let token = UUID()
         generation = token
         phase = .cleaning
@@ -487,13 +524,16 @@ final class WorktreeMonitorController {
 
         activeScanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                cleaner.deleteRemoteBranch(for: item, defaultBranchName: defaultBranchName)
+                cleaner.cleanBuildCachesOnly(for: item)
             }
             let outcome = await worker.value
             guard let self, self.generation == token else { return }
             self.lastActionBanner = ActionBanner(succeeded: outcome.succeeded, message: outcome.message)
             self.phase = .ready
             self.activeScanTask = nil
+            if outcome.succeeded {
+                self.scan(forceRefreshRemote: false)
+            }
         }
     }
 

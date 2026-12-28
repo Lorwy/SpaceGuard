@@ -1,6 +1,6 @@
 # SpaceGuard — Git Worktree 治理与定期守护设计方案
 
-> **适用版本**：`feat/git-worktree-governance` 起  
+> **适用版本**：`feat/git-worktree-governance` 起
 > **技术基线**：macOS 14.0+ · Swift 6.0 Strict Concurrency · 零外部 SwiftPM 依赖 · 只进废纸篓绝不硬删 · 纯只读守护绝不自动删除
 
 ---
@@ -120,7 +120,7 @@ flowchart LR
 4. **可选清理已合入本地分支**（默认关闭，仅对已确认合入项生效）：
    - 常规合入：`git -C <mainRepo> branch -d <branch>`；
    - Squash 合入（已联网实锤 PR/MR `MERGED` 且 SHA 一致无新提交）：确认弹层显式标注「Squash 合入」后允许执行 `git -C <mainRepo> branch -D <branch>`。
-5. **远端分支独立操作（默认绝不动）**：绝不混入批量清理，仅在单条「更多操作 ⋯」提供带独立二次确认的「删除远端分支 `origin/<branch>`」。
+5. **远端分支默认不动（首版不提供远端删除）**：首版彻底禁用远端分支删除操作，绝不修改任何远端引用；后续若需开放，须建立独立的远端目标 URL、实时远端 ref 与期望 SHA 条件保护协议。
 
 ---
 

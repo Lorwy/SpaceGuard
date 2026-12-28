@@ -46,7 +46,7 @@ struct WorktreePreferencesSnapshot: Sendable, Equatable, Codable {
             roots: GitWorktreeScanRoot.defaultRoots(homeDirectory: homeDirectory),
             idleThresholdDays: WorktreePreferences.defaultIdleThresholdDays,
             patrolInterval: .every6Hours,
-            enableRemoteVerification: true,
+            enableRemoteVerification: false,
             hostMappings: [],
             ignoredRepoPaths: [],
             ignoredWorktreeFingerprints: [],
