@@ -16,11 +16,12 @@ final class ShellTests: XCTestCase {
             .reclaim,
             .uninstall,
             .leftovers,
-            .clean
+            .clean,
+            .menuBar
         ]
 
         XCTAssertEqual(AppDestination.allCases, expectedOrder)
-        XCTAssertEqual(AppDestination.allCases.count, 6)
+        XCTAssertEqual(AppDestination.allCases.count, 7)
 
         let catalog = LocalizedCatalog.load()
         for destination in AppDestination.allCases {
