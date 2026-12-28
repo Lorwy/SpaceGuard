@@ -461,22 +461,69 @@ struct DevEnvironmentManagerPage: View {
 
     private var sectionSwitcherBar: some View {
         let recommendedCount = resolvedWorktreeController.guardianSummary?.recommendedCount ?? 0
-        return HStack(spacing: 10) {
-            Picker("", selection: activeSection) {
-                Text(localization.text(DevEnvironmentSection.tools.titleKey))
-                    .tag(DevEnvironmentSection.tools)
-                Text(
-                    recommendedCount > 0
-                        ? "\(localization.text(DevEnvironmentSection.worktrees.titleKey)) (\(recommendedCount))"
-                        : localization.text(DevEnvironmentSection.worktrees.titleKey)
-                )
-                .tag(DevEnvironmentSection.worktrees)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 420)
-            Spacer()
+        return HStack(spacing: 6) {
+            sectionSwitchButton(
+                section: .tools,
+                symbol: "terminal.fill",
+                title: localization.text(DevEnvironmentSection.tools.titleKey),
+                badgeCount: nil
+            )
+            sectionSwitchButton(
+                section: .worktrees,
+                symbol: "arrow.triangle.branch",
+                title: localization.text(DevEnvironmentSection.worktrees.titleKey),
+                badgeCount: recommendedCount > 0 ? recommendedCount : nil
+            )
         }
+        .padding(4)
+        .frame(maxWidth: .infinity)
+        .background(
+            SpaceGuardTheme.cardFill,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(SpaceGuardTheme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func sectionSwitchButton(
+        section: DevEnvironmentSection,
+        symbol: String,
+        title: String,
+        badgeCount: Int?
+    ) -> some View {
+        let isSelected = activeSection.wrappedValue == section
+        return Button {
+            activeSection.wrappedValue = section
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isSelected ? SpaceGuardTheme.brandTeal : .secondary)
+                Text(verbatim: title)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                if let badgeCount {
+                    FreshPillBadge(title: "\(badgeCount)", color: SpaceGuardTheme.brandTeal)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? SpaceGuardTheme.selectedRowFill : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? SpaceGuardTheme.selectedRowBorder : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var headerBar: some View {
