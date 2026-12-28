@@ -4321,6 +4321,70 @@
         }
       }
     },
+    "leftovers.coverage.no_roots": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未检测到可读取的应用程序安装目录"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No readable application folders were found"
+          }
+        }
+      }
+    },
+    "leftovers.coverage.root_issue": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录 {0} 无法完整读取"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder {0} could not be read completely"
+          }
+        }
+      }
+    },
+    "leftovers.coverage.truncated": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分应用目录超过单目录扫描上限"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An application folder exceeded the per-folder scan limit"
+          }
+        }
+      }
+    },
+    "leftovers.coverage.unverified_apps": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有 {0} 个非标准或无法读取的应用包未能核验身份，已取消自动勾选"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} non-standard or unreadable app bundle(s) could not be verified; auto-selection disabled"
+          }
+        }
+      }
+    },
     "leftovers.empty.hint": {
       "localizations": {
         "zh-Hans": {
@@ -4381,6 +4445,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Installed-app directories could not be fully verified; removal refused for safety — grant access and rescan"
+          }
+        }
+      }
+    },
+    "leftovers.error.new_unverified_app": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描后应用安装目录出现新增或已变更的未核验应用包，已暂停清理，请重新扫描确认"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New or changed unverified app bundles appeared in your Applications folder after scanning; removal paused — please rescan and confirm"
           }
         }
       }
