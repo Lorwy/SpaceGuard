@@ -24,7 +24,7 @@ struct GitWorktreeManagerView: View {
     let localization: LocalizationController
     let onOpenSettings: () -> Void
 
-    @State private var expandedRepos: Set<String> = []
+    @State private var collapsedRepoIDs: Set<String> = []
     @State private var isShowingRootsSheet = false
     @State private var pendingCleanupPlan: WorktreeMonitorController.PendingCleanupPlan?
     @State private var deleteMergedLocalBranches = false
@@ -56,10 +56,6 @@ struct GitWorktreeManagerView: View {
         }
         .onAppear {
             controller.loadIfNeeded()
-            syncExpandedRepos()
-        }
-        .onChange(of: controller.scanResult?.groups.map(\.id) ?? []) { _, _ in
-            syncExpandedRepos()
         }
         .sheet(isPresented: $isShowingRootsSheet) {
             WorktreeAuthorizedRootsSheet(
@@ -302,9 +298,10 @@ struct GitWorktreeManagerView: View {
             }
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(controller.filteredGroups) { group in
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(controller.filteredGroups, id: \.id) { group in
                         repoGroupCard(group)
+                            .id(group.id)
                     }
                 }
                 .padding(.vertical, 2)
@@ -312,67 +309,77 @@ struct GitWorktreeManagerView: View {
         }
     }
 
+    private func toggleRepoCollapsed(_ groupID: String) {
+        if collapsedRepoIDs.contains(groupID) {
+            collapsedRepoIDs.remove(groupID)
+        } else {
+            collapsedRepoIDs.insert(groupID)
+        }
+    }
+
     private func repoGroupCard(_ group: GitWorktreeRepoGroup) -> some View {
-        let isExpanded = Binding<Bool>(
-            get: { expandedRepos.contains(group.id) },
-            set: { expanded in
-                if expanded {
-                    expandedRepos.insert(group.id)
-                } else {
-                    expandedRepos.remove(group.id)
-                }
-            }
-        )
+        let isSearching = !controller.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isExpanded = isSearching || !collapsedRepoIDs.contains(group.id)
 
         return FreshCard(padding: 12, cornerRadius: 13) {
-            DisclosureGroup(isExpanded: isExpanded) {
-                VStack(spacing: 8) {
-                    Divider().opacity(0.4).padding(.top, 6)
-                    ForEach(group.worktrees) { item in
-                        worktreeRow(item)
-                    }
-                }
-            } label: {
+            VStack(alignment: .leading, spacing: isExpanded ? 8 : 0) {
                 HStack(spacing: 10) {
-                    FreshIconBadge(
-                        systemName: "folder.fill.badge.gearshape",
-                        color: SpaceGuardTheme.brandTeal,
-                        size: 30,
-                        iconSize: 13
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: group.repoName)
-                                .font(.headline)
-                            if let remote = group.remoteDescriptor {
-                                FreshPillBadge(
-                                    title: platformBadgeText(remote),
-                                    color: remote.kind == .gitlab ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.brandSky
-                                )
-                            } else {
-                                FreshPillBadge(
-                                    title: localization.text("worktree.badge.local_repo"),
-                                    color: .secondary
-                                )
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            toggleRepoCollapsed(group.id)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 14)
+                            FreshIconBadge(
+                                systemName: "folder.fill.badge.gearshape",
+                                color: SpaceGuardTheme.brandTeal,
+                                size: 30,
+                                iconSize: 13
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: group.repoName)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    if let remote = group.remoteDescriptor {
+                                        FreshPillBadge(
+                                            title: platformBadgeText(remote),
+                                            color: remote.kind == .gitlab ? SpaceGuardTheme.warmAmber : SpaceGuardTheme.brandSky
+                                        )
+                                    } else {
+                                        FreshPillBadge(
+                                            title: localization.text("worktree.badge.local_repo"),
+                                            color: .secondary
+                                        )
+                                    }
+                                    if let defaultBranch = group.defaultBranchName {
+                                        FreshPillBadge(title: defaultBranch, color: .secondary)
+                                    }
+                                }
+                                Text(verbatim: group.mainRepoPath)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
-                            if let defaultBranch = group.defaultBranchName {
-                                FreshPillBadge(title: defaultBranch, color: .secondary)
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(ByteFormatters.formatBytes(group.totalIndependentBytes))
+                                    .font(.callout.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(localization.text("worktree.group.summary", "\(group.worktrees.count)", "\(group.recommendedCount)"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        Text(verbatim: group.mainRepoPath)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(ByteFormatters.formatBytes(group.totalIndependentBytes))
-                            .font(.callout.monospacedDigit().weight(.semibold))
-                        Text(localization.text("worktree.group.summary", "\(group.worktrees.count)", "\(group.recommendedCount)"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    .buttonStyle(.plain)
+
                     Menu {
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: group.mainRepoPath)])
@@ -390,6 +397,16 @@ struct GitWorktreeManagerView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                }
+
+                if isExpanded {
+                    VStack(spacing: 8) {
+                        Divider().opacity(0.4).padding(.top, 2)
+                        ForEach(group.worktrees, id: \.id) { item in
+                            worktreeRow(item)
+                                .id(item.id)
+                        }
+                    }
                 }
             }
         }
@@ -679,13 +696,6 @@ struct GitWorktreeManagerView: View {
     }
 
     // MARK: - 文案与徽章映射辅助
-
-    private func syncExpandedRepos() {
-        let ids = controller.scanResult?.groups.map(\.id) ?? []
-        for id in ids {
-            expandedRepos.insert(id)
-        }
-    }
 
     private func branchDisplayTitle(_ item: GitWorktreeItem) -> String {
         if let branch = item.branchName, !branch.isEmpty {
