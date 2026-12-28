@@ -30,6 +30,10 @@ struct MenuBarSentinelView: View {
             headerSection
             distributionSection
             burstRadarSection
+            if shellState.worktreeMonitor.shouldShowGuardianReminder(),
+               let summary = shellState.worktreeMonitor.guardianSummary {
+                worktreeGuardianRow(summary)
+            }
             Divider().opacity(0.45)
             footerActions
         }
@@ -198,6 +202,42 @@ struct MenuBarSentinelView: View {
                 }
             }
         }
+    }
+
+    private func worktreeGuardianRow(_ summary: WorktreeGuardianSummary) -> some View {
+        Button {
+            shellState.navigateToWorktrees()
+            SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
+        } label: {
+            FreshCard(padding: 9, cornerRadius: 10, tint: SpaceGuardTheme.brandTeal) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SpaceGuardTheme.brandTeal)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(
+                            localization.text(
+                                "worktree.guardian.menubar_title",
+                                "\(summary.recommendedCount)",
+                                ByteFormatters.formatBytes(summary.recommendedBytes)
+                            )
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        if summary.idleReviewCount > 0 {
+                            Text(localization.text("worktree.guardian.menubar_idle", "\(summary.idleReviewCount)"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private var footerActions: some View {

@@ -106,7 +106,10 @@ final class AppShellState {
     let radarPreferences: RadarPreferences
     let burstRadar: BurstRadarMonitorSession
     let spaceReclaim: SpaceReclaimController
+    let worktreePreferences: WorktreePreferences
+    let worktreeMonitor: WorktreeMonitorController
     var selectedDestination: AppDestination
+    var devEnvironmentSection: DevEnvironmentSection
     var isShowingSettings: Bool
     var sentinelState: MenuBarSentinelState
     let localization: LocalizationController
@@ -119,7 +122,10 @@ final class AppShellState {
         radarPreferences: RadarPreferences = RadarPreferences(),
         burstRadar: BurstRadarMonitorSession? = nil,
         spaceReclaim: SpaceReclaimController? = nil,
+        worktreePreferences: WorktreePreferences = WorktreePreferences(),
+        worktreeMonitor: WorktreeMonitorController? = nil,
         selectedDestination: AppDestination = .overview,
+        devEnvironmentSection: DevEnvironmentSection = .tools,
         isShowingSettings: Bool = false,
         sentinelState: MenuBarSentinelState = MenuBarSentinelState(),
         localization: LocalizationController = LocalizationController(),
@@ -130,7 +136,10 @@ final class AppShellState {
         self.radarPreferences = radarPreferences
         self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
         self.spaceReclaim = spaceReclaim ?? SpaceReclaimController()
+        self.worktreePreferences = worktreePreferences
+        self.worktreeMonitor = worktreeMonitor ?? WorktreeMonitorController(preferences: worktreePreferences)
         self.selectedDestination = selectedDestination
+        self.devEnvironmentSection = devEnvironmentSection
         self.isShowingSettings = isShowingSettings
         self.sentinelState = sentinelState
         self.localization = localization
@@ -178,6 +187,12 @@ final class AppShellState {
     /// 切换当前主窗口导航视图。
     func navigate(to destination: AppDestination) {
         selectedDestination = destination
+    }
+
+    /// 一键直达「开发环境 → Git Worktree」治理子页。
+    func navigateToWorktrees() {
+        devEnvironmentSection = .worktrees
+        selectedDestination = .clean
     }
 
     /// 更新磁盘容量摘要。
