@@ -90,13 +90,17 @@ public enum PosixScopedSignalRoot {
         }
     }
 
-    /// 优先按标准 `Contents/Info.plist` 打开；若 `Contents` 不存在（`ENOENT`），兼容 Apple Silicon Mac App Store 的
-    /// iOS/iPadOS 包装结构 `Wrapper/<App>.app/Info.plist`（全程 `O_NOFOLLOW` 无跟随且有界枚举）。
+    /// 优先按标准 `Contents/Info.plist` 打开；仅当 `Contents` 明确不存在（`ENOENT`）时，才检查
+    /// Apple Silicon Mac App Store 的 iOS/iPadOS 包装结构 `Wrapper/<Unique>.app/Info.plist`：
+    /// - 全程 `O_NOFOLLOW` 无跟随、检查非云占位（`SF_DATALESS`）；
+    /// - 完整枚举 `Wrapper`（最多 16 项），拒绝读取失败、条目超限截断、缺失内包或存在多个 `.app` 歧义；
+    /// - 准确传播 `Wrapper` 阶段的真实错误（权限拒绝、符号链接、歧义等），绝不折叠为原 `Contents` 的 `ENOENT`。
     private static func openInfoPlistNoFollow(appFD: Int32, appPath: String) throws -> (fd: Int32, displayPath: String) {
+        let contentsPath = appPath + "/Contents"
         let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if contentsFD >= 0 {
             defer { _ = Darwin.close(contentsFD) }
-            let plistPath = appPath + "/Contents/Info.plist"
+            let plistPath = contentsPath + "/Info.plist"
             let plistFD = Darwin.openat(contentsFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard plistFD >= 0 else {
                 throw mapError(errno, operation: "openat(Info.plist)", path: plistPath)
@@ -105,44 +109,99 @@ public enum PosixScopedSignalRoot {
         }
         let contentsErr = errno
         guard contentsErr == ENOENT else {
-            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+            throw mapError(contentsErr, operation: "openat(Contents)", path: contentsPath)
         }
 
-        // 兼容 iOS/iPadOS App 包装目录：`<App>.app/Wrapper/<Inner>.app/Info.plist`
+        // 兼容 iOS/iPadOS App 包装目录：`<App>.app/Wrapper/<Unique>.app/Info.plist`
+        let wrapperPath = appPath + "/Wrapper"
         let wrapperFD = Darwin.openat(appFD, "Wrapper", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard wrapperFD >= 0 else {
-            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+            let wrapperErr = errno
+            if wrapperErr == ENOENT {
+                // Contents 与 Wrapper 均真实不存在：按标准缺失返回 Contents ENOENT
+                throw mapError(contentsErr, operation: "openat(Contents)", path: contentsPath)
+            }
+            throw mapError(wrapperErr, operation: "openat(Wrapper)", path: wrapperPath)
         }
         defer { _ = Darwin.close(wrapperFD) }
 
+        var wrapperStat = stat()
+        guard Darwin.fstat(wrapperFD, &wrapperStat) == 0 else {
+            throw mapError(errno, operation: "fstat(Wrapper)", path: wrapperPath)
+        }
+        guard (wrapperStat.st_mode & S_IFMT) == S_IFDIR,
+              (wrapperStat.st_flags & UInt32(SF_DATALESS)) == 0 else {
+            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 非本地实体目录或为云端占位")
+        }
+
         let dupFD = Darwin.dup(wrapperFD)
-        guard dupFD >= 0, let stream = Darwin.fdopendir(dupFD) else {
-            if dupFD >= 0 { _ = Darwin.close(dupFD) }
-            throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+        guard dupFD >= 0 else {
+            throw mapError(errno, operation: "dup(Wrapper)", path: wrapperPath)
+        }
+        guard let stream = Darwin.fdopendir(dupFD) else {
+            let code = errno
+            _ = Darwin.close(dupFD)
+            throw mapError(code, operation: "fdopendir(Wrapper)", path: wrapperPath)
         }
         defer { _ = Darwin.closedir(stream) }
 
+        let maxWrapperEntries = 16
         var scanned = 0
-        while scanned < 16 {
+        var matchedAppNames: [String] = []
+        while true {
             errno = 0
-            guard let entry = Darwin.readdir(stream) else { break }
-            scanned += 1
+            guard let entry = Darwin.readdir(stream) else {
+                if errno != 0 {
+                    throw mapError(errno, operation: "readdir(Wrapper)", path: wrapperPath)
+                }
+                break
+            }
             let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                     String(cString: $0)
                 }
             }
-            guard name.count > 4, name.lowercased().hasSuffix(".app") else { continue }
-            let innerFD = Darwin.openat(wrapperFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard innerFD >= 0 else { continue }
-            defer { _ = Darwin.close(innerFD) }
-            let plistPath = appPath + "/Wrapper/" + name + "/Info.plist"
-            let plistFD = Darwin.openat(innerFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            if plistFD >= 0 {
-                return (plistFD, plistPath)
+            if name == "." || name == ".." {
+                continue
+            }
+            scanned += 1
+            if scanned > maxWrapperEntries {
+                throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 目录条目超过安全枚举上限，无法核验唯一内包")
+            }
+            if name.count > 4, name.lowercased().hasSuffix(".app") {
+                matchedAppNames.append(name)
             }
         }
-        throw mapError(contentsErr, operation: "openat(Contents)", path: appPath + "/Contents")
+
+        guard matchedAppNames.count == 1, let innerName = matchedAppNames.first else {
+            let reason = matchedAppNames.isEmpty
+                ? "Wrapper 目录未包含有效的 .app 内包"
+                : "Wrapper 目录包含多个 .app 候选，存在归属歧义"
+            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: reason)
+        }
+
+        let innerPath = wrapperPath + "/" + innerName
+        let innerFD = Darwin.openat(wrapperFD, innerName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard innerFD >= 0 else {
+            throw mapError(errno, operation: "openat(WrapperApp)", path: innerPath)
+        }
+        defer { _ = Darwin.close(innerFD) }
+
+        var innerStat = stat()
+        guard Darwin.fstat(innerFD, &innerStat) == 0 else {
+            throw mapError(errno, operation: "fstat(WrapperApp)", path: innerPath)
+        }
+        guard (innerStat.st_mode & S_IFMT) == S_IFDIR,
+              (innerStat.st_flags & UInt32(SF_DATALESS)) == 0 else {
+            throw SpaceGuardError.invalidPath(path: innerPath, reason: "Wrapper 内包非本地实体目录或为云端占位")
+        }
+
+        let plistPath = innerPath + "/Info.plist"
+        let plistFD = Darwin.openat(innerFD, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard plistFD >= 0 else {
+            throw mapError(errno, operation: "openat(WrapperInfoPlist)", path: plistPath)
+        }
+        return (plistFD, plistPath)
     }
 
     private static func readAllBounded(fd: Int32, expectedSize: Int, path: String) throws -> Data {

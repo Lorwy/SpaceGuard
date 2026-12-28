@@ -79,7 +79,9 @@ package struct LocalInstalledAppCatalog: Sendable {
         /// 无法验证身份的跳过项数（扣除已核实的系统入口/Finder 替身引用）。
         package var unverifiedSkippedCount: Int { max(0, skippedCount - skippedReferences.count) }
         package var hasUnverifiedSkips: Bool { unverifiedSkippedCount > 0 }
-        /// 非目录 `.app` 替身文件的应用名（不含 `.app` 后缀），供残留扫描器保守保护同名应用数据。
+        /// 无法核验身份的具体 `.app` 路径集合（不含已核实的 `skippedReferences`，用于清理执行前识别扫描后新出现的未知应用包）。
+        package let unverifiedSkippedPaths: Set<String>
+        /// 非目录 `.app` 替身文件的应用名（不含 `.app` 后缀），供残留扫描器与清理复核器保守保护同名应用数据。
         package let skippedAliasNames: Set<String>
         package let rootIssues: [RootIssue]
         package let scannedRoots: [String]
@@ -89,6 +91,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             apps: [Entry],
             skippedCount: Int,
             skippedReferences: Set<SkippedReference> = [],
+            unverifiedSkippedPaths: Set<String> = [],
             skippedAliasNames: Set<String> = [],
             rootIssues: [RootIssue],
             scannedRoots: [String],
@@ -97,6 +100,7 @@ package struct LocalInstalledAppCatalog: Sendable {
             self.apps = apps
             self.skippedCount = skippedCount
             self.skippedReferences = skippedReferences
+            self.unverifiedSkippedPaths = unverifiedSkippedPaths
             self.skippedAliasNames = skippedAliasNames
             self.rootIssues = rootIssues
             self.scannedRoots = scannedRoots
@@ -347,6 +351,7 @@ package struct LocalInstalledAppCatalog: Sendable {
         var seenRootIdentities = Set<FileIdentity>()
         var skippedCount = 0
         var skippedReferences = Set<SkippedReference>()
+        var unverifiedSkippedPaths = Set<String>()
         var skippedAliasNames = Set<String>()
         var rootIssues: [RootIssue] = []
         var scannedRoots: [String] = []
@@ -430,6 +435,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 entries: &entries,
                                 skippedCount: &skippedCount,
                                 skippedReferences: &skippedReferences,
+                                unverifiedSkippedPaths: &unverifiedSkippedPaths,
                                 skippedAliasNames: &skippedAliasNames
                             )
                         }
@@ -489,6 +495,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 entries: &entries,
                                 skippedCount: &skippedCount,
                                 skippedReferences: &skippedReferences,
+                                unverifiedSkippedPaths: &unverifiedSkippedPaths,
                                 skippedAliasNames: &skippedAliasNames
                             )
                         }
@@ -512,6 +519,7 @@ package struct LocalInstalledAppCatalog: Sendable {
                 apps: entries,
                 skippedCount: skippedCount,
                 skippedReferences: skippedReferences,
+                unverifiedSkippedPaths: unverifiedSkippedPaths,
                 skippedAliasNames: skippedAliasNames,
                 rootIssues: rootIssues,
                 scannedRoots: scannedRoots,
@@ -615,11 +623,14 @@ package struct LocalInstalledAppCatalog: Sendable {
         entries: inout [Entry],
         skippedCount: inout Int,
         skippedReferences: inout Set<SkippedReference>,
+        unverifiedSkippedPaths: inout Set<String>,
         skippedAliasNames: inout Set<String>
     ) {
+        let appPath = parentPath + "/" + name
         var initial = stat()
         guard fstatat(parentFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
             skippedCount += 1
+            unverifiedSkippedPaths.insert(appPath)
             return
         }
         guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
@@ -632,11 +643,12 @@ package struct LocalInstalledAppCatalog: Sendable {
                let reference = Self.verifiedReference(parentFD: parentFD, parent: parentIdentity,
                                                       root: rootPath, name: name, initial: initial) {
                 skippedReferences.insert(reference)
+            } else {
+                unverifiedSkippedPaths.insert(appPath)
             }
             return
         }
 
-        let appPath = parentPath + "/" + name
         let pathKey = Data(appPath.utf8)
         guard !seenPaths.contains(pathKey) else {
             return
@@ -653,9 +665,11 @@ package struct LocalInstalledAppCatalog: Sendable {
                 return
             }
             skippedCount += 1
+            unverifiedSkippedPaths.insert(appPath)
             return
         } catch {
             skippedCount += 1
+            unverifiedSkippedPaths.insert(appPath)
             return
         }
         // 核对 fstatat 观察到的目录身份与句柄绑定读取结果完全一致，防替换竞态。
@@ -663,6 +677,7 @@ package struct LocalInstalledAppCatalog: Sendable {
               observed.installation.volumeID == entryIdentity.volumeID,
               observed.installation.fileID == entryIdentity.fileID else {
             skippedCount += 1
+            unverifiedSkippedPaths.insert(appPath)
             return
         }
 

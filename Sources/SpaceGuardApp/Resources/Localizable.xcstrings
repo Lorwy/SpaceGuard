@@ -4449,6 +4449,22 @@
         }
       }
     },
+    "leftovers.error.new_unverified_app": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描后应用安装目录出现新的未核验应用包，已暂停清理，请重新扫描确认"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A new unverified app bundle appeared in your Applications folder after scanning; removal paused — please rescan and confirm"
+          }
+        }
+      }
+    },
     "leftovers.filter.all": {
       "localizations": {
         "zh-Hans": {

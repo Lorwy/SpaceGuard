@@ -289,6 +289,137 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertTrue(brokenPresence.hasIncompleteCoverage, "应用安装根目录本身不可读时必须硬阻断残留清理")
     }
 
+    /// 回归测试（合成执行器，不触碰真实用户目录）：
+    /// 1. 扫描期已告知的旧未核验应用包不锁死无关孤儿的手动清理，但仍按名称保护同名目录；
+    /// 2. 扫描后新增的未核验 `.app` 必须以 `leftovers.error.new_unverified_app` 拦截清理；
+    /// 3. 扫描后新增的标准 Finder `.app` 替身（`fapaMACS` + `kIsAlias`，属于已核实引用而非未核验包）不锁死无关孤儿，
+    ///    但必须通过 `activeAppNames` 拦截同名残留清理。
+    func testLeftoverCleanerDistinguishesAcknowledgedSkipsNewUnverifiedAppsAndSameNameAliases() throws {
+        let rawRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-LeftoverRuntimeGuard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawRoot) }
+
+        let canonicalRootPath: String = {
+            if let ptr = Darwin.realpath(rawRoot.path, nil) {
+                defer { free(ptr) }
+                return String(cString: ptr)
+            }
+            return rawRoot.path
+        }()
+        let root = URL(fileURLWithPath: canonicalRootPath, isDirectory: true)
+        let homeURL = root.appendingPathComponent("Home", isDirectory: true)
+        let appsRoot = root.appendingPathComponent("Applications", isDirectory: true)
+        let mockTrash = root.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: appsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        // 扫描期已存在一个无法读取的旧 `.app` 目录（模拟用户已在扫描提示中知晓的未核验项）
+        let knownBrokenApp = appsRoot.appendingPathComponent("KnownBroken.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: knownBrokenApp, withIntermediateDirectories: true)
+
+        // 构造待测试的合成残留目录
+        func makeCacheItem(name: String, group: String) throws -> (URL, LocalLeftoverItem) {
+            let dir = homeURL.appendingPathComponent("Library/Caches/\(name)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let item = LocalLeftoverItem(
+                path: dir.path,
+                displayName: name,
+                locationLabel: "Caches",
+                groupKey: group,
+                groupDisplayName: group,
+                isDirectory: true,
+                identity: try readIdentity(of: dir.path),
+                allocatedBytes: 4096,
+                modifiedAt: Date(),
+                confidence: .reviewNeeded,
+                reason: "synthetic",
+                foundMatchingAppInTrash: false
+            )
+            return (dir, item)
+        }
+
+        let (unrelatedDir1, unrelatedItem1) = try makeCacheItem(name: "com.orphan.one", group: "com.orphan.one")
+        let (unrelatedDir2, unrelatedItem2) = try makeCacheItem(name: "com.orphan.two", group: "com.orphan.two")
+        let (unrelatedDir3, unrelatedItem3) = try makeCacheItem(name: "com.orphan.three", group: "com.orphan.three")
+        let (sameNameBrokenDir, sameNameBrokenItem) = try makeCacheItem(name: "KnownBroken", group: "knownbroken")
+        let (aliasProtectedDir, aliasProtectedItem) = try makeCacheItem(name: "RebornTool", group: "reborntool")
+
+        // 先执行一次扫描，获取扫描期已确认的未核验路径集合
+        let scanner = LocalLeftoverScanner(
+            homeDirectory: homeURL,
+            applicationRoots: [appsRoot],
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path)
+        )
+        let scanResult = scanner.scan(includeSizes: false)
+        XCTAssertEqual(scanResult.unverifiedAppPaths, [knownBrokenApp.path])
+
+        let cleaner = LocalLeftoverCleaner(
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: mockTrash),
+            liveAppPresenceProvider: {
+                LocalLeftoverCleaner.defaultLiveAppPresence(roots: [appsRoot])
+            }
+        )
+
+        // 1a. 已确认旧未核验应用包不锁死无关孤儿清理
+        let okReport = cleaner.remove(
+            items: [unrelatedItem1],
+            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+        )
+        XCTAssertEqual(okReport.movedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unrelatedDir1.path))
+
+        // 1b. 但即使路径已确认，同名残留仍须被保护拦截
+        let sameNameReport = cleaner.remove(
+            items: [sameNameBrokenItem],
+            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+        )
+        XCTAssertEqual(sameNameReport.movedCount, 0)
+        XCTAssertEqual(sameNameReport.results.first?.message.key, "leftovers.error.app_now_active")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sameNameBrokenDir.path))
+
+        // 2. 扫描后新出现未知未核验 `.app` -> 立即暂停清理并提示重新扫描
+        let postScanBrokenApp = appsRoot.appendingPathComponent("PostScanUnknown.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: postScanBrokenApp, withIntermediateDirectories: true)
+        let blockedNewUnverifiedReport = cleaner.remove(
+            items: [unrelatedItem2],
+            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+        )
+        XCTAssertEqual(blockedNewUnverifiedReport.movedCount, 0)
+        XCTAssertEqual(blockedNewUnverifiedReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
+        try FileManager.default.removeItem(at: postScanBrokenApp)
+
+        // 3. 扫描后出现一个合法 Finder 应用替身（fapaMACS + kIsAlias，进入 verified SkippedReference 而非 unverifiedSkippedPaths）：
+        //    - 不锁死无关孤儿（unrelatedItem3 仍可清理）
+        //    - 精准拦下同名残留（aliasProtectedItem 必须被 app_now_active 拦截）
+        let finderAliasURL = appsRoot.appendingPathComponent("RebornTool.app")
+        try Data("bookmark-placeholder".utf8).write(to: finderAliasURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: finderAliasURL.path)
+        var finderInfo = [UInt8](repeating: 0, count: 32)
+        for (idx, byte) in "fapaMACS".utf8.enumerated() {
+            finderInfo[idx] = byte
+        }
+        finderInfo[8] = 0x80 // kIsAlias 大端高位标志
+        let xattrResult = finderInfo.withUnsafeBytes { bytes in
+            Darwin.setxattr(finderAliasURL.path, "com.apple.FinderInfo", bytes.baseAddress, bytes.count, 0, 0)
+        }
+        XCTAssertEqual(xattrResult, 0, "写入合成 com.apple.FinderInfo 扩展属性失败，errno=\(errno)")
+
+        let aliasReport = cleaner.remove(
+            items: [aliasProtectedItem, unrelatedItem3],
+            acknowledgedUnverifiedPaths: scanResult.unverifiedAppPaths
+        )
+        XCTAssertEqual(aliasReport.movedCount, 1)
+        XCTAssertEqual(aliasReport.failedCount, 1)
+        XCTAssertEqual(aliasReport.results[0].message.key, "leftovers.error.app_now_active")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: aliasProtectedDir.path))
+        XCTAssertTrue(aliasReport.results[1].succeeded)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unrelatedDir3.path))
+    }
+
     /// P1-7 回归测试：子进程持续输出超过 256 KiB（远超管道 64 KB 缓冲区）时并发排空不死锁；超长阻塞按超时终止。
     func testDevEnvironmentRemoverHandlesLargeSubprocessOutputWithoutDeadlockAndEnforcesTimeout() throws {
         let rootURL = FileManager.default.temporaryDirectory

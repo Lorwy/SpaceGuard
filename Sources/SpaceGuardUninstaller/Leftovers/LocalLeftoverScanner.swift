@@ -112,6 +112,8 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
     public let coverageIssues: [String]
     /// 供界面展示的结构化多语言覆盖提示消息列表。
     public let coverageIssueMessages: [LocalizedMessage]
+    /// 扫描阶段已观测并向用户告知的未核验 `.app` 路径集合，供清理阶段比对是否新出现未知应用包。
+    public let unverifiedAppPaths: Set<String>
     public let scannedAt: Date
 
     public init(
@@ -121,6 +123,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         hasIncompleteAppCoverage: Bool = false,
         coverageIssues: [String] = [],
         coverageIssueMessages: [LocalizedMessage] = [],
+        unverifiedAppPaths: Set<String> = [],
         scannedAt: Date
     ) {
         self.groups = groups
@@ -129,6 +132,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
         self.hasIncompleteAppCoverage = hasIncompleteAppCoverage
         self.coverageIssues = coverageIssues
         self.coverageIssueMessages = coverageIssueMessages
+        self.unverifiedAppPaths = unverifiedAppPaths
         self.scannedAt = scannedAt
     }
 
@@ -177,6 +181,7 @@ public struct LocalLeftoverScanResult: Sendable, Equatable {
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
             coverageIssueMessages: coverageIssueMessages,
+            unverifiedAppPaths: unverifiedAppPaths,
             scannedAt: scannedAt
         )
     }
@@ -338,6 +343,15 @@ public struct LocalLeftoverScanner: Sendable {
         var installedCompactNames = Set<String>()
         for aliasName in installedSnapshot.skippedAliasNames {
             let lowered = aliasName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowered.count >= 2 {
+                installedNames.insert(lowered)
+                let compact = Self.compactAlphaNumeric(lowered)
+                if compact.count >= 3 { installedCompactNames.insert(compact) }
+            }
+        }
+        for unverifiedPath in installedSnapshot.unverifiedSkippedPaths {
+            let lowered = URL(fileURLWithPath: unverifiedPath).deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lowered.count >= 2 {
                 installedNames.insert(lowered)
                 let compact = Self.compactAlphaNumeric(lowered)
@@ -673,6 +687,7 @@ public struct LocalLeftoverScanner: Sendable {
             hasIncompleteAppCoverage: hasIncompleteAppCoverage,
             coverageIssues: coverageIssues,
             coverageIssueMessages: coverageIssueMessages,
+            unverifiedAppPaths: installedSnapshot.unverifiedSkippedPaths,
             scannedAt: Date()
         )
     }

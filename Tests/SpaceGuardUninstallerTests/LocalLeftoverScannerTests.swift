@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SpaceGuardCore
 import SpaceGuardUninstaller
@@ -257,6 +258,206 @@ final class LocalLeftoverScannerTests: XCTestCase {
         XCTAssertEqual(result.coverageIssueMessages.map(\.key), ["leftovers.coverage.unverified_apps"])
         XCTAssertEqual(result.coverageIssueMessages.first?.arguments, ["1"])
         XCTAssertTrue(result.defaultSelectedIDs.isEmpty)
+        XCTAssertEqual(result.unverifiedAppPaths.count, 1)
+    }
+
+    /// 回归测试：`Wrapper/<Inner>.app/Info.plist` 读取必须校验唯一 `.app` 与有界枚举，
+    /// 并且保留 `Wrapper` 阶段的真实错误（权限拒绝、符号链接、非目录、缺失/歧义/截断、缺失内包 Info.plist），
+    /// 绝不能把 `Wrapper` 错误静默折叠成 `Contents` 的 `ENOENT`。
+    func testWrapperInfoPlistValidationEnforcesUniquenessBoundsAndPropagatesErrors() throws {
+        let rawRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-WrapperValidation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawRoot) }
+
+        let canonicalRootPath: String = {
+            if let ptr = Darwin.realpath(rawRoot.path, nil) {
+                defer { free(ptr) }
+                return String(cString: ptr)
+            }
+            return rawRoot.path
+        }()
+        let root = URL(fileURLWithPath: canonicalRootPath, isDirectory: true)
+
+        func writeInfoPlist(at appDir: URL, bundleID: String, name: String) throws {
+            try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleDisplayName": name,
+                "CFBundleShortVersionString": "1.0"
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: appDir.appendingPathComponent("Info.plist"))
+        }
+
+        // 1. 正常唯一 Wrapper 内包 -> 成功解析
+        let validWrapperApp = root.appendingPathComponent("ValidMobile.app", isDirectory: true)
+        try writeInfoPlist(
+            at: validWrapperApp.appendingPathComponent("Wrapper/ValidMobile.app", isDirectory: true),
+            bundleID: "com.example.validmobile",
+            name: "ValidMobile"
+        )
+        let validObs = try PosixScopedSignalRoot.observeSelectedLocalApp(at: validWrapperApp)
+        XCTAssertEqual(validObs.info.bundleID, "com.example.validmobile")
+
+        // 2. 既无 Contents 也无 Wrapper -> 才返回 Contents 的 ENOENT
+        let missingBothApp = root.appendingPathComponent("MissingBoth.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: missingBothApp, withIntermediateDirectories: true)
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: missingBothApp)
+            XCTFail("同时缺少 Contents 与 Wrapper 时必须失败")
+        } catch let SpaceGuardError.systemCallFailed(operation, _, errnoCode) {
+            XCTAssertEqual(operation, "openat(Contents)")
+            XCTAssertEqual(errnoCode, ENOENT)
+        } catch {
+            XCTFail("期望 openat(Contents) ENOENT，实际得到：\(error)")
+        }
+
+        // 3. Wrapper 为符号链接 -> 返回 openat(Wrapper) ELOOP，不能折叠成 Contents ENOENT
+        let symlinkWrapperApp = root.appendingPathComponent("SymlinkWrapper.app", isDirectory: true)
+        let externalWrapper = root.appendingPathComponent("ExternalWrapper", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkWrapperApp, withIntermediateDirectories: true)
+        try writeInfoPlist(
+            at: externalWrapper.appendingPathComponent("Hidden.app", isDirectory: true),
+            bundleID: "com.example.hidden",
+            name: "Hidden"
+        )
+        try FileManager.default.createSymbolicLink(
+            at: symlinkWrapperApp.appendingPathComponent("Wrapper"),
+            withDestinationURL: externalWrapper
+        )
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: symlinkWrapperApp)
+            XCTFail("符号链接 Wrapper 必须被拒绝")
+        } catch let SpaceGuardError.systemCallFailed(operation, _, errnoCode) {
+            XCTAssertEqual(operation, "openat(Wrapper)")
+            XCTAssertTrue(errnoCode == ELOOP || errnoCode == ENOTDIR, "macOS 下 O_DIRECTORY|O_NOFOLLOW 命中符号链接返回 ELOOP 或 ENOTDIR，实际：\(errnoCode)")
+        } catch {
+            XCTFail("期望 openat(Wrapper) ELOOP，实际得到：\(error)")
+        }
+
+        // 4. Wrapper 为普通文件 -> 返回 openat(Wrapper) ENOTDIR
+        let fileWrapperApp = root.appendingPathComponent("FileWrapper.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fileWrapperApp, withIntermediateDirectories: true)
+        try Data("not-a-dir".utf8).write(to: fileWrapperApp.appendingPathComponent("Wrapper"))
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: fileWrapperApp)
+            XCTFail("普通文件 Wrapper 必须被拒绝")
+        } catch let SpaceGuardError.systemCallFailed(operation, _, errnoCode) {
+            XCTAssertEqual(operation, "openat(Wrapper)")
+            XCTAssertEqual(errnoCode, ENOTDIR)
+        } catch {
+            XCTFail("期望 openat(Wrapper) ENOTDIR，实际得到：\(error)")
+        }
+
+        // 5. Wrapper 不可读（chmod 000）-> 返回 permissionDenied，不能折叠成 Contents ENOENT
+        if geteuid() != 0 {
+            let lockedWrapperApp = root.appendingPathComponent("LockedWrapper.app", isDirectory: true)
+            let lockedWrapper = lockedWrapperApp.appendingPathComponent("Wrapper", isDirectory: true)
+            try FileManager.default.createDirectory(at: lockedWrapper, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedWrapper.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedWrapper.path)
+            }
+            do {
+                _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: lockedWrapperApp)
+                XCTFail("不可读 Wrapper 必须返回权限错误")
+            } catch SpaceGuardError.permissionDenied {
+                // 预期行为
+            } catch {
+                XCTFail("期望 permissionDenied，实际得到：\(error)")
+            }
+        }
+
+        // 6. Wrapper 为空（无 .app）-> 返回 invalidPath
+        let emptyWrapperApp = root.appendingPathComponent("EmptyWrapper.app", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: emptyWrapperApp.appendingPathComponent("Wrapper", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: emptyWrapperApp)
+            XCTFail("空 Wrapper 必须被拒绝")
+        } catch SpaceGuardError.invalidPath {
+            // 预期行为
+        } catch {
+            XCTFail("期望 invalidPath，实际得到：\(error)")
+        }
+
+        // 7. Wrapper 包含多个 .app（归属歧义）-> 必须拒绝而非只取第一个
+        let multiWrapperApp = root.appendingPathComponent("MultiWrapper.app", isDirectory: true)
+        try writeInfoPlist(
+            at: multiWrapperApp.appendingPathComponent("Wrapper/First.app", isDirectory: true),
+            bundleID: "com.example.first",
+            name: "First"
+        )
+        try writeInfoPlist(
+            at: multiWrapperApp.appendingPathComponent("Wrapper/Second.app", isDirectory: true),
+            bundleID: "com.example.second",
+            name: "Second"
+        )
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: multiWrapperApp)
+            XCTFail("多 .app Wrapper 存在归属歧义，必须拒绝")
+        } catch SpaceGuardError.invalidPath {
+            // 预期行为
+        } catch {
+            XCTFail("期望 invalidPath，实际得到：\(error)")
+        }
+
+        // 8. Wrapper 条目超过 16 项上限（截断风险）-> 必须拒绝
+        let crowdedWrapperApp = root.appendingPathComponent("CrowdedWrapper.app", isDirectory: true)
+        let crowdedWrapper = crowdedWrapperApp.appendingPathComponent("Wrapper", isDirectory: true)
+        try writeInfoPlist(
+            at: crowdedWrapper.appendingPathComponent("Real.app", isDirectory: true),
+            bundleID: "com.example.real",
+            name: "Real"
+        )
+        for index in 0..<17 {
+            try Data("noise".utf8).write(to: crowdedWrapper.appendingPathComponent("item-\(index).txt"))
+        }
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: crowdedWrapperApp)
+            XCTFail("超过 16 项安全上限的 Wrapper 必须拒绝")
+        } catch SpaceGuardError.invalidPath {
+            // 预期行为
+        } catch {
+            XCTFail("期望 invalidPath，实际得到：\(error)")
+        }
+
+        // 9. Wrapper 内唯一 .app 为符号链接 -> 返回 openat(WrapperApp) ELOOP
+        let symlinkInnerApp = root.appendingPathComponent("SymlinkInner.app", isDirectory: true)
+        let symlinkInnerWrapper = symlinkInnerApp.appendingPathComponent("Wrapper", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkInnerWrapper, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symlinkInnerWrapper.appendingPathComponent("Linked.app"),
+            withDestinationURL: externalWrapper.appendingPathComponent("Hidden.app", isDirectory: true)
+        )
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: symlinkInnerApp)
+            XCTFail("Wrapper 内符号链接 .app 必须被拒绝")
+        } catch let SpaceGuardError.systemCallFailed(operation, _, errnoCode) {
+            XCTAssertEqual(operation, "openat(WrapperApp)")
+            XCTAssertTrue(errnoCode == ELOOP || errnoCode == ENOTDIR, "macOS 下 O_DIRECTORY|O_NOFOLLOW 命中符号链接返回 ELOOP 或 ENOTDIR，实际：\(errnoCode)")
+        } catch {
+            XCTFail("期望 openat(WrapperApp) ELOOP，实际得到：\(error)")
+        }
+
+        // 10. Wrapper 内唯一 .app 缺少 Info.plist -> 返回 openat(WrapperInfoPlist) ENOENT（而非 openat(Contents)）
+        let missingPlistWrapperApp = root.appendingPathComponent("MissingPlistWrapper.app", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: missingPlistWrapperApp.appendingPathComponent("Wrapper/Inner.app", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        do {
+            _ = try PosixScopedSignalRoot.observeSelectedLocalApp(at: missingPlistWrapperApp)
+            XCTFail("Wrapper 内缺少 Info.plist 必须失败")
+        } catch let SpaceGuardError.systemCallFailed(operation, _, errnoCode) {
+            XCTAssertEqual(operation, "openat(WrapperInfoPlist)")
+            XCTAssertEqual(errnoCode, ENOENT)
+        } catch {
+            XCTFail("期望 openat(WrapperInfoPlist) ENOENT，实际得到：\(error)")
+        }
     }
 
     private func makeFakeApp(in dir: URL, name: String, bundleID: String) throws {
