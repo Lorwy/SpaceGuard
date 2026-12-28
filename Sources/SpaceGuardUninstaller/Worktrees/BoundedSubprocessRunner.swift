@@ -5,7 +5,8 @@ import os
 /// 安全有界子进程执行器：
 /// - 固定可执行文件路径与参数数组，禁止经由 shell 解释器拼接命令；
 /// - 并发排空 stdout/stderr 管道，消除缓冲区写满导致的父子进程死锁；
-/// - 限制捕获输出尾部字节上限，并在超时或 `Task.isCancelled` 时优雅终止（`SIGTERM` → `SIGKILL`）。
+/// - 显式追踪输出是否发生截断或管道读取失败（`isCompleteOutput`），安全关键校验绝不把截断输出当成完整结果；
+/// - 超时或 `Task.isCancelled` 时优雅终止（`SIGTERM` → `SIGKILL`）。
 public enum BoundedSubprocessRunner {
     /// 单次子进程调用的结构化执行结果。
     public struct Result: Sendable, Equatable {
@@ -14,22 +15,36 @@ public enum BoundedSubprocessRunner {
         public let cancelled: Bool
         public let stdout: String
         public let stderr: String
+        public let stdoutTruncated: Bool
+        public let stderrTruncated: Bool
+        public let pipeReadFailed: Bool
 
         public init(
             exitCode: Int32,
             timedOut: Bool,
             cancelled: Bool,
             stdout: String,
-            stderr: String
+            stderr: String,
+            stdoutTruncated: Bool = false,
+            stderrTruncated: Bool = false,
+            pipeReadFailed: Bool = false
         ) {
             self.exitCode = exitCode
             self.timedOut = timedOut
             self.cancelled = cancelled
             self.stdout = stdout
             self.stderr = stderr
+            self.stdoutTruncated = stdoutTruncated
+            self.stderrTruncated = stderrTruncated
+            self.pipeReadFailed = pipeReadFailed
         }
 
-        /// 合并后的尾部诊断文本。
+        /// 输出是否完整可信（未超时、未取消、未截断且管道读取无失败）。
+        public var isCompleteOutput: Bool {
+            !timedOut && !cancelled && !stdoutTruncated && !stderrTruncated && !pipeReadFailed
+        }
+
+        /// 合并后的诊断文本。
         public var combinedOutput: String {
             if stderr.isEmpty { return stdout }
             if stdout.isEmpty { return stderr }
@@ -37,17 +52,24 @@ public enum BoundedSubprocessRunner {
         }
     }
 
+    private struct PipeCaptureState: Sendable {
+        var data = Data()
+        var truncated = false
+        var readFailed = false
+    }
+
     /// 默认单通道输出捕获上限（64 KiB，供一般 CLI 诊断使用）。
     public static let defaultMaxOutputBytes = 64 * 1024
 
-    /// 执行只读或受控子进程并捕获有界 stdout/stderr。
+    /// 执行只读或受控子进程并捕获有界 stdout/stderr（保留原始字节；`trimStdout: false` 供 `-z` NUL 分隔输出使用）。
     public static func run(
         executable: String,
         arguments: [String],
         currentDirectoryPath: String? = nil,
         environmentOverrides: [String: String] = [:],
         timeoutSeconds: TimeInterval = 15,
-        maxOutputBytes: Int = defaultMaxOutputBytes
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        trimStdout: Bool = true
     ) throws -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -69,12 +91,12 @@ public enum BoundedSubprocessRunner {
         process.standardError = stderrPipe
 
         let clampedLimit = max(1024, maxOutputBytes)
-        let stdoutBuffer = OSAllocatedUnfairLock<Data>(initialState: Data())
-        let stderrBuffer = OSAllocatedUnfairLock<Data>(initialState: Data())
+        let stdoutState = OSAllocatedUnfairLock<PipeCaptureState>(initialState: PipeCaptureState())
+        let stderrState = OSAllocatedUnfairLock<PipeCaptureState>(initialState: PipeCaptureState())
         let readGroup = DispatchGroup()
 
-        Self.drainPipe(stdoutPipe.fileHandleForReading, into: stdoutBuffer, limit: clampedLimit, group: readGroup)
-        Self.drainPipe(stderrPipe.fileHandleForReading, into: stderrBuffer, limit: clampedLimit, group: readGroup)
+        Self.drainPipe(stdoutPipe.fileHandleForReading, into: stdoutState, limit: clampedLimit, group: readGroup)
+        Self.drainPipe(stderrPipe.fileHandleForReading, into: stderrState, limit: clampedLimit, group: readGroup)
 
         do {
             try process.run()
@@ -85,7 +107,6 @@ public enum BoundedSubprocessRunner {
             throw error
         }
 
-        // 父进程立即关闭写端，确保子进程退出后读端可靠收到 EOF
         try? stdoutPipe.fileHandleForWriting.close()
         try? stderrPipe.fileHandleForWriting.close()
 
@@ -109,11 +130,14 @@ public enum BoundedSubprocessRunner {
         }
 
         process.waitUntilExit()
-        _ = readGroup.wait(timeout: .now() + .seconds(2))
+        let drainTimedOut = (readGroup.wait(timeout: .now() + .seconds(2)) == .timedOut)
 
-        let outText = String(decoding: stdoutBuffer.withLock { $0 }, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let errText = String(decoding: stderrBuffer.withLock { $0 }, as: UTF8.self)
+        let outCapture = stdoutState.withLock { $0 }
+        let errCapture = stderrState.withLock { $0 }
+
+        let rawOut = String(decoding: outCapture.data, as: UTF8.self)
+        let outText = trimStdout ? rawOut.trimmingCharacters(in: .whitespacesAndNewlines) : rawOut
+        let errText = String(decoding: errCapture.data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return Result(
@@ -121,7 +145,10 @@ public enum BoundedSubprocessRunner {
             timedOut: timedOut,
             cancelled: cancelled,
             stdout: outText,
-            stderr: errText
+            stderr: errText,
+            stdoutTruncated: outCapture.truncated,
+            stderrTruncated: errCapture.truncated,
+            pipeReadFailed: outCapture.readFailed || errCapture.readFailed || drainTimedOut
         )
     }
 
@@ -140,7 +167,6 @@ public enum BoundedSubprocessRunner {
             return candidate
         }
 
-        // 检查 xcode-select 符号链接指向的真实开发者目录，不启动任何外部进程
         if let devDir = readSymlinkTarget(atPath: "/var/db/xcode_select_link") {
             let linkedGit = (devDir as NSString).appendingPathComponent("usr/bin/git")
             if fileManager.isExecutableFile(atPath: linkedGit) {
@@ -192,7 +218,7 @@ public enum BoundedSubprocessRunner {
 
     private static func drainPipe(
         _ handle: FileHandle,
-        into lock: OSAllocatedUnfairLock<Data>,
+        into lock: OSAllocatedUnfairLock<PipeCaptureState>,
         limit: Int,
         group: DispatchGroup
     ) {
@@ -203,17 +229,26 @@ public enum BoundedSubprocessRunner {
                 group.leave()
             }
             while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                lock.withLock { buffer in
-                    if chunk.count >= limit {
-                        buffer = Data(chunk.suffix(limit))
-                    } else {
-                        buffer.append(chunk)
-                        if buffer.count > limit {
-                            buffer.removeFirst(buffer.count - limit)
+                do {
+                    guard let chunk = try handle.read(upToCount: 16 * 1024), !chunk.isEmpty else {
+                        break
+                    }
+                    lock.withLock { state in
+                        let remaining = limit - state.data.count
+                        if remaining <= 0 {
+                            state.truncated = true
+                        } else if chunk.count > remaining {
+                            state.data.append(chunk.prefix(remaining))
+                            state.truncated = true
+                        } else {
+                            state.data.append(chunk)
                         }
                     }
+                } catch {
+                    lock.withLock { state in
+                        state.readFailed = true
+                    }
+                    break
                 }
             }
         }

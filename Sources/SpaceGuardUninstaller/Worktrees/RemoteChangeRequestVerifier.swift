@@ -201,7 +201,7 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                         environment: ["GH_PROMPT_DISABLED": "1"],
                         timeout: cliTimeoutSeconds
                     )
-                    if result.exitCode == 0, !result.timedOut, !result.cancelled,
+                    if result.exitCode == 0, result.isCompleteOutput,
                        let data = result.stdout.data(using: .utf8),
                        let parsed = Self.parseGitHubPullRequestsJSON(data, expectedProjectPath: remote.projectPath) {
                         accumulated.append(contentsOf: parsed)
@@ -303,7 +303,7 @@ public final class RemoteChangeRequestVerifier: GitWorktreeScanner.RemoteVerifyi
                         ],
                         timeout: cliTimeoutSeconds
                     )
-                    if result.exitCode == 0, !result.timedOut, !result.cancelled,
+                    if result.exitCode == 0, result.isCompleteOutput,
                        let data = result.stdout.data(using: .utf8),
                        let parsed = Self.parseGitLabMergeRequestsJSON(data) {
                         accumulated.append(contentsOf: parsed)

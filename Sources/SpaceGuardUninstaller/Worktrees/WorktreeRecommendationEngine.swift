@@ -37,6 +37,9 @@ public enum WorktreeRecommendationEngine {
         if !record.isWithinAuthorizedRoots {
             protectionReasons.append(.outsideAuthorizedRoots)
         }
+        if !record.isMainRepoWithinAuthorizedRoots {
+            protectionReasons.append(.mainRepoOutsideAuthorizedRoots)
+        }
         if record.pathExistenceState == .exists && denylist.isBlocked(path: record.worktreePath, isDirectory: true) {
             protectionReasons.append(.denylistProtected)
         }
@@ -46,8 +49,15 @@ public enum WorktreeRecommendationEngine {
         if record.pathExistenceState == .exists && !record.isBidirectionalLinkVerified {
             protectionReasons.append(.unverifiedBidirectionalLink)
         }
-        if record.containsNestedGitRepos {
-            protectionReasons.append(.containsNestedGitRepos)
+        if record.pathExistenceState == .exists {
+            switch record.nestedGitState {
+            case .verifiedNone:
+                break
+            case .foundNestedGit:
+                protectionReasons.append(.containsNestedGitRepos)
+            case .unverifiable:
+                protectionReasons.append(.nestedGitUnverifiable)
+            }
         }
         if record.isLocked {
             protectionReasons.append(.locked(record.lockReason))
@@ -298,15 +308,18 @@ public enum WorktreeRecommendationEngine {
             adminDirPath: record.adminDirPath,
             adminDirIdentity: record.adminDirIdentity,
             mainRepoPath: record.mainRepoPath,
+            mainRepoAuthorizedRootPath: record.mainRepoAuthorizedRootPath,
+            isMainRepoWithinAuthorizedRoots: record.isMainRepoWithinAuthorizedRoots,
             mainGitDirPath: record.mainGitDirPath,
             mainGitDirIdentity: record.mainGitDirIdentity,
+            adminMetadataSnapshot: record.adminMetadataSnapshot,
             mainRepoName: repoMeta.repoName,
             path: record.worktreePath,
             authorizedRootPath: record.authorizedRootPath,
             isWithinAuthorizedRoots: record.isWithinAuthorizedRoots,
             dotGitPointerIdentity: record.dotGitPointerIdentity,
             isBidirectionalLinkVerified: record.isBidirectionalLinkVerified,
-            containsNestedGitRepos: record.containsNestedGitRepos,
+            nestedGitState: record.nestedGitState,
             pathExistenceState: record.pathExistenceState,
             branchName: local.branchName,
             headSHA: local.headSHA,

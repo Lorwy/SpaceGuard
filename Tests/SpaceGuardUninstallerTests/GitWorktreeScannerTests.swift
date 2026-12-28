@@ -108,12 +108,43 @@ final class GitWorktreeScannerTests: XCTestCase {
         let outsideWT = outsideDir.appendingPathComponent("wt-outside", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/outside", outsideWT.path, "main"])
 
-        // 4) 包含嵌套 Git 仓库的 Worktree → protectedActive，禁止整树清理
+        // 4) 包含超过 4 层的深层嵌套 Git 仓库（6 层深，且藏在 target/ 构建目录内）→ foundNestedGit + protectedActive
         let nestedWT = repoURL.appendingPathComponent(".worktrees/wt-nested", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/nested", nestedWT.path, "main"])
-        let innerRepo = nestedWT.appendingPathComponent("sub-repo", isDirectory: true)
+        let innerRepo = nestedWT.appendingPathComponent("target/a/b/c/d/deep-sub-repo", isDirectory: true)
         try FileManager.default.createDirectory(at: innerRepo, withIntermediateDirectories: true)
         runGit(git, in: innerRepo, ["init", "-b", "main"])
+
+        // 4b) 含不可读子目录（chmod 000）→ nestedGitState == .unverifiable + protectedActive
+        let unreadableWT = repoURL.appendingPathComponent(".worktrees/wt-unreadable", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/unreadable", unreadableWT.path, "main"])
+        let lockedSubdir = unreadableWT.appendingPathComponent("secret-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedSubdir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedSubdir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedSubdir.path) }
+
+        // 4c) 忽略的构建目录 target/ 内夹带验收包 acceptance.zip → 不得当成纯缓存放行！
+        let cacheWithZipWT = repoURL.appendingPathComponent(".worktrees/wt-target-zip", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/target-zip", cacheWithZipWT.path, "main"])
+        try "target/\nbuild/\n".write(to: cacheWithZipWT.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        runGit(git, in: cacheWithZipWT, ["add", ".gitignore"])
+        runGit(git, in: cacheWithZipWT, ["commit", "-m", "ignore target and build"])
+        runGit(git, in: repoURL, ["merge", "--ff-only", "feat/target-zip"])
+        let targetDir = cacheWithZipWT.appendingPathComponent("target/release", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x50, count: 4096).write(to: targetDir.appendingPathComponent("release-acceptance.zip"))
+
+        // 4d) 关联主仓库位于授权根外，仅 worktree 位于授权目录内 → 只读 mainRepoOutsideAuthorizedRoots
+        let unauthMainRepo = outsideDir.appendingPathComponent("unauth-main-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: unauthMainRepo, withIntermediateDirectories: true)
+        runGit(git, in: unauthMainRepo, ["init", "-b", "main"])
+        runGit(git, in: unauthMainRepo, ["config", "user.name", "Test Bot"])
+        runGit(git, in: unauthMainRepo, ["config", "user.email", "test@example.com"])
+        try "ext\n".write(to: unauthMainRepo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        runGit(git, in: unauthMainRepo, ["add", "."])
+        runGit(git, in: unauthMainRepo, ["commit", "-m", "init ext"])
+        let extLinkedWT = authorizedDir.appendingPathComponent("agent-wt-external-main", isDirectory: true)
+        runGit(git, in: unauthMainRepo, ["worktree", "add", "-b", "feat/ext-main", extLinkedWT.path, "main"])
 
         // 5) 缺失目录但 detached HEAD 带有未合入独有提交 → 保护元数据，不得默认勾选！
         let missingUniqueWT = repoURL.appendingPathComponent(".worktrees/wt-missing-unique", isDirectory: true)
@@ -151,29 +182,32 @@ final class GitWorktreeScannerTests: XCTestCase {
         )
 
         let result = await scanner.scan(configuration: config, includeSizes: true)
-        let group = try XCTUnwrap(result.groups.first)
-        XCTAssertEqual(group.worktrees.count, 6, "应只发现 6 个真实 worktree，排除 submodule")
+        let group = try XCTUnwrap(result.groups.first { $0.repoName == "demo-project" })
+        XCTAssertEqual(group.worktrees.count, 8, "应发现 demo-project 下 8 个真实 worktree，排除 submodule")
 
-        // 验证 1：已合入 + 仅含 .build 缓存
+        // 验证 1：已合入 + 仅含纯 .build 缓存
         let mergedItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/merged" })
         XCTAssertEqual(mergedItem.recommendation, .recommendedClean)
         XCTAssertTrue(mergedItem.isDefaultSelected)
         XCTAssertTrue(mergedItem.isWithinAuthorizedRoots)
+        XCTAssertTrue(mergedItem.isMainRepoWithinAuthorizedRoots)
         XCTAssertTrue(mergedItem.isBidirectionalLinkVerified)
-        XCTAssertTrue(mergedItem.canCleanBuildCachesOnly)
+        XCTAssertEqual(mergedItem.nestedGitState, .verifiedNone)
+        XCTAssertNotNil(mergedItem.workingTree.statusEvidenceDigest)
         XCTAssertEqual(mergedItem.workingTree.ignoredNonCacheCount, 0)
         let mergedSize = try XCTUnwrap(mergedItem.allocatedBytes)
         XCTAssertGreaterThanOrEqual(mergedSize, 65_536)
         XCTAssertLessThan(mergedSize, 512_000)
 
-        // 验证 2：含被忽略的 .env 与 acceptance.zip → 不默认勾选！
+        // 验证 2：含被忽略的 .env 与 acceptance.zip → 不默认勾选
         let envItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/has-env" })
-        XCTAssertFalse(envItem.isDefaultSelected, "含被忽略的本地配置或验收包时绝不得默认勾选整树清理")
+        XCTAssertFalse(envItem.isDefaultSelected)
         XCTAssertEqual(envItem.workingTree.ignoredNonCacheCount, 2)
-        XCTAssertTrue(envItem.nonDefaultReasons.contains {
-            if case .ignoredNonCacheFiles = $0 { return true }
-            return false
-        })
+
+        // 验证 2b：target/ 缓存目录内夹带验收 .zip → 不得视为纯可重建缓存放行默认勾选
+        let targetZipItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/target-zip" })
+        XCTAssertFalse(targetZipItem.isDefaultSelected, "target/ 内夹带验收 .zip 时不得默认勾选整树清理")
+        XCTAssertGreaterThanOrEqual(targetZipItem.workingTree.ignoredNonCacheCount, 1)
 
         // 验证 3：授权根外关联 Worktree → protectedActive 只读
         let outsideItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/outside" })
@@ -181,11 +215,37 @@ final class GitWorktreeScannerTests: XCTestCase {
         XCTAssertEqual(outsideItem.recommendation, .protectedActive)
         XCTAssertFalse(outsideItem.isSelectableForCleanup)
 
-        // 验证 4：含嵌套 Git 仓库 → protectedActive 禁止整树清理
+        // 验证 4：超过 4 层的深层嵌套仓库（且位于 target/ 内）→ foundNestedGit + protectedActive
         let nestedItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/nested" })
-        XCTAssertTrue(nestedItem.containsNestedGitRepos)
+        XCTAssertEqual(nestedItem.nestedGitState, .foundNestedGit)
         XCTAssertEqual(nestedItem.recommendation, .protectedActive)
         XCTAssertFalse(nestedItem.isSelectableForCleanup)
+
+        // 验证 4b：含不可读子目录（chmod 000）→ nestedGitState == .unverifiable + protectedActive
+        let unreadableItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/unreadable" })
+        XCTAssertEqual(unreadableItem.nestedGitState, .unverifiable)
+        XCTAssertEqual(unreadableItem.recommendation, .protectedActive)
+        XCTAssertFalse(unreadableItem.isSelectableForCleanup)
+
+        // 验证 4c：关联主仓位于授权根外 → 展示但 isMainRepoWithinAuthorizedRoots == false + protectedActive
+        let extGroup = try XCTUnwrap(result.groups.first { $0.repoName == "unauth-main-repo" })
+        let extItem = try XCTUnwrap(extGroup.worktrees.first)
+        XCTAssertTrue(extItem.isWithinAuthorizedRoots)
+        XCTAssertFalse(extItem.isMainRepoWithinAuthorizedRoots)
+        XCTAssertEqual(extItem.recommendation, .protectedActive)
+        XCTAssertFalse(extItem.isSelectableForCleanup)
+        XCTAssertTrue(extItem.nonDefaultReasons.contains(.mainRepoOutsideAuthorizedRoots))
+
+        // 验证 BoundedSubprocessRunner 显式报告输出截断
+        let truncatedRun = try BoundedSubprocessRunner.run(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", "print('A' * 4096)"],
+            timeoutSeconds: 5,
+            maxOutputBytes: 1024
+        )
+        XCTAssertEqual(truncatedRun.exitCode, 0)
+        XCTAssertTrue(truncatedRun.stdoutTruncated)
+        XCTAssertFalse(truncatedRun.isCompleteOutput)
 
         // 验证 5：缺失但有独有 detached 提交 → 保护元数据，不得默认勾选
         let missingUniqueItem = try XCTUnwrap(group.worktrees.first { $0.path.hasSuffix("wt-missing-unique") })

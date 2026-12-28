@@ -11798,13 +11798,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved {0} worktrees to Trash (est. {1}) and atomically deleted {2} merged local branches"
+            "value": "Moved {0} worktrees to Trash (est. {1}) and safely deleted {2} merged local branches"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入废纸篓 {0} 个工作区（预计移入 {1}），并原子清理 {2} 个已合入本地分支"
+            "value": "已移入废纸篓 {0} 个工作区（预计移入 {1}），并安全清理 {2} 个已合入本地分支"
           }
         }
       }
@@ -11885,6 +11885,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区已被 git worktree lock 锁定，已跳过"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.main_repo_outside_authorized": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linked main repository or metadata dir is outside authorized folders; refused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联主仓库或管理目录超出已授权扫描目录，已拒绝修改"
           }
         }
       }
@@ -12230,13 +12246,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved to Trash (including metadata) and atomically deleted merged local branch"
+            "value": "Moved to Trash (with metadata) and safely deleted merged local branch"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移入废纸篓（含单条注册元数据），并按期望 SHA 原子清理已合入本地分支"
+            "value": "已移入废纸篓（含单条注册元数据），并安全清理已合入本地分支"
           }
         }
       }
@@ -12518,13 +12534,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Also delete matching merged local branches ({0} eligible; remote branches untouched)"
+            "value": "Also delete matching merged local branches via safe git branch -d ({0} eligible; remotes untouched)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "同时清理对应已合入的本地分支（符合条件 {0} 个；远端分支默认不动）"
+            "value": "同时通过安全 git branch -d 清理对应已合入本地分支（符合条件 {0} 个；远端分支不动）"
           }
         }
       }
@@ -13169,6 +13185,22 @@
         }
       }
     },
+    "worktree.reason.main_repo_outside_authorized": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linked main repository is outside authorized scan folders (read-only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联主仓库位于已授权扫描目录之外（只读展示，请先授权该主仓库目录）"
+          }
+        }
+      }
+    },
     "worktree.reason.merged_new_commits": {
       "localizations": {
         "en": {
@@ -13213,6 +13245,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "目录内包含嵌套 Git 仓库或子 Worktree，禁止整树清理"
+          }
+        }
+      }
+    },
+    "worktree.reason.nested_git_unverifiable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify absence of nested Git repos (unreadable subfolder or cap hit)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区内存在不可读子目录或遍历受限，无法证明不含嵌套 Git 仓库"
           }
         }
       }

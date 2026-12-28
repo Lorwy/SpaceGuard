@@ -71,6 +71,16 @@ public struct GitWorktreeScanRoot: Identifiable, Sendable, Equatable, Hashable, 
     }
 }
 
+/// Worktree 目录内嵌套 Git 仓库检查状态（显式区分已完整证明无嵌套、发现嵌套与不可核实）。
+public enum NestedGitInspectionState: String, Sendable, Equatable, Hashable, Codable {
+    /// 已完整遍历整棵子树（不剪枝构建目录、不截断深度、无不可读子目录），确认无嵌套 `.git`
+    case verifiedNone
+    /// 明确发现嵌套 `.git` 仓库或子 Worktree
+    case foundNestedGit
+    /// 扫描未完成、遇到不可读目录或尚未执行完整检查，无法证明不含嵌套仓库
+    case unverifiable
+}
+
 /// Worktree 目录在磁盘上的真实存在性状态（严格区分已确认缺失与离线卷/无权限不可验证）。
 public enum WorktreePathExistenceState: Sendable, Equatable, Hashable, Codable {
     /// 目录存在且可读
@@ -222,17 +232,17 @@ public enum RemoteVerificationStatus: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// 工作区未提交改动与被忽略文件统计。
+/// 工作区未提交改动、被忽略文件与冻结状态证据摘要。
 public struct GitWorkingTreeStatus: Sendable, Equatable, Hashable, Codable {
     public let stagedCount: Int
     public let modifiedCount: Int
     public let untrackedCount: Int
-    /// 被 `.gitignore` 忽略但**不属于已知可重建构建缓存**的本地文件数（如 `.env`、验收包 `.zip`、本地配置）
+    /// 被 `.gitignore` 忽略且可能包含不可重建本地数据的文件数（含 `.env`、验收包、以及缓存目录内夹带的独特产物）
     public let ignoredNonCacheCount: Int
     /// 最多前 3 个被忽略非缓存文件路径样本，用于向用户透明提示
     public let ignoredNonCacheSamples: [String]
-    /// 工作区内确认属于已知可重建构建/依赖缓存的顶层相对目录（如 `.build`、`node_modules`、`target`）
-    public let rebuildableCacheRelativePaths: [String]
+    /// 扫描期完整 `git status --porcelain=v1 -z --untracked-files=all --ignored=matching` 与各脏/忽略文件 `lstat` 元数据的 SHA-256 证据指纹（截断或失败时为 `nil`）
+    public let statusEvidenceDigest: String?
     public let statusCheckFailed: Bool
 
     public init(
@@ -241,7 +251,7 @@ public struct GitWorkingTreeStatus: Sendable, Equatable, Hashable, Codable {
         untrackedCount: Int = 0,
         ignoredNonCacheCount: Int = 0,
         ignoredNonCacheSamples: [String] = [],
-        rebuildableCacheRelativePaths: [String] = [],
+        statusEvidenceDigest: String? = nil,
         statusCheckFailed: Bool = false
     ) {
         self.stagedCount = stagedCount
@@ -249,7 +259,7 @@ public struct GitWorkingTreeStatus: Sendable, Equatable, Hashable, Codable {
         self.untrackedCount = untrackedCount
         self.ignoredNonCacheCount = ignoredNonCacheCount
         self.ignoredNonCacheSamples = ignoredNonCacheSamples
-        self.rebuildableCacheRelativePaths = rebuildableCacheRelativePaths
+        self.statusEvidenceDigest = statusEvidenceDigest
         self.statusCheckFailed = statusCheckFailed
     }
 
@@ -258,7 +268,7 @@ public struct GitWorkingTreeStatus: Sendable, Equatable, Hashable, Codable {
     }
 
     public var isClean: Bool {
-        !statusCheckFailed && totalDirtyCount == 0
+        !statusCheckFailed && statusEvidenceDigest != nil && totalDirtyCount == 0
     }
 
     public var hasNonRebuildableIgnoredFiles: Bool {
@@ -342,8 +352,10 @@ public enum GitWorktreeRecommendation: String, Sendable, Equatable, Hashable, Co
 /// 不默认勾选或阻断的原因标签。
 public enum GitWorktreeBlockReason: Sendable, Equatable, Hashable, Codable {
     case outsideAuthorizedRoots
+    case mainRepoOutsideAuthorizedRoots
     case unverifiedBidirectionalLink
     case containsNestedGitRepos
+    case nestedGitUnverifiable
     case pathUnverifiable(String)
     case uncommittedChanges(Int)
     case statusCheckFailed
@@ -362,6 +374,23 @@ public enum GitWorktreeBlockReason: Sendable, Equatable, Hashable, Codable {
     case idleUnmerged(days: Int)
 }
 
+/// 缺失/常规 Worktree 管理目录（`.git/worktrees/<admin>`）的冻结元数据快照，用于清理前精确防篡改复核。
+public struct WorktreeAdminMetadataSnapshot: Sendable, Equatable, Hashable, Codable {
+    public let headFileContent: String?
+    public let indexStatStamp: String?
+    public let reflogStatStamp: String?
+
+    public init(
+        headFileContent: String? = nil,
+        indexStatStamp: String? = nil,
+        reflogStatStamp: String? = nil
+    ) {
+        self.headFileContent = headFileContent
+        self.indexStatStamp = indexStatStamp
+        self.reflogStatStamp = reflogStatStamp
+    }
+}
+
 /// 单条 Git Worktree 的完整冻结扫描与安全评估快照。
 public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Codable {
     public let id: String
@@ -370,15 +399,18 @@ public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Coda
     public let adminDirPath: String
     public let adminDirIdentity: FileIdentity?
     public let mainRepoPath: String
+    public let mainRepoAuthorizedRootPath: String?
+    public let isMainRepoWithinAuthorizedRoots: Bool
     public let mainGitDirPath: String
     public let mainGitDirIdentity: FileIdentity?
+    public let adminMetadataSnapshot: WorktreeAdminMetadataSnapshot
     public let mainRepoName: String
     public let path: String
     public let authorizedRootPath: String?
     public let isWithinAuthorizedRoots: Bool
     public let dotGitPointerIdentity: FileIdentity?
     public let isBidirectionalLinkVerified: Bool
-    public let containsNestedGitRepos: Bool
+    public let nestedGitState: NestedGitInspectionState
     public let pathExistenceState: WorktreePathExistenceState
     public let branchName: String?
     public let headSHA: String?
@@ -413,15 +445,18 @@ public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Coda
         adminDirPath: String = "",
         adminDirIdentity: FileIdentity? = nil,
         mainRepoPath: String,
+        mainRepoAuthorizedRootPath: String? = nil,
+        isMainRepoWithinAuthorizedRoots: Bool = true,
         mainGitDirPath: String = "",
         mainGitDirIdentity: FileIdentity? = nil,
+        adminMetadataSnapshot: WorktreeAdminMetadataSnapshot = WorktreeAdminMetadataSnapshot(),
         mainRepoName: String,
         path: String,
         authorizedRootPath: String? = nil,
         isWithinAuthorizedRoots: Bool = true,
         dotGitPointerIdentity: FileIdentity? = nil,
         isBidirectionalLinkVerified: Bool = true,
-        containsNestedGitRepos: Bool = false,
+        nestedGitState: NestedGitInspectionState = .verifiedNone,
         pathExistenceState: WorktreePathExistenceState = .exists,
         branchName: String?,
         headSHA: String?,
@@ -450,15 +485,18 @@ public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Coda
         self.adminDirPath = adminDirPath
         self.adminDirIdentity = adminDirIdentity
         self.mainRepoPath = mainRepoPath
+        self.mainRepoAuthorizedRootPath = mainRepoAuthorizedRootPath
+        self.isMainRepoWithinAuthorizedRoots = isMainRepoWithinAuthorizedRoots
         self.mainGitDirPath = mainGitDirPath
         self.mainGitDirIdentity = mainGitDirIdentity
+        self.adminMetadataSnapshot = adminMetadataSnapshot
         self.mainRepoName = mainRepoName
         self.path = path
         self.authorizedRootPath = authorizedRootPath
         self.isWithinAuthorizedRoots = isWithinAuthorizedRoots
         self.dotGitPointerIdentity = dotGitPointerIdentity
         self.isBidirectionalLinkVerified = isBidirectionalLinkVerified
-        self.containsNestedGitRepos = containsNestedGitRepos
+        self.nestedGitState = nestedGitState
         self.pathExistenceState = pathExistenceState
         self.branchName = branchName
         self.headSHA = headSHA
@@ -493,29 +531,23 @@ public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Coda
         recommendation == .recommendedClean
     }
 
-    /// 是否允许用户勾选整树清理（受保护/超授权根/未闭合链接/含嵌套仓/离线卷项禁止整树勾选）。
+    /// 是否允许用户勾选整树清理（受保护/超授权根/主仓超授权根/未闭合链接/含嵌套仓或未完整核实/离线卷项禁止整树勾选）。
     public var isSelectableForCleanup: Bool {
         recommendation != .protectedActive
     }
 
-    /// 是否存在可独立安全清理的可重建构建缓存（即使工作区脏或未合入，也可只清构建缓存保留源码与 `.env`）。
-    public var canCleanBuildCachesOnly: Bool {
-        !isPrunable
-            && isWithinAuthorizedRoots
-            && isBidirectionalLinkVerified
-            && !workingTree.rebuildableCacheRelativePaths.isEmpty
-    }
-
-    /// 是否已确认合入且可随工作区安全清理本地分支（必须拥有精确 `headSHA` 用于原子保护）。
+    /// 是否已确认合入且可随工作区安全清理本地分支（首版仅允许 Git 确认的祖先常规合入通过安全 `git branch -d` 清理，绝不绕过 checkout 保护）。
     public var canCleanMergedLocalBranch: Bool {
         guard let branchName, !branchName.isEmpty, !isDetachedHead,
-              let headSHA, !headSHA.isEmpty else {
+              let headSHA, !headSHA.isEmpty,
+              commitStatus.commitStatusVerified,
+              commitStatus.isAncestorOfBase else {
             return false
         }
         return mergeStatus.isConfirmedMerged
     }
 
-    /// 清理该分支时是否属于 Squash 合入（需基于期望 SHA 执行原子 `update-ref -d`）。
+    /// 清理该分支时是否属于非祖先 Squash 合入（首版不走强制 `-D` / `update-ref -d`，由用户自行决定）。
     public var isSquashMergedBranch: Bool {
         if case let .mergedByChangeRequest(isSquash) = mergeStatus {
             return isSquash && !commitStatus.isAncestorOfBase
@@ -548,15 +580,18 @@ public struct GitWorktreeItem: Identifiable, Sendable, Equatable, Hashable, Coda
             adminDirPath: adminDirPath,
             adminDirIdentity: adminDirIdentity,
             mainRepoPath: mainRepoPath,
+            mainRepoAuthorizedRootPath: mainRepoAuthorizedRootPath,
+            isMainRepoWithinAuthorizedRoots: isMainRepoWithinAuthorizedRoots,
             mainGitDirPath: mainGitDirPath,
             mainGitDirIdentity: mainGitDirIdentity,
+            adminMetadataSnapshot: adminMetadataSnapshot,
             mainRepoName: mainRepoName,
             path: path,
             authorizedRootPath: authorizedRootPath,
             isWithinAuthorizedRoots: isWithinAuthorizedRoots,
             dotGitPointerIdentity: dotGitPointerIdentity,
             isBidirectionalLinkVerified: isBidirectionalLinkVerified,
-            containsNestedGitRepos: containsNestedGitRepos,
+            nestedGitState: nestedGitState,
             pathExistenceState: pathExistenceState,
             branchName: branchName,
             headSHA: headSHA,

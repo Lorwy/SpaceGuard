@@ -442,8 +442,7 @@ final class WorktreeMonitorController {
         guard !plan.items.isEmpty else { return }
         let targets = plan.items
         let options = GitWorktreeCleaner.CleanupOptions(
-            deleteMergedLocalBranches: plan.deleteMergedLocalBranches,
-            allowSquashForceDelete: true
+            deleteMergedLocalBranches: plan.deleteMergedLocalBranches
         )
 
         let token = UUID()
@@ -511,29 +510,6 @@ final class WorktreeMonitorController {
 
             self.phase = .ready
             self.activeScanTask = nil
-        }
-    }
-
-    /// 独立安全通道：仅清理某工作区内可重建构建缓存（保留工作区目录、源码、`.env` 与 Git 注册）。
-    func executeBuildCacheCleanup(for item: GitWorktreeItem) {
-        let token = UUID()
-        generation = token
-        phase = .cleaning
-        lastActionBanner = nil
-        let cleaner = self.cleaner
-
-        activeScanTask = Task { [weak self] in
-            let worker = Task.detached(priority: .userInitiated) {
-                cleaner.cleanBuildCachesOnly(for: item)
-            }
-            let outcome = await worker.value
-            guard let self, self.generation == token else { return }
-            self.lastActionBanner = ActionBanner(succeeded: outcome.succeeded, message: outcome.message)
-            self.phase = .ready
-            self.activeScanTask = nil
-            if outcome.succeeded {
-                self.scan(forceRefreshRemote: false)
-            }
         }
     }
 

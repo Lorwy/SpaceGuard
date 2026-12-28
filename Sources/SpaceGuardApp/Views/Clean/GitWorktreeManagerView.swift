@@ -511,13 +511,6 @@ struct GitWorktreeManagerView: View {
                     }
 
                     Menu {
-                        if item.canCleanBuildCachesOnly {
-                            Button {
-                                controller.executeBuildCacheCleanup(for: item)
-                            } label: {
-                                Label(localization.text("worktree.action.clean_caches_only"), systemImage: "sparkles")
-                            }
-                        }
                         if let urlStr = item.remoteVerification.changeRequest?.webURL,
                            let url = URL(string: urlStr) {
                             Button {
@@ -607,9 +600,6 @@ struct GitWorktreeManagerView: View {
     private func cleanupConfirmationSheet(plan: WorktreeMonitorController.PendingCleanupPlan) -> some View {
         let selected = plan.items
         let nonRecommended = selected.filter { !$0.isDefaultSelected }
-        let squashBranches = plan.deleteMergedLocalBranches
-            ? selected.filter { $0.canCleanMergedLocalBranch && $0.isSquashMergedBranch }
-            : []
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
@@ -640,17 +630,6 @@ struct GitWorktreeManagerView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(SpaceGuardTheme.alertCoral)
                         Text(localization.text("worktree.confirm.risk_warning", "\(nonRecommended.count)"))
-                            .font(.caption)
-                    }
-                }
-            }
-
-            if !squashBranches.isEmpty {
-                FreshCard(padding: 10, cornerRadius: 10, tint: SpaceGuardTheme.warmAmber) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.merge")
-                            .foregroundStyle(SpaceGuardTheme.warmAmber)
-                        Text(localization.text("worktree.confirm.squash_branch_notice", "\(squashBranches.count)"))
                             .font(.caption)
                     }
                 }
@@ -854,10 +833,14 @@ struct GitWorktreeManagerView: View {
         switch first {
         case .outsideAuthorizedRoots:
             return localization.text("worktree.reason.outside_authorized")
+        case .mainRepoOutsideAuthorizedRoots:
+            return localization.text("worktree.reason.main_repo_outside_authorized")
         case .unverifiedBidirectionalLink:
             return localization.text("worktree.reason.unverified_link")
         case .containsNestedGitRepos:
             return localization.text("worktree.reason.nested_git")
+        case .nestedGitUnverifiable:
+            return localization.text("worktree.reason.nested_git_unverifiable")
         case let .pathUnverifiable(detail):
             return localization.text("worktree.reason.path_unverifiable", detail)
         case .commitStatusUnknown:

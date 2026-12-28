@@ -115,11 +115,9 @@ flowchart LR
 ### 3.5 一键安全清理与分支处理
 
 1. **确认清单**：展示选中 Worktree、预计可释放总空间；若包含用户手动勾选的未核验/脏/未合入项，高亮二次风险提示。
-2. **清理前实时 TOCTOU 复核**：重跑 `git status --porcelain`、活跃进程与锁校验，以及 `SafeTrashPathVerifier` + `HardcodedDenylist` + `FileIdentity` 防符号链接逃逸；若扫描后新产生改动立即拦截跳过。
-3. **废纸篓移走 + 元数据同步**：存在目录先调用 `FileManager.trashItem` 移入系统废纸篓，成功后对所属主仓库执行 `git -C <mainRepo> worktree prune`；缺失目录直接执行 `prune`。
-4. **可选清理已合入本地分支**（默认关闭，仅对已确认合入项生效）：
-   - 常规合入：`git -C <mainRepo> branch -d <branch>`；
-   - Squash 合入（已联网实锤 PR/MR `MERGED` 且 SHA 一致无新提交）：确认弹层显式标注「Squash 合入」后允许执行 `git -C <mainRepo> branch -D <branch>`。
+2. **清理前实时 Fail-Closed 复核**：重跑完整 `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`（SHA-256 证据比对）、完整无剪枝嵌套 `.git` 复核、双端授权根校验、活跃进程与锁校验，以及 `SafeTrashPathVerifier` + `HardcodedDenylist` + `FileIdentity` 防符号链接逃逸；任何变化、截断或读取失败立即拦截跳过。
+3. **废纸篓移走 + 单条目元数据移入废纸篓**：绝不执行全仓 `git worktree prune`（防止波及未选缺失工作区），先将工作区目录移入废纸篓，再将确切单条 `.git/worktrees/<adminName>` 元数据目录移入废纸篓；缺失目录在复核 `HEAD`/`index`/`logs/HEAD` 未变化后仅移走对应单条元数据目录。
+4. **可选清理已合入本地分支**（默认关闭）：实时核验所有剩余 Worktree 未检出该分支、非真实默认分支且 ref SHA 与冻结快照一致后，仅执行标准安全 `git -C <mainRepo> branch -d <branch>`（绝不调用绕过检出保护的 `update-ref -d` 或 `-D`）。
 5. **远端分支默认不动（首版不提供远端删除）**：首版彻底禁用远端分支删除操作，绝不修改任何远端引用；后续若需开放，须建立独立的远端目标 URL、实时远端 ref 与期望 SHA 条件保护协议。
 
 ---

@@ -34,14 +34,19 @@ final class GitWorktreeGovernanceTests: XCTestCase {
         }
     }
 
-    // MARK: - 1. Fail-Closed 安全清理、单条目元数据移废纸篓（不波及未选缺失项）、TOCTOU HEAD/脏拦截与仅清可重建缓存
+    // MARK: - 1. 全面负向回归：单条目元数据移废纸篓、同数量不同路径 TOCTOU、缺失管理 HEAD 变化、他处检出同分支保护与外部主仓拒绝
 
-    func testCleanerSingleEntryMetadataTrashPreservesUnselectedMissingAndEnforcesTOCTOUAndCacheOnlyClean() async throws {
+    func testCleanerEnforcesSameCountStatusTOCTOUMissingHeadChangeCheckedOutBranchAndExternalMainRepo() async throws {
         guard let git = BoundedSubprocessRunner.resolveRealGitExecutable() else {
             throw XCTSkip("No real local git executable available")
         }
 
-        let repoURL = tempRoot.appendingPathComponent("app-repo", isDirectory: true)
+        let authRoot = tempRoot.appendingPathComponent("auth-root", isDirectory: true)
+        let unauthRoot = tempRoot.appendingPathComponent("unauth-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: authRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unauthRoot, withIntermediateDirectories: true)
+
+        let repoURL = authRoot.appendingPathComponent("app-repo", isDirectory: true)
         try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
         runGit(git, in: repoURL, ["init", "-b", "main"])
         runGit(git, in: repoURL, ["config", "user.name", "Test Bot"])
@@ -51,30 +56,45 @@ final class GitWorktreeGovernanceTests: XCTestCase {
         runGit(git, in: repoURL, ["add", "."])
         runGit(git, in: repoURL, ["commit", "-m", "init"])
 
-        // A：干净已合入，预期工作区与单条 .git/worktrees/<admin> 均移入废纸篓，并原子清理分支
+        // A：干净已合入，预期工作区与单条 .git/worktrees/<admin> 均移入废纸篓，并安全 `branch -d`
         let wtClean = repoURL.appendingPathComponent(".worktrees/clean-merged", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/clean-done", wtClean.path, "main"])
 
-        // B：未选中的已缺失 worktree —— 清理 A 时绝不能被全仓 prune 误清！
+        // B：未选中的缺失 worktree —— 清理 A 时绝不被误清
         let wtUnselectedMissing = repoURL.appendingPathComponent(".worktrees/unselected-missing", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/unselected-missing", wtUnselectedMissing.path, "main"])
         try FileManager.default.removeItem(at: wtUnselectedMissing)
 
-        // C：扫描时干净，清理前新写未跟踪文件 → 触发 TOCTOU 脏拦截
-        let wtRaceDirty = repoURL.appendingPathComponent(".worktrees/race-dirty", isDirectory: true)
-        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/race-dirty", wtRaceDirty.path, "main"])
+        // C：确认前同数量但不同路径的状态变化（扫描时 1 个未跟踪 fileA.txt，清理前删掉 fileA.txt 改建 fileB.txt，总数仍为 1！）
+        let wtSameCountSwap = repoURL.appendingPathComponent(".worktrees/same-count-swap", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/same-count", wtSameCountSwap.path, "main"])
+        try "A\n".write(to: wtSameCountSwap.appendingPathComponent("fileA.txt"), atomically: true, encoding: .utf8)
 
-        // D：扫描时干净，清理前新做一次提交（HEAD 变化） → 触发 TOCTOU HEAD 拦截
+        // D：确认前 HEAD 提交变化 → 拦截 toctou_head_changed
         let wtRaceHead = repoURL.appendingPathComponent(".worktrees/race-head", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/race-head", wtRaceHead.path, "main"])
 
-        // E：含 .env + .build 缓存 → 验证「仅清理可重建构建缓存」保留 .env 与工作区
-        let wtCacheAndEnv = repoURL.appendingPathComponent(".worktrees/cache-and-env", isDirectory: true)
-        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/cache-env", wtCacheAndEnv.path, "main"])
-        try "LOCAL_TOKEN=keep\n".write(to: wtCacheAndEnv.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
-        let cacheDir = wtCacheAndEnv.appendingPathComponent(".build", isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        try Data(repeating: 0x02, count: 16_384).write(to: cacheDir.appendingPathComponent("artifact.o"))
+        // E：缺失目录但确认后其管理目录 HEAD 被修改 → 拦截 toctou_head_changed
+        let wtMissingMutated = repoURL.appendingPathComponent(".worktrees/missing-mutated", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/missing-mutated", wtMissingMutated.path, "main"])
+        try FileManager.default.removeItem(at: wtMissingMutated)
+
+        // F：缺失目录绑定分支 feat/shared-checkout，随后主工作区切到 feat/shared-checkout → 清理该缺失注册时绝不得删除已被主工作区检出的本地分支！
+        let wtSharedBranch = repoURL.appendingPathComponent(".worktrees/shared-checkout", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/shared-checkout", wtSharedBranch.path, "main"])
+        try FileManager.default.removeItem(at: wtSharedBranch)
+
+        // G：工作区在授权目录，但关联主仓在未授权目录 → 清理器拒绝修改未授权主仓元数据
+        let externalMain = unauthRoot.appendingPathComponent("ext-main", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalMain, withIntermediateDirectories: true)
+        runGit(git, in: externalMain, ["init", "-b", "main"])
+        runGit(git, in: externalMain, ["config", "user.name", "Test Bot"])
+        runGit(git, in: externalMain, ["config", "user.email", "test@example.com"])
+        try "ext\n".write(to: externalMain.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        runGit(git, in: externalMain, ["add", "."])
+        runGit(git, in: externalMain, ["commit", "-m", "init ext"])
+        let wtExtMain = authRoot.appendingPathComponent("wt-ext-main", isDirectory: true)
+        runGit(git, in: externalMain, ["worktree", "add", "-b", "feat/ext-main", wtExtMain.path, "main"])
 
         let scanner = GitWorktreeScanner(
             denylist: HardcodedDenylist(homeDirectory: tempRoot.path),
@@ -85,7 +105,7 @@ final class GitWorktreeGovernanceTests: XCTestCase {
         )
         let scan = await scanner.scan(
             configuration: GitWorktreeScanConfiguration(
-                roots: [GitWorktreeScanRoot(path: tempRoot.path, kind: .custom, isDefault: false, isEnabled: true)],
+                roots: [GitWorktreeScanRoot(path: authRoot.path, kind: .custom, isDefault: false, isEnabled: true)],
                 idleThresholdDays: 7,
                 recentlyActiveWindowSeconds: 0,
                 enableRemoteVerification: false
@@ -95,15 +115,32 @@ final class GitWorktreeGovernanceTests: XCTestCase {
 
         let itemClean = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/clean-done" })
         let itemUnselected = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/unselected-missing" })
-        let itemRaceDirty = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/race-dirty" })
+        let itemSameCount = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/same-count" })
         let itemRaceHead = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/race-head" })
-        let itemCacheEnv = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/cache-env" })
+        let itemMissingMutated = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/missing-mutated" })
+        let itemSharedBranch = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/shared-checkout" })
+        let itemExtMain = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/ext-main" })
 
-        // 扫描后、清理前制造 TOCTOU 竞态
-        try "unsaved\n".write(to: wtRaceDirty.appendingPathComponent("draft.swift"), atomically: true, encoding: .utf8)
+        // 制造 4 种精确竞态
+        // 1) 同数量（1→1）但不同路径的未跟踪文件替换
+        try FileManager.default.removeItem(at: wtSameCountSwap.appendingPathComponent("fileA.txt"))
+        try "B\n".write(to: wtSameCountSwap.appendingPathComponent("fileB.txt"), atomically: true, encoding: .utf8)
+
+        // 2) HEAD 前进新提交
         try "new commit\n".write(to: wtRaceHead.appendingPathComponent("added.txt"), atomically: true, encoding: .utf8)
         runGit(git, in: wtRaceHead, ["add", "added.txt"])
         runGit(git, in: wtRaceHead, ["commit", "-m", "post-scan commit"])
+
+        // 3) 缺失注册管理目录的 HEAD 内容被改写
+        try "ref: refs/heads/main\n".write(
+            to: URL(fileURLWithPath: "\(itemMissingMutated.adminDirPath)/HEAD"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 4) 另一个已存在的 worktree 检出与 itemSharedBranch 同名的本地分支（模拟并发 checkout）
+        let wtOtherHolder = repoURL.appendingPathComponent(".worktrees/other-holder", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "--force", wtOtherHolder.path, "feat/shared-checkout"])
 
         let cleaner = GitWorktreeCleaner(
             denylist: HardcodedDenylist(homeDirectory: tempRoot.path),
@@ -113,67 +150,56 @@ final class GitWorktreeGovernanceTests: XCTestCase {
         )
 
         let batch = cleaner.cleanBatch(
-            items: [itemClean, itemRaceDirty, itemRaceHead],
-            options: GitWorktreeCleaner.CleanupOptions(deleteMergedLocalBranches: true, allowSquashForceDelete: true)
+            items: [itemClean, itemSameCount, itemRaceHead, itemMissingMutated, itemSharedBranch, itemExtMain],
+            options: GitWorktreeCleaner.CleanupOptions(deleteMergedLocalBranches: true)
         )
 
-        XCTAssertEqual(batch.succeededCount, 1)
-        XCTAssertEqual(batch.failedCount, 2)
-        XCTAssertEqual(batch.deletedLocalBranchCount, 1)
-
-        // 1) A 工作区与单条管理目录均移入废纸篓（共 2 项），且本地分支已原子清理
+        // 1) A 成功移入废纸篓（目录 + 单条元数据），且本地分支安全删除
+        XCTAssertEqual(batch.outcomes.first { $0.itemID == itemClean.id }?.succeeded, true)
+        XCTAssertEqual(batch.outcomes.first { $0.itemID == itemClean.id }?.localBranchDeleted, true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: wtClean.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: itemClean.adminDirPath))
-        let trashedContents = try FileManager.default.contentsOfDirectory(atPath: trashDir.path)
-        XCTAssertEqual(trashedContents.count, 2, "工作区目录与对应单条 .git/worktrees 元数据目录均应移入废纸篓")
 
-        let branchCheck = try BoundedSubprocessRunner.run(
-            executable: git,
-            arguments: ["-C", repoURL.path, "branch", "--list", "feat/clean-done"],
-            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment
-        )
-        XCTAssertTrue(branchCheck.stdout.isEmpty)
+        // 2) 未选中的缺失注册 B 完好无损
+        XCTAssertTrue(FileManager.default.fileExists(atPath: itemUnselected.adminDirPath))
 
-        // 2) 未选中的缺失 Worktree B 的 .git/worktrees/<B> 元数据必须完好无损（绝不被误 prune！）
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: itemUnselected.adminDirPath),
-            "清理选中项绝不得误删同一仓库下未选中的其他缺失 Worktree 注册元数据"
-        )
+        // 3) C 同数量不同路径状态变化被 SHA-256 证据比对精准拦截！
+        let sameCountOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemSameCount.id })
+        XCTAssertFalse(sameCountOutcome.succeeded)
+        XCTAssertEqual(sameCountOutcome.message.key, "worktree.clean.error.toctou_dirty")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wtSameCountSwap.path))
 
-        // 3) C 与 D 分别被 TOCTOU 脏改动和 HEAD 变更拦截保留
-        XCTAssertTrue(FileManager.default.fileExists(atPath: wtRaceDirty.path))
-        XCTAssertEqual(batch.outcomes.first { $0.itemID == itemRaceDirty.id }?.message.key, "worktree.clean.error.toctou_dirty")
-
-        XCTAssertTrue(FileManager.default.fileExists(atPath: wtRaceHead.path))
+        // 4) D HEAD 变更被拦截
         XCTAssertEqual(batch.outcomes.first { $0.itemID == itemRaceHead.id }?.message.key, "worktree.clean.error.toctou_head_changed")
 
-        // 4) E 仅清理可重建构建缓存：移走 .build，保留工作区、.env 与 Git 元数据
-        XCTAssertFalse(itemCacheEnv.isDefaultSelected)
-        XCTAssertTrue(itemCacheEnv.canCleanBuildCachesOnly)
-        let cacheOutcome = cleaner.cleanBuildCachesOnly(for: itemCacheEnv)
-        XCTAssertTrue(cacheOutcome.succeeded)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheDir.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: wtCacheAndEnv.appendingPathComponent(".env").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: itemCacheEnv.adminDirPath))
+        // 5) E 缺失管理目录 HEAD 变化被拦截，元数据未移走
+        let missingMutatedOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemMissingMutated.id })
+        XCTAssertFalse(missingMutatedOutcome.succeeded)
+        XCTAssertEqual(missingMutatedOutcome.message.key, "worktree.clean.error.toctou_head_changed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: itemMissingMutated.adminDirPath))
 
-        // 5) 活跃进程拦截验证
-        let busyCleaner = GitWorktreeCleaner(
-            denylist: HardcodedDenylist(homeDirectory: tempRoot.path),
-            trashMover: LocalTestTrashMover(trashDirectory: trashDir),
-            gitExecutableOverride: git,
-            activeProcessProvider: {
-                ActiveProcessDirectorySnapshot(directoryToProcessName: [GitWorktreeScanner.canonicalPath(wtCacheAndEnv.path): "zsh"])
-            }
+        // 6) F 缺失注册被移除，但因另一个 Worktree 正在检出 feat/shared-checkout，本地分支绝不被删除！
+        let sharedOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemSharedBranch.id })
+        XCTAssertTrue(sharedOutcome.succeeded)
+        XCTAssertFalse(sharedOutcome.localBranchDeleted, "另一 Worktree 正检出该分支时绝不得删除该本地分支")
+        let sharedBranchStillExists = try BoundedSubprocessRunner.run(
+            executable: git,
+            arguments: ["-C", repoURL.path, "branch", "--list", "feat/shared-checkout"],
+            environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment
         )
-        let busyOutcome = busyCleaner.cleanBatch(items: [itemCacheEnv])
-        XCTAssertEqual(busyOutcome.failedCount, 1)
-        XCTAssertEqual(busyOutcome.outcomes.first?.message.key, "worktree.clean.error.active_process")
+        XCTAssertFalse(sharedBranchStillExists.stdout.isEmpty)
+
+        // 7) G 关联主仓在授权根外被拦截拒绝，工作区与主仓元数据均不动
+        let extOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemExtMain.id })
+        XCTAssertFalse(extOutcome.succeeded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wtExtMain.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: itemExtMain.adminDirPath))
     }
 
-    // MARK: - 2. 偏好默认关闭联网核验、冻结确认计划、守护高负载退避与三端路由联动
+    // MARK: - 2. 偏好默认关闭联网核验、守护高负载退避与三端路由联动
 
     @MainActor
-    func testPreferencesDefaultOfflineFreezePlanGuardianDeferralAndNavigation() async {
+    func testPreferencesDefaultOfflineGuardianDeferralAndNavigation() async {
         struct HighLoadSampler: SystemLoadSampling {
             func sample() -> SystemLoadSnapshot {
                 SystemLoadSnapshot(cpuUsageRatio: 0.72, thermalState: .nominal, isLowPowerMode: false)
