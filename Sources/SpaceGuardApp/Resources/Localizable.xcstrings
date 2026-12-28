@@ -5473,6 +5473,22 @@
         }
       }
     },
+    "menubar_gov.badge.pending_sync_help": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标分区与当前位置不一致，待点击「一键归位」自动移动，或展开后按住 ⌘ 手动拖过分隔线"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target section differs from current position; click Apply Rules to move automatically, or reveal all and Command-drag across the separator"
+          }
+        }
+      }
+    },
     "menubar_gov.badge.spaceguard_self": {
       "localizations": {
         "zh-Hans": {
@@ -5725,6 +5741,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "{0} is currently outside the visible menu bar bounds; collapse some items and try again"
+          }
+        }
+      }
+    },
+    "menubar_gov.feedback.move_source_mismatch": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖动前复核未命中「{0}」的状态栏图标（可能被刘海遮挡或仍在重排），已安全中止以防误拖相邻应用，请稍后重试或按住 ⌘ 手动拖动"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preflight hit check did not match {0}'s menu bar icon (it may be behind the notch or still settling). Aborted safely to avoid moving a neighbor; retry or Command-drag manually"
           }
         }
       }

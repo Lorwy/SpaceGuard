@@ -184,18 +184,108 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
 
     func currentSeparatorFrames() -> MenuBarSeparatorFrames {
         let primaryHeight = Self.primaryScreenHeight()
-        let toggleMeta = Self.windowMeta(for: toggleItem, primaryScreenHeight: primaryHeight)
-        let hiddenMeta = Self.windowMeta(for: hiddenSeparatorItem, primaryScreenHeight: primaryHeight)
-        let alwaysMeta = Self.windowMeta(for: alwaysHiddenSeparatorItem, primaryScreenHeight: primaryHeight)
+        let rawToggle = Self.windowMeta(for: toggleItem, primaryScreenHeight: primaryHeight)
+        let rawHidden = Self.windowMeta(for: hiddenSeparatorItem, primaryScreenHeight: primaryHeight)
+        let rawAlways = Self.windowMeta(for: alwaysHiddenSeparatorItem, primaryScreenHeight: primaryHeight)
+
+        // 多屏环境下，NSStatusItem.button.window 可能指向副屏镜像窗口（minY != 0）；
+        // 若检测到任一分隔符不在主屏顶部，直接从当前进程主屏状态栏窗口按宽度与位置精准对齐主屏窗口。
+        let needsPrimaryAlignment = [rawToggle, rawHidden, rawAlways]
+            .compactMap { $0 }
+            .contains { abs($0.quartzFrame.minY) > 4 }
+
+        if !needsPrimaryAlignment {
+            return MenuBarSeparatorFrames(
+                toggleWindowID: rawToggle?.id,
+                toggleFrame: rawToggle?.quartzFrame,
+                hiddenSeparatorWindowID: rawHidden?.id,
+                hiddenSeparatorFrame: rawHidden?.quartzFrame,
+                alwaysHiddenSeparatorWindowID: rawAlways?.id,
+                alwaysHiddenSeparatorFrame: rawAlways?.quartzFrame
+            )
+        }
+
+        let primaryOwnWindows = Self.primaryScreenOwnStatusWindows()
+        var usedIDs = Set<CGWindowID>()
+
+        let resolvedToggle = Self.resolvePrimaryMeta(
+            fallback: rawToggle,
+            candidates: primaryOwnWindows,
+            usedIDs: &usedIDs,
+            preferRightmost: true
+        )
+        let resolvedHidden = Self.resolvePrimaryMeta(
+            fallback: rawHidden,
+            candidates: primaryOwnWindows,
+            usedIDs: &usedIDs,
+            preferRightmost: true
+        )
+        let resolvedAlways = Self.resolvePrimaryMeta(
+            fallback: rawAlways,
+            candidates: primaryOwnWindows,
+            usedIDs: &usedIDs,
+            preferRightmost: false
+        )
 
         return MenuBarSeparatorFrames(
-            toggleWindowID: toggleMeta?.id,
-            toggleFrame: toggleMeta?.quartzFrame,
-            hiddenSeparatorWindowID: hiddenMeta?.id,
-            hiddenSeparatorFrame: hiddenMeta?.quartzFrame,
-            alwaysHiddenSeparatorWindowID: alwaysMeta?.id,
-            alwaysHiddenSeparatorFrame: alwaysMeta?.quartzFrame
+            toggleWindowID: resolvedToggle?.id,
+            toggleFrame: resolvedToggle?.quartzFrame,
+            hiddenSeparatorWindowID: resolvedHidden?.id,
+            hiddenSeparatorFrame: resolvedHidden?.quartzFrame,
+            alwaysHiddenSeparatorWindowID: resolvedAlways?.id,
+            alwaysHiddenSeparatorFrame: resolvedAlways?.quartzFrame
         )
+    }
+
+    private static func primaryScreenOwnStatusWindows() -> [(id: CGWindowID, quartzFrame: CGRect)] {
+        guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var results: [(id: CGWindowID, quartzFrame: CGRect)] = []
+
+        for entry in rawList {
+            guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == statusLayer,
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid_t(pid) == myPID,
+                  let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
+                continue
+            }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
+            guard abs(rect.minY) <= 4, rect.width >= 1, rect.height >= 1, rect.height <= 64 else {
+                continue
+            }
+            results.append((CGWindowID(wid), rect))
+        }
+        return results
+    }
+
+    private static func resolvePrimaryMeta(
+        fallback: (id: CGWindowID, quartzFrame: CGRect)?,
+        candidates: [(id: CGWindowID, quartzFrame: CGRect)],
+        usedIDs: inout Set<CGWindowID>,
+        preferRightmost: Bool
+    ) -> (id: CGWindowID, quartzFrame: CGRect)? {
+        guard let fallback else { return nil }
+        if abs(fallback.quartzFrame.minY) <= 4 {
+            usedIDs.insert(fallback.id)
+            return fallback
+        }
+        let matchingWidth = candidates.filter { candidate in
+            !usedIDs.contains(candidate.id) && abs(candidate.quartzFrame.width - fallback.quartzFrame.width) <= 2.5
+        }
+        let sorted = matchingWidth.sorted { lhs, rhs in
+            preferRightmost ? (lhs.quartzFrame.maxX > rhs.quartzFrame.maxX) : (lhs.quartzFrame.maxX < rhs.quartzFrame.maxX)
+        }
+        if let matched = sorted.first {
+            usedIDs.insert(matched.id)
+            return matched
+        }
+        return fallback
     }
 
     private func ensureAlwaysHiddenItem(enabled: Bool) {

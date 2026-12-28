@@ -432,6 +432,7 @@ struct MenuBarGovernancePage: View {
                             color: SpaceGuardTheme.warmAmber,
                             systemImage: "arrow.triangle.2.circlepath"
                         )
+                        .help(localization.text("menubar_gov.badge.pending_sync_help"))
                     }
                 }
 

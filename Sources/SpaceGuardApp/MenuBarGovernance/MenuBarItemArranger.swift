@@ -25,7 +25,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             return false
         }
         moveToSource.post(tap: .cghidEventTap)
-        try? await Task.sleep(for: .milliseconds(25))
+        try? await Task.sleep(for: .milliseconds(30))
 
         // 2. 按住 Command + 左键按下进入系统菜单栏重排模式
         guard let mouseDown = CGEvent(
@@ -39,10 +39,10 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
         }
         mouseDown.flags = .maskCommand
         mouseDown.post(tap: .cghidEventTap)
-        try? await Task.sleep(for: .milliseconds(55))
+        try? await Task.sleep(for: .milliseconds(65))
 
         // 3. 分步插值拖动到目标落点，避免瞬移导致 WindowServer 丢弃菜单栏拖拽会话
-        let stepCount = 6
+        let stepCount = 7
         for step in 1...stepCount {
             let progress = CGFloat(step) / CGFloat(stepCount)
             let intermediate = CGPoint(
@@ -61,7 +61,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             try? await Task.sleep(for: .milliseconds(16))
         }
 
-        try? await Task.sleep(for: .milliseconds(30))
+        try? await Task.sleep(for: .milliseconds(35))
 
         // 4. 在目标点释放鼠标完成落位
         if let mouseUp = CGEvent(
@@ -74,7 +74,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             mouseUp.post(tap: .cghidEventTap)
         }
 
-        try? await Task.sleep(for: .milliseconds(45))
+        try? await Task.sleep(for: .milliseconds(50))
 
         // 5. 将鼠标光标恢复至用户操作前位置，尽量减少打扰
         restoreCursor(to: originalLocation, eventSource: eventSource)
@@ -95,7 +95,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
     }
 }
 
-/// 方案 B 目标落点计算与拖拽调度器。
+/// 方案 B 目标落点计算、拖拽前 `windowID` 命中复核与事件调度器。
 struct MenuBarItemArranger: Sendable {
     let dragDriver: any MenuBarDragDriver
 
@@ -154,23 +154,47 @@ struct MenuBarItemArranger: Sendable {
         return CGPoint(x: clampedX, y: targetY)
     }
 
-    /// 执行单次图标移动（不含展开/收起管理，由控制器在外层统一编排）。
+    /// 拖拽前强制核验：确认 `sourcePoint` 处最顶层可见状态栏窗口精确归属 `expectedWindowID`，
+    /// 彻底避免展开尚未稳定或被相邻图标遮挡时误抓隔壁应用。
+    static func verifySourceHitWindow(
+        at sourcePoint: CGPoint,
+        expectedWindowID: CGWindowID,
+        using provider: any MenuBarWindowListProvider
+    ) -> Bool {
+        guard let topmostID = provider.topmostOnScreenStatusWindowID(at: sourcePoint) else {
+            return false
+        }
+        return topmostID == expectedWindowID
+    }
+
+    /// 执行单次图标移动（含拖拽前 `windowID` 顶层命中复核）。
     func moveItem(
+        windowID: CGWindowID,
         itemFrame: CGRect,
         to targetSection: MenuBarSection,
         separatorFrames: MenuBarSeparatorFrames,
-        menuBarBounds: CGRect
-    ) async -> Bool {
+        menuBarBounds: CGRect,
+        windowListProvider: any MenuBarWindowListProvider
+    ) async -> MenuBarMoveOutcome {
         guard let dropPoint = Self.targetDropPoint(
             for: targetSection,
             itemFrame: itemFrame,
             separatorFrames: separatorFrames,
             menuBarBounds: menuBarBounds
         ) else {
-            return false
+            return .targetOutOfVisibleBounds
         }
 
         let sourcePoint = CGPoint(x: itemFrame.midX, y: itemFrame.midY)
-        return await dragDriver.performCommandDrag(from: sourcePoint, to: dropPoint)
+        guard Self.verifySourceHitWindow(
+            at: sourcePoint,
+            expectedWindowID: windowID,
+            using: windowListProvider
+        ) else {
+            return .sourceWindowMismatch
+        }
+
+        let posted = await dragDriver.performCommandDrag(from: sourcePoint, to: dropPoint)
+        return posted ? .moved : .eventCreationFailed
     }
 }

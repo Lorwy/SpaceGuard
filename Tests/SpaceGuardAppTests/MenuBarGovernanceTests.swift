@@ -138,6 +138,66 @@ final class MenuBarGovernanceTests: XCTestCase {
         )
     }
 
+    func testScannerFiltersOffScreenTransparentSecondaryDisplayAndOverlappingDuplicates() throws {
+        // 模拟真实双屏：主屏顶部菜单栏 (0, 0, 1470, 36)，上方副屏菜单栏 y = -1080
+        let primaryBounds = CGRect(x: 0, y: 0, width: 1470, height: 36)
+        let separatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 9074,
+            toggleFrame: CGRect(x: 849, y: 0, width: 38, height: 36),
+            hiddenSeparatorWindowID: 9076,
+            hiddenSeparatorFrame: CGRect(x: -4167, y: 0, width: 5016, height: 36),
+            alwaysHiddenSeparatorWindowID: 9078,
+            alwaysHiddenSeparatorFrame: CGRect(x: -9500, y: 0, width: 5016, height: 36)
+        )
+
+        let records: [MenuBarWindowRecord] = [
+            // 豆包：主屏已被推到左侧隐藏区（isOnScreen=false）+ 副屏镜像（y=-1080）→ 必须只剩 1 条！
+            MenuBarWindowRecord(windowID: 8872, ownerPID: 44704, ownerName: "豆包", bundleIdentifier: "com.bytedance.doubao", displayName: "豆包", frame: CGRect(x: -4437, y: 0, width: 48, height: 36), isOnScreen: false, alpha: 1.0),
+            MenuBarWindowRecord(windowID: 8871, ownerPID: 44704, ownerName: "豆包", bundleIdentifier: "com.bytedance.doubao", displayName: "豆包", frame: CGRect(x: -4043, y: -1080, width: 48, height: 24), isOnScreen: false, alpha: 1.0),
+            // ChatGPT：主屏可见 + 副屏镜像 → 必须只剩 1 条！
+            MenuBarWindowRecord(windowID: 8820, ownerPID: 7829, ownerName: "ChatGPT", bundleIdentifier: "com.openai.chat", displayName: "ChatGPT", frame: CGRect(x: 984, y: 0, width: 38, height: 36), isOnScreen: true, alpha: 1.0),
+            MenuBarWindowRecord(windowID: 179, ownerPID: 7829, ownerName: "ChatGPT", bundleIdentifier: "com.openai.chat", displayName: "ChatGPT", frame: CGRect(x: 1378, y: -1080, width: 38, height: 24), isOnScreen: true, alpha: 1.0),
+            // 主屏可见区内但 isOnScreen == false 的幽灵占位窗 → 必须剔除！
+            MenuBarWindowRecord(windowID: 8811, ownerPID: 8232, ownerName: "ChatGPT Computer Use", bundleIdentifier: "com.openai.computeruse", displayName: "ChatGPT Computer Use", frame: CGRect(x: 0, y: 0, width: 48, height: 36), isOnScreen: false, alpha: 1.0),
+            // alpha == 0 的透明占位窗 → 必须剔除！
+            MenuBarWindowRecord(windowID: 224, ownerPID: 751, ownerName: "TransparentHelper", bundleIdentifier: "com.demo.transparent", displayName: "TransparentHelper", frame: CGRect(x: 1120, y: 0, width: 32, height: 36), isOnScreen: true, alpha: 0.0),
+            // 同进程同位置叠层辅助窗 → 必须去重只保留 1 条！
+            MenuBarWindowRecord(windowID: 8837, ownerPID: 771, ownerName: "RustDesk", bundleIdentifier: "com.carriez.rustdesk", displayName: "RustDesk", frame: CGRect(x: 1160, y: 0, width: 34, height: 36), isOnScreen: true, alpha: 1.0),
+            MenuBarWindowRecord(windowID: 8838, ownerPID: 771, ownerName: "RustDesk", bundleIdentifier: "com.carriez.rustdesk", displayName: "RustDesk", frame: CGRect(x: 1161, y: 0, width: 32, height: 36), isOnScreen: true, alpha: 1.0)
+        ]
+
+        let scanner = MenuBarItemScanner(
+            provider: MutableWindowListProvider(records: records),
+            currentPID: 999,
+            currentBundleIdentifier: "com.lorwy.spaceguard"
+        )
+
+        let slots = scanner.scan(
+            separatorFrames: separatorFrames,
+            rules: [:],
+            isGovernanceEnabled: true,
+            isAlwaysHiddenEnabled: true,
+            menuBarBounds: primaryBounds
+        )
+
+        XCTAssertEqual(slots.count, 3)
+
+        let doubao = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.bytedance.doubao" })
+        XCTAssertEqual(doubao.siblingCount, 1)
+        XCTAssertEqual(doubao.currentSection, .hidden)
+
+        let chatgpt = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.openai.chat" })
+        XCTAssertEqual(chatgpt.siblingCount, 1)
+        XCTAssertEqual(chatgpt.currentSection, .visible)
+
+        let rustdesk = try XCTUnwrap(slots.first { $0.bundleIdentifier == "com.carriez.rustdesk" })
+        XCTAssertEqual(rustdesk.siblingCount, 1)
+        XCTAssertEqual(rustdesk.windowID, 8837)
+
+        XCTAssertNil(slots.first { $0.bundleIdentifier == "com.openai.computeruse" })
+        XCTAssertNil(slots.first { $0.bundleIdentifier == "com.demo.transparent" })
+    }
+
     // MARK: - 方案 A 状态机与安全清理测试
 
     @MainActor
@@ -303,6 +363,47 @@ final class MenuBarGovernanceTests: XCTestCase {
         let stubborn = try XCTUnwrap(controller.items.first { $0.id == "com.stubborn.app#0" })
         let outcome = await controller.setTargetSection(.hidden, for: stubborn)
         XCTAssertEqual(outcome, .verificationFailed(actualSection: .visible))
+        XCTAssertEqual(controller.feedback?.tone, .warning)
+    }
+
+    @MainActor
+    func testPlanBAbortsDragSafelyWhenTopmostWindowAtSourceDoesNotMatchTargetWindowID() async throws {
+        // 模拟目标 App A (901) 的中心坐标处，当前最顶层状态栏窗口其实是隔壁 App B (902)
+        let provider = MutableWindowListProvider(
+            records: [
+                MenuBarWindowRecord(windowID: 901, ownerPID: 901, ownerName: "AppA", bundleIdentifier: "com.demo.appa", displayName: "AppA", frame: CGRect(x: 1120, y: 0, width: 32, height: 36)),
+                MenuBarWindowRecord(windowID: 902, ownerPID: 902, ownerName: "AppB", bundleIdentifier: "com.demo.appb", displayName: "AppB", frame: CGRect(x: 1160, y: 0, width: 32, height: 36))
+            ],
+            topmostOverride: { _ in 902 }
+        )
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1020, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 980, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 820, y: 0, width: 18, height: 36)
+        )
+        let dragSpy = SpyMenuBarDragDriver { _, _ in true }
+
+        let controller = MenuBarGovernanceController(
+            store: InMemoryMenuBarGovernanceStore(),
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: dragSpy),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            menuBarBoundsProvider: { CGRect(x: 0, y: 0, width: 1470, height: 36) }
+        )
+        controller.startIfNeeded()
+
+        let appA = try XCTUnwrap(controller.items.first { $0.id == "com.demo.appa#0" })
+        let outcome = await controller.setTargetSection(.hidden, for: appA)
+
+        XCTAssertEqual(outcome, .sourceWindowMismatch)
+        XCTAssertEqual(dragSpy.recordedDrags.count, 0, "坐标命中窗口与目标 windowID 不一致时必须中止拖拽，绝不能误抓隔壁 App")
         XCTAssertEqual(controller.feedback?.tone, .warning)
     }
 
@@ -476,13 +577,35 @@ final class MenuBarGovernanceTests: XCTestCase {
 
     private final class MutableWindowListProvider: MenuBarWindowListProvider, @unchecked Sendable {
         private let state: OSAllocatedUnfairLock<[MenuBarWindowRecord]>
+        private let topmostOverride: (@Sendable (CGPoint) -> CGWindowID?)?
 
-        init(records: [MenuBarWindowRecord]) {
+        init(
+            records: [MenuBarWindowRecord],
+            topmostOverride: (@Sendable (CGPoint) -> CGWindowID?)? = nil
+        ) {
             self.state = OSAllocatedUnfairLock(initialState: records)
+            self.topmostOverride = topmostOverride
         }
 
         func fetchStatusWindowRecords() -> [MenuBarWindowRecord] {
             state.withLock { $0 }
+        }
+
+        func topmostOnScreenStatusWindowID(at point: CGPoint) -> CGWindowID? {
+            if let topmostOverride {
+                return topmostOverride(point)
+            }
+            let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+            for record in fetchStatusWindowRecords() {
+                guard record.layer == statusLayer,
+                      record.isOnScreen,
+                      record.alpha > 0.01,
+                      record.frame.contains(point) else {
+                    continue
+                }
+                return record.windowID
+            }
+            return nil
         }
 
         func updateFrame(windowID: CGWindowID, newFrame: CGRect) {
@@ -498,7 +621,8 @@ final class MenuBarGovernanceTests: XCTestCase {
                         bundlePath: record.bundlePath,
                         frame: newFrame,
                         layer: record.layer,
-                        isOnScreen: record.isOnScreen
+                        isOnScreen: record.isOnScreen,
+                        alpha: record.alpha
                     )
                 }
             }

@@ -142,6 +142,7 @@ struct MenuBarWindowRecord: Sendable, Hashable {
     let frame: CGRect
     let layer: Int
     let isOnScreen: Bool
+    let alpha: Double
 
     init(
         windowID: CGWindowID,
@@ -152,7 +153,8 @@ struct MenuBarWindowRecord: Sendable, Hashable {
         bundlePath: String? = nil,
         frame: CGRect,
         layer: Int = Int(CGWindowLevelForKey(.statusWindow)),
-        isOnScreen: Bool = true
+        isOnScreen: Bool = true,
+        alpha: Double = 1.0
     ) {
         self.windowID = windowID
         self.ownerPID = ownerPID
@@ -163,6 +165,7 @@ struct MenuBarWindowRecord: Sendable, Hashable {
         self.frame = frame
         self.layer = layer
         self.isOnScreen = isOnScreen
+        self.alpha = alpha
     }
 }
 
@@ -266,6 +269,7 @@ enum MenuBarMoveOutcome: Sendable, Equatable {
     case itemNotMovable
     case separatorUnavailable
     case targetOutOfVisibleBounds
+    case sourceWindowMismatch
     case eventCreationFailed
     case verificationFailed(actualSection: MenuBarSection)
 }

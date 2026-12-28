@@ -245,12 +245,14 @@ final class MenuBarGovernanceController {
     func refreshItems() {
         accessibilityChecker.refresh()
         let frames = statusDriver.currentSeparatorFrames()
+        let bounds = menuBarBoundsProvider()
         isSeparatorOrderValid = frames.isSeparatorOrderValid
         items = scanner.scan(
             separatorFrames: frames,
             rules: settings.rules,
             isGovernanceEnabled: settings.isEnabled,
-            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled
+            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
+            menuBarBounds: bounds
         )
         lastScanDate = Date()
     }
@@ -449,6 +451,11 @@ final class MenuBarGovernanceController {
                 tone: .warning,
                 message: localization.text("menubar_gov.feedback.move_out_of_bounds", displayName)
             )
+        case .sourceWindowMismatch:
+            feedback = MenuBarGovernanceFeedback(
+                tone: .warning,
+                message: localization.text("menubar_gov.feedback.move_source_mismatch", displayName)
+            )
         default:
             feedback = MenuBarGovernanceFeedback(
                 tone: .warning,
@@ -463,71 +470,115 @@ final class MenuBarGovernanceController {
         slotID: String,
         to targetSection: MenuBarSection
     ) async -> MenuBarMoveOutcome {
-        // 1. 先临时展开全部区域，让源图标与所有分隔符进入可见坐标空间
+        // 1. 先临时展开全部区域，并等待主屏菜单栏图标坐标彻底稳定（防止动画或重排未完就落点抓错隔壁图标）
         statusDriver.updateLayout(
             alwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
             visualState: .allRevealed
         )
-        await sleepForLayoutSettle()
-
-        let framesBefore = statusDriver.currentSeparatorFrames()
-        guard framesBefore.hiddenSeparatorFrame != nil else {
-            return .separatorUnavailable
-        }
-        if targetSection == .alwaysHidden && framesBefore.alwaysHiddenSeparatorFrame == nil {
-            return .separatorUnavailable
-        }
-
-        let snapshotBefore = scanner.scan(
-            separatorFrames: framesBefore,
-            rules: settings.rules,
-            isGovernanceEnabled: settings.isEnabled,
-            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled
-        )
-        guard let targetSlot = snapshotBefore.first(where: { $0.id == slotID }) else {
+        let bounds = menuBarBoundsProvider()
+        guard let (framesBefore, targetSlot) = await waitForStableTargetSlot(
+            slotID: slotID,
+            targetSection: targetSection,
+            menuBarBounds: bounds
+        ) else {
+            let framesCheck = statusDriver.currentSeparatorFrames()
+            if framesCheck.hiddenSeparatorFrame == nil
+                || (targetSection == .alwaysHidden && framesCheck.alwaysHiddenSeparatorFrame == nil) {
+                return .separatorUnavailable
+            }
             return .itemNotMovable
         }
+
         if targetSlot.currentSection == targetSection {
             return .alreadyInTargetSection
         }
 
-        let bounds = menuBarBoundsProvider()
-        guard MenuBarItemArranger.targetDropPoint(
-            for: targetSection,
-            itemFrame: targetSlot.frame,
-            separatorFrames: framesBefore,
-            menuBarBounds: bounds
-        ) != nil else {
-            return .targetOutOfVisibleBounds
-        }
-
-        // 2. 执行平滑 ⌘ + 拖拽
-        let posted = await arranger.moveItem(
+        // 2. 执行平滑 ⌘ + 拖拽（内置拖动前实时顶层 windowID 归属复核，防止抓错相邻 App）
+        let moveResult = await arranger.moveItem(
+            windowID: targetSlot.windowID,
             itemFrame: targetSlot.frame,
             to: targetSection,
             separatorFrames: framesBefore,
-            menuBarBounds: bounds
+            menuBarBounds: bounds,
+            windowListProvider: scanner.provider
         )
-        guard posted else {
-            return .eventCreationFailed
+        guard moveResult == .moved else {
+            return moveResult
         }
 
-        // 3. 等待 WindowServer 重新排布并复核结果
+        // 3. 等待 WindowServer 完成重排并复核最终落位
         await sleepForLayoutSettle()
         let framesAfter = statusDriver.currentSeparatorFrames()
         let snapshotAfter = scanner.scan(
             separatorFrames: framesAfter,
             rules: settings.rules,
             isGovernanceEnabled: settings.isEnabled,
-            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled
+            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
+            menuBarBounds: bounds
         )
-        guard let verifiedSlot = snapshotAfter.first(where: { $0.id == slotID }) else {
+        guard let verifiedSlot = snapshotAfter.first(where: { $0.windowID == targetSlot.windowID })
+            ?? snapshotAfter.first(where: { $0.id == slotID }) else {
             return .verificationFailed(actualSection: targetSlot.currentSection)
         }
         if verifiedSlot.currentSection == targetSection {
             return .moved
         }
         return .verificationFailed(actualSection: verifiedSlot.currentSection)
+    }
+
+    /// 展开后轮询等待目标图标与分隔符在主屏可视菜单栏中稳定落位（连续两次采样坐标一致即放行）。
+    private func waitForStableTargetSlot(
+        slotID: String,
+        targetSection: MenuBarSection,
+        menuBarBounds: CGRect
+    ) async -> (MenuBarSeparatorFrames, MenuBarItemSlot)? {
+        await sleepForLayoutSettle()
+
+        var previousMidX: CGFloat?
+        let maxAttempts = (settleDelayNanoseconds == 0) ? 1 : 4
+
+        for attempt in 0..<maxAttempts {
+            let frames = statusDriver.currentSeparatorFrames()
+            let hasRequiredSeparators = frames.hiddenSeparatorFrame != nil
+                && (targetSection != .alwaysHidden || frames.alwaysHiddenSeparatorFrame != nil)
+
+            let snapshot = scanner.scan(
+                separatorFrames: frames,
+                rules: settings.rules,
+                isGovernanceEnabled: settings.isEnabled,
+                isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
+                menuBarBounds: menuBarBounds
+            )
+            if hasRequiredSeparators, let slot = snapshot.first(where: { $0.id == slotID }) {
+                let inVisibleX = slot.frame.midX >= menuBarBounds.minX + 1
+                    && slot.frame.midX <= menuBarBounds.maxX - 1
+                if maxAttempts == 1 {
+                    return (frames, slot)
+                }
+                if inVisibleX, let previousMidX, abs(previousMidX - slot.frame.midX) <= 1.0 {
+                    return (frames, slot)
+                }
+                previousMidX = slot.frame.midX
+            }
+
+            if attempt + 1 < maxAttempts {
+                try? await Task.sleep(nanoseconds: max(settleDelayNanoseconds / 2, 70_000_000))
+            }
+        }
+
+        // 最后兜底读取一次最新快照交由外层进一步做严格 windowID 复核
+        let finalFrames = statusDriver.currentSeparatorFrames()
+        let finalSnapshot = scanner.scan(
+            separatorFrames: finalFrames,
+            rules: settings.rules,
+            isGovernanceEnabled: settings.isEnabled,
+            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
+            menuBarBounds: menuBarBounds
+        )
+        guard let slot = finalSnapshot.first(where: { $0.id == slotID }) else {
+            return nil
+        }
+        return (finalFrames, slot)
     }
 
     private func setVisualState(_ newState: MenuBarToggleVisualState, allowAutoHide: Bool) {
@@ -576,10 +627,7 @@ final class MenuBarGovernanceController {
     }
 
     private static func defaultPrimaryMenuBarBounds() -> CGRect {
-        let screen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-        let width = screen?.frame.width ?? 1440
-        let height: CGFloat = max(NSStatusBar.system.thickness, 24)
-        return CGRect(x: 0, y: 0, width: width, height: height)
+        LiveMenuBarWindowListProvider.primaryScreenMenuBarBounds()
     }
 }
 
