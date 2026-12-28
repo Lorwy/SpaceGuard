@@ -621,3 +621,60 @@ extension ButtonStyle where Self == FreshButtonStyle {
         FreshButtonStyle(variant: variant, size: size, fullWidth: fullWidth)
     }
 }
+
+/// SpaceGuard 统一品牌高亮拨动开关样式：
+/// 避免原生 AppKit `NSSwitch` 在动态 NSColor `.tint` 或失焦暗黑模式下退化为灰轨道，
+/// 开启态始终呈现通透的薄荷青→晴空蓝渐变，关闭态呈细腻柔和中性灰。
+struct FreshSwitchToggleStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let isDark = colorScheme == .dark
+
+        HStack(spacing: 8) {
+            configuration.label
+            Button {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
+                    configuration.isOn.toggle()
+                }
+            } label: {
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(
+                            isOn
+                                ? AnyShapeStyle(SpaceGuardTheme.brandGradient)
+                                : AnyShapeStyle(
+                                    isDark
+                                        ? Color.white.opacity(0.16)
+                                        : Color.black.opacity(0.14)
+                                )
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isOn
+                                        ? Color.white.opacity(isDark ? 0.22 : 0.28)
+                                        : (isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)),
+                                    lineWidth: 0.8
+                                )
+                        )
+
+                    Circle()
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.18), radius: 2, x: 0, y: 1)
+                        .padding(2)
+                }
+                .frame(width: 34, height: 19)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .opacity(isEnabled ? 1.0 : 0.45)
+        }
+    }
+}
+
+extension ToggleStyle where Self == FreshSwitchToggleStyle {
+    static var freshSwitch: FreshSwitchToggleStyle { FreshSwitchToggleStyle() }
+}

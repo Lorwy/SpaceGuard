@@ -41,8 +41,23 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
         mouseDown.post(tap: .cghidEventTap)
         try? await Task.sleep(for: .milliseconds(65))
 
-        // 3. 分步插值拖动到目标落点，避免瞬移导致 WindowServer 丢弃菜单栏拖拽会话
-        let stepCount = 7
+        // 3. 先微移 2pt 触发 macOS 菜单栏图标重排态，再分步插值平滑拖动到目标落点
+        let nudgePoint = CGPoint(
+            x: source.x + (destination.x >= source.x ? 2 : -2),
+            y: source.y
+        )
+        if let nudgeEvent = CGEvent(
+            mouseEventSource: eventSource,
+            mouseType: .leftMouseDragged,
+            mouseCursorPosition: nudgePoint,
+            mouseButton: .left
+        ) {
+            nudgeEvent.flags = .maskCommand
+            nudgeEvent.post(tap: .cghidEventTap)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+
+        let stepCount = 8
         for step in 1...stepCount {
             let progress = CGFloat(step) / CGFloat(stepCount)
             let intermediate = CGPoint(
@@ -58,10 +73,10 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
                 dragEvent.flags = .maskCommand
                 dragEvent.post(tap: .cghidEventTap)
             }
-            try? await Task.sleep(for: .milliseconds(16))
+            try? await Task.sleep(for: .milliseconds(18))
         }
 
-        try? await Task.sleep(for: .milliseconds(35))
+        try? await Task.sleep(for: .milliseconds(45))
 
         // 4. 在目标点释放鼠标完成落位
         if let mouseUp = CGEvent(
@@ -119,27 +134,31 @@ struct MenuBarItemArranger: Sendable {
 
         switch targetSection {
         case .visible:
-            // 放入折叠分隔符右侧与展开箭头之间，若空间紧凑则取折叠分隔符右侧偏右位置
-            if let toggleFrame = separatorFrames.toggleFrame, toggleFrame.minX > hiddenFrame.maxX {
+            // 紧贴折叠分隔符右侧落位，确保始终处于刘海右侧可见区
+            if let toggleFrame = separatorFrames.toggleFrame,
+               toggleFrame.minX > hiddenFrame.maxX,
+               (toggleFrame.minX - hiddenFrame.maxX) < 20 {
                 targetX = (hiddenFrame.maxX + toggleFrame.minX) * 0.5
             } else {
-                targetX = hiddenFrame.maxX + 8
+                targetX = hiddenFrame.maxX + 10
             }
 
         case .hidden:
-            // 放入折叠分隔符左侧；若存在彻底隐藏分隔符，则落于两分隔符中间
+            // 紧贴折叠分隔符左边缘落位，避免当折叠区图标较多时取两分隔符中点一头扎进刘海或屏外
+            let nearHiddenLeft = hiddenFrame.minX - 10
             if let alwaysFrame = separatorFrames.alwaysHiddenSeparatorFrame,
-               alwaysFrame.maxX < hiddenFrame.minX {
+               alwaysFrame.maxX < hiddenFrame.minX,
+               (hiddenFrame.minX - alwaysFrame.maxX) < 20 {
                 targetX = (alwaysFrame.maxX + hiddenFrame.minX) * 0.5
             } else {
-                targetX = hiddenFrame.minX - 8
+                targetX = nearHiddenLeft
             }
 
         case .alwaysHidden:
             guard let alwaysFrame = separatorFrames.alwaysHiddenSeparatorFrame else {
                 return nil
             }
-            targetX = alwaysFrame.minX - 8
+            targetX = alwaysFrame.minX - 10
         }
 
         // 确保落点在屏幕可见菜单栏横坐标范围内（避免拖到屏外导致无效）

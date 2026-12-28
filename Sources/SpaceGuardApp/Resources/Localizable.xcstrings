@@ -5302,13 +5302,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已获得辅助功能权限，点选下方分区后 SpaceGuard 会自动移动图标并按规则归位。"
+            "value": "已授权辅助功能：在左侧列表点选「常显 / 折叠 / 彻底隐藏」时，SpaceGuard 会自动替你把图标拖到对应区域。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Accessibility permission is granted. Picking a section below automatically moves and aligns the icon."
+            "value": "Accessibility granted: clicking Visible, Hidden, or Always Hidden automatically drags the icon to that section."
           }
         }
       }
@@ -5334,13 +5334,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "零权限模式已生效：可直接按住 ⌘ 将图标拖到分隔线左侧。若希望在列表中一键自动隐藏并归位，可按需开启辅助功能权限。"
+            "value": "零权限模式已可用：按住 ⌘ 就能手动把图标拖到分隔线左边。开启辅助功能后，可直接在列表点选由 SpaceGuard 自动移动图标。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Zero-permission mode is already active: Command-drag icons to the left of the divider. Grant Accessibility permission if you want one-click automatic arrangement."
+            "value": "Zero-permission mode is active: Command-drag icons to the left of the divider. Grant Accessibility to move icons directly from this list."
           }
         }
       }
@@ -5350,13 +5350,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一键自动归位"
+            "value": "自动移动图标"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One-Click Auto-Arrange"
+            "value": "Auto-Move Icons"
           }
         }
       }
@@ -5366,13 +5366,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一键归位 ({0})"
+            "value": "立即应用 ({0})"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apply Rules ({0})"
+            "value": "Apply Now ({0})"
           }
         }
       }
@@ -5462,7 +5462,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "待归位"
+            "value": "未生效"
           }
         },
         "en": {
@@ -5478,13 +5478,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "目标分区与当前位置不一致，待点击「一键归位」自动移动，或展开后按住 ⌘ 手动拖过分隔线"
+            "value": "当前位置与已选目标不一致：点「立即应用」由 SpaceGuard 自动移动，或展开后按住 ⌘ 手动拖过分隔线"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Target section differs from current position; click Apply Rules to move automatically, or reveal all and Command-drag across the separator"
+            "value": "Current position differs from your choice: click Apply Now to move automatically, or reveal all and Command-drag across the separator"
           }
         }
       }
@@ -5574,13 +5574,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "启动时自动按规则归位"
+            "value": "启动时自动整理状态栏"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-Apply Rules on Launch"
+            "value": "Auto-Organize on Launch"
           }
         }
       }
@@ -5622,13 +5622,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "批量自动归位需要先授予「辅助功能」权限"
+            "value": "自动移动图标需要先授予「辅助功能」权限"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Accessibility permission is required to auto-arrange icons"
+            "value": "Accessibility permission is required to auto-move icons"
           }
         }
       }
@@ -5798,13 +5798,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已归位 {0} 项，另有 {1} 项未落入目标区（可能受刘海宽度或应用限制，可展开后按住 ⌘ 手动微调）"
+            "value": "已移动 {0} 项，另有 {1} 项未自动移入（可能受刘海宽度或应用限制，可点「临时全部显露」后按住 ⌘ 手动拖一次）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Arranged {0} items; {1} could not be verified (may be constrained by notch or app behavior; reveal all and Command-drag to adjust)"
+            "value": "Moved {0} items; {1} could not be moved automatically (may be constrained by notch or app behavior; click Reveal All and Command-drag once)"
           }
         }
       }
@@ -5814,13 +5814,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已完成 {0} 个状态栏图标的自动归位"
+            "value": "已自动移动 {0} 个状态栏图标到目标位置"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-arranged {0} menu bar icons"
+            "value": "Automatically moved {0} menu bar icons"
           }
         }
       }
@@ -6006,7 +6006,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "按已存规则一键归位"
+            "value": "立即应用已保存规则"
           }
         },
         "en": {

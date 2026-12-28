@@ -470,10 +470,13 @@ final class MenuBarGovernanceController {
         slotID: String,
         to targetSection: MenuBarSection
     ) async -> MenuBarMoveOutcome {
-        // 1. 先临时展开全部区域，并等待主屏菜单栏图标坐标彻底稳定（防止动画或重排未完就落点抓错隔壁图标）
+        // 1. 按需展开目标涉及的区域：若源与目标都不涉及彻底隐藏区，仅展开折叠区以减少刘海屏溢出压力
+        let currentSectionHint = items.first(where: { $0.id == slotID })?.currentSection
+        let needsAlwaysHiddenRevealed = (targetSection == .alwaysHidden) || (currentSectionHint == .alwaysHidden)
+        let revealMode: MenuBarToggleVisualState = needsAlwaysHiddenRevealed ? .allRevealed : .hiddenExpanded
         statusDriver.updateLayout(
             alwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
-            visualState: .allRevealed
+            visualState: revealMode
         )
         let bounds = menuBarBoundsProvider()
         guard let (framesBefore, targetSlot) = await waitForStableTargetSlot(

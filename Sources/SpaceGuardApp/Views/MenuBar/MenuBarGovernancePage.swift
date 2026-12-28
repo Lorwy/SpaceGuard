@@ -137,8 +137,8 @@ struct MenuBarGovernancePage: View {
                     set: { controller.setEnabled($0) }
                 )
             )
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            .toggleStyle(.freshSwitch)
+            .font(.callout.weight(.medium))
 
             if controller.settings.isEnabled {
                 Button {
@@ -561,19 +561,6 @@ struct MenuBarGovernancePage: View {
                         }
                         .buttonStyle(.fresh(.secondary, size: .compact))
                     }
-                } else if controller.pendingReconcileCount > 0 {
-                    Button {
-                        Task {
-                            await controller.applyAllPendingRules()
-                        }
-                    } label: {
-                        Label(
-                            localization.text("menubar_gov.action.apply_pending", "\(controller.pendingReconcileCount)"),
-                            systemImage: "wand.and.stars"
-                        )
-                    }
-                    .buttonStyle(.fresh(.primary, size: .compact, fullWidth: true))
-                    .disabled(controller.isReconciling)
                 }
             }
         }
@@ -581,29 +568,25 @@ struct MenuBarGovernancePage: View {
 
     private var behaviorCard: some View {
         FreshCard(padding: 13, cornerRadius: 13) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 11) {
                 Text(localization.text("menubar_gov.behavior.title"))
                     .font(.callout.weight(.semibold))
 
-                Toggle(
-                    localization.text("menubar_gov.behavior.always_hidden_toggle"),
+                switchRow(
+                    title: localization.text("menubar_gov.behavior.always_hidden_toggle"),
                     isOn: Binding(
                         get: { controller.settings.isAlwaysHiddenSectionEnabled },
                         set: { controller.setAlwaysHiddenSectionEnabled($0) }
                     )
                 )
-                .toggleStyle(.switch)
-                .controlSize(.small)
 
-                Toggle(
-                    localization.text("menubar_gov.behavior.auto_hide_toggle"),
+                switchRow(
+                    title: localization.text("menubar_gov.behavior.auto_hide_toggle"),
                     isOn: Binding(
                         get: { controller.settings.autoHideEnabled },
                         set: { controller.setAutoHideEnabled($0) }
                     )
                 )
-                .toggleStyle(.switch)
-                .controlSize(.small)
 
                 if controller.settings.autoHideEnabled {
                     HStack {
@@ -625,16 +608,14 @@ struct MenuBarGovernancePage: View {
                     }
                 }
 
-                Toggle(
-                    localization.text("menubar_gov.behavior.auto_reconcile_toggle"),
+                switchRow(
+                    title: localization.text("menubar_gov.behavior.auto_reconcile_toggle"),
                     isOn: Binding(
                         get: { controller.settings.autoReconcileEnabled },
                         set: { controller.setAutoReconcileEnabled($0) }
-                    )
+                    ),
+                    disabled: !controller.accessibilityChecker.isGranted
                 )
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(!controller.accessibilityChecker.isGranted)
 
                 Divider().opacity(0.45)
 
@@ -646,6 +627,23 @@ struct MenuBarGovernancePage: View {
                 .buttonStyle(.fresh(.secondary, size: .compact, fullWidth: true))
                 .disabled(controller.isReconciling)
             }
+        }
+    }
+
+    private func switchRow(
+        title: String,
+        isOn: Binding<Bool>,
+        disabled: Bool = false
+    ) -> some View {
+        HStack(spacing: 10) {
+            Text(verbatim: title)
+                .font(.callout)
+                .foregroundStyle(disabled ? .secondary : .primary)
+            Spacer(minLength: 8)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.freshSwitch)
+                .disabled(disabled)
         }
     }
 
