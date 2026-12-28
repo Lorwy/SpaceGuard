@@ -145,22 +145,6 @@
         }
       }
     },
-    "cleaner.error.incomplete_scan_evidence": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Missing scan-time file size or modification timestamp evidence; refused for safety — please rescan"
-          }
-        }
-      }
-    },
     "cleaner.error.file_type_changed": {
       "localizations": {
         "zh-Hans": {
@@ -173,6 +157,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Target file type changed; removal blocked"
+          }
+        }
+      }
+    },
+    "cleaner.error.incomplete_scan_evidence": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少扫描期文件长度或精确修改时间证据，已按安全原则拒绝清理，请重新扫描"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing scan-time file size or modification timestamp evidence; refused for safety — please rescan"
           }
         }
       }
@@ -2845,6 +2845,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "Search tool name (e.g. ffmpeg, node) or path"
+          }
+        }
+      }
+    },
+    "dev.section.tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dev Tools & CLI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开发工具与环境"
+          }
+        }
+      }
+    },
+    "dev.section.worktrees": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree"
           }
         }
       }
@@ -7073,11 +7105,6 @@
         }
       }
     },
-    "reclaim.index.error": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "任务中断或无法读取清单，请检查卷连接、访问权限和剩余空间后重试。"}}, "en": {"stringUnit": {"state": "translated", "value": "Task interrupted. Check the volume, permissions and free space, then retry."}}}},
-    "reclaim.index.selected": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "已选 {0} 项，确认前将合并重叠路径"}}, "en": {"stringUnit": {"state": "translated", "value": "{0} items selected. Overlapping paths will be combined."}}}},
-    "reclaim.index.report": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "已移入废纸篓 {0} 个，变化或失败 {1} 个，未执行 {2} 个"}}, "en": {"stringUnit": {"state": "translated", "value": "Moved {0} to Trash, skipped or failed {1}, pending {2}"}}}},
-    "reclaim.index.scope": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "待确认 {0} 个文件，此前已处理 {1} 个。下方列出待处理文件路径。"}}, "en": {"stringUnit": {"state": "translated", "value": "Confirm {0} files. Previously processed {1}. Pending file paths are listed below."}}}},
-    "reclaim.resume": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "继续"}}, "en": {"stringUnit": {"state": "translated", "value": "Resume"}}}},
     "reclaim.action.reset_home": {
       "localizations": {
         "zh-Hans": {
@@ -7574,22 +7601,6 @@
         }
       }
     },
-    "reclaim.footer.selected_summary": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已选 {0} 项 · 预计移入废纸篓约 {1}"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{0} selected · ~{1} to Trash"
-          }
-        }
-      }
-    },
     "reclaim.footer.historical_rescan_required": {
       "localizations": {
         "zh-Hans": {
@@ -7602,6 +7613,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Historical preview only · Rescan before cleaning"
+          }
+        }
+      }
+    },
+    "reclaim.footer.selected_summary": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 {0} 项 · 预计移入废纸篓约 {1}"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} selected · ~{1} to Trash"
           }
         }
       }
@@ -7730,6 +7757,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "{0} verified, incomplete"
+          }
+        }
+      }
+    },
+    "reclaim.index.error": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务中断或无法读取清单，请检查卷连接、访问权限和剩余空间后重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task interrupted. Check the volume, permissions and free space, then retry."
+          }
+        }
+      }
+    },
+    "reclaim.index.report": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移入废纸篓 {0} 个，变化或失败 {1} 个，未执行 {2} 个"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved {0} to Trash, skipped or failed {1}, pending {2}"
+          }
+        }
+      }
+    },
+    "reclaim.index.scope": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待确认 {0} 个文件，此前已处理 {1} 个。下方列出待处理文件路径。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm {0} files. Previously processed {1}. Pending file paths are listed below."
+          }
+        }
+      }
+    },
+    "reclaim.index.selected": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 {0} 项，确认前将合并重叠路径"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{0} items selected. Overlapping paths will be combined."
           }
         }
       }
@@ -7938,6 +8029,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Partially completed: {0} fully moved, {1} partially moved, {2} skipped/not run — approx. {3} moved to Trash"
+          }
+        }
+      }
+    },
+    "reclaim.resume": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
           }
         }
       }
@@ -9174,6 +9281,22 @@
         }
       }
     },
+    "settings.section.worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree Guardian & Verification"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree 定期守护与核验"
+          }
+        }
+      }
+    },
     "settings.title": {
       "localizations": {
         "en": {
@@ -9186,6 +9309,182 @@
           "stringUnit": {
             "state": "translated",
             "value": "应用设置"
+          }
+        }
+      }
+    },
+    "settings.worktree.idle_days_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle Threshold"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置判定阈值"
+          }
+        }
+      }
+    },
+    "settings.worktree.idle_days_value": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 天"
+          }
+        }
+      }
+    },
+    "settings.worktree.patrol_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only Patrol Schedule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台只读守护周期"
+          }
+        }
+      }
+    },
+    "settings.worktree.remote_verify_toggle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify PR/MR status online (GitHub & GitLab)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用 GitHub / GitLab 联网 PR/MR 核验"
+          }
+        }
+      }
+    },
+    "settings.worktree.roots_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ authorized scan folders enabled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前已启用 %@ 个授权开发目录"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-only Personal Access Token"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读 Personal Access Token"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_remove": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_save": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to Keychain"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "存入钥匙串"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_saved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved securely to Keychain for %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安全存入钥匙串：%@"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_section_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses local gh / glab CLI first; add minimal read-only tokens (GitLab read_api) per host for self-hosted GitLab or CLI-free setups."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先自动复用本机已登录的 gh / glab CLI；未安装 CLI 或访问自建 GitLab 时可按域名添加最小权限只读 Token（GitLab 仅需 read_api）。"
+          }
+        }
+      }
+    },
+    "settings.worktree.token_section_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-Only Host Tokens (macOS Keychain)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平台只读 Token（存入 macOS 钥匙串）"
           }
         }
       }
@@ -11218,6 +11517,1910 @@
           "stringUnit": {
             "state": "translated",
             "value": "Installed Apps"
+          }
+        }
+      }
+    },
+    "worktree.action.clean_selected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clean Selected Worktrees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理所选工作区"
+          }
+        }
+      }
+    },
+    "worktree.action.clear_selection": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Selection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空勾选"
+          }
+        }
+      }
+    },
+    "worktree.action.delete_remote_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Remote Branch %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立删除远端分支 %@"
+          }
+        }
+      }
+    },
+    "worktree.action.ignore_item": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignore Worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忽略此工作区"
+          }
+        }
+      }
+    },
+    "worktree.action.ignore_repo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignore Repository"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "忽略此项目"
+          }
+        }
+      }
+    },
+    "worktree.action.manage_roots": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权目录"
+          }
+        }
+      }
+    },
+    "worktree.action.open_cr": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open PR/MR in Browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在浏览器打开 PR/MR"
+          }
+        }
+      }
+    },
+    "worktree.action.rescan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rescan"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新扫描"
+          }
+        }
+      }
+    },
+    "worktree.action.restore_ignored": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Ignored (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复已忽略 (%@)"
+          }
+        }
+      }
+    },
+    "worktree.action.reveal_main_repo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reveal Main Repo in Finder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在访达中打开主仓库"
+          }
+        }
+      }
+    },
+    "worktree.action.select_recommended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Recommended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅选推荐项"
+          }
+        }
+      }
+    },
+    "worktree.action.token_settings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auth & Patrol"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核验与守护设置"
+          }
+        }
+      }
+    },
+    "worktree.activity.idle_suffix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Idle"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 闲置"
+          }
+        }
+      }
+    },
+    "worktree.activity.unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动时间未知"
+          }
+        }
+      }
+    },
+    "worktree.badge.local_repo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Repo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地仓库"
+          }
+        }
+      }
+    },
+    "worktree.banner.clean_all_success": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %@ worktrees to Trash and pruned metadata (est. %@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移入废纸篓并同步清理 %@ 个工作区，预计释放 %@"
+          }
+        }
+      }
+    },
+    "worktree.banner.clean_all_with_branches": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cleaned %@ worktrees (est. %@) and deleted %@ merged local branches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已清理 %@ 个工作区（预计释放 %@），并删除 %@ 个已合入本地分支"
+          }
+        }
+      }
+    },
+    "worktree.banner.clean_partial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completed %@, skipped/failed %@: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成 %@ 项，跳过/失败 %@ 项：%@"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.active_process": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked: process %@ is currently using this worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到进程 %@ 正在使用该工作区，已拦截跳过"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.git_missing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No usable local git executable detected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未检测到本机可用 git，无法执行该操作"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.locked_now": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree is currently locked via git worktree lock"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区已被 git worktree lock 锁定，已跳过"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.main_repo_protected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main repository worktree is protected and cannot be removed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主工作区本体受保护，禁止移除"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.no_remote_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching remote branch found for this worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前条目无对应远端分支可删除"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.protected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree is locked, active, or protected and was skipped"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该工作区处于锁定、活跃占用或受保护状态，已跳过"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.protected_default_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refused to delete protected default branch: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "禁止删除受保护默认分支：%@"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.prune_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to run git worktree prune"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "执行 git worktree prune 失败"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.remote_delete_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to delete remote branch: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除远端分支失败：%@"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.toctou_dirty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked by pre-clean check: new uncommitted changes appeared after scan"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理前复核发现该工作区刚产生了新的未提交改动，已自动拦截"
+          }
+        }
+      }
+    },
+    "worktree.clean.error.trash_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to move worktree to Trash: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移入系统废纸篓失败：%@"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.pruned": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pruned missing worktree metadata"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已清理失效 Worktree 元数据"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.remote_deleted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted remote branch %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除远端分支 %@"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.trashed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved to Trash and pruned Git metadata"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移入系统废纸篓并同步清理 Git 元数据"
+          }
+        }
+      }
+    },
+    "worktree.clean.success.trashed_with_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved to Trash, pruned metadata, and deleted merged local branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移入废纸篓、清理元数据并删除已合入本地分支"
+          }
+        }
+      }
+    },
+    "worktree.commits.ahead_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ unique commits"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个独有提交"
+          }
+        }
+      }
+    },
+    "worktree.commits.ahead_unpushed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ unique commits (%@ unpushed)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个独有提交（%@ 个未推送）"
+          }
+        }
+      }
+    },
+    "worktree.commits.none": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "0 unique commits"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "0 个独有提交"
+          }
+        }
+      }
+    },
+    "worktree.confirm.execute": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Trash & Clean"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认移入废纸篓并清理"
+          }
+        }
+      }
+    },
+    "worktree.confirm.risk_warning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warning: %@ selected items are not auto-recommended (dirty, unmerged, or unverified online). Please double-check."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "注意：其中包含 %@ 个非智能推荐项（存在未提交修改、未合入提交或无法联网核验），请再次确认无需保留。"
+          }
+        }
+      }
+    },
+    "worktree.confirm.safety_note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Safety guarantee: live TOCTOU re-check runs before cleanup; directories only move to macOS Trash; remote branches remain untouched."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全保障：清理前会实时复核工作区状态；所有目录仅移入系统废纸篓可随时撤销；远端分支不会被修改。"
+          }
+        }
+      }
+    },
+    "worktree.confirm.squash_branch_notice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ local branches were Squash-merged via verified PR/MR (matching SHA) and will be deleted with git branch -D."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其中 %@ 个本地分支已通过 PR/MR Squash 合入且 SHA 一致，将执行 git branch -D 清理。"
+          }
+        }
+      }
+    },
+    "worktree.confirm.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated %@ moved to Trash with automatic git worktree prune"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预计移入废纸篓释放 %@，并自动同步主仓库元数据"
+          }
+        }
+      }
+    },
+    "worktree.confirm.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clean %@ Git Worktrees?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认清理 %@ 个 Git Worktree？"
+          }
+        }
+      }
+    },
+    "worktree.empty.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add your code folders via Scan Folders above, or adjust your filters and rescan."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你可以点击右上角「授权目录」添加项目根目录，或调整筛选条件后重新扫描。"
+          }
+        }
+      }
+    },
+    "worktree.empty.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching Git worktrees found"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前没有匹配的 Git Worktree"
+          }
+        }
+      }
+    },
+    "worktree.filter.all": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
+          }
+        }
+      }
+    },
+    "worktree.filter.dirty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dirty / Unmerged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未合入 / 有改动"
+          }
+        }
+      }
+    },
+    "worktree.filter.idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置待核对"
+          }
+        }
+      }
+    },
+    "worktree.filter.protected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active / Locked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活跃 / 锁定"
+          }
+        }
+      }
+    },
+    "worktree.filter.recommended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐清理"
+          }
+        }
+      }
+    },
+    "worktree.footer.delete_merged_branches": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Also delete matching merged local branches (%@ eligible; remote branches untouched)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时清理对应已合入的本地分支（符合条件 %@ 个；远端分支默认不动）"
+          }
+        }
+      }
+    },
+    "worktree.footer.remote_untouched_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktrees move to Trash with git worktree prune; remote branches are never touched."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理操作仅移入系统废纸篓并同步 git worktree prune，远端分支保持不动"
+          }
+        }
+      }
+    },
+    "worktree.footer.selected_summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ selected · Est. %@ to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %@ 个工作区 · 预计移入废纸篓释放 %@"
+          }
+        }
+      }
+    },
+    "worktree.group.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ worktrees · %@ recommended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个工作区 · %@ 个推荐清理"
+          }
+        }
+      }
+    },
+    "worktree.guardian.action_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review & Clean"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往查看清理"
+          }
+        }
+      }
+    },
+    "worktree.guardian.action_snooze": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Snooze 7 Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7 天内暂不提醒"
+          }
+        }
+      }
+    },
+    "worktree.guardian.card_summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Found %@ ready-to-clean worktrees (est. %@ reclaimable) and %@ idle items to review. Reminder only — never auto-deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现 %@ 个可安全清理 Worktree（预计可释放 %@），另有 %@ 个长期闲置项待核对；仅提醒，绝不自动删除。"
+          }
+        }
+      }
+    },
+    "worktree.guardian.card_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree Guardian"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree 定期守护"
+          }
+        }
+      }
+    },
+    "worktree.guardian.menubar_idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ more idle worktrees to review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %@ 个闲置工作区待核对"
+          }
+        }
+      }
+    },
+    "worktree.guardian.menubar_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Worktrees to clean · ~%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可清理 %@ 个 Worktree · 约 %@"
+          }
+        }
+      }
+    },
+    "worktree.guardian.new_badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ New"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新增 %@"
+          }
+        }
+      }
+    },
+    "worktree.guardian.radar_banner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree Guardian found %@ cleanable worktrees (est. %@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定期守护发现 %@ 个已合入/可清理 Worktree，预计可释放 %@"
+          }
+        }
+      }
+    },
+    "worktree.merge.closed_unmerged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closed Unmerged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭未合入"
+          }
+        }
+      }
+    },
+    "worktree.merge.local_merged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merged Locally"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地已合入"
+          }
+        }
+      }
+    },
+    "worktree.merge.merged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已合入"
+          }
+        }
+      }
+    },
+    "worktree.merge.merged_with_new_commits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Commits After Merge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合入后有新提交"
+          }
+        }
+      }
+    },
+    "worktree.merge.open_cr": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR/MR Open"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR/MR 进行中"
+          }
+        }
+      }
+    },
+    "worktree.merge.squash_merged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Squash Merged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Squash 已合入"
+          }
+        }
+      }
+    },
+    "worktree.merge.unmerged": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unmerged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未合入"
+          }
+        }
+      }
+    },
+    "worktree.merge.unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unverified Online"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法联网核验"
+          }
+        }
+      }
+    },
+    "worktree.metric.discovered": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discovered Worktrees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发现工作区"
+          }
+        }
+      }
+    },
+    "worktree.metric.excludes_shared_git": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excludes shared .git"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不含主仓共享 .git"
+          }
+        }
+      }
+    },
+    "worktree.metric.idle_days_threshold": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle over %@ days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "超过 %@ 天未活动"
+          }
+        }
+      }
+    },
+    "worktree.metric.idle_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle to Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置待核对"
+          }
+        }
+      }
+    },
+    "worktree.metric.independent_size": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent Size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立占用总计"
+          }
+        }
+      }
+    },
+    "worktree.metric.recommended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended to Clean"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能推荐清理"
+          }
+        }
+      }
+    },
+    "worktree.metric.repo_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ repositories"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个项目"
+          }
+        }
+      }
+    },
+    "worktree.notice.git_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No usable local git executable was detected. Running in safe directory-only fallback without triggering Xcode CLT install prompts."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前未检测到本机可用的 git 可执行文件，已安全降级为仅目录识别（不触发 Xcode CLT 安装弹窗）。"
+          }
+        }
+      }
+    },
+    "worktree.patrol.interval.daily": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Daily"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每天"
+          }
+        }
+      }
+    },
+    "worktree.patrol.interval.every6Hours": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every 6h"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每 6 小时"
+          }
+        }
+      }
+    },
+    "worktree.patrol.interval.off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "worktree.patrol.interval.weekly": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周"
+          }
+        }
+      }
+    },
+    "worktree.radar.tag_help": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This path matches a known Git worktree. Click to open Worktree Governance."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该目录命中已知 Git Worktree，点击直达 Worktree 治理视图"
+          }
+        }
+      }
+    },
+    "worktree.reason.active_process": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In use by process %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进程 %@ 正在占用目录"
+          }
+        }
+      }
+    },
+    "worktree.reason.denylist": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected by hardcoded denylist"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命中系统安全保护名单"
+          }
+        }
+      }
+    },
+    "worktree.reason.locked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locked via git worktree lock"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已被 git worktree lock 锁定"
+          }
+        }
+      }
+    },
+    "worktree.reason.locked_with_reason": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locked: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已锁定：%@"
+          }
+        }
+      }
+    },
+    "worktree.reason.merged_new_commits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local HEAD diverged after merge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR/MR 合入后本地有新提交或复用分支名"
+          }
+        }
+      }
+    },
+    "worktree.reason.recently_active": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active within 15 min"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "近 15 分钟内有活动，暂不默认勾选"
+          }
+        }
+      }
+    },
+    "worktree.reason.remote_unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot verify PR/MR online"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法联网核验 PR/MR，默认不勾选"
+          }
+        }
+      }
+    },
+    "worktree.rec.highRiskDirty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dirty / Unmerged"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有改动 / 未合入"
+          }
+        }
+      }
+    },
+    "worktree.rec.idleReviewRequired": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "闲置待核对"
+          }
+        }
+      }
+    },
+    "worktree.rec.protectedActive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active / Locked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用中 / 已锁定"
+          }
+        }
+      }
+    },
+    "worktree.rec.prunable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prunable Metadata"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失效元数据"
+          }
+        }
+      }
+    },
+    "worktree.rec.recommendedClean": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐清理"
+          }
+        }
+      }
+    },
+    "worktree.rec.reviewRequired": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Needed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需人工核对"
+          }
+        }
+      }
+    },
+    "worktree.remote_delete.alert_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This will delete remote branch %@ in repository %@. This independent action affects the remote server. Continue?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "即将向远端仓库 %@ 推送删除分支 %@。此操作独立于本地 Worktree 清理且会影响远端协作，确认继续？"
+          }
+        }
+      }
+    },
+    "worktree.remote_delete.alert_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Remote Branch?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认删除远端分支？"
+          }
+        }
+      }
+    },
+    "worktree.remote_delete.confirm_button": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Remote Branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认删除远端分支"
+          }
+        }
+      }
+    },
+    "worktree.roots.add_custom": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Folder…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加开发目录…"
+          }
+        }
+      }
+    },
+    "worktree.roots.kind.agentDirectory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI Agent Dir"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI Agent 目录"
+          }
+        }
+      }
+    },
+    "worktree.roots.kind.codeDirectory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code Dir"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码目录"
+          }
+        }
+      }
+    },
+    "worktree.roots.kind.custom": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义"
+          }
+        }
+      }
+    },
+    "worktree.roots.not_found": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not present"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前不存在"
+          }
+        }
+      }
+    },
+    "worktree.roots.panel_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorize"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权扫描"
+          }
+        }
+      }
+    },
+    "worktree.roots.reset_defaults": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset Defaults"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复默认目录"
+          }
+        }
+      }
+    },
+    "worktree.roots.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Defaults cover common code folders and AI Coding Agent worktree directories; toggle or add custom folders anytime."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认覆盖常见代码目录与 AI Coding Agent 工作区目录；可自由开关或新增自定义目录。"
+          }
+        }
+      }
+    },
+    "worktree.roots.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorized Scan Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权扫描开发目录"
+          }
+        }
+      }
+    },
+    "worktree.search.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search repo, branch, path, or PR/MR"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索项目、分支、路径或 PR/MR 标题"
+          }
+        }
+      }
+    },
+    "worktree.size.build_breakdown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Includes build cache %@%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含构建产物 %@%@"
+          }
+        }
+      }
+    },
+    "worktree.size.calculating": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sizing…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计算中…"
+          }
+        }
+      }
+    },
+    "worktree.size.metadata_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metadata only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅元数据"
+          }
+        }
+      }
+    },
+    "worktree.state.scanning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scanning authorized folders and verifying PR/MR status…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在扫描授权开发目录与核验 PR/MR 状态…"
+          }
+        }
+      }
+    },
+    "worktree.state.scanning_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anchoring .git/worktrees per repository without double-counting shared .git objects."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按项目锚定 .git/worktrees，绝不重复统计主仓库共享 .git 对象库"
+          }
+        }
+      }
+    },
+    "worktree.status.check_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Status check failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取工作区状态"
+          }
+        }
+      }
+    },
+    "worktree.status.clean": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Working tree clean"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区干净"
+          }
+        }
+      }
+    },
+    "worktree.status.dirty_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ modified · %@ staged · %@ untracked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 修改 · %@ 暂存 · %@ 未跟踪"
+          }
+        }
+      }
+    },
+    "worktree.status.missing_dir": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Directory missing (metadata only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目录已缺失（仅剩 Git 记录）"
+          }
+        }
+      }
+    },
+    "worktree.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-discover worktrees across authorized folders, verify GitHub & GitLab merge status, and reclaim space safely."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动发现授权目录中的工作区并按项目分组，核验 GitHub / GitLab 合入状态，独立统计可释放空间"
+          }
+        }
+      }
+    },
+    "worktree.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree Governance"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Worktree 治理"
           }
         }
       }

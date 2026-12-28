@@ -32,6 +32,7 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
         if !LocalStateStorageLayout.isRunningUnderUnitTests {
             shellState.burstRadar.restoreOnLaunchAndAutoResumeIfNeeded()
             shellState.spaceReclaim.restorePersistedStateIfAvailable()
+            shellState.worktreeMonitor.restorePersistedSummaryAndStartPatrolIfNeeded()
         }
 
         // 仅在真实 .app 启动且尚未获得完全磁盘访问权限时自动浮出置顶引导窗。
@@ -58,6 +59,7 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
         shellState.fdaGuideController.close()
         shellState.burstRadar.prepareForApplicationTermination()
         shellState.spaceReclaim.flushPersistenceForTermination()
+        shellState.worktreeMonitor.prepareForApplicationTermination()
         return .terminateNow
     }
 

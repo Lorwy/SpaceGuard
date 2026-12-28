@@ -8,6 +8,7 @@
 | :--- | :--- |
 | **[02-architecture-and-contracts.md](./02-architecture-and-contracts.md)** | Swift 6.0 4-Target 分层架构、零第三方依赖拓扑、严格并发与安全红线、`SafeTrashPathVerifier` 防逃逸与 TOCTOU 复核、TN3150 防云实体化、LZFSE 原子状态持久化与 `.xcstrings` 国际化契约。 |
 | **[03-features-and-release-guide.md](./03-features-and-release-guide.md)** | 当前版本 6 大核心页面与状态栏哨兵功能现状、自动化测试矩阵、本地编译/验收打包与 GitHub Releases 发版流程说明。 |
+| **[04-git-worktree-governance.md](./04-git-worktree-governance.md)** | Git Worktree 自动发现、空间去重口径、GitHub + GitLab（含自建）双通道 PR/MR 核验、智能推荐与三端定期守护方案。 |
 
 ## 静态资源目录
 

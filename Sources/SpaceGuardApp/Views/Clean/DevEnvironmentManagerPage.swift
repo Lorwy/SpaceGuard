@@ -32,93 +32,19 @@ struct DevEnvironmentRemover: Sendable {
         let message: LocalizedMessage
     }
 
-    /// 并发读取子进程输出尾部（上限 64 KiB）并支持超时与取消终止，彻底消除输出写满管道导致的父子进程死锁。
+    /// 复用共享 `BoundedSubprocessRunner`，并发排空管道并支持超时与取消终止。
     private static func runBoundedSubprocess(
         executable: String,
         arguments: [String],
         timeoutSeconds: TimeInterval
     ) throws -> (exitCode: Int32, timedOut: Bool, cancelled: Bool, outputTail: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        let tailLock = OSAllocatedUnfairLock<Data>(initialState: Data())
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-
-        let readHandle = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
-            defer {
-                try? readHandle.close()
-                readGroup.leave()
-            }
-            while true {
-                let chunk = readHandle.availableData
-                if chunk.isEmpty { break }
-                tailLock.withLock { buffer in
-                    if chunk.count >= maxCapturedOutputBytes {
-                        buffer = Data(chunk.suffix(maxCapturedOutputBytes))
-                    } else {
-                        buffer.append(chunk)
-                        if buffer.count > maxCapturedOutputBytes {
-                            buffer.removeFirst(buffer.count - maxCapturedOutputBytes)
-                        }
-                    }
-                }
-            }
-        }
-
-        do {
-            try process.run()
-        } catch {
-            try? pipe.fileHandleForWriting.close()
-            readGroup.wait()
-            throw error
-        }
-        // 父进程立即关闭写端，确保子进程退出后读端可靠收到 EOF
-        try? pipe.fileHandleForWriting.close()
-
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        var timedOut = false
-        var cancelled = false
-
-        while process.isRunning {
-            if Task.isCancelled {
-                cancelled = true
-                Self.terminateProcessGracefully(process)
-                break
-            }
-            if Date() >= deadline {
-                timedOut = true
-                Self.terminateProcessGracefully(process)
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-
-        process.waitUntilExit()
-        _ = readGroup.wait(timeout: .now() + .seconds(2))
-
-        let tailData = tailLock.withLock { $0 }
-        let outputTail = String(decoding: tailData, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (process.terminationStatus, timedOut, cancelled, outputTail)
-    }
-
-    private static func terminateProcessGracefully(_ process: Process) {
-        guard process.isRunning else { return }
-        process.terminate()
-        let graceDeadline = Date().addingTimeInterval(0.5)
-        while process.isRunning && Date() < graceDeadline {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        if process.isRunning {
-            _ = Darwin.kill(process.processIdentifier, SIGKILL)
-        }
+        let result = try BoundedSubprocessRunner.run(
+            executable: executable,
+            arguments: arguments,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxCapturedOutputBytes
+        )
+        return (result.exitCode, result.timedOut, result.cancelled, result.combinedOutput)
     }
 
     /// 移除单个条目：Homebrew 走无 shell 注入的 `Process(executableURL: brew, arguments: ["uninstall", ...])`，独立二进制/目录走废纸篓。
@@ -448,53 +374,108 @@ final class DevEnvironmentManagerController {
     }
 }
 
-/// SpaceGuard 1.0 开发环境与命令行工具管理页：
-/// 统一列出 Homebrew（Formula/Cask）、非 Brew 独立安装的 CLI 工具（如手动安装的 ffmpeg 等）以及语言运行时/SDK 环境。
+/// SpaceGuard 开发环境与命令行工具管理页：
+/// 顶部并列切换「开发工具与环境（Homebrew / 独立 CLI / 语言运行时）」与「Git Worktree 治理」。
 struct DevEnvironmentManagerPage: View {
     let localization: LocalizationController
+    var worktreeController: WorktreeMonitorController? = nil
+    var externalSection: Binding<DevEnvironmentSection>? = nil
+    var onOpenSettings: () -> Void = {}
+
     @State private var controller = DevEnvironmentManagerController()
+    @State private var localSection: DevEnvironmentSection = .tools
+    @State private var fallbackWorktreeController = WorktreeMonitorController()
+
+    private var activeSection: Binding<DevEnvironmentSection> {
+        externalSection ?? $localSection
+    }
+
+    private var resolvedWorktreeController: WorktreeMonitorController {
+        worktreeController ?? fallbackWorktreeController
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerBar
-            summaryCards
-            controlsBar
+            sectionSwitcherBar
 
-            if let banner = controller.lastActionBanner {
-                FreshCard(
-                    padding: 11,
-                    cornerRadius: 12,
-                    tint: banner.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
-                ) {
-                    HStack(spacing: 8) {
-                        Image(systemName: banner.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(banner.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
-                        if let itemName = banner.itemName {
-                            Text(localization.text("dev.banner.item_result", localization.resolve(itemName), localization.resolve(banner.message)))
-                                .font(.callout)
-                        } else {
-                            Text(verbatim: localization.resolve(banner.message))
-                                .font(.callout)
+            if activeSection.wrappedValue == .worktrees {
+                GitWorktreeManagerView(
+                    controller: resolvedWorktreeController,
+                    localization: localization,
+                    onOpenSettings: onOpenSettings
+                )
+            } else {
+                headerBar
+                summaryCards
+                controlsBar
+
+                if let banner = controller.lastActionBanner {
+                    FreshCard(
+                        padding: 11,
+                        cornerRadius: 12,
+                        tint: banner.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber
+                    ) {
+                        HStack(spacing: 8) {
+                            Image(systemName: banner.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(banner.succeeded ? SpaceGuardTheme.healthyGreen : SpaceGuardTheme.warmAmber)
+                            if let itemName = banner.itemName {
+                                Text(localization.text("dev.banner.item_result", localization.resolve(itemName), localization.resolve(banner.message)))
+                                    .font(.callout)
+                            } else {
+                                Text(verbatim: localization.resolve(banner.message))
+                                    .font(.callout)
+                            }
+                            Spacer()
                         }
-                        Spacer()
                     }
                 }
-            }
 
-            if let confirming = controller.pendingConfirmItem {
-                confirmRemovalBanner(confirming)
-            }
+                if let confirming = controller.pendingConfirmItem {
+                    confirmRemovalBanner(confirming)
+                }
 
-            listBody
+                listBody
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            controller.loadIfNeeded()
+            if activeSection.wrappedValue == .tools {
+                controller.loadIfNeeded()
+            } else {
+                resolvedWorktreeController.loadIfNeeded()
+            }
+        }
+        .onChange(of: activeSection.wrappedValue) { _, newValue in
+            if newValue == .tools {
+                controller.loadIfNeeded()
+            } else {
+                resolvedWorktreeController.loadIfNeeded()
+            }
         }
         .onDisappear {
             controller.cancelTasks()
             MemoryFootprintRelief.releaseUnusedHeapPages()
+        }
+    }
+
+    private var sectionSwitcherBar: some View {
+        let recommendedCount = resolvedWorktreeController.guardianSummary?.recommendedCount ?? 0
+        return HStack(spacing: 10) {
+            Picker("", selection: activeSection) {
+                Text(localization.text(DevEnvironmentSection.tools.titleKey))
+                    .tag(DevEnvironmentSection.tools)
+                Text(
+                    recommendedCount > 0
+                        ? "\(localization.text(DevEnvironmentSection.worktrees.titleKey)) (\(recommendedCount))"
+                        : localization.text(DevEnvironmentSection.worktrees.titleKey)
+                )
+                .tag(DevEnvironmentSection.worktrees)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 420)
+            Spacer()
         }
     }
 
