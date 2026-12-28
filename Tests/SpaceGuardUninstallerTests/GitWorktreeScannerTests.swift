@@ -91,12 +91,13 @@ final class GitWorktreeScannerTests: XCTestCase {
         try FileManager.default.createDirectory(at: sharedPackDir, withIntermediateDirectories: true)
         try Data(repeating: 0xAB, count: 1_048_576).write(to: sharedPackDir.appendingPathComponent("mock-shared.pack"))
 
-        // 1) 干净已合入 + 仅含可重建 .build 缓存 → 默认勾选
+        // 1) 干净已合入且无任何被忽略本地目录 → 默认勾选（同时写入已跟踪测试数据验证独立体积不计入主仓 1 MiB 共享包）
         let mergedWT = repoURL.appendingPathComponent(".worktrees/wt-merged", isDirectory: true)
         runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/merged", mergedWT.path, "main"])
-        let buildDir = mergedWT.appendingPathComponent(".build", isDirectory: true)
-        try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
-        try Data(repeating: 0x01, count: 65_536).write(to: buildDir.appendingPathComponent("cache.bin"))
+        try Data(repeating: 0x01, count: 65_536).write(to: mergedWT.appendingPathComponent("tracked-data.bin"))
+        runGit(git, in: mergedWT, ["add", "tracked-data.bin"])
+        runGit(git, in: mergedWT, ["commit", "-m", "add tracked fixture"])
+        runGit(git, in: repoURL, ["merge", "--ff-only", "feat/merged"])
 
         // 2) Git 干净但含被忽略的 .env 与验收包 .zip → 不得默认勾选！
         let envWT = repoURL.appendingPathComponent(".worktrees/wt-ignored-env", isDirectory: true)
@@ -123,16 +124,16 @@ final class GitWorktreeScannerTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedSubdir.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedSubdir.path) }
 
-        // 4c) 忽略的构建目录 target/ 内夹带验收包 acceptance.zip → 不得当成纯缓存放行！
-        let cacheWithZipWT = repoURL.appendingPathComponent(".worktrees/wt-target-zip", isDirectory: true)
-        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/target-zip", cacheWithZipWT.path, "main"])
-        try "target/\nbuild/\n".write(to: cacheWithZipWT.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
-        runGit(git, in: cacheWithZipWT, ["add", ".gitignore"])
-        runGit(git, in: cacheWithZipWT, ["commit", "-m", "ignore target and build"])
-        runGit(git, in: repoURL, ["merge", "--ff-only", "feat/target-zip"])
-        let targetDir = cacheWithZipWT.appendingPathComponent("target/release", isDirectory: true)
+        // 4c) 忽略目录 target/ 内含无扩展名二进制（不再依赖扩展名黑名单，任意忽略目录一律不默认勾选整树）
+        let cacheWithBinaryWT = repoURL.appendingPathComponent(".worktrees/wt-target-bin", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/target-bin", cacheWithBinaryWT.path, "main"])
+        try "target/\nbuild/\n".write(to: cacheWithBinaryWT.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        runGit(git, in: cacheWithBinaryWT, ["add", ".gitignore"])
+        runGit(git, in: cacheWithBinaryWT, ["commit", "-m", "ignore target and build"])
+        runGit(git, in: repoURL, ["merge", "--ff-only", "feat/target-bin"])
+        let targetDir = cacheWithBinaryWT.appendingPathComponent("target/release/deep", isDirectory: true)
         try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        try Data(repeating: 0x50, count: 4096).write(to: targetDir.appendingPathComponent("release-acceptance.zip"))
+        try Data(repeating: 0x50, count: 4096).write(to: targetDir.appendingPathComponent("custom_binary"))
 
         // 4d) 关联主仓库位于授权根外，仅 worktree 位于授权目录内 → 只读 mainRepoOutsideAuthorizedRoots
         let unauthMainRepo = outsideDir.appendingPathComponent("unauth-main-repo", isDirectory: true)
@@ -204,10 +205,11 @@ final class GitWorktreeScannerTests: XCTestCase {
         XCTAssertFalse(envItem.isDefaultSelected)
         XCTAssertEqual(envItem.workingTree.ignoredNonCacheCount, 2)
 
-        // 验证 2b：target/ 缓存目录内夹带验收 .zip → 不得视为纯可重建缓存放行默认勾选
-        let targetZipItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/target-zip" })
-        XCTAssertFalse(targetZipItem.isDefaultSelected, "target/ 内夹带验收 .zip 时不得默认勾选整树清理")
-        XCTAssertGreaterThanOrEqual(targetZipItem.workingTree.ignoredNonCacheCount, 1)
+        // 验证 2b：target/ 忽略目录内含无扩展名二进制 → 不靠扩展名猜测，一律不默认勾选整树，同时只读展示构建产物占比
+        let targetBinItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/target-bin" })
+        XCTAssertFalse(targetBinItem.isDefaultSelected, "包含任意被忽略目录（含无扩展名二进制）时不得默认勾选整树清理")
+        XCTAssertGreaterThanOrEqual(targetBinItem.workingTree.ignoredNonCacheCount, 1)
+        XCTAssertGreaterThanOrEqual(targetBinItem.buildArtifactBytes ?? 0, 4096)
 
         // 验证 3：授权根外关联 Worktree → protectedActive 只读
         let outsideItem = try XCTUnwrap(group.worktrees.first { $0.branchName == "feat/outside" })

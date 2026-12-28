@@ -75,13 +75,12 @@ struct GitWorktreeCleaner: Sendable {
         self.subprocessTimeoutSeconds = max(1, subprocessTimeoutSeconds)
     }
 
-    /// 批量清理冻结确认清单中的 Worktree（绝不执行全仓 prune，绝不触碰远端分支）。
+    /// 批量清理冻结确认清单中的 Worktree（逐条实时采样活跃进程与锁状态，绝不执行全仓 prune，绝不触碰远端分支）。
     func cleanBatch(
         items: [GitWorktreeItem],
         options: CleanupOptions = CleanupOptions()
     ) -> BatchOutcome {
         let gitExecutable = gitExecutableOverride ?? BoundedSubprocessRunner.resolveRealGitExecutable()
-        let activeProcesses = activeProcessProvider()
 
         var outcomes: [ItemOutcome] = []
         outcomes.reserveCapacity(items.count)
@@ -106,8 +105,7 @@ struct GitWorktreeCleaner: Sendable {
             let outcome = cleanSingle(
                 item: item,
                 options: options,
-                gitExecutable: gitExecutable,
-                activeProcesses: activeProcesses
+                gitExecutable: gitExecutable
             )
             outcomes.append(outcome)
         }
@@ -120,8 +118,7 @@ struct GitWorktreeCleaner: Sendable {
     private func cleanSingle(
         item: GitWorktreeItem,
         options: CleanupOptions,
-        gitExecutable: String?,
-        activeProcesses: ActiveProcessDirectorySnapshot
+        gitExecutable: String?
     ) -> ItemOutcome {
         // 1. Fail-Closed：无本机真实 git 绝不继续清理
         guard let gitExecutable else {
@@ -241,6 +238,15 @@ struct GitWorktreeCleaner: Sendable {
                 }
             }
 
+            // 临近移走缺失管理目录前再次复核锁、授权根与管理目录物理身份
+            guard !FileManager.default.fileExists(atPath: "\(item.adminDirPath)/locked"),
+                  FileManager.default.fileExists(atPath: wtAuthorizedRoot),
+                  FileManager.default.fileExists(atPath: mainAuthorizedRoot),
+                  GitWorktreeScanner.readFileIdentity(atPath: item.adminDirPath) == expectedAdminID,
+                  GitWorktreeScanner.readFileIdentity(atPath: item.mainGitDirPath) == expectedMainGitID else {
+                return failure(item, key: "worktree.clean.error.admin_identity_changed", fallback: "临近移入废纸篓前检测到锁、授权目录或管理元数据已变化，已自动拦截")
+            }
+
             do {
                 _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedAdminTarget.realPath, isDirectory: true))
             } catch {
@@ -270,8 +276,8 @@ struct GitWorktreeCleaner: Sendable {
             )
         }
 
-        // 5. 常规存在工作区：完整 Fail-Closed 实时复核（进程 + 双向指针 + 完整无剪枝嵌套仓 + HEAD/分支 + 冻结 status-z SHA-256 证据 + 物理身份）
-        if let activeProc = activeProcesses.activeProcess(inWorktreePath: item.path) {
+        // 5. 常规存在工作区：逐条实时采样活跃进程 + 完整 Fail-Closed 实时复核
+        if let activeProc = activeProcessProvider().activeProcess(inWorktreePath: item.path) {
             return ItemOutcome(
                 id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
                 succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false,
@@ -364,7 +370,27 @@ struct GitWorktreeCleaner: Sendable {
             )
         }
 
-        // 6. 将工作区目录移入系统废纸篓（绝不硬删）
+        // 6. 临近移入废纸篓前最终刷新本条活跃进程、锁、授权根与管理目录身份，防止慢速遍历期间状态变化
+        if let lateActiveProc = activeProcessProvider().activeProcess(inWorktreePath: item.path) {
+            return ItemOutcome(
+                id: item.id, itemID: item.id, path: item.path, branchName: item.branchName,
+                succeeded: false, estimatedTrashBytes: 0, localBranchDeleted: false,
+                message: LocalizedMessage(
+                    key: "worktree.clean.error.active_process",
+                    arguments: [lateActiveProc],
+                    fallback: "检测到进程 \(lateActiveProc) 正在使用该工作区，已拦截跳过"
+                )
+            )
+        }
+        guard !FileManager.default.fileExists(atPath: "\(item.adminDirPath)/locked"),
+              FileManager.default.fileExists(atPath: wtAuthorizedRoot),
+              FileManager.default.fileExists(atPath: mainAuthorizedRoot),
+              GitWorktreeScanner.readFileIdentity(atPath: item.adminDirPath) == expectedAdminID,
+              GitWorktreeScanner.readFileIdentity(atPath: item.mainGitDirPath) == expectedMainGitID else {
+            return failure(item, key: "worktree.clean.error.admin_identity_changed", fallback: "临近移入废纸篓前检测到锁、授权目录或管理元数据已变化，已自动拦截")
+        }
+
+        // 将工作区目录移入系统废纸篓（绝不硬删）
         do {
             _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedTarget.realPath, isDirectory: true))
         } catch {
@@ -379,7 +405,15 @@ struct GitWorktreeCleaner: Sendable {
             )
         }
 
-        // 7. 仅将确切单条 `.git/worktrees/<adminName>` 元数据移入废纸篓（绝不跑全仓 prune）
+        // 7. 临近移走单条 `.git/worktrees/<adminName>` 元数据前再次核验身份与锁
+        guard !FileManager.default.fileExists(atPath: "\(item.adminDirPath)/locked"),
+              GitWorktreeScanner.readFileIdentity(atPath: item.adminDirPath) == expectedAdminID else {
+            return failure(
+                item,
+                key: "worktree.clean.error.metadata_trash_failed",
+                fallback: "工作区已移入废纸篓，但单条 Git 元数据临近移动时身份或锁状态已变化"
+            )
+        }
         do {
             _ = try trashMover.moveToTrash(at: URL(fileURLWithPath: verifiedAdminTarget.realPath, isDirectory: true))
         } catch {

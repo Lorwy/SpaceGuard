@@ -171,12 +171,6 @@ public struct GitWorktreeScanner: Sendable {
         "__pycache__", ".swiftpm"
     ]
 
-    /// 即便出现在常见构建产物目录内，也视作不可重建独特成果的文件扩展名/文件名。
-    private static let uniqueArtifactExtensions: Set<String> = [
-        "zip", "dmg", "pkg", "ipa", "apk", "tar", "gz", "tgz", "7z", "rar",
-        "sqlite", "sqlite3", "db", "env", "pem", "key", "p12", "jks", "keystore", "csv", "xlsx", "pdf"
-    ]
-
     public let denylist: HardcodedDenylist
     public let homeDirectory: String
     public let gitExecutableOverride: String?
@@ -1021,9 +1015,12 @@ public struct GitWorktreeScanner: Sendable {
                         continue
                     }
 
-                    guard entry.isDirectory, !entry.isDataless else { continue }
-                    let childPath = current.path == "/" ? "/\(entry.name)" : "\(current.path)/\(entry.name)"
-                    stack.append((childPath, current.depth + 1))
+                    if entry.isDirectory {
+                        // 遇到云占位（dataless）子目录时绝不假装不含嵌套仓库，按 Fail-Closed 返回 unverifiable
+                        if entry.isDataless { return .unverifiable }
+                        let childPath = current.path == "/" ? "/\(entry.name)" : "\(current.path)/\(entry.name)"
+                        stack.append((childPath, current.depth + 1))
+                    }
                 }
             }
             return .verifiedNone
@@ -1147,12 +1144,15 @@ public struct GitWorktreeScanner: Sendable {
         )
     }
 
-    /// 解析 `git status --porcelain=v1 -z --untracked-files=all --ignored=matching` 并校验忽略构建目录内是否夹带独特成果或已跟踪文件。
+    /// 解析 `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`：
+    /// - 不再按目录名或扩展名黑名单推定任何忽略目录可重建，所有被忽略项均记为可能含用户本地数据（不默认勾选整树）；
+    /// - 对每条脏文件与被忽略目录的完整子树计算确定性 `SHA-256` 证据摘要；遇不可读、云占位或超限截断直接 Fail-Closed 标记 `statusCheckFailed = true`。
     public static func parsePorcelainZStatus(
         rawOutput: String,
         worktreePath: String,
         gitExecutable: String?
     ) -> GitWorkingTreeStatus {
+        _ = gitExecutable
         var hasher = SHA256()
         hasher.update(data: Data(rawOutput.utf8))
 
@@ -1167,6 +1167,8 @@ public struct GitWorktreeScanner: Sendable {
         var untracked = 0
         var ignoredNonCacheCount = 0
         var ignoredSamples: [String] = []
+        var hashedIgnoredEntries = 0
+        let maxIgnoredEntriesBudget = 200_000
 
         var idx = 0
         while idx < tokens.count {
@@ -1175,7 +1177,6 @@ public struct GitWorktreeScanner: Sendable {
             guard entry.count >= 3 else { continue }
             let chars = Array(entry.prefix(2))
             let relPath = String(entry.dropFirst(3))
-            // 重命名/复制在 -z 模式下紧跟第二条原路径 token
             if chars[0] == "R" || chars[0] == "C" || chars[1] == "R" || chars[1] == "C" {
                 if idx < tokens.count {
                     idx += 1
@@ -1188,27 +1189,31 @@ public struct GitWorktreeScanner: Sendable {
             hasher.update(data: Data("\0STAT:\(trimmedRel)=\(stamp)".utf8))
 
             if chars[0] == "!" && chars[1] == "!" {
-                let segments = trimmedRel.split(separator: "/").map(String.init)
-                let looksLikeBuildCacheDir = (segments.first.map { rebuildableBuildArtifactNames.contains($0) } ?? false)
-                    || (segments.last.map { rebuildableBuildArtifactNames.contains($0) } ?? false)
+                ignoredNonCacheCount += 1
+                if ignoredSamples.count < 3 {
+                    ignoredSamples.append(trimmedRel)
+                }
 
-                if looksLikeBuildCacheDir {
-                    // 严查该忽略构建目录内是否夹带了独特不可重建产物（如验收包 .zip/.dmg/.env）或存在已跟踪文件
-                    if let uniqueSample = inspectIgnoredBuildDirectoryForUniqueOrTrackedFiles(
-                        worktreePath: worktreePath,
-                        relativePath: trimmedRel,
-                        gitExecutable: gitExecutable
-                    ) {
-                        ignoredNonCacheCount += 1
-                        if ignoredSamples.count < 3 {
-                            ignoredSamples.append(uniqueSample)
-                        }
-                        hasher.update(data: Data("\0UNIQUE:\(uniqueSample)".utf8))
-                    }
-                } else {
-                    ignoredNonCacheCount += 1
-                    if ignoredSamples.count < 3 {
-                        ignoredSamples.append(trimmedRel)
+                // 若被忽略条目为目录，则递归哈希整棵子树（不设浅深度截断），任何不可读/云占位/超限均 Fail-Closed
+                var st = stat()
+                if Darwin.lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                    let complete = hashDirectoryTreeEvidence(
+                        atPath: fullPath,
+                        relativePrefix: trimmedRel,
+                        hasher: &hasher,
+                        visitedCount: &hashedIgnoredEntries,
+                        maxEntries: maxIgnoredEntriesBudget
+                    )
+                    if !complete {
+                        return GitWorkingTreeStatus(
+                            stagedCount: staged,
+                            modifiedCount: modified,
+                            untrackedCount: untracked,
+                            ignoredNonCacheCount: ignoredNonCacheCount,
+                            ignoredNonCacheSamples: ignoredSamples,
+                            statusEvidenceDigest: nil,
+                            statusCheckFailed: true
+                        )
                     }
                 }
                 continue
@@ -1238,58 +1243,51 @@ public struct GitWorktreeScanner: Sendable {
         )
     }
 
-    /// 检查被忽略的构建产物目录（如 `target/`、`build/`）内是否包含已跟踪文件或独特不可重建产物（如验收 `.zip`/`.dmg`/`.env`）。
-    private static func inspectIgnoredBuildDirectoryForUniqueOrTrackedFiles(
-        worktreePath: String,
-        relativePath: String,
-        gitExecutable: String?
-    ) -> String? {
-        if let git = gitExecutable {
-            if let trackedRes = try? BoundedSubprocessRunner.run(
-                executable: git,
-                arguments: ["-C", worktreePath, "--no-optional-locks", "ls-files", "--", relativePath],
-                environmentOverrides: BoundedSubprocessRunner.nonInteractiveGitEnvironment,
-                timeoutSeconds: 4,
-                maxOutputBytes: 32 * 1024
-            ) {
-                if !trackedRes.isCompleteOutput || trackedRes.exitCode != 0 {
-                    return "\(relativePath) (无法核实是否含已跟踪文件)"
-                }
-                if !trackedRes.stdout.isEmpty {
-                    return "\(relativePath) (含已跟踪文件)"
-                }
-            }
-        }
-
-        let dirPath = (worktreePath as NSString).appendingPathComponent(relativePath)
-        var stack: [(path: String, rel: String, depth: Int)] = [(dirPath, relativePath, 0)]
-        var visited = 0
-        let maxEntries = 20_000
+    /// 对指定目录整棵子树按字典序计算确定性 `lstat` 证据哈希（无浅层截断，遇不可读目录、云占位条目、取消或超限返回 `false`）。
+    private static func hashDirectoryTreeEvidence(
+        atPath rootPath: String,
+        relativePrefix: String,
+        hasher: inout SHA256,
+        visitedCount: inout Int,
+        maxEntries: Int
+    ) -> Bool {
+        var visitedDirs = Set<FileIdentity>()
+        var stack: [(path: String, rel: String)] = [(rootPath, relativePrefix)]
 
         while let current = stack.popLast() {
-            if visited >= maxEntries {
-                return "\(relativePath) (条目过多未完整核实)"
+            if Task.isCancelled { return false }
+            var dirStat = stat()
+            guard Darwin.lstat(current.path, &dirStat) == 0,
+                  (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                return false
             }
+            let dirID = FileIdentity(volumeID: UInt64(UInt32(bitPattern: dirStat.st_dev)), fileID: UInt64(dirStat.st_ino))
+            if !visitedDirs.insert(dirID).inserted { continue }
+
             guard let entries = listDirectoryEntries(atPath: current.path) else {
-                return "\(relativePath) (含不可读子目录)"
+                return false
             }
-            for entry in entries {
-                visited += 1
-                if visited >= maxEntries {
-                    return "\(relativePath) (条目过多未完整核实)"
-                }
+            let sorted = entries.sorted { $0.name < $1.name }
+
+            for entry in sorted {
+                if Task.isCancelled { return false }
+                visitedCount += 1
+                if visitedCount > maxEntries { return false }
+                if entry.isDataless { return false }
+
+                let childPath = current.path == "/" ? "/\(entry.name)" : "\(current.path)/\(entry.name)"
                 let childRel = "\(current.rel)/\(entry.name)"
-                if entry.isRegularFile {
-                    let ext = (entry.name as NSString).pathExtension.lowercased()
-                    if entry.name.lowercased().hasPrefix(".env") || uniqueArtifactExtensions.contains(ext) {
-                        return childRel
-                    }
-                } else if entry.isDirectory && !entry.isDataless && current.depth < 12 {
-                    stack.append(("\(current.path)/\(entry.name)", childRel, current.depth + 1))
+                guard let stamp = statStampString(atPath: childPath) else {
+                    return false
+                }
+                hasher.update(data: Data("\0IGN:\(childRel)=\(stamp)".utf8))
+
+                if entry.isDirectory {
+                    stack.append((childPath, childRel))
                 }
             }
         }
-        return nil
+        return true
     }
 
     private func inspectWorktreeLocally(

@@ -196,6 +196,109 @@ final class GitWorktreeGovernanceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: itemExtMain.adminDirPath))
     }
 
+    // MARK: - 1b. 最小负向回归：忽略目录内嵌套无扩展名文件原地变更 TOCTOU + 批清理中途新起进程实时拦截
+
+    func testCleanerDetectsIgnoredNestedInPlaceEditAndMidBatchActiveProcess() async throws {
+        guard let git = BoundedSubprocessRunner.resolveRealGitExecutable() else {
+            throw XCTSkip("No real local git executable available")
+        }
+
+        let authRoot = tempRoot.appendingPathComponent("auth-batch", isDirectory: true)
+        let repoURL = authRoot.appendingPathComponent("batch-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        runGit(git, in: repoURL, ["init", "-b", "main"])
+        runGit(git, in: repoURL, ["config", "user.name", "Test Bot"])
+        runGit(git, in: repoURL, ["config", "user.email", "test@example.com"])
+        try "target/\n".write(to: repoURL.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "init\n".write(to: repoURL.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        runGit(git, in: repoURL, ["add", "."])
+        runGit(git, in: repoURL, ["commit", "-m", "init"])
+
+        // 1) 忽略目录 target/sub/tool_bin（无扩展名），确认后原地篡改该嵌套文件 → 必须触发 statusEvidenceDigest 拦截
+        let wtIgnoredNested = repoURL.appendingPathComponent(".worktrees/wt-ignored-nested", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/ignored-nested", wtIgnoredNested.path, "main"])
+        let nestedDir = wtIgnoredNested.appendingPathComponent("target/sub/deep", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let extlessBin = nestedDir.appendingPathComponent("tool_bin")
+        try Data(repeating: 0x11, count: 128).write(to: extlessBin)
+
+        // 2) 批清理顺序：[wtBatchFirst, wtBatchSecond]，清理 wtBatchFirst 期间 wtBatchSecond 才新启动构建进程
+        let wtBatchFirst = repoURL.appendingPathComponent(".worktrees/wt-batch-1", isDirectory: true)
+        let wtBatchSecond = repoURL.appendingPathComponent(".worktrees/wt-batch-2", isDirectory: true)
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/batch-1", wtBatchFirst.path, "main"])
+        runGit(git, in: repoURL, ["worktree", "add", "-b", "feat/batch-2", wtBatchSecond.path, "main"])
+
+        let scanner = GitWorktreeScanner(
+            denylist: HardcodedDenylist(homeDirectory: tempRoot.path),
+            homeDirectory: tempRoot.path,
+            gitExecutableOverride: git,
+            remoteVerifier: nil,
+            activeProcessProvider: { ActiveProcessDirectorySnapshot() }
+        )
+        let scan = await scanner.scan(
+            configuration: GitWorktreeScanConfiguration(
+                roots: [GitWorktreeScanRoot(path: authRoot.path, kind: .custom, isDefault: false, isEnabled: true)],
+                idleThresholdDays: 7,
+                recentlyActiveWindowSeconds: 0,
+                enableRemoteVerification: false
+            ),
+            includeSizes: true
+        )
+
+        let itemIgnored = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/ignored-nested" })
+        let itemFirst = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/batch-1" })
+        let itemSecond = try XCTUnwrap(scan.allWorktrees.first { $0.branchName == "feat/batch-2" })
+
+        XCTAssertFalse(itemIgnored.isDefaultSelected, "含被忽略目录项绝不得默认勾选")
+        XCTAssertNotNil(itemIgnored.workingTree.statusEvidenceDigest)
+
+        // 确认后原地改写忽略目录内的无扩展名嵌套文件
+        try Data(repeating: 0x22, count: 256).write(to: extlessBin)
+
+        final class DynamicActiveProcessBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            let secondPath: String
+            init(secondPath: String) { self.secondPath = secondPath }
+            func sample() -> ActiveProcessDirectorySnapshot {
+                lock.withLock {
+                    callCount += 1
+                    // 前 2 次采样（第 1 条清理前后）均空闲；进入后续条目时模拟新启动的 swift-build 占用第 2 条
+                    if callCount >= 3 {
+                        return ActiveProcessDirectorySnapshot(directoryToProcessName: [secondPath: "swift-build"])
+                    }
+                    return ActiveProcessDirectorySnapshot()
+                }
+            }
+        }
+
+        let dynamicBox = DynamicActiveProcessBox(secondPath: GitWorktreeScanner.canonicalPath(wtBatchSecond.path))
+        let cleaner = GitWorktreeCleaner(
+            denylist: HardcodedDenylist(homeDirectory: tempRoot.path),
+            trashMover: LocalTestTrashMover(trashDirectory: trashDir),
+            gitExecutableOverride: git,
+            activeProcessProvider: { dynamicBox.sample() }
+        )
+
+        let batch = cleaner.cleanBatch(items: [itemFirst, itemSecond, itemIgnored])
+
+        // 第 1 条成功移入废纸篓
+        XCTAssertEqual(batch.outcomes.first { $0.itemID == itemFirst.id }?.succeeded, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wtBatchFirst.path))
+
+        // 第 2 条因批清理中途新启动的构建进程被逐条实时采样精准拦截！
+        let secondOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemSecond.id })
+        XCTAssertFalse(secondOutcome.succeeded)
+        XCTAssertEqual(secondOutcome.message.key, "worktree.clean.error.active_process")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wtBatchSecond.path))
+
+        // 第 3 条因忽略目录内嵌套无扩展名文件原地变更，触发递归证据摘要不匹配拦截！
+        let ignoredOutcome = try XCTUnwrap(batch.outcomes.first { $0.itemID == itemIgnored.id })
+        XCTAssertFalse(ignoredOutcome.succeeded)
+        XCTAssertEqual(ignoredOutcome.message.key, "worktree.clean.error.toctou_dirty")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wtIgnoredNested.path))
+    }
+
     // MARK: - 2. 偏好默认关闭联网核验、守护高负载退避与三端路由联动
 
     @MainActor
