@@ -90,6 +90,64 @@ public enum PosixScopedSignalRoot {
         }
     }
 
+    /// 对 `Wrapper` 目录执行有界（最多 16 项）枚举的结果，供元数据读取与未核验身份取证共享。
+    package enum WrapperAppScanOutcome: Sendable, Equatable {
+        case unique(String)
+        case empty
+        case ambiguous
+        case truncated
+        case systemError(operation: String, errnoCode: Int32)
+    }
+
+    /// 对已打开并核实身份的 `Wrapper` 目录句柄执行有界（最多 16 项）无跟随枚举，识别唯一 `.app` 内包名称。
+    package static func inspectWrapperDirectory(fd wrapperFD: Int32) -> WrapperAppScanOutcome {
+        let dupFD = Darwin.dup(wrapperFD)
+        guard dupFD >= 0 else {
+            return .systemError(operation: "dup(Wrapper)", errnoCode: errno)
+        }
+        guard let stream = Darwin.fdopendir(dupFD) else {
+            let code = errno
+            _ = Darwin.close(dupFD)
+            return .systemError(operation: "fdopendir(Wrapper)", errnoCode: code)
+        }
+        defer { _ = Darwin.closedir(stream) }
+
+        let maxWrapperEntries = 16
+        var scanned = 0
+        var matchedAppNames: [String] = []
+        while true {
+            errno = 0
+            guard let entry = Darwin.readdir(stream) else {
+                if errno != 0 {
+                    return .systemError(operation: "readdir(Wrapper)", errnoCode: errno)
+                }
+                break
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." {
+                continue
+            }
+            scanned += 1
+            if scanned > maxWrapperEntries {
+                return .truncated
+            }
+            if name.count > 4, name.lowercased().hasSuffix(".app") {
+                matchedAppNames.append(name)
+            }
+        }
+        if matchedAppNames.isEmpty {
+            return .empty
+        }
+        if matchedAppNames.count > 1 {
+            return .ambiguous
+        }
+        return .unique(matchedAppNames[0])
+    }
+
     /// 优先按标准 `Contents/Info.plist` 打开；仅当 `Contents` 明确不存在（`ENOENT`）时，才检查
     /// Apple Silicon Mac App Store 的 iOS/iPadOS 包装结构 `Wrapper/<Unique>.app/Info.plist`：
     /// - 全程 `O_NOFOLLOW` 无跟随、检查非云占位（`SF_DATALESS`）；
@@ -134,50 +192,18 @@ public enum PosixScopedSignalRoot {
             throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 非本地实体目录或为云端占位")
         }
 
-        let dupFD = Darwin.dup(wrapperFD)
-        guard dupFD >= 0 else {
-            throw mapError(errno, operation: "dup(Wrapper)", path: wrapperPath)
-        }
-        guard let stream = Darwin.fdopendir(dupFD) else {
-            let code = errno
-            _ = Darwin.close(dupFD)
-            throw mapError(code, operation: "fdopendir(Wrapper)", path: wrapperPath)
-        }
-        defer { _ = Darwin.closedir(stream) }
-
-        let maxWrapperEntries = 16
-        var scanned = 0
-        var matchedAppNames: [String] = []
-        while true {
-            errno = 0
-            guard let entry = Darwin.readdir(stream) else {
-                if errno != 0 {
-                    throw mapError(errno, operation: "readdir(Wrapper)", path: wrapperPath)
-                }
-                break
-            }
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                    String(cString: $0)
-                }
-            }
-            if name == "." || name == ".." {
-                continue
-            }
-            scanned += 1
-            if scanned > maxWrapperEntries {
-                throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 目录条目超过安全枚举上限，无法核验唯一内包")
-            }
-            if name.count > 4, name.lowercased().hasSuffix(".app") {
-                matchedAppNames.append(name)
-            }
-        }
-
-        guard matchedAppNames.count == 1, let innerName = matchedAppNames.first else {
-            let reason = matchedAppNames.isEmpty
-                ? "Wrapper 目录未包含有效的 .app 内包"
-                : "Wrapper 目录包含多个 .app 候选，存在归属歧义"
-            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: reason)
+        let innerName: String
+        switch Self.inspectWrapperDirectory(fd: wrapperFD) {
+        case let .unique(name):
+            innerName = name
+        case .empty:
+            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 目录未包含有效的 .app 内包")
+        case .ambiguous:
+            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 目录包含多个 .app 候选，存在归属歧义")
+        case .truncated:
+            throw SpaceGuardError.invalidPath(path: wrapperPath, reason: "Wrapper 目录条目超过安全枚举上限，无法核验唯一内包")
+        case let .systemError(operation, errnoCode):
+            throw mapError(errnoCode, operation: operation, path: wrapperPath)
         }
 
         let innerPath = wrapperPath + "/" + innerName

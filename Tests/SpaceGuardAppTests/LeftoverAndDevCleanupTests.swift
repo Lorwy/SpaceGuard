@@ -490,6 +490,145 @@ final class LeftoverAndDevCleanupTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedDir2.path))
     }
 
+    /// 回归测试（合成执行器）：覆盖 iOS/iPadOS `Wrapper/<Inner>.app/Info.plist` 同路径原地更新、内包替换以及关键节点不可取证场景：
+    /// 1. 稳定且完整取证的旧异常 `Wrapper` 包不锁死无关孤儿手动清理；
+    /// 2. 仅原地改写 `Wrapper/<Inner>.app/Info.plist`（外层 `.app`/`Wrapper`/`Inner.app` inode 均不变且失败原因相同）必须使旧确认失效；
+    /// 3. `Wrapper` 存在多内包歧义或内包不可读导致关键节点无法完整取证时，`hasVerifiableIdentity` 为 `false`，绝不沿用确认放行。
+    func testLeftoverCleanerGuardsWrapperBundleInPlaceUpdatesAndIncompleteEvidence() throws {
+        let rawRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SG-WrapperEvidenceGuard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rawRoot) }
+
+        let canonicalRootPath: String = {
+            if let ptr = Darwin.realpath(rawRoot.path, nil) {
+                defer { free(ptr) }
+                return String(cString: ptr)
+            }
+            return rawRoot.path
+        }()
+        let root = URL(fileURLWithPath: canonicalRootPath, isDirectory: true)
+        let homeURL = root.appendingPathComponent("Home", isDirectory: true)
+        let appsRoot = root.appendingPathComponent("Applications", isDirectory: true)
+        let mockTrash = root.appendingPathComponent("MockTrash", isDirectory: true)
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: appsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockTrash, withIntermediateDirectories: true)
+
+        func makeCacheItem(name: String) throws -> (URL, LocalLeftoverItem) {
+            let dir = homeURL.appendingPathComponent("Library/Caches/\(name)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let item = LocalLeftoverItem(
+                path: dir.path,
+                displayName: name,
+                locationLabel: "Caches",
+                groupKey: name,
+                groupDisplayName: name,
+                isDirectory: true,
+                identity: try readIdentity(of: dir.path),
+                allocatedBytes: 4096,
+                modifiedAt: Date(),
+                confidence: .reviewNeeded,
+                reason: "synthetic",
+                foundMatchingAppInTrash: false
+            )
+            return (dir, item)
+        }
+
+        let (orphanDir1, orphanItem1) = try makeCacheItem(name: "com.orphan.wrapper.one")
+        let (orphanDir2, orphanItem2) = try makeCacheItem(name: "com.orphan.wrapper.two")
+
+        // 构造一个稳定但 Info.plist 损坏的 Wrapper 包
+        let wrapperBundle = appsRoot.appendingPathComponent("KnownWrapper.app", isDirectory: true)
+        let wrapperDir = wrapperBundle.appendingPathComponent("Wrapper", isDirectory: true)
+        let innerAppDir = wrapperDir.appendingPathComponent("InnerMobile.app", isDirectory: true)
+        let innerPlistURL = innerAppDir.appendingPathComponent("Info.plist")
+        try FileManager.default.createDirectory(at: innerAppDir, withIntermediateDirectories: true)
+        try Data("corrupted-wrapper-plist-v1".utf8).write(to: innerPlistURL)
+
+        let scanner = LocalLeftoverScanner(
+            homeDirectory: homeURL,
+            applicationRoots: [appsRoot],
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path)
+        )
+        let cleaner = LocalLeftoverCleaner(
+            denylist: HardcodedDenylist(homeDirectory: homeURL.path),
+            trashMover: LocalMockTrashMover(trashDirectory: mockTrash),
+            liveAppPresenceProvider: {
+                LocalLeftoverCleaner.defaultLiveAppPresence(roots: [appsRoot])
+            }
+        )
+
+        // 1. 首次扫描完整采集 Wrapper 内包与 Info.plist 节点变更戳，稳定未变时允许手动清理无关孤儿
+        let initialScan = scanner.scan(includeSizes: false)
+        let initialEvidence = try XCTUnwrap(initialScan.unverifiedAppEvidence.first)
+        XCTAssertEqual(initialScan.unverifiedAppEvidence.count, 1)
+        XCTAssertEqual(initialEvidence.wrapperInnerAppName, "InnerMobile.app")
+        XCTAssertNotNil(initialEvidence.wrapperStamp)
+        XCTAssertNotNil(initialEvidence.wrapperInnerAppStamp)
+        XCTAssertNotNil(initialEvidence.wrapperInfoPlistStamp)
+        XCTAssertFalse(initialEvidence.hasIncompleteEvidence)
+        XCTAssertTrue(initialEvidence.hasVerifiableIdentity)
+
+        let stableReport = cleaner.remove(
+            items: [orphanItem1],
+            acknowledgedUnverifiedEvidence: initialScan.unverifiedAppEvidence
+        )
+        XCTAssertEqual(stableReport.movedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanDir1.path))
+
+        // 2. 原地改写 Wrapper/InnerMobile.app/Info.plist（上层目录与失败原因均不变，仅内层 Info.plist 内容变化）-> 必须拦截
+        let handle = try FileHandle(forWritingTo: innerPlistURL)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("corrupted-wrapper-plist-v2-updated-in-place".utf8))
+        try handle.close()
+
+        let inPlaceUpdateReport = cleaner.remove(
+            items: [orphanItem2],
+            acknowledgedUnverifiedEvidence: initialScan.unverifiedAppEvidence
+        )
+        XCTAssertEqual(inPlaceUpdateReport.movedCount, 0)
+        XCTAssertEqual(inPlaceUpdateReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanDir2.path))
+
+        // 3. Wrapper 增加第二个 .app 形成归属歧义 -> 证据不完整，即便拿新扫描证据也绝不允许沿用放行
+        let secondInnerApp = wrapperDir.appendingPathComponent("SecondMobile.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: secondInnerApp, withIntermediateDirectories: true)
+        let ambiguousScan = scanner.scan(includeSizes: false)
+        let ambiguousEvidence = try XCTUnwrap(ambiguousScan.unverifiedAppEvidence.first)
+        XCTAssertTrue(ambiguousEvidence.hasIncompleteEvidence)
+        XCTAssertFalse(ambiguousEvidence.hasVerifiableIdentity)
+
+        let ambiguousReport = cleaner.remove(
+            items: [orphanItem2],
+            acknowledgedUnverifiedEvidence: ambiguousScan.unverifiedAppEvidence
+        )
+        XCTAssertEqual(ambiguousReport.movedCount, 0)
+        XCTAssertEqual(ambiguousReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanDir2.path))
+        try FileManager.default.removeItem(at: secondInnerApp)
+
+        // 4. 非 root 下内包目录 chmod 000（无法取证 Wrapper/<Inner>.app/Info.plist）-> 证据不完整，绝不放行
+        if geteuid() != 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: innerAppDir.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: innerAppDir.path)
+            }
+            let lockedScan = scanner.scan(includeSizes: false)
+            let lockedEvidence = try XCTUnwrap(lockedScan.unverifiedAppEvidence.first)
+            XCTAssertTrue(lockedEvidence.hasIncompleteEvidence)
+            XCTAssertFalse(lockedEvidence.hasVerifiableIdentity)
+
+            let lockedReport = cleaner.remove(
+                items: [orphanItem2],
+                acknowledgedUnverifiedEvidence: lockedScan.unverifiedAppEvidence
+            )
+            XCTAssertEqual(lockedReport.movedCount, 0)
+            XCTAssertEqual(lockedReport.results.first?.message.key, "leftovers.error.new_unverified_app")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: orphanDir2.path))
+        }
+    }
+
     /// P1-7 回归测试：子进程持续输出超过 256 KiB（远超管道 64 KB 缓冲区）时并发排空不死锁；超长阻塞按超时终止。
     func testDevEnvironmentRemoverHandlesLargeSubprocessOutputWithoutDeadlockAndEnforcesTimeout() throws {
         let rootURL = FileManager.default.temporaryDirectory

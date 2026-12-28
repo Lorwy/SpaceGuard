@@ -753,7 +753,10 @@ package struct LocalInstalledAppCatalog: Sendable {
         }
     }
 
-    /// 采集未核验 `.app` 的有界物理身份与子入口变更戳（严格 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`，不实体化云文件、不递归）。
+    /// 采集未核验 `.app` 的有界物理身份与子入口变更戳（严格 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`，不实体化云文件、不递归）：
+    /// - 覆盖标准 `Contents/Info.plist` 与 iOS/iPadOS `Wrapper/<Unique>.app/Info.plist` 两类身份元数据节点；
+    /// - 复用 `PosixScopedSignalRoot.inspectWrapperDirectory` 的有界唯一内包枚举；
+    /// - 若关键目录不可读、`Wrapper` 出现多内包歧义或截断等导致关键节点无法完整取证，则标记 `hasIncompleteEvidence = true`。
     private static func captureUnverifiedEvidence(
         parentFD: Int32,
         name: String,
@@ -762,11 +765,15 @@ package struct LocalInstalledAppCatalog: Sendable {
         reason: UnverifiedAppEvidence.Reason
     ) -> UnverifiedAppEvidence {
         guard let entryStamp = Self.statStamp(from: initial) else {
-            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
         }
         var contentsStamp: UnverifiedAppEvidence.StatStamp?
         var infoPlistStamp: UnverifiedAppEvidence.StatStamp?
         var wrapperStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperInnerAppName: String?
+        var wrapperInnerAppStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperInfoPlistStamp: UnverifiedAppEvidence.StatStamp?
+        var hasIncompleteEvidence = false
 
         if let dirIdentity = Self.directDirectoryIdentity(initial) {
             let appFD = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -776,38 +783,127 @@ package struct LocalInstalledAppCatalog: Sendable {
                 guard Darwin.fstat(appFD, &openedStat) == 0,
                       Self.directDirectoryIdentity(openedStat) == dirIdentity,
                       Self.statStamp(from: openedStat) == entryStamp else {
-                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
                 }
 
+                // 1. 标准 macOS 包：`Contents` 与 `Contents/Info.plist`
                 var childStat = stat()
                 if fstatat(appFD, "Contents", &childStat, AT_SYMLINK_NOFOLLOW) == 0 {
                     contentsStamp = Self.statStamp(from: childStat)
+                    if contentsStamp == nil {
+                        hasIncompleteEvidence = true
+                    }
                     if let contentsIdentity = Self.directDirectoryIdentity(childStat) {
                         let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                         if contentsFD >= 0 {
                             defer { _ = Darwin.close(contentsFD) }
                             var verifiedContents = stat()
-                            if Darwin.fstat(contentsFD, &verifiedContents) == 0,
-                               Self.directDirectoryIdentity(verifiedContents) == contentsIdentity {
-                                var plistStat = stat()
-                                if fstatat(contentsFD, "Info.plist", &plistStat, AT_SYMLINK_NOFOLLOW) == 0 {
-                                    infoPlistStamp = Self.statStamp(from: plistStat)
-                                }
-                            } else {
-                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                            guard Darwin.fstat(contentsFD, &verifiedContents) == 0,
+                                  Self.directDirectoryIdentity(verifiedContents) == contentsIdentity else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
                             }
-                        } else if errno != EACCES && errno != EPERM {
-                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+                            var plistStat = stat()
+                            if fstatat(contentsFD, "Info.plist", &plistStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                infoPlistStamp = Self.statStamp(from: plistStat)
+                                if infoPlistStamp == nil { hasIncompleteEvidence = true }
+                            } else if errno != ENOENT {
+                                hasIncompleteEvidence = true
+                            }
+                            var postContents = stat()
+                            guard fstatat(appFD, "Contents", &postContents, AT_SYMLINK_NOFOLLOW) == 0,
+                                  Self.statStamp(from: postContents) == contentsStamp else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                        } else if errno == EACCES || errno == EPERM {
+                            hasIncompleteEvidence = true
+                        } else {
+                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
                         }
                     }
+                } else if errno != ENOENT {
+                    hasIncompleteEvidence = true
                 }
 
+                // 2. iOS/iPadOS Wrapper 包：`Wrapper`、`Wrapper/<Unique>.app` 与其 `Info.plist`
                 var rawWrapperStat = stat()
                 if fstatat(appFD, "Wrapper", &rawWrapperStat, AT_SYMLINK_NOFOLLOW) == 0 {
                     wrapperStamp = Self.statStamp(from: rawWrapperStat)
+                    if wrapperStamp == nil {
+                        hasIncompleteEvidence = true
+                    }
+                    if let wrapperIdentity = Self.directDirectoryIdentity(rawWrapperStat) {
+                        let wrapperFD = Darwin.openat(appFD, "Wrapper", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        if wrapperFD >= 0 {
+                            defer { _ = Darwin.close(wrapperFD) }
+                            var verifiedWrapper = stat()
+                            guard Darwin.fstat(wrapperFD, &verifiedWrapper) == 0,
+                                  Self.directDirectoryIdentity(verifiedWrapper) == wrapperIdentity else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                            switch PosixScopedSignalRoot.inspectWrapperDirectory(fd: wrapperFD) {
+                            case .empty:
+                                break
+                            case let .unique(innerName):
+                                wrapperInnerAppName = innerName
+                                var innerStat = stat()
+                                if fstatat(wrapperFD, innerName, &innerStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                    wrapperInnerAppStamp = Self.statStamp(from: innerStat)
+                                    if wrapperInnerAppStamp == nil { hasIncompleteEvidence = true }
+                                    if let innerIdentity = Self.directDirectoryIdentity(innerStat) {
+                                        let innerFD = Darwin.openat(wrapperFD, innerName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                                        if innerFD >= 0 {
+                                            defer { _ = Darwin.close(innerFD) }
+                                            var verifiedInner = stat()
+                                            guard Darwin.fstat(innerFD, &verifiedInner) == 0,
+                                                  Self.directDirectoryIdentity(verifiedInner) == innerIdentity else {
+                                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                            }
+                                            var wrapperPlistStat = stat()
+                                            if fstatat(innerFD, "Info.plist", &wrapperPlistStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                                wrapperInfoPlistStamp = Self.statStamp(from: wrapperPlistStat)
+                                                if wrapperInfoPlistStamp == nil { hasIncompleteEvidence = true }
+                                            } else if errno != ENOENT {
+                                                hasIncompleteEvidence = true
+                                            }
+                                            var postInner = stat()
+                                            guard fstatat(wrapperFD, innerName, &postInner, AT_SYMLINK_NOFOLLOW) == 0,
+                                                  Self.statStamp(from: postInner) == wrapperInnerAppStamp else {
+                                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                            }
+                                        } else if errno == EACCES || errno == EPERM {
+                                            hasIncompleteEvidence = true
+                                        } else {
+                                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                        }
+                                    }
+                                } else if errno == EACCES || errno == EPERM {
+                                    hasIncompleteEvidence = true
+                                } else {
+                                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                }
+                            case .ambiguous, .truncated, .systemError:
+                                // 多内包歧义、超限截断或读取失败导致无法采集全部内包元数据节点，不得宣称证据完整
+                                hasIncompleteEvidence = true
+                            }
+                            var postWrapper = stat()
+                            guard fstatat(appFD, "Wrapper", &postWrapper, AT_SYMLINK_NOFOLLOW) == 0,
+                                  Self.statStamp(from: postWrapper) == wrapperStamp else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                        } else if errno == EACCES || errno == EPERM {
+                            hasIncompleteEvidence = true
+                        } else {
+                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                        }
+                    }
+                } else if errno != ENOENT {
+                    hasIncompleteEvidence = true
                 }
-            } else if errno != EACCES && errno != EPERM {
-                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            } else if errno == EACCES || errno == EPERM {
+                // 应用包根目录本身不可读，内部 Contents/Wrapper 身份节点无法取证
+                hasIncompleteEvidence = true
+            } else {
+                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
             }
         }
 
@@ -815,7 +911,7 @@ package struct LocalInstalledAppCatalog: Sendable {
         var finalStat = stat()
         guard fstatat(parentFD, name, &finalStat, AT_SYMLINK_NOFOLLOW) == 0,
               Self.statStamp(from: finalStat) == entryStamp else {
-            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
         }
 
         return UnverifiedAppEvidence(
@@ -824,7 +920,11 @@ package struct LocalInstalledAppCatalog: Sendable {
             entryStamp: entryStamp,
             contentsStamp: contentsStamp,
             infoPlistStamp: infoPlistStamp,
-            wrapperStamp: wrapperStamp
+            wrapperStamp: wrapperStamp,
+            wrapperInnerAppName: wrapperInnerAppName,
+            wrapperInnerAppStamp: wrapperInnerAppStamp,
+            wrapperInfoPlistStamp: wrapperInfoPlistStamp,
+            hasIncompleteEvidence: hasIncompleteEvidence
         )
     }
 

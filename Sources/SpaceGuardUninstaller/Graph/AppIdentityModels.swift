@@ -114,10 +114,18 @@ public struct UnverifiedAppEvidence: Sendable, Hashable {
     public let infoPlistStamp: StatStamp?
     /// 当 `.app` 为可读本地目录且存在 `Wrapper` 时的无跟随节点变更戳。
     public let wrapperStamp: StatStamp?
+    /// 当 `Wrapper` 为可读本地目录且包含唯一内包 `.app` 时的内包文件名。
+    public let wrapperInnerAppName: String?
+    /// 当 `Wrapper` 包含唯一内包 `.app` 时的无跟随节点变更戳。
+    public let wrapperInnerAppStamp: StatStamp?
+    /// 当 `Wrapper` 唯一内包为可读本地目录且存在 `Info.plist` 时的无跟随节点变更戳。
+    public let wrapperInfoPlistStamp: StatStamp?
+    /// 关键身份节点（例如不可读的 `.app`/`Contents`/`Wrapper`/内包，或 `Wrapper` 歧义/超限截断）无法完整取证时为 `true`。
+    public let hasIncompleteEvidence: Bool
 
-    /// 仅当取得完整物理身份且未发生 `statFailed`/`identityMismatch` 时，才允许与扫描期已确认证据比对。
+    /// 仅当取得完整物理身份、关键节点无取证缺口且未发生 `statFailed`/`identityMismatch` 时，才允许与扫描期已确认证据比对。
     public var hasVerifiableIdentity: Bool {
-        guard entryStamp != nil else { return false }
+        guard entryStamp != nil, !hasIncompleteEvidence else { return false }
         switch reason {
         case .statFailed, .identityMismatch:
             return false
@@ -136,7 +144,11 @@ public struct UnverifiedAppEvidence: Sendable, Hashable {
         entryStamp: StatStamp? = nil,
         contentsStamp: StatStamp? = nil,
         infoPlistStamp: StatStamp? = nil,
-        wrapperStamp: StatStamp? = nil
+        wrapperStamp: StatStamp? = nil,
+        wrapperInnerAppName: String? = nil,
+        wrapperInnerAppStamp: StatStamp? = nil,
+        wrapperInfoPlistStamp: StatStamp? = nil,
+        hasIncompleteEvidence: Bool = false
     ) {
         self.path = path
         self.reason = reason
@@ -144,5 +156,9 @@ public struct UnverifiedAppEvidence: Sendable, Hashable {
         self.contentsStamp = contentsStamp
         self.infoPlistStamp = infoPlistStamp
         self.wrapperStamp = wrapperStamp
+        self.wrapperInnerAppName = wrapperInnerAppName
+        self.wrapperInnerAppStamp = wrapperInnerAppStamp
+        self.wrapperInfoPlistStamp = wrapperInfoPlistStamp
+        self.hasIncompleteEvidence = hasIncompleteEvidence
     }
 }
