@@ -13,7 +13,7 @@ All notable changes to **SpaceGuard** are documented in this file.
   - Filters out secondary-display mirrors, off-screen/transparent ghost windows, and same-process overlapping helper windows; uses stable app-level rule keys with independent rule / actual-section / visibility states.
 - **Git Worktree Governance & Periodic Guardian (Git Worktree 自动发现、双平台核验、安全清理与三端定期守护)** (#519)
   - Added a **Git Worktree** management view alongside Dev Tools (`DevEnvironmentManagerPage`) that discovers worktrees across authorized developer and AI agent roots, deduplicates shared `.git` storage accounting, and inspects branch status, dirty state, unique commits, and active processes.
-  - Added read-only GitHub + GitLab PR/MR merge verification, recursive evidence-hash and live active-process rechecks, Trash-only safe cleanup with `git worktree prune` and safe `branch -d` policy, plus gentle reminders across Overview, Burst Radar, and Menu Bar Sentinel.
+  - Added read-only GitHub + GitLab PR/MR merge verification, recursive evidence-hash and live active-process rechecks, Trash-only cleanup of selected worktrees and their exact `.git/worktrees/<adminName>` administrative metadata (without repository-wide `git worktree prune`), optional safe local `branch -d` (off by default, never deleting remote branches), plus gentle reminders across Overview, Burst Radar, and Menu Bar Sentinel.
 - **App Leftovers Wrapper Compatibility & Coverage UX Hardening (软件残留清理 Wrapper 应用包兼容与覆盖校验加固)** (#518)
   - Supported non-standard wrapper `.app` bundles with physical-identity node stamps and evidence-integrity verification, decoupled wrapper-bundle warnings from blocking standard leftover cleanup, and unified bilingual coverage notices.
 
