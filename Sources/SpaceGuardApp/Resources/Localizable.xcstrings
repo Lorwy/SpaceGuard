@@ -5638,13 +5638,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前位置与已选目标不一致：点「立即应用」由 SpaceGuard 自动移动，或展开后按住 ⌘ 手动拖过分隔线"
+            "value": "当前位置与目标不一致：可点「立即应用」自动移动；若受刘海宽度限制未移到位，点「临时全部显露」后按住 ⌘ 手动拖过分隔线，再点「刷新」同步"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Current position differs from your choice: click Apply Now to move automatically, or reveal all and Command-drag across the separator"
+            "value": "Position differs from target: click Apply Now to auto-move, or if limited by notch space, click Reveal All, Command-drag across the separator, then click Refresh"
           }
         }
       }
@@ -5926,13 +5926,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "刘海右侧菜单栏安全空间不足，无法安全移动「{0}」（已中止，避免误拖）。请先收起部分常显图标，或点击「临时全部显露」后按住 ⌘ 手动调整"
+            "value": "刘海右侧安全空间不足，已安全中止移动「{0}」。请先挪开部分右侧图标或点「临时全部显露」后按住 ⌘ 手动拖过分隔线，移好后点「刷新」同步"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Not enough safe space right of the notch to move {0} safely (aborted to avoid mis-dragging). Collapse some items or Command-drag manually"
+            "value": "Not enough safe space right of the notch to auto-move {0}. Free some right-side space or click Reveal All, Command-drag it across the separator, then click Refresh"
           }
         }
       }
@@ -5974,13 +5974,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "「{0}」未能自动确认落位（可能被刘海遮挡或该应用限制拖动），建议展开后按住 ⌘ 手动拖一次"
+            "value": "「{0}」未能自动移到位（可能受刘海宽度或应用限制）。请点「临时全部显露」后按住 ⌘ 手动拖过分隔线，移好后点「刷新」同步"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not verify placement for {0} (may be constrained by notch or app behavior); reveal all and Command-drag manually"
+            "value": "Could not auto-place {0} (may be limited by notch width or app behavior). Click Reveal All, Command-drag it across the separator, then click Refresh"
           }
         }
       }
@@ -6006,13 +6006,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已移动 {0} 项，另有 {1} 项未自动移入（可能受刘海宽度或应用限制，可点「临时全部显露」后按住 ⌘ 手动拖一次）"
+            "value": "已自动移动 {0} 项，另有 {1} 项未移到位（多因刘海宽度不足）。未放好的请点「临时全部显露」后按住 ⌘ 手动移过去，再点「刷新」同步"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moved {0} items; {1} could not be moved automatically (may be constrained by notch or app behavior; click Reveal All and Command-drag once)"
+            "value": "Moved {0} items; {1} could not be placed automatically (often due to notch width). Click Reveal All, Command-drag the rest into place, then click Refresh"
           }
         }
       }
@@ -6054,13 +6054,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已保存「{0} → {1}」规则。授予辅助功能权限可一键自动移动，或点「临时全部显露」后按住 ⌘ 手动拖过分隔线。"
+            "value": "已保存「{0} → {1}」规则。授予辅助功能权限可自动移动，或点「临时全部显露」后按住 ⌘ 手动拖过分隔线再点「刷新」"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saved rule {0} -> {1}. Grant Accessibility for one-click move, or click Reveal All and Command-drag across the separator."
+            "value": "Saved rule {0} -> {1}. Grant Accessibility for auto-move, or click Reveal All, Command-drag across the separator, then click Refresh"
           }
         }
       }
@@ -6157,6 +6157,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hold Command anytime to manually drag icons across separators"
+          }
+        }
+      }
+    },
+    "menubar_gov.guide.manual_then_refresh": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未自动放到位的图标，可先点「临时全部显露」，按住 ⌘ 手动拖过对应分隔线（刘海屏满时先腾出右侧空位），再点右上角「刷新」同步状态"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If an icon did not move into place, click Reveal All, Command-drag it across the separator (freeing notch space if crowded), then click Refresh to sync"
+          }
+        }
+      }
+    },
+    "menubar_gov.guide.notch_limit": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刘海屏右侧空间有限：若目标图标或分隔线被刘海遮挡，自动移动会安全中止以防误拖"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notch screens have limited space on the right: auto-move stops safely if an icon or divider is behind the notch"
           }
         }
       }

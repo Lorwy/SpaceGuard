@@ -690,7 +690,8 @@ struct MenuBarGovernancePage: View {
 
                 guideRow(symbol: "chevron.left", text: localization.text("menubar_gov.guide.click_arrow"))
                 guideRow(symbol: "option", text: localization.text("menubar_gov.guide.option_click"))
-                guideRow(symbol: "command", text: localization.text("menubar_gov.guide.cmd_drag"))
+                guideRow(symbol: "macbook", text: localization.text("menubar_gov.guide.notch_limit"))
+                guideRow(symbol: "arrow.clockwise", text: localization.text("menubar_gov.guide.manual_then_refresh"))
                 guideRow(symbol: "checkmark.shield", text: localization.text("menubar_gov.guide.safe_restore"))
             }
         }
