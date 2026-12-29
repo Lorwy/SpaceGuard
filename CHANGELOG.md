@@ -2,6 +2,21 @@
 
 All notable changes to **SpaceGuard** are documented in this file.
 
+## [v1.0.3] - 2026-12-29
+
+### What's New / 更新内容
+
+- **Menu Bar Three-Section Governance & Notch-Safe Auto-Arrange (顶部状态栏三分区治理与刘海安全区自动移动)** (#520)
+  - Added a dedicated **Menu Bar Manager (状态栏治理)** page and a compact toggle arrow beside the SpaceGuard Sentinel icon, organizing menu bar items into **Always Visible (常显)**, **Hidden (折叠)**, and **Always Hidden (彻底隐藏)** sections while hidden apps keep running uninterrupted in the background.
+  - Defaults to **disabled** so no unconfigured icons are hidden automatically; disabling governance or quitting SpaceGuard immediately removes placeholder dividers (actual visible count remains subject to menu bar / notch width).
+  - Supports zero-permission manual `⌘ + drag` across dividers out of the box, plus optional Accessibility-powered auto-move guarded by `NSScreen.auxiliaryTopRightArea` notch-safe bounds, serialized cancellation barriers, pre-drag `windowID` & live separator verification, user-takeover immediate abort, and unconfirmed-release safety lock.
+  - Filters out secondary-display mirrors, off-screen/transparent ghost windows, and same-process overlapping helper windows; uses stable app-level rule keys with independent rule / actual-section / visibility states.
+- **Git Worktree Governance & Periodic Guardian (Git Worktree 自动发现、双平台核验、安全清理与三端定期守护)** (#519)
+  - Added a **Git Worktree** management view alongside Dev Tools (`DevEnvironmentManagerPage`) that discovers worktrees across authorized developer and AI agent roots, deduplicates shared `.git` storage accounting, and inspects branch status, dirty state, unique commits, and active processes.
+  - Added read-only GitHub + GitLab PR/MR merge verification, recursive evidence-hash and live active-process rechecks, Trash-only safe cleanup with `git worktree prune` and safe `branch -d` policy, plus gentle reminders across Overview, Burst Radar, and Menu Bar Sentinel.
+- **App Leftovers Wrapper Compatibility & Coverage UX Hardening (软件残留清理 Wrapper 应用包兼容与覆盖校验加固)** (#518)
+  - Supported non-standard wrapper `.app` bundles with physical-identity node stamps and evidence-integrity verification, decoupled wrapper-bundle warnings from blocking standard leftover cleanup, and unified bilingual coverage notices.
+
 ## [v1.0.2] - 2026-12-27
 
 ### What's New / 更新内容
