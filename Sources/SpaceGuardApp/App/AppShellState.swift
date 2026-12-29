@@ -4,7 +4,7 @@ import Observation
 import SpaceGuardCore
 import SwiftUI
 
-/// SpaceGuard 1.0 主窗口 6 大核心导航视图。
+/// SpaceGuard 1.0 主窗口 7 大核心导航视图。
 enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     case overview
     case growth
@@ -12,6 +12,7 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
     case uninstall
     case leftovers
     case clean
+    case menuBar
 
     var id: String { rawValue }
 
@@ -30,6 +31,7 @@ enum AppDestination: String, CaseIterable, Identifiable, Sendable, Hashable {
         case .uninstall: return "trash.slash"
         case .leftovers: return "sparkles.rectangle.stack"
         case .clean: return "terminal"
+        case .menuBar: return "menubar.rectangle"
         }
     }
 
@@ -106,6 +108,7 @@ final class AppShellState {
     let radarPreferences: RadarPreferences
     let burstRadar: BurstRadarMonitorSession
     let spaceReclaim: SpaceReclaimController
+    let menuBarGovernance: MenuBarGovernanceController
     let worktreePreferences: WorktreePreferences
     let worktreeMonitor: WorktreeMonitorController
     var selectedDestination: AppDestination
@@ -115,6 +118,8 @@ final class AppShellState {
     let localization: LocalizationController
     let fdaChecker: FDAChecker
     let fdaGuideController: FDAFloatingGuideWindowController
+    /// 由主场景或状态栏场景注入的单实例打开主窗口动作。
+    var openMainWindowHandler: (@MainActor () -> Void)?
     private(set) var appearancePreference: AppAppearancePreference
     private let appearanceStore: any AppearancePreferenceStore
 
@@ -122,6 +127,7 @@ final class AppShellState {
         radarPreferences: RadarPreferences = RadarPreferences(),
         burstRadar: BurstRadarMonitorSession? = nil,
         spaceReclaim: SpaceReclaimController? = nil,
+        menuBarGovernance: MenuBarGovernanceController? = nil,
         worktreePreferences: WorktreePreferences = WorktreePreferences(),
         worktreeMonitor: WorktreeMonitorController? = nil,
         selectedDestination: AppDestination = .overview,
@@ -136,6 +142,8 @@ final class AppShellState {
         self.radarPreferences = radarPreferences
         self.burstRadar = burstRadar ?? BurstRadarMonitorSession(preferences: radarPreferences)
         self.spaceReclaim = spaceReclaim ?? SpaceReclaimController()
+        let resolvedGovernance = menuBarGovernance ?? MenuBarGovernanceController(localization: localization)
+        self.menuBarGovernance = resolvedGovernance
         self.worktreePreferences = worktreePreferences
         self.worktreeMonitor = worktreeMonitor ?? WorktreeMonitorController(preferences: worktreePreferences)
         self.selectedDestination = selectedDestination
@@ -147,6 +155,10 @@ final class AppShellState {
         self.fdaGuideController = fdaGuideController
         self.appearanceStore = appearanceStore
         self.appearancePreference = appearanceStore.loadAppearance()
+
+        resolvedGovernance.onRequestOpenGovernancePage = { [weak self] in
+            self?.openMainWindow(navigatingTo: .menuBar)
+        }
     }
 
     /// 切换应用外观模式（跟随系统 / 浅色 / 深色）并持久化，同时同步原生窗口标题栏与面板外观。
@@ -187,6 +199,16 @@ final class AppShellState {
     /// 切换当前主窗口导航视图。
     func navigate(to destination: AppDestination) {
         selectedDestination = destination
+    }
+
+    /// 切换导航并单实例前置/打开主窗口（供状态栏快捷菜单与哨兵入口调用）。
+    func openMainWindow(navigatingTo destination: AppDestination) {
+        selectedDestination = destination
+        if let openMainWindowHandler {
+            openMainWindowHandler()
+        } else {
+            SpaceGuardApp.focusExistingMainWindowIfPresent()
+        }
     }
 
     /// 一键直达「开发环境 → Git Worktree」治理子页。

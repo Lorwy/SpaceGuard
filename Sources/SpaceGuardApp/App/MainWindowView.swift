@@ -105,6 +105,11 @@ struct MainWindowView: View {
                         externalSection: $shellState.devEnvironmentSection,
                         onOpenSettings: { shellState.isShowingSettings = true }
                     )
+                case .menuBar:
+                    MenuBarGovernancePage(
+                        controller: shellState.menuBarGovernance,
+                        localization: localization
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -138,6 +143,9 @@ struct MainWindowView: View {
         }
         .preferredColorScheme(shellState.appearancePreference.colorScheme)
         .environment(\.locale, localization.locale)
+        .onChange(of: localization.effectiveLocaleIdentifier) { _, _ in
+            shellState.menuBarGovernance.refreshLocalization()
+        }
         .frame(minWidth: Self.defaultWindowWidth, minHeight: Self.defaultWindowHeight)
         .background(
             MainWindowMinSizeEnforcer(

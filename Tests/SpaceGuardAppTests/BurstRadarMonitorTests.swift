@@ -119,7 +119,7 @@ final class BurstRadarMonitorTests: XCTestCase {
     func testV1SidebarDestinationsIncludeFiveCorePages() {
         XCTAssertEqual(
             AppDestination.v1SidebarDestinations,
-            [.overview, .growth, .reclaim, .uninstall, .leftovers, .clean]
+            [.overview, .growth, .reclaim, .uninstall, .leftovers, .clean, .menuBar]
         )
     }
 

@@ -30,6 +30,7 @@ struct MenuBarSentinelView: View {
             headerSection
             distributionSection
             burstRadarSection
+            menuBarGovernanceSection
             if shellState.worktreeMonitor.shouldShowGuardianReminder(),
                let summary = shellState.worktreeMonitor.guardianSummary {
                 worktreeGuardianRow(summary)
@@ -40,6 +41,11 @@ struct MenuBarSentinelView: View {
         .padding(14)
         .frame(width: 312)
         .environment(\.locale, localization.locale)
+        .onAppear {
+            shellState.openMainWindowHandler = {
+                SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
+            }
+        }
     }
 
     private var headerSection: some View {
@@ -200,6 +206,51 @@ struct MenuBarSentinelView: View {
                     }
                     Spacer()
                 }
+            }
+        }
+    }
+
+    private var menuBarGovernanceSection: some View {
+        let gov = shellState.menuBarGovernance
+        let totalHidden = gov.hiddenCount + gov.alwaysHiddenCount
+        return FreshCard(padding: 10, cornerRadius: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "menubar.rectangle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(gov.settings.isEnabled ? SpaceGuardTheme.brandTeal : .secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(localization.text("menubar_gov.sentinel.title"))
+                        .font(.caption.weight(.semibold))
+                    Text(
+                        gov.settings.isEnabled
+                            ? localization.text("menubar_gov.sentinel.summary", "\(totalHidden)")
+                            : localization.text("menubar_gov.status.paused")
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if gov.settings.isEnabled {
+                    Button(
+                        localization.text(
+                            gov.visualState == .collapsed
+                                ? "menubar_gov.sentinel.action_expand"
+                                : "menubar_gov.sentinel.action_collapse"
+                        )
+                    ) {
+                        gov.toggleHiddenSection()
+                    }
+                    .buttonStyle(.fresh(.secondary, size: .mini))
+                }
+
+                Button(localization.text("menubar_gov.sentinel.action_manage")) {
+                    shellState.navigate(to: .menuBar)
+                    SpaceGuardApp.focusOrOpenMainWindow(openWindow: openWindow)
+                }
+                .buttonStyle(.fresh(.tinted(SpaceGuardTheme.brandTeal), size: .mini))
             }
         }
     }
