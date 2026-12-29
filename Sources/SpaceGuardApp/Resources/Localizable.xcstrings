@@ -5558,13 +5558,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "临时全部显露"
+            "value": "展开隐藏分隔线"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reveal All"
+            "value": "Expand Dividers"
           }
         }
       }
@@ -5846,13 +5846,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "状态栏治理已暂停，全部状态栏图标已自动恢复显示"
+            "value": "状态栏治理已暂停，已移除全部占位分隔线（实际可见数量受当前屏幕菜单栏宽度限制）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Menu bar governance paused; all menu bar icons have been restored"
+            "value": "Menu bar governance paused and placeholder dividers removed (visible icons remain limited by menu bar width)"
           }
         }
       }
@@ -6097,6 +6097,22 @@
         }
       }
     },
+    "menubar_gov.feedback.separator_unavailable": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能唯一确认主屏状态栏分隔线位置（可能存在多屏同步延迟或分隔线缺失），已安全停止自动移动，请先点击「刷新」或展开后按住 ⌘ 手动调整"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not uniquely locate all enabled primary-display separators. Auto-move stopped safely; click Refresh or reveal dividers and Command-drag manually"
+          }
+        }
+      }
+    },
     "menubar_gov.filter.all": {
       "localizations": {
         "zh-Hans": {
@@ -6166,13 +6182,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未自动放到位的图标，可先点「临时全部显露」，按住 ⌘ 手动拖过对应分隔线（刘海屏满时先腾出右侧空位），再点右上角「刷新」同步状态"
+            "value": "未自动移到位的图标，可先点「展开隐藏分隔线」，按住 ⌘ 手动拖过对应分隔线（刘海屏满时先腾出右侧空位），再点右上角「刷新」同步状态"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "If an icon did not move into place, click Reveal All, Command-drag it across the separator (freeing notch space if crowded), then click Refresh to sync"
+            "value": "If an icon did not move into place, click Expand Dividers, Command-drag it across the separator (freeing notch space if crowded), then click Refresh to sync"
           }
         }
       }
@@ -6214,13 +6230,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "关闭治理开关或退出 SpaceGuard 后，所有图标会瞬间恢复显示"
+            "value": "关闭治理开关或退出 SpaceGuard 会立即移除占位分隔线，不再隐藏状态栏图标（具体可显示数量仍受刘海右侧物理宽度限制）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disabling governance or quitting SpaceGuard instantly restores every icon"
+            "value": "Disabling governance or quitting SpaceGuard immediately removes placeholder dividers so SpaceGuard stops hiding icons (visible count remains subject to notch width)"
           }
         }
       }
@@ -6358,13 +6374,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "临时全部显露（含彻底隐藏）"
+            "value": "展开全部分隔线（含彻底隐藏区）"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Temporarily Reveal All"
+            "value": "Expand All Dividers (Incl. Always Hidden)"
           }
         }
       }

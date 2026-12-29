@@ -227,11 +227,20 @@ struct MenuBarItemScanner: Sendable {
 
             let isPushedOffLeftEdge = record.frame.maxX <= menuBarBounds.minX + 1
             if isPushedOffLeftEdge {
-                // 被治理分隔符推到主屏左边界之外的图标，WindowServer 会标为 isOnScreen == false；
-                // 仅在开启治理且确实位于折叠分隔符左侧时保留。
+                // 关键多屏区分：
+                // 1. 若窗口仍真实可见（isOnScreen == true），它必然位于主屏左侧的另一块同高实体副屏上，必须剔除！
+                // 2. 若窗口落在已枚举的副屏菜单栏带内且可见，同样必须剔除！
+                guard !record.isOnScreen else { return false }
+                guard !safeLayout.intersectsOtherScreenMenuBar(record.frame) else { return false }
+
+                // 仅在开启治理且所有已启用分隔符均完整有效、且窗口严格位于折叠分隔符左侧之外时，才视为被推离的隐藏图标。
                 guard isGovernanceEnabled,
-                      let hiddenMaxX = separatorFrames.hiddenSeparatorFrame?.maxX,
-                      record.frame.midX < hiddenMaxX - 1 else {
+                      separatorFrames.isCompleteAndValid(
+                          isAlwaysHiddenEnabled: isAlwaysHiddenEnabled,
+                          primaryMenuBarBounds: menuBarBounds
+                      ),
+                      let hiddenFrame = separatorFrames.hiddenSeparatorFrame,
+                      record.frame.midX < hiddenFrame.minX + 1 else {
                     return false
                 }
                 return true
@@ -278,7 +287,8 @@ struct MenuBarItemScanner: Sendable {
                     isGovernanceEnabled: isGovernanceEnabled,
                     isAlwaysHiddenEnabled: isAlwaysHiddenEnabled,
                     isSystemFixed: isSystemFixed,
-                    isSpaceGuard: isSpaceGuard
+                    isSpaceGuard: isSpaceGuard,
+                    primaryMenuBarBounds: menuBarBounds
                 )
                 let visibility = Self.classifyVisibility(
                     record: record,
@@ -324,14 +334,15 @@ struct MenuBarItemScanner: Sendable {
         }
     }
 
-    /// 根据分隔符实时位置判定「实际分区」；治理关闭或分隔符不可定位/乱序时返回 `nil`（绝不猜测）。
+    /// 根据分隔符实时位置判定「实际分区」；治理关闭、任意已启用分隔符缺失、窗口 ID 冲突或顺序非法时一律返回 `nil`（绝不猜测）。
     static func classifyActualSection(
         for frame: CGRect,
         separatorFrames: MenuBarSeparatorFrames,
         isGovernanceEnabled: Bool,
         isAlwaysHiddenEnabled: Bool,
         isSystemFixed: Bool,
-        isSpaceGuard: Bool
+        isSpaceGuard: Bool,
+        primaryMenuBarBounds: CGRect? = nil
     ) -> MenuBarSection? {
         if isSystemFixed || isSpaceGuard {
             return .visible
@@ -339,21 +350,27 @@ struct MenuBarItemScanner: Sendable {
         guard isGovernanceEnabled else {
             return nil
         }
-        guard separatorFrames.isSeparatorOrderValid,
-              let hiddenMaxX = separatorFrames.hiddenSeparatorFrame?.maxX else {
+        guard separatorFrames.isCompleteAndValid(
+            isAlwaysHiddenEnabled: isAlwaysHiddenEnabled,
+            primaryMenuBarBounds: primaryMenuBarBounds
+        ),
+        let hiddenFrame = separatorFrames.hiddenSeparatorFrame else {
             return nil
         }
 
         let midX = frame.midX
-        let alwaysMaxX = isAlwaysHiddenEnabled ? separatorFrames.alwaysHiddenSeparatorFrame?.maxX : nil
-
-        if let alwaysMaxX, midX < alwaysMaxX - 1 {
+        if isAlwaysHiddenEnabled,
+           let alwaysFrame = separatorFrames.alwaysHiddenSeparatorFrame,
+           midX < alwaysFrame.minX + 1 {
             return .alwaysHidden
         }
-        if midX < hiddenMaxX - 1 {
+        if midX < hiddenFrame.minX + 1 {
             return .hidden
         }
-        return .visible
+        if midX >= hiddenFrame.maxX - 1 {
+            return .visible
+        }
+        return nil
     }
 
     /// 独立判定图标当前的「真实屏幕可见性」。
@@ -362,7 +379,7 @@ struct MenuBarItemScanner: Sendable {
         safeLayout: MenuBarSafeLayout
     ) -> MenuBarItemVisibility {
         if record.frame.maxX <= safeLayout.primaryMenuBarBounds.minX + 1 {
-            return .pushedOffScreen
+            return record.isOnScreen ? .unavailable : .pushedOffScreen
         }
         guard record.isOnScreen else {
             return .unavailable

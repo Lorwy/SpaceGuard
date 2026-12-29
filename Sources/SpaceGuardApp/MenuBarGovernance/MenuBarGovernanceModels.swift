@@ -69,34 +69,49 @@ struct MenuBarSafeLayout: Sendable, Equatable {
     let safeRightArea: CGRect
     /// 当前主屏是否具有刘海（通过 `NSScreen.auxiliaryTopRightArea` 实时判定）。
     let hasNotch: Bool
+    /// 主屏之外其余物理显示器的顶部菜单栏矩形（用于排除同高左/右副屏上的镜像状态栏窗口）。
+    let otherScreenMenuBarBounds: [CGRect]
 
     init(
         primaryMenuBarBounds: CGRect,
         safeRightArea: CGRect? = nil,
-        hasNotch: Bool = false
+        hasNotch: Bool = false,
+        otherScreenMenuBarBounds: [CGRect] = []
     ) {
         self.primaryMenuBarBounds = primaryMenuBarBounds
         self.safeRightArea = safeRightArea ?? primaryMenuBarBounds
         self.hasNotch = hasNotch
+        self.otherScreenMenuBarBounds = otherScreenMenuBarBounds
     }
 
     /// 离线测试默认布局（无刘海 1440×36）。
     static let defaultFallback = MenuBarSafeLayout(
         primaryMenuBarBounds: CGRect(x: 0, y: 0, width: 1440, height: 36),
         safeRightArea: CGRect(x: 420, y: 0, width: 1020, height: 36),
-        hasNotch: false
+        hasNotch: false,
+        otherScreenMenuBarBounds: []
     )
 
-    /// 实时读取当前主屏的菜单栏与 `NSScreen.auxiliaryTopRightArea` 刘海右侧安全区。
+    /// 实时读取当前主屏的菜单栏、`NSScreen.auxiliaryTopRightArea` 刘海右侧安全区及其他副屏菜单栏带。
     @MainActor
     static func currentPrimary() -> MenuBarSafeLayout {
-        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+        let screens = NSScreen.screens
+        let primary = screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
         guard let primary else { return .defaultFallback }
 
         let screenFrame = primary.frame
         let topInset = screenFrame.maxY - primary.visibleFrame.maxY
         let barHeight = max(topInset, NSStatusBar.system.thickness, 24)
         let fullBar = CGRect(x: 0, y: 0, width: screenFrame.width, height: barHeight)
+
+        let otherBars: [CGRect] = screens.compactMap { screen in
+            guard screen !== primary else { return nil }
+            let frame = screen.frame
+            let otherTopInset = frame.maxY - screen.visibleFrame.maxY
+            let otherHeight = max(otherTopInset, NSStatusBar.system.thickness, 24)
+            let quartzY = screenFrame.height - frame.maxY
+            return CGRect(x: frame.minX, y: quartzY, width: frame.width, height: otherHeight)
+        }
 
         if let cocoaAuxRight = primary.auxiliaryTopRightArea, cocoaAuxRight.width > 0 {
             let quartzY = max(0, screenFrame.height - cocoaAuxRight.maxY)
@@ -109,7 +124,8 @@ struct MenuBarSafeLayout: Sendable, Equatable {
             return MenuBarSafeLayout(
                 primaryMenuBarBounds: fullBar,
                 safeRightArea: safeRight,
-                hasNotch: true
+                hasNotch: true,
+                otherScreenMenuBarBounds: otherBars
             )
         }
 
@@ -124,7 +140,8 @@ struct MenuBarSafeLayout: Sendable, Equatable {
         return MenuBarSafeLayout(
             primaryMenuBarBounds: fullBar,
             safeRightArea: safeRight,
-            hasNotch: false
+            hasNotch: false,
+            otherScreenMenuBarBounds: otherBars
         )
     }
 
@@ -137,6 +154,11 @@ struct MenuBarSafeLayout: Sendable, Equatable {
             && point.x <= maxX
             && point.y >= primaryMenuBarBounds.minY
             && point.y <= primaryMenuBarBounds.maxY
+    }
+
+    /// 判断某窗口是否落在其他物理显示器的顶部菜单栏带中。
+    func intersectsOtherScreenMenuBar(_ rect: CGRect) -> Bool {
+        otherScreenMenuBarBounds.contains { $0.intersects(rect) }
     }
 }
 
@@ -325,13 +347,81 @@ struct MenuBarSeparatorFrames: Sendable, Equatable {
         Set([toggleWindowID, hiddenSeparatorWindowID, alwaysHiddenSeparatorWindowID].compactMap { $0 })
     }
 
-    /// 彻底隐藏分隔符是否位于折叠分隔符的正确左侧（或尚未启用彻底隐藏分隔符）。
+    /// 彻底隐藏分隔符是否位于折叠分隔符的正确左侧且互不重叠（或尚未启用彻底隐藏分隔符）。
     var isSeparatorOrderValid: Bool {
-        guard let hidden = hiddenSeparatorFrame,
-              let alwaysHidden = alwaysHiddenSeparatorFrame else {
-            return true
+        if let hidden = hiddenSeparatorFrame, let alwaysHidden = alwaysHiddenSeparatorFrame {
+            guard alwaysHidden.maxX <= hidden.minX + 1 else {
+                return false
+            }
         }
-        return alwaysHidden.maxX <= hidden.maxX + 1
+        if let hidden = hiddenSeparatorFrame, let toggle = toggleFrame {
+            guard hidden.maxX <= toggle.minX + 2 else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 校验所有已启用的治理分隔符均存在、窗口 ID 唯一、归属主屏菜单栏带且顺序不相交。
+    func isCompleteAndValid(
+        isAlwaysHiddenEnabled: Bool,
+        primaryMenuBarBounds: CGRect? = nil
+    ) -> Bool {
+        guard let hiddenID = hiddenSeparatorWindowID,
+              let hiddenFrame = hiddenSeparatorFrame else {
+            return false
+        }
+
+        var ids: [CGWindowID] = [hiddenID]
+        var framesToCheck: [CGRect] = [hiddenFrame]
+
+        if isAlwaysHiddenEnabled {
+            guard let alwaysID = alwaysHiddenSeparatorWindowID,
+                  let alwaysFrame = alwaysHiddenSeparatorFrame else {
+                return false
+            }
+            ids.append(alwaysID)
+            framesToCheck.append(alwaysFrame)
+        }
+
+        if let toggleID = toggleWindowID {
+            ids.append(toggleID)
+        }
+        if let toggleFrame {
+            framesToCheck.append(toggleFrame)
+        }
+
+        // 所有已定位的控制项窗口 ID 必须唯一
+        guard Set(ids).count == ids.count else {
+            return false
+        }
+
+        // 必须满足严格不相交的从左到右顺序
+        guard isSeparatorOrderValid else {
+            return false
+        }
+
+        // 若提供主屏菜单栏边界，核验所有分隔符垂直带归属主屏，且紧凑控制项水平范围不落在他屏
+        if let primaryMenuBarBounds {
+            for frame in framesToCheck {
+                guard abs(frame.minY - primaryMenuBarBounds.minY) <= 4 else {
+                    return false
+                }
+            }
+            if let toggleFrame {
+                guard toggleFrame.minX >= primaryMenuBarBounds.minX - 1,
+                      toggleFrame.maxX <= primaryMenuBarBounds.maxX + 1 else {
+                    return false
+                }
+            }
+            // hiddenSeparator 的右边缘必须贴合主屏（不能漂到副屏）
+            guard hiddenFrame.maxX >= primaryMenuBarBounds.minX - 1,
+                  hiddenFrame.maxX <= primaryMenuBarBounds.maxX + 1 else {
+                return false
+            }
+        }
+
+        return true
     }
 }
 
@@ -421,6 +511,8 @@ enum MenuBarOperationPhase: Sendable, Equatable {
     case idle
     case moving(displayName: String)
     case batchReconciling(completed: Int, total: Int)
+    /// 已请求取消，正在等待驱动释放鼠标与退出（释放完成前仍视为忙碌，禁止并发重入）。
+    case cancelling
 
     var isBusy: Bool {
         self != .idle

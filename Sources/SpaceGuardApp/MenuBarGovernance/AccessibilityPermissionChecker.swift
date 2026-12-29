@@ -58,6 +58,12 @@ final class AccessibilityPermissionChecker {
         isGranted = probe.isTrusted()
     }
 
+    /// 返回线程安全的实时权限检查闭包（供拖拽驱动在实际按下左键前再次核验授权）。
+    func makeThreadSafeTrustCheck() -> @Sendable () -> Bool {
+        let currentProbe = probe
+        return { currentProbe.isTrusted() }
+    }
+
     /// 仅在用户显式点击「请求辅助功能权限」时调用，触发系统授权引导并更新状态。
     func requestAccessPrompt() {
         isGranted = probe.requestPrompt()

@@ -183,16 +183,43 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
     }
 
     func currentSeparatorFrames() -> MenuBarSeparatorFrames {
+        let primaryLayout = MenuBarSafeLayout.currentPrimary()
+        let primaryBounds = primaryLayout.primaryMenuBarBounds
         let primaryHeight = Self.primaryScreenHeight()
+
         let rawToggle = Self.windowMeta(for: toggleItem, primaryScreenHeight: primaryHeight)
         let rawHidden = Self.windowMeta(for: hiddenSeparatorItem, primaryScreenHeight: primaryHeight)
         let rawAlways = Self.windowMeta(for: alwaysHiddenSeparatorItem, primaryScreenHeight: primaryHeight)
 
-        let needsPrimaryAlignment = [rawToggle, rawHidden, rawAlways]
-            .compactMap { $0 }
-            .contains { abs($0.quartzFrame.minY) > 4 }
+        let isHiddenCollapsed = (lastVisualState == .collapsed)
+        let isAlwaysCollapsed = (alwaysHiddenSeparatorItem != nil && lastVisualState != .allRevealed)
 
-        if !needsPrimaryAlignment {
+        func belongsToPrimaryCompact(_ meta: (id: CGWindowID, quartzFrame: CGRect)?) -> Bool {
+            guard let meta else { return true }
+            return abs(meta.quartzFrame.minY - primaryBounds.minY) <= 4
+                && meta.quartzFrame.minX >= primaryBounds.minX - 1
+                && meta.quartzFrame.maxX <= primaryBounds.maxX + 1
+        }
+
+        func belongsToPrimarySpacer(_ meta: (id: CGWindowID, quartzFrame: CGRect)?, expectRightEdgeOnPrimary: Bool) -> Bool {
+            guard let meta else { return true }
+            guard abs(meta.quartzFrame.minY - primaryBounds.minY) <= 4 else { return false }
+            if expectRightEdgeOnPrimary {
+                return meta.quartzFrame.maxX >= primaryBounds.minX - 1
+                    && meta.quartzFrame.maxX <= primaryBounds.maxX + 1
+            }
+            return meta.quartzFrame.maxX <= primaryBounds.maxX + 1
+        }
+
+        let toggleOnPrimary = belongsToPrimaryCompact(rawToggle)
+        let hiddenOnPrimary = isHiddenCollapsed
+            ? belongsToPrimarySpacer(rawHidden, expectRightEdgeOnPrimary: true)
+            : belongsToPrimaryCompact(rawHidden)
+        let alwaysOnPrimary = isAlwaysCollapsed
+            ? belongsToPrimarySpacer(rawAlways, expectRightEdgeOnPrimary: !isHiddenCollapsed)
+            : belongsToPrimaryCompact(rawAlways)
+
+        if toggleOnPrimary && hiddenOnPrimary && alwaysOnPrimary {
             return MenuBarSeparatorFrames(
                 toggleWindowID: rawToggle?.id,
                 toggleFrame: rawToggle?.quartzFrame,
@@ -203,71 +230,91 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
             )
         }
 
-        // 多屏兜底：将主屏自身状态栏窗口按「撑宽分隔符 (>=500pt)」与「紧凑图标 (<500pt)」分类精确匹配，
-        // 避免收起态两个同宽分隔符误匹配；若无法唯一定位则宁可返回 nil 拒绝盲拖。
-        let primaryOwnWindows = Self.primaryScreenOwnStatusWindows()
-        let collapsedSpacers = primaryOwnWindows
-            .filter { $0.quartzFrame.width >= 500 }
+        // 多屏严格主屏定位：只接受落在主屏坐标边界内的自身状态项；
+        // 任何存在候选歧义（同宽多个候选无法唯一判定）的情况宁可返回 nil 拒绝盲拖，绝不 .first 猜测。
+        let primaryOwnWindows = Self.primaryScreenOwnStatusWindows(primaryBounds: primaryBounds)
+        let compactOnPrimary = primaryOwnWindows.filter { candidate in
+            candidate.quartzFrame.width < 500
+                && candidate.isOnScreen
+                && candidate.quartzFrame.minX >= primaryBounds.minX - 1
+                && candidate.quartzFrame.maxX <= primaryBounds.maxX + 1
+        }
+        let spacersOnPrimary = primaryOwnWindows
+            .filter { $0.quartzFrame.width >= 500 && !$0.isOnScreen }
             .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
-        let compactItems = primaryOwnWindows
-            .filter { $0.quartzFrame.width < 500 }
 
         var usedIDs = Set<CGWindowID>()
 
-        let resolvedToggle: (id: CGWindowID, quartzFrame: CGRect)?
-        if let rawToggle, abs(rawToggle.quartzFrame.minY) <= 4 {
-            usedIDs.insert(rawToggle.id)
-            resolvedToggle = rawToggle
-        } else if let rawToggle {
-            let match = compactItems
-                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawToggle.quartzFrame.width) <= 2.0 }
-                .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
-                .first
-            if let match { usedIDs.insert(match.id) }
-            resolvedToggle = match
-        } else {
-            resolvedToggle = nil
+        func resolveUniqueCompact(
+            raw: (id: CGWindowID, quartzFrame: CGRect)?,
+            alreadyOnPrimary: Bool
+        ) -> (id: CGWindowID, quartzFrame: CGRect)? {
+            guard let raw else { return nil }
+            if alreadyOnPrimary {
+                usedIDs.insert(raw.id)
+                return raw
+            }
+            let exactMatches = compactOnPrimary.filter { candidate in
+                !usedIDs.contains(candidate.id)
+                    && abs(candidate.quartzFrame.width - raw.quartzFrame.width) <= 1.5
+            }
+            // 仅当主屏同宽候选唯一时才采信，存在歧义直接返回 nil
+            guard exactMatches.count == 1, let only = exactMatches.first else {
+                return nil
+            }
+            usedIDs.insert(only.id)
+            return (only.id, only.quartzFrame)
         }
 
-        let isHiddenCollapsed = (lastVisualState == .collapsed)
-        let isAlwaysCollapsed = (alwaysHiddenSeparatorItem != nil && lastVisualState != .allRevealed)
+        let resolvedToggle = resolveUniqueCompact(raw: rawToggle, alreadyOnPrimary: toggleOnPrimary)
 
         let resolvedHidden: (id: CGWindowID, quartzFrame: CGRect)?
-        if let rawHidden, abs(rawHidden.quartzFrame.minY) <= 4 {
+        if let rawHidden, hiddenOnPrimary {
             usedIDs.insert(rawHidden.id)
             resolvedHidden = rawHidden
         } else if isHiddenCollapsed {
-            let match = collapsedSpacers.first { !usedIDs.contains($0.id) }
-            if let match { usedIDs.insert(match.id) }
-            resolvedHidden = match
-        } else if let rawHidden {
-            let match = compactItems
-                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawHidden.quartzFrame.width) <= 2.0 }
-                .sorted { $0.quartzFrame.maxX > $1.quartzFrame.maxX }
-                .first
-            if let match { usedIDs.insert(match.id) }
-            resolvedHidden = match
+            // 主屏折叠分隔符的 maxX 必须落在主屏横坐标范围内且紧贴箭头左侧
+            let matches = spacersOnPrimary.filter { candidate in
+                guard !usedIDs.contains(candidate.id) else { return false }
+                let inPrimaryX = candidate.quartzFrame.maxX >= primaryBounds.minX - 1
+                    && candidate.quartzFrame.maxX <= primaryBounds.maxX + 1
+                if let toggle = resolvedToggle {
+                    return inPrimaryX && abs(candidate.quartzFrame.maxX - toggle.quartzFrame.minX) <= 4
+                }
+                return inPrimaryX
+            }
+            if matches.count == 1, let only = matches.first {
+                usedIDs.insert(only.id)
+                resolvedHidden = (only.id, only.quartzFrame)
+            } else {
+                resolvedHidden = nil
+            }
         } else {
-            resolvedHidden = nil
+            resolvedHidden = resolveUniqueCompact(raw: rawHidden, alreadyOnPrimary: false)
         }
 
         let resolvedAlways: (id: CGWindowID, quartzFrame: CGRect)?
-        if let rawAlways, abs(rawAlways.quartzFrame.minY) <= 4 {
+        if alwaysHiddenSeparatorItem == nil {
+            resolvedAlways = nil
+        } else if let rawAlways, alwaysOnPrimary {
             usedIDs.insert(rawAlways.id)
             resolvedAlways = rawAlways
         } else if isAlwaysCollapsed {
-            let match = collapsedSpacers.first { !usedIDs.contains($0.id) }
-            if let match { usedIDs.insert(match.id) }
-            resolvedAlways = match
-        } else if let rawAlways {
-            let match = compactItems
-                .filter { !usedIDs.contains($0.id) && abs($0.quartzFrame.width - rawAlways.quartzFrame.width) <= 2.0 }
-                .sorted { $0.quartzFrame.maxX < $1.quartzFrame.maxX }
-                .first
-            if let match { usedIDs.insert(match.id) }
-            resolvedAlways = match
+            let matches = spacersOnPrimary.filter { candidate in
+                guard !usedIDs.contains(candidate.id) else { return false }
+                if let hidden = resolvedHidden {
+                    return candidate.quartzFrame.maxX <= hidden.quartzFrame.minX + 1
+                }
+                return candidate.quartzFrame.maxX <= primaryBounds.maxX + 1
+            }
+            if matches.count == 1, let only = matches.first {
+                usedIDs.insert(only.id)
+                resolvedAlways = (only.id, only.quartzFrame)
+            } else {
+                resolvedAlways = nil
+            }
         } else {
-            resolvedAlways = nil
+            resolvedAlways = resolveUniqueCompact(raw: rawAlways, alreadyOnPrimary: false)
         }
 
         return MenuBarSeparatorFrames(
@@ -395,13 +442,18 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
         delegate?.statusItemsDidRequestDisableGovernance()
     }
 
-    private static func primaryScreenOwnStatusWindows() -> [(id: CGWindowID, quartzFrame: CGRect)] {
+    private static func primaryScreenOwnStatusWindows(
+        primaryBounds: CGRect
+    ) -> [(id: CGWindowID, quartzFrame: CGRect, isOnScreen: Bool)] {
         guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
+        let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let onScreenIDs = Set(onScreenList.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }.map { CGWindowID($0) })
+
         let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
         let myPID = ProcessInfo.processInfo.processIdentifier
-        var results: [(id: CGWindowID, quartzFrame: CGRect)] = []
+        var results: [(id: CGWindowID, quartzFrame: CGRect, isOnScreen: Bool)] = []
 
         for entry in rawList {
             guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
@@ -414,10 +466,15 @@ final class LiveNSStatusBarDriver: NSObject, MenuBarStatusItemDriver {
             }
             var rect = CGRect.zero
             guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
-            guard abs(rect.minY) <= 4, rect.width >= 1, rect.height >= 1, rect.height <= 64 else {
+            guard abs(rect.minY - primaryBounds.minY) <= 4,
+                  rect.width >= 1,
+                  rect.height >= 1,
+                  rect.height <= max(primaryBounds.height + 16, 64) else {
                 continue
             }
-            results.append((CGWindowID(wid), rect))
+            let windowID = CGWindowID(wid)
+            let flagOn = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            results.append((windowID, rect, flagOn && onScreenIDs.contains(windowID)))
         }
         return results
     }
