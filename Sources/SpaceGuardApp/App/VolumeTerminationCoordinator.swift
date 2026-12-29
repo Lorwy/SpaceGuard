@@ -33,6 +33,7 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
         if !LocalStateStorageLayout.isRunningUnderUnitTests {
             shellState.burstRadar.restoreOnLaunchAndAutoResumeIfNeeded()
             shellState.spaceReclaim.restorePersistedStateIfAvailable()
+            shellState.worktreeMonitor.restorePersistedSummaryAndStartPatrolIfNeeded()
             // 稍作延迟让 SwiftUI MenuBarExtra 哨兵先挂载，保证治理箭头紧挨着哨兵左侧出现
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(180))
@@ -65,6 +66,7 @@ final class VolumeTerminationDelegate: NSObject, NSApplicationDelegate {
         shellState.menuBarGovernance.prepareForTermination()
         shellState.burstRadar.prepareForApplicationTermination()
         shellState.spaceReclaim.flushPersistenceForTermination()
+        shellState.worktreeMonitor.prepareForApplicationTermination()
         return .terminateNow
     }
 

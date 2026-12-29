@@ -17,6 +17,8 @@ struct BurstRadarView: View {
     let localization: LocalizationController
     let onOpenSettings: () -> Void
     var onPresentFDAGuide: (() -> Void)? = nil
+    var worktreeMonitor: WorktreeMonitorController? = nil
+    var onOpenWorktrees: (() -> Void)? = nil
 
     @State private var selectedSection: ListSection = .growth
     @State private var openPanel: NSOpenPanel?
@@ -41,6 +43,9 @@ struct BurstRadarView: View {
                             .foregroundStyle(SpaceGuardTheme.warmAmber)
                     }
                 }
+            }
+            if let worktreeMonitor, worktreeMonitor.shouldShowGuardianReminder(), let summary = worktreeMonitor.guardianSummary {
+                worktreeGuardianBanner(monitor: worktreeMonitor, summary: summary)
             }
             statusOverviewCard
             if !session.hotDirectories.isEmpty, session.isRunning {
@@ -429,6 +434,9 @@ struct BurstRadarView: View {
                                     .truncationMode(.middle)
                                     .help(item.displayPath)
                                 depthTag(item.depth)
+                                if worktreeMonitor?.isPathInsideKnownWorktree(item.displayPath) == true {
+                                    worktreeTagButton
+                                }
                                 if item.isBurstAlert {
                                     FreshPillBadge(title: localization.text("radar.badge.burst"), color: SpaceGuardTheme.alertCoral)
                                 }
@@ -490,6 +498,9 @@ struct BurstRadarView: View {
                                 .truncationMode(.middle)
                                 .help(record.displayPath)
                             depthTag(record.depth)
+                            if worktreeMonitor?.isPathInsideKnownWorktree(record.displayPath) == true {
+                                worktreeTagButton
+                            }
                         }
                         Text(record.detectedAt.formatted(date: .abbreviated, time: .standard))
                             .font(.caption2.monospacedDigit())
@@ -542,6 +553,46 @@ struct BurstRadarView: View {
                 title: localization.text("radar.empty.no_usage_title"),
                 subtitle: localization.text("radar.empty.no_usage_subtitle", "\(session.preferences.maxDepth)")
             )
+        }
+    }
+
+    private var worktreeTagButton: some View {
+        Button {
+            onOpenWorktrees?()
+        } label: {
+            FreshPillBadge(title: "Worktree", color: SpaceGuardTheme.brandTeal)
+        }
+        .buttonStyle(.plain)
+        .help(localization.text("worktree.radar.tag_help"))
+    }
+
+    private func worktreeGuardianBanner(
+        monitor: WorktreeMonitorController,
+        summary: WorktreeGuardianSummary
+    ) -> some View {
+        FreshCard(padding: 10, cornerRadius: 11, tint: SpaceGuardTheme.brandTeal) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .foregroundStyle(SpaceGuardTheme.brandTeal)
+                Text(
+                    localization.text(
+                        "worktree.guardian.radar_banner",
+                        "\(summary.recommendedCount)",
+                        ByteFormatters.formatBytes(summary.recommendedBytes)
+                    )
+                )
+                .font(.caption)
+                Spacer()
+                Button(localization.text("worktree.guardian.action_review")) {
+                    onOpenWorktrees?()
+                }
+                .buttonStyle(.fresh(.subtle(SpaceGuardTheme.brandTeal), size: .mini))
+
+                Button(localization.text("worktree.guardian.action_snooze")) {
+                    monitor.snoozeReminders(days: 7)
+                }
+                .buttonStyle(.fresh(.subtle(), size: .mini))
+            }
         }
     }
 

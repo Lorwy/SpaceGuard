@@ -76,7 +76,15 @@ package struct LocalInstalledAppCatalog: Sendable {
         package let apps: [Entry]
         package let skippedCount: Int
         package let skippedReferences: Set<SkippedReference>
-        package var hasUnverifiedSkips: Bool { skippedCount != skippedReferences.count }
+        /// 无法验证身份的跳过项数（扣除已核实的系统入口/Finder 替身引用）。
+        package var unverifiedSkippedCount: Int { max(0, skippedCount - skippedReferences.count) }
+        package var hasUnverifiedSkips: Bool { unverifiedSkippedCount > 0 }
+        /// 无法核验身份的具体 `.app` 物理身份与状态证据集合（不含已核实的 `skippedReferences`，用于执行前核对新增或同路径变更）。
+        package let unverifiedSkippedEvidence: Set<UnverifiedAppEvidence>
+        /// 无法核验身份的具体 `.app` 路径集合（由 `unverifiedSkippedEvidence` 派生）。
+        package var unverifiedSkippedPaths: Set<String> { Set(unverifiedSkippedEvidence.map(\.path)) }
+        /// 非目录 `.app` 替身文件的应用名（不含 `.app` 后缀），供残留扫描器与清理复核器保守保护同名应用数据。
+        package let skippedAliasNames: Set<String>
         package let rootIssues: [RootIssue]
         package let scannedRoots: [String]
         package let wasTruncated: Bool
@@ -85,6 +93,8 @@ package struct LocalInstalledAppCatalog: Sendable {
             apps: [Entry],
             skippedCount: Int,
             skippedReferences: Set<SkippedReference> = [],
+            unverifiedSkippedEvidence: Set<UnverifiedAppEvidence> = [],
+            skippedAliasNames: Set<String> = [],
             rootIssues: [RootIssue],
             scannedRoots: [String],
             wasTruncated: Bool
@@ -92,6 +102,8 @@ package struct LocalInstalledAppCatalog: Sendable {
             self.apps = apps
             self.skippedCount = skippedCount
             self.skippedReferences = skippedReferences
+            self.unverifiedSkippedEvidence = unverifiedSkippedEvidence
+            self.skippedAliasNames = skippedAliasNames
             self.rootIssues = rootIssues
             self.scannedRoots = scannedRoots
             self.wasTruncated = wasTruncated
@@ -341,6 +353,8 @@ package struct LocalInstalledAppCatalog: Sendable {
         var seenRootIdentities = Set<FileIdentity>()
         var skippedCount = 0
         var skippedReferences = Set<SkippedReference>()
+        var unverifiedSkippedEvidence = Set<UnverifiedAppEvidence>()
+        var skippedAliasNames = Set<String>()
         var rootIssues: [RootIssue] = []
         var scannedRoots: [String] = []
         var wasTruncated = false
@@ -422,7 +436,9 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 seenPaths: &seenPaths,
                                 entries: &entries,
                                 skippedCount: &skippedCount,
-                                skippedReferences: &skippedReferences
+                                skippedReferences: &skippedReferences,
+                                unverifiedSkippedEvidence: &unverifiedSkippedEvidence,
+                                skippedAliasNames: &skippedAliasNames
                             )
                         }
                         continue
@@ -480,7 +496,9 @@ package struct LocalInstalledAppCatalog: Sendable {
                                 seenPaths: &seenPaths,
                                 entries: &entries,
                                 skippedCount: &skippedCount,
-                                skippedReferences: &skippedReferences
+                                skippedReferences: &skippedReferences,
+                                unverifiedSkippedEvidence: &unverifiedSkippedEvidence,
+                                skippedAliasNames: &skippedAliasNames
                             )
                         }
                     }
@@ -503,6 +521,8 @@ package struct LocalInstalledAppCatalog: Sendable {
                 apps: entries,
                 skippedCount: skippedCount,
                 skippedReferences: skippedReferences,
+                unverifiedSkippedEvidence: unverifiedSkippedEvidence,
+                skippedAliasNames: skippedAliasNames,
                 rootIssues: rootIssues,
                 scannedRoots: scannedRoots,
                 wasTruncated: wasTruncated
@@ -604,32 +624,81 @@ package struct LocalInstalledAppCatalog: Sendable {
         seenPaths: inout Set<Data>,
         entries: inout [Entry],
         skippedCount: inout Int,
-        skippedReferences: inout Set<SkippedReference>
+        skippedReferences: inout Set<SkippedReference>,
+        unverifiedSkippedEvidence: inout Set<UnverifiedAppEvidence>,
+        skippedAliasNames: inout Set<String>
     ) {
+        let appPath = parentPath + "/" + name
         var initial = stat()
         guard fstatat(parentFD, name, &initial, AT_SYMLINK_NOFOLLOW) == 0 else {
+            let err = errno
             skippedCount += 1
+            unverifiedSkippedEvidence.insert(
+                UnverifiedAppEvidence(path: appPath, reason: .statFailed(errnoCode: err))
+            )
             return
         }
         guard let entryIdentity = Self.directDirectoryIdentity(initial) else {
+            let stem = String(name.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stem.isEmpty {
+                skippedAliasNames.insert(stem)
+            }
             skippedCount += 1
             if parentPath == rootPath,
                let reference = Self.verifiedReference(parentFD: parentFD, parent: parentIdentity,
                                                       root: rootPath, name: name, initial: initial) {
                 skippedReferences.insert(reference)
+            } else {
+                unverifiedSkippedEvidence.insert(
+                    Self.captureUnverifiedEvidence(
+                        parentFD: parentFD,
+                        name: name,
+                        appPath: appPath,
+                        initial: initial,
+                        reason: .nonDirectoryOrDataless
+                    )
+                )
             }
             return
         }
 
-        let appPath = parentPath + "/" + name
         let pathKey = Data(appPath.utf8)
         guard !seenPaths.contains(pathKey) else {
             return
         }
 
         let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
-        guard let observed = try? PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL) else {
+        let observed: SelectedLocalAppObservation
+        do {
+            observed = try PosixScopedSignalRoot.observeSelectedLocalApp(at: appURL)
+        } catch let error as SpaceGuardError {
+            // /System/Library/CoreServices 下由 SIP（SF_RESTRICTED）保护、root 拥有且本身不含 Contents/Info.plist
+            // 的系统辅助进程目录（例如 macOS 15+ 的 liquiddetectiond.app）不是第三方应用，不计为未核验跳过。
+            if Self.isIgnorableSystemHelperBundle(rootPath: rootPath, initial: initial, error: error) {
+                return
+            }
             skippedCount += 1
+            unverifiedSkippedEvidence.insert(
+                Self.captureUnverifiedEvidence(
+                    parentFD: parentFD,
+                    name: name,
+                    appPath: appPath,
+                    initial: initial,
+                    reason: Self.unverifiedReason(for: error)
+                )
+            )
+            return
+        } catch {
+            skippedCount += 1
+            unverifiedSkippedEvidence.insert(
+                Self.captureUnverifiedEvidence(
+                    parentFD: parentFD,
+                    name: name,
+                    appPath: appPath,
+                    initial: initial,
+                    reason: .bundleUnknownError
+                )
+            )
             return
         }
         // 核对 fstatat 观察到的目录身份与句柄绑定读取结果完全一致，防替换竞态。
@@ -637,6 +706,9 @@ package struct LocalInstalledAppCatalog: Sendable {
               observed.installation.volumeID == entryIdentity.volumeID,
               observed.installation.fileID == entryIdentity.fileID else {
             skippedCount += 1
+            unverifiedSkippedEvidence.insert(
+                UnverifiedAppEvidence(path: appPath, reason: .identityMismatch)
+            )
             return
         }
 
@@ -649,6 +721,230 @@ package struct LocalInstalledAppCatalog: Sendable {
                 installation: observed.installation
             )
         )
+    }
+
+    private static func statStamp(from info: stat) -> UnverifiedAppEvidence.StatStamp? {
+        guard info.st_dev != 0, info.st_ino != 0 else { return nil }
+        return UnverifiedAppEvidence.StatStamp(
+            identity: FileIdentity(
+                volumeID: UInt64(UInt32(bitPattern: info.st_dev)),
+                fileID: UInt64(info.st_ino)
+            ),
+            mode: UInt16(info.st_mode),
+            flags: info.st_flags,
+            size: info.st_size,
+            ctimeSeconds: info.st_ctimespec.tv_sec,
+            ctimeNanoseconds: info.st_ctimespec.tv_nsec,
+            mtimeSeconds: info.st_mtimespec.tv_sec,
+            mtimeNanoseconds: info.st_mtimespec.tv_nsec
+        )
+    }
+
+    private static func unverifiedReason(for error: SpaceGuardError) -> UnverifiedAppEvidence.Reason {
+        switch error {
+        case .permissionDenied:
+            return .bundlePermissionDenied
+        case .invalidPath:
+            return .bundleInvalidStructure
+        case let .systemCallFailed(operation, _, errnoCode):
+            return .bundleSystemError(operation: operation, errnoCode: errnoCode)
+        default:
+            return .bundleUnknownError
+        }
+    }
+
+    /// 采集未核验 `.app` 的有界物理身份与子入口变更戳（严格 `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`，不实体化云文件、不递归）：
+    /// - 覆盖标准 `Contents/Info.plist` 与 iOS/iPadOS `Wrapper/<Unique>.app/Info.plist` 两类身份元数据节点；
+    /// - 复用 `PosixScopedSignalRoot.inspectWrapperDirectory` 的有界唯一内包枚举；
+    /// - 若关键目录不可读、`Wrapper` 出现多内包歧义或截断等导致关键节点无法完整取证，则标记 `hasIncompleteEvidence = true`。
+    private static func captureUnverifiedEvidence(
+        parentFD: Int32,
+        name: String,
+        appPath: String,
+        initial: stat,
+        reason: UnverifiedAppEvidence.Reason
+    ) -> UnverifiedAppEvidence {
+        guard let entryStamp = Self.statStamp(from: initial) else {
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+        }
+        var contentsStamp: UnverifiedAppEvidence.StatStamp?
+        var infoPlistStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperInnerAppName: String?
+        var wrapperInnerAppStamp: UnverifiedAppEvidence.StatStamp?
+        var wrapperInfoPlistStamp: UnverifiedAppEvidence.StatStamp?
+        var hasIncompleteEvidence = false
+
+        if let dirIdentity = Self.directDirectoryIdentity(initial) {
+            let appFD = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if appFD >= 0 {
+                defer { _ = Darwin.close(appFD) }
+                var openedStat = stat()
+                guard Darwin.fstat(appFD, &openedStat) == 0,
+                      Self.directDirectoryIdentity(openedStat) == dirIdentity,
+                      Self.statStamp(from: openedStat) == entryStamp else {
+                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                }
+
+                // 1. 标准 macOS 包：`Contents` 与 `Contents/Info.plist`
+                var childStat = stat()
+                if fstatat(appFD, "Contents", &childStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                    contentsStamp = Self.statStamp(from: childStat)
+                    if contentsStamp == nil {
+                        hasIncompleteEvidence = true
+                    }
+                    if let contentsIdentity = Self.directDirectoryIdentity(childStat) {
+                        let contentsFD = Darwin.openat(appFD, "Contents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        if contentsFD >= 0 {
+                            defer { _ = Darwin.close(contentsFD) }
+                            var verifiedContents = stat()
+                            guard Darwin.fstat(contentsFD, &verifiedContents) == 0,
+                                  Self.directDirectoryIdentity(verifiedContents) == contentsIdentity else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                            var plistStat = stat()
+                            if fstatat(contentsFD, "Info.plist", &plistStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                infoPlistStamp = Self.statStamp(from: plistStat)
+                                if infoPlistStamp == nil { hasIncompleteEvidence = true }
+                            } else if errno != ENOENT {
+                                hasIncompleteEvidence = true
+                            }
+                            var postContents = stat()
+                            guard fstatat(appFD, "Contents", &postContents, AT_SYMLINK_NOFOLLOW) == 0,
+                                  Self.statStamp(from: postContents) == contentsStamp else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                        } else if errno == EACCES || errno == EPERM {
+                            hasIncompleteEvidence = true
+                        } else {
+                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                        }
+                    }
+                } else if errno != ENOENT {
+                    hasIncompleteEvidence = true
+                }
+
+                // 2. iOS/iPadOS Wrapper 包：`Wrapper`、`Wrapper/<Unique>.app` 与其 `Info.plist`
+                var rawWrapperStat = stat()
+                if fstatat(appFD, "Wrapper", &rawWrapperStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                    wrapperStamp = Self.statStamp(from: rawWrapperStat)
+                    if wrapperStamp == nil {
+                        hasIncompleteEvidence = true
+                    }
+                    if let wrapperIdentity = Self.directDirectoryIdentity(rawWrapperStat) {
+                        let wrapperFD = Darwin.openat(appFD, "Wrapper", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        if wrapperFD >= 0 {
+                            defer { _ = Darwin.close(wrapperFD) }
+                            var verifiedWrapper = stat()
+                            guard Darwin.fstat(wrapperFD, &verifiedWrapper) == 0,
+                                  Self.directDirectoryIdentity(verifiedWrapper) == wrapperIdentity else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                            switch PosixScopedSignalRoot.inspectWrapperDirectory(fd: wrapperFD) {
+                            case .empty:
+                                break
+                            case let .unique(innerName):
+                                wrapperInnerAppName = innerName
+                                var innerStat = stat()
+                                if fstatat(wrapperFD, innerName, &innerStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                    wrapperInnerAppStamp = Self.statStamp(from: innerStat)
+                                    if wrapperInnerAppStamp == nil { hasIncompleteEvidence = true }
+                                    if let innerIdentity = Self.directDirectoryIdentity(innerStat) {
+                                        let innerFD = Darwin.openat(wrapperFD, innerName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                                        if innerFD >= 0 {
+                                            defer { _ = Darwin.close(innerFD) }
+                                            var verifiedInner = stat()
+                                            guard Darwin.fstat(innerFD, &verifiedInner) == 0,
+                                                  Self.directDirectoryIdentity(verifiedInner) == innerIdentity else {
+                                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                            }
+                                            var wrapperPlistStat = stat()
+                                            if fstatat(innerFD, "Info.plist", &wrapperPlistStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                                                wrapperInfoPlistStamp = Self.statStamp(from: wrapperPlistStat)
+                                                if wrapperInfoPlistStamp == nil { hasIncompleteEvidence = true }
+                                            } else if errno != ENOENT {
+                                                hasIncompleteEvidence = true
+                                            }
+                                            var postInner = stat()
+                                            guard fstatat(wrapperFD, innerName, &postInner, AT_SYMLINK_NOFOLLOW) == 0,
+                                                  Self.statStamp(from: postInner) == wrapperInnerAppStamp else {
+                                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                            }
+                                        } else if errno == EACCES || errno == EPERM {
+                                            hasIncompleteEvidence = true
+                                        } else {
+                                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                        }
+                                    }
+                                } else if errno == EACCES || errno == EPERM {
+                                    hasIncompleteEvidence = true
+                                } else {
+                                    return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                                }
+                            case .ambiguous, .truncated, .systemError:
+                                // 多内包歧义、超限截断或读取失败导致无法采集全部内包元数据节点，不得宣称证据完整
+                                hasIncompleteEvidence = true
+                            }
+                            var postWrapper = stat()
+                            guard fstatat(appFD, "Wrapper", &postWrapper, AT_SYMLINK_NOFOLLOW) == 0,
+                                  Self.statStamp(from: postWrapper) == wrapperStamp else {
+                                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                            }
+                        } else if errno == EACCES || errno == EPERM {
+                            hasIncompleteEvidence = true
+                        } else {
+                            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+                        }
+                    }
+                } else if errno != ENOENT {
+                    hasIncompleteEvidence = true
+                }
+            } else if errno == EACCES || errno == EPERM {
+                // 应用包根目录本身不可读，内部 Contents/Wrapper 身份节点无法取证
+                hasIncompleteEvidence = true
+            } else {
+                return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+            }
+        }
+
+        // 复核入口在采集期间未被并发替换或改写。
+        var finalStat = stat()
+        guard fstatat(parentFD, name, &finalStat, AT_SYMLINK_NOFOLLOW) == 0,
+              Self.statStamp(from: finalStat) == entryStamp else {
+            return UnverifiedAppEvidence(path: appPath, reason: .identityMismatch, hasIncompleteEvidence: true)
+        }
+
+        return UnverifiedAppEvidence(
+            path: appPath,
+            reason: reason,
+            entryStamp: entryStamp,
+            contentsStamp: contentsStamp,
+            infoPlistStamp: infoPlistStamp,
+            wrapperStamp: wrapperStamp,
+            wrapperInnerAppName: wrapperInnerAppName,
+            wrapperInnerAppStamp: wrapperInnerAppStamp,
+            wrapperInfoPlistStamp: wrapperInfoPlistStamp,
+            hasIncompleteEvidence: hasIncompleteEvidence
+        )
+    }
+
+    /// 判断是否为 `/System/Library/CoreServices` 下受 SIP 保护且不含 `Contents/Info.plist` 的系统内置辅助目录（如 `liquiddetectiond.app`）。
+    private static func isIgnorableSystemHelperBundle(
+        rootPath: String,
+        initial: stat,
+        error: SpaceGuardError
+    ) -> Bool {
+        guard rootPath == "/System/Library/CoreServices",
+              initial.st_uid == 0,
+              (initial.st_flags & UInt32(SF_RESTRICTED)) != 0 else {
+            return false
+        }
+        if case let .systemCallFailed(operation, _, errnoCode) = error,
+           errnoCode == ENOENT,
+           (operation == "openat(Contents)" || operation == "openat(Info.plist)") {
+            return true
+        }
+        return false
     }
 
     private static func directDirectoryIdentity(_ info: stat) -> FileIdentity? {

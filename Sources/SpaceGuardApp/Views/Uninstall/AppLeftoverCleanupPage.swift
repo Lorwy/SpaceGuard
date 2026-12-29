@@ -33,29 +33,92 @@ struct LeftoverRemovalReport: Sendable, Equatable {
     }
 }
 
-/// 清理残留前对本机已安装应用与运行中进程的实时核验快照（完整保留应用目录覆盖完整性，绝不把受限未知状态当作未安装）。
+/// 清理残留前对本机已安装应用与运行中进程的实时核验快照：
+/// - 区分「根目录级不可读/截断（`hasIncompleteCoverage` 硬阻断）」与「个别未核验应用包身份证据（`unverifiedSkippedEvidence`）」；
+/// - 完整携带已安装/运行应用 Bundle ID、应用名及替身名（`activeAppNames`），供逐目标复核拦截新增或同路径变更的未知应用包及同名替身。
 struct LiveAppPresenceSnapshot: Sendable, Equatable {
     let activeBundleIDs: Set<String>
+    let activeAppNames: Set<String>
+    let unverifiedSkippedEvidence: Set<UnverifiedAppEvidence>
     let hasIncompleteCoverage: Bool
     let coverageIssues: [String]
 
     init(
         activeBundleIDs: Set<String>,
+        activeAppNames: Set<String> = [],
+        unverifiedSkippedEvidence: Set<UnverifiedAppEvidence> = [],
         hasIncompleteCoverage: Bool = false,
         coverageIssues: [String] = []
     ) {
         self.activeBundleIDs = Set(activeBundleIDs.map { $0.lowercased() })
+        self.activeAppNames = Set(activeAppNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { $0.count >= 2 })
+        self.unverifiedSkippedEvidence = unverifiedSkippedEvidence
         self.hasIncompleteCoverage = hasIncompleteCoverage
         self.coverageIssues = coverageIssues
     }
 }
 
-/// 残留清理执行器（逐目标复核最新安装/运行应用覆盖完整性 + `lstat` TOCTOU + `HardcodedDenylist` + 移入系统废纸篓，不提供应用内撤销）。
+/// 残留清理执行器（逐目标复核最新安装/运行应用、同名替身与新增未核验包 + `lstat` TOCTOU + `HardcodedDenylist` + 移入系统废纸篓）。
 struct LocalLeftoverCleaner: Sendable {
     let denylist: HardcodedDenylist
     let trashMover: any AppTrashMoving
-    /// 执行前逐目标实时核验当前已安装与运行中应用状态（含目录覆盖完整性，覆盖受限时必须阻断而不能误判为未安装）。
+    /// 执行前逐目标实时核验当前已安装与运行中应用状态（含目录覆盖完整性、替身名称与未核验应用包路径）。
     let liveAppPresenceProvider: @Sendable () -> LiveAppPresenceSnapshot
+
+    /// 按指定应用根目录与当前运行进程构造实时存在性快照：
+    /// - 根目录不可读、截断或零有效根标记 `hasIncompleteCoverage = true` 硬阻断；
+    /// - 同时带回 `activeAppNames`（含应用名与非目录 `.app` 替身名）与 `unverifiedSkippedPaths`，
+    ///   使清理器能在不锁死已核对旧替身的前提下，精准拦截扫描后新出现的同名替身或未知 `.app`。
+    static func defaultLiveAppPresence(
+        roots: [URL] = LocalInstalledAppCatalog.defaultApplicationRoots()
+    ) -> LiveAppPresenceSnapshot {
+        let snapshot = LocalInstalledAppCatalog(roots: roots).scan()
+        var active = Set<String>()
+        var activeNames = Set<String>()
+        for app in snapshot.apps {
+            if !app.info.bundleID.isEmpty {
+                active.insert(app.info.bundleID.lowercased())
+            }
+            let appName = app.info.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if appName.count >= 2 { activeNames.insert(appName) }
+            let stem = URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent.lowercased()
+            if stem.count >= 2 { activeNames.insert(stem) }
+        }
+        for aliasName in snapshot.skippedAliasNames {
+            let trimmed = aliasName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed.count >= 2 { activeNames.insert(trimmed) }
+        }
+        for unverifiedPath in snapshot.unverifiedSkippedPaths {
+            let stem = URL(fileURLWithPath: unverifiedPath).deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if stem.count >= 2 { activeNames.insert(stem) }
+        }
+        for running in NSWorkspace.shared.runningApplications {
+            if let bid = running.bundleIdentifier, !bid.isEmpty {
+                active.insert(bid.lowercased())
+            }
+            if let localized = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               localized.count >= 2 {
+                activeNames.insert(localized)
+            }
+        }
+        var issues: [String] = snapshot.rootIssues.map { issue in
+            "\(issue.rootPath) (\(issue.reason))"
+        }
+        if snapshot.wasTruncated {
+            issues.append("application-catalog-truncated")
+        }
+        if snapshot.scannedRoots.isEmpty {
+            issues.append("no-scanned-app-roots")
+        }
+        return LiveAppPresenceSnapshot(
+            activeBundleIDs: active,
+            activeAppNames: activeNames,
+            unverifiedSkippedEvidence: snapshot.unverifiedSkippedEvidence,
+            hasIncompleteCoverage: !issues.isEmpty,
+            coverageIssues: issues
+        )
+    }
 
     init(
         denylist: HardcodedDenylist = HardcodedDenylist(),
@@ -65,43 +128,20 @@ struct LocalLeftoverCleaner: Sendable {
         self.denylist = denylist
         self.trashMover = trashMover
         self.liveAppPresenceProvider = liveAppPresenceProvider ?? {
-            let snapshot = LocalInstalledAppCatalog().scan()
-            var active = Set<String>()
-            for app in snapshot.apps where !app.info.bundleID.isEmpty {
-                active.insert(app.info.bundleID.lowercased())
-            }
-            for running in NSWorkspace.shared.runningApplications {
-                if let bid = running.bundleIdentifier, !bid.isEmpty {
-                    active.insert(bid.lowercased())
-                }
-            }
-            var issues: [String] = snapshot.rootIssues.map { issue in
-                "\(issue.rootPath) (\(issue.reason))"
-            }
-            if snapshot.wasTruncated {
-                issues.append("application-catalog-truncated")
-            }
-            if snapshot.hasUnverifiedSkips {
-                issues.append("application-catalog-unverified-skips")
-            }
-            if snapshot.scannedRoots.isEmpty {
-                issues.append("no-scanned-app-roots")
-            }
-            return LiveAppPresenceSnapshot(
-                activeBundleIDs: active,
-                hasIncompleteCoverage: !issues.isEmpty,
-                coverageIssues: issues
-            )
+            Self.defaultLiveAppPresence()
         }
     }
 
-    func remove(items: [LocalLeftoverItem]) -> LeftoverRemovalReport {
+    func remove(
+        items: [LocalLeftoverItem],
+        acknowledgedUnverifiedEvidence: Set<UnverifiedAppEvidence> = []
+    ) -> LeftoverRemovalReport {
         var outcomes: [LeftoverRemovalOutcome] = []
         outcomes.reserveCapacity(items.count)
 
         for item in items {
             if Task.isCancelled { break }
-            // 逐目标实时复核已安装/运行应用状态与目录覆盖完整性，拦截批处理途中复活或启动的应用及覆盖未知风险
+            // 逐目标实时复核：根目录完整性 + 未核验应用包物理身份/状态变化 + 复活/运行应用及同名替身
             let presence = liveAppPresenceProvider()
             if presence.hasIncompleteCoverage {
                 outcomes.append(LeftoverRemovalOutcome(
@@ -118,15 +158,27 @@ struct LocalLeftoverCleaner: Sendable {
                 continue
             }
 
-            let loweredGroup = item.groupKey.lowercased()
-            let loweredName = item.displayName.lowercased()
-            let isNowActive = presence.activeBundleIDs.contains { bid in
-                loweredGroup == bid
-                    || loweredGroup.hasPrefix(bid + ".")
-                    || loweredName == bid
-                    || loweredName.hasPrefix(bid + ".")
+            // 仅当未核验项具备可核实身份证据且与扫描期已确认证据完全一致时才允许放行无关孤儿；
+            // 证据不可取得、新增路径或同路径覆盖安装/更新导致身份或失败原因变更时一律暂停并要求重新扫描。
+            let unacknowledgedEvidence = presence.unverifiedSkippedEvidence.filter { evidence in
+                !evidence.hasVerifiableIdentity || !acknowledgedUnverifiedEvidence.contains(evidence)
             }
-            if isNowActive {
+            if !unacknowledgedEvidence.isEmpty {
+                outcomes.append(LeftoverRemovalOutcome(
+                    id: item.id,
+                    path: item.path,
+                    displayName: item.displayName,
+                    bytes: item.allocatedBytes,
+                    succeeded: false,
+                    message: LocalizedMessage(
+                        key: "leftovers.error.new_unverified_app",
+                        fallback: "扫描后应用安装目录出现新增或已变更的未核验应用包，已暂停清理，请重新扫描确认"
+                    )
+                ))
+                continue
+            }
+
+            if Self.matchesActiveAppOrAlias(item: item, presence: presence) {
                 outcomes.append(LeftoverRemovalOutcome(
                     id: item.id,
                     path: item.path,
@@ -135,7 +187,7 @@ struct LocalLeftoverCleaner: Sendable {
                     succeeded: false,
                     message: LocalizedMessage(
                         key: "leftovers.error.app_now_active",
-                        fallback: "检测到对应应用已重新安装或正在运行，已跳过清理"
+                        fallback: "检测到对应应用已重新安装、存在同名替身或正在运行，已跳过清理"
                     )
                 ))
                 continue
@@ -174,6 +226,45 @@ struct LocalLeftoverCleaner: Sendable {
             }
         }
         return LeftoverRemovalReport(results: outcomes, finishedAt: Date())
+    }
+
+    private static func matchesActiveAppOrAlias(
+        item: LocalLeftoverItem,
+        presence: LiveAppPresenceSnapshot
+    ) -> Bool {
+        let loweredGroup = item.groupKey.lowercased()
+        let loweredName = item.displayName.lowercased()
+        if presence.activeBundleIDs.contains(where: { bid in
+            loweredGroup == bid
+                || loweredGroup.hasPrefix(bid + ".")
+                || loweredName == bid
+                || loweredName.hasPrefix(bid + ".")
+        }) {
+            return true
+        }
+        guard !presence.activeAppNames.isEmpty else { return false }
+        let strippedName = loweredName.hasPrefix(".") ? String(loweredName.dropFirst()) : loweredName
+        let groupTail = loweredGroup.split(separator: ".").last.map(String.init) ?? loweredGroup
+        let candidates = Set([
+            loweredGroup,
+            loweredName,
+            strippedName,
+            item.groupDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            groupTail
+        ].filter { $0.count >= 2 })
+        if !candidates.isDisjoint(with: presence.activeAppNames) {
+            return true
+        }
+        let compactActive = Set(presence.activeAppNames.map(compactToken).filter { $0.count >= 3 })
+        guard !compactActive.isEmpty else { return false }
+        return candidates.contains { candidate in
+            let compact = compactToken(candidate)
+            return compact.count >= 3 && compactActive.contains(compact)
+        }
+    }
+
+    private static func compactToken(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }).lowercased()
     }
 }
 
@@ -419,10 +510,11 @@ final class AppLeftoverCleanupController {
         isCalculatingSizes = false
         phase = .cleaning
         let cleaner = self.cleaner
+        let acknowledgedUnverified = scanResult?.unverifiedAppEvidence ?? []
 
         scanTask = Task { [weak self] in
             let worker = Task.detached(priority: .userInitiated) {
-                cleaner.remove(items: itemsToClean)
+                cleaner.remove(items: itemsToClean, acknowledgedUnverifiedEvidence: acknowledgedUnverified)
             }
             let result = await withTaskCancellationHandler {
                 await worker.value
@@ -449,6 +541,10 @@ final class AppLeftoverCleanupController {
                     groups: updatedGroups,
                     installedAppCount: current.installedAppCount,
                     trashedAppBundleIDs: current.trashedAppBundleIDs,
+                    hasIncompleteAppCoverage: current.hasIncompleteAppCoverage,
+                    coverageIssues: current.coverageIssues,
+                    coverageIssueMessages: current.coverageIssueMessages,
+                    unverifiedAppEvidence: current.unverifiedAppEvidence,
                     scannedAt: current.scannedAt
                 )
             }
@@ -533,7 +629,10 @@ struct AppLeftoverCleanupPage: View {
                             Text(localization.text("leftovers.coverage.incomplete_title"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SpaceGuardTheme.warmAmber)
-                            Text(verbatim: result.coverageIssues.joined(separator: " · "))
+                            let issueDetails = result.coverageIssueMessages.isEmpty
+                                ? result.coverageIssues
+                                : result.coverageIssueMessages.map { localization.resolve($0) }
+                            Text(verbatim: issueDetails.joined(separator: " · "))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)

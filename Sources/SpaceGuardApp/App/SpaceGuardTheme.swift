@@ -325,6 +325,7 @@ struct FreshCapacityBar: View {
 struct FreshMetricTile: View {
     let title: String
     let value: String
+    var subtitle: String? = nil
     var accent: Color = .primary
     var systemImage: String? = nil
 
@@ -344,6 +345,12 @@ struct FreshMetricTile: View {
                 .font(.system(.title3, design: .rounded, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(accent)
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

@@ -1,9 +1,16 @@
+import SpaceGuardUninstaller
 import SwiftUI
 
-/// 设置页：提供外观模式（跟随系统 / 浅色 / 深色）、暴增雷达参数（层级与阈值）及三态语言切换。
+/// 设置页：提供外观模式（跟随系统 / 浅色 / 深色）、暴增雷达参数、Git Worktree 定期守护与只读 Token 管理及三态语言切换。
 struct SettingsView: View {
     @Bindable var shellState: AppShellState
     @Environment(\.dismiss) private var dismiss
+
+    @State private var isShowingWorktreeRoots = false
+    @State private var tokenPlatform: GitHostingKind = .gitlab
+    @State private var tokenHostInput = ""
+    @State private var tokenSecretInput = ""
+    @State private var tokenSaveMessage: String?
 
     private var localization: LocalizationController {
         shellState.localization
@@ -101,6 +108,8 @@ struct SettingsView: View {
                     }
                 }
 
+                worktreeSettingsSection
+
                 Section(localization.text("settings.section.language")) {
                     Picker(
                         localization.text("settings.language.label"),
@@ -126,6 +135,153 @@ struct SettingsView: View {
             .formStyle(.grouped)
         }
         .padding(20)
-        .frame(minWidth: 560, minHeight: 430)
+        .frame(minWidth: 580, minHeight: 560)
+        .sheet(isPresented: $isShowingWorktreeRoots) {
+            WorktreeAuthorizedRootsSheet(
+                preferences: shellState.worktreePreferences,
+                localization: localization,
+                onApplyRescan: {
+                    shellState.worktreeMonitor.scan(forceRefreshRemote: false)
+                }
+            )
+            .environment(\.locale, localization.locale)
+        }
+    }
+
+    private var worktreeSettingsSection: some View {
+        let prefs = shellState.worktreePreferences
+        return Section(localization.text("settings.section.worktree")) {
+            Picker(
+                localization.text("settings.worktree.patrol_label"),
+                selection: Binding(
+                    get: { prefs.patrolInterval },
+                    set: { newValue in
+                        prefs.patrolInterval = newValue
+                        shellState.worktreeMonitor.restartPatrolSchedule()
+                    }
+                )
+            ) {
+                ForEach(WorktreePatrolInterval.allCases) { interval in
+                    Text(localization.text(interval.titleKey)).tag(interval)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Stepper(
+                value: Binding(
+                    get: { prefs.idleThresholdDays },
+                    set: { prefs.idleThresholdDays = $0 }
+                ),
+                in: WorktreePreferences.allowedIdleDaysRange
+            ) {
+                HStack {
+                    Text(localization.text("settings.worktree.idle_days_label"))
+                    Spacer()
+                    Text(localization.text("settings.worktree.idle_days_value", "\(prefs.idleThresholdDays)"))
+                        .font(.body.monospacedDigit().weight(.medium))
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text(localization.text("settings.radar.presets_label"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(WorktreePreferences.presetIdleDays, id: \.self) { days in
+                    Button(localization.text("settings.worktree.idle_days_value", "\(days)")) {
+                        prefs.idleThresholdDays = days
+                    }
+                    .buttonStyle(.fresh(
+                        prefs.idleThresholdDays == days ? .tinted(SpaceGuardTheme.brandTeal) : .secondary,
+                        size: .mini
+                    ))
+                }
+            }
+
+            Toggle(
+                localization.text("settings.worktree.remote_verify_toggle"),
+                isOn: Binding(
+                    get: { prefs.enableRemoteVerification },
+                    set: { prefs.enableRemoteVerification = $0 }
+                )
+            )
+
+            HStack {
+                Text(localization.text("settings.worktree.roots_count", "\(prefs.roots.filter(\.isEnabled).count)"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(localization.text("worktree.action.manage_roots")) {
+                    isShowingWorktreeRoots = true
+                }
+                .buttonStyle(.fresh(.secondary, size: .mini))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(localization.text("settings.worktree.token_section_title"))
+                    .font(.caption.weight(.semibold))
+                Text(localization.text("settings.worktree.token_section_hint"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Picker("", selection: $tokenPlatform) {
+                        Text("GitLab").tag(GitHostingKind.gitlab)
+                        Text("GitHub").tag(GitHostingKind.github)
+                    }
+                    .labelsHidden()
+                    .frame(width: 96)
+
+                    TextField(
+                        tokenPlatform == .gitlab ? "gitlab.com / git.company.com" : "github.com",
+                        text: $tokenHostInput
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    SecureField(localization.text("settings.worktree.token_placeholder"), text: $tokenSecretInput)
+                        .textFieldStyle(.roundedBorder)
+
+                    Button(localization.text("settings.worktree.token_save")) {
+                        let effectiveHost = tokenHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? (tokenPlatform == .gitlab ? "gitlab.com" : "github.com")
+                            : tokenHostInput
+                        if prefs.saveHostToken(host: effectiveHost, token: tokenSecretInput, platform: tokenPlatform) {
+                            tokenSecretInput = ""
+                            tokenSaveMessage = localization.text("settings.worktree.token_saved", effectiveHost)
+                        }
+                    }
+                    .buttonStyle(.fresh(.primary, size: .mini))
+                    .disabled(tokenSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let tokenSaveMessage {
+                    Text(tokenSaveMessage)
+                        .font(.caption2)
+                        .foregroundStyle(SpaceGuardTheme.healthyGreen)
+                }
+
+                if !prefs.configuredTokenHosts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(prefs.configuredTokenHosts, id: \.self) { host in
+                            HStack {
+                                Image(systemName: "key.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(SpaceGuardTheme.brandTeal)
+                                Text(verbatim: host)
+                                    .font(.caption.monospaced())
+                                Spacer()
+                                Button(role: .destructive) {
+                                    prefs.deleteHostToken(host: host)
+                                } label: {
+                                    Text(localization.text("settings.worktree.token_remove"))
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(SpaceGuardTheme.alertCoral)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

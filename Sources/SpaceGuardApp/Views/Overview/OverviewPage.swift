@@ -3,26 +3,31 @@ import SwiftUI
 /// SpaceGuard 1.0 主窗口总览页：实时系统卷容量、暴增雷达状态与完全磁盘访问权限引导。
 struct OverviewPage: View {
     let burstRadar: BurstRadarMonitorSession?
+    let worktreeMonitor: WorktreeMonitorController?
     let fdaChecker: FDAChecker
     let localization: LocalizationController
     let capacitySummary: DiskCapacitySummary?
     let onUpdateCapacitySummary: (DiskCapacitySummary?) -> Void
     let onPresentFDAGuide: (() -> Void)?
     let onNavigate: (AppDestination) -> Void
+    let onOpenWorktrees: (() -> Void)?
 
     private let readVolumeCapacity: @Sendable () -> DiskCapacitySummary?
 
     init(
         burstRadar: BurstRadarMonitorSession? = nil,
+        worktreeMonitor: WorktreeMonitorController? = nil,
         fdaChecker: FDAChecker,
         localization: LocalizationController,
         capacitySummary: DiskCapacitySummary? = nil,
         onUpdateCapacitySummary: @escaping (DiskCapacitySummary?) -> Void = { _ in },
         readVolumeCapacity: @escaping @Sendable () -> DiskCapacitySummary? = { LocalVolumeCapacityReader.readCapacity() },
         onPresentFDAGuide: (() -> Void)? = nil,
-        onNavigate: @escaping (AppDestination) -> Void = { _ in }
+        onNavigate: @escaping (AppDestination) -> Void = { _ in },
+        onOpenWorktrees: (() -> Void)? = nil
     ) {
         self.burstRadar = burstRadar
+        self.worktreeMonitor = worktreeMonitor
         self.fdaChecker = fdaChecker
         self.localization = localization
         self.capacitySummary = capacitySummary
@@ -30,6 +35,7 @@ struct OverviewPage: View {
         self.readVolumeCapacity = readVolumeCapacity
         self.onPresentFDAGuide = onPresentFDAGuide
         self.onNavigate = onNavigate
+        self.onOpenWorktrees = onOpenWorktrees
     }
 
     var body: some View {
@@ -39,6 +45,9 @@ struct OverviewPage: View {
                 volumeCapacityCard
                 if let burstRadar {
                     burstRadarOverviewCard(burstRadar)
+                }
+                if let worktreeMonitor, worktreeMonitor.shouldShowGuardianReminder(), let summary = worktreeMonitor.guardianSummary {
+                    worktreeGuardianOverviewCard(monitor: worktreeMonitor, summary: summary)
                 }
                 FDAGuideCard(
                     fdaChecker: fdaChecker,
@@ -182,6 +191,65 @@ struct OverviewPage: View {
                     }
                     Button(localization.text("overview.radar.open")) {
                         onNavigate(.growth)
+                    }
+                    .buttonStyle(.fresh(.secondary, size: .compact))
+                }
+            }
+        }
+    }
+
+    private func worktreeGuardianOverviewCard(
+        monitor: WorktreeMonitorController,
+        summary: WorktreeGuardianSummary
+    ) -> some View {
+        FreshCard(padding: 16, cornerRadius: 14, tint: SpaceGuardTheme.brandTeal) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    FreshIconBadge(
+                        systemName: "arrow.triangle.branch",
+                        color: SpaceGuardTheme.brandTeal,
+                        size: 34,
+                        iconSize: 16
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(localization.text("worktree.guardian.card_title"))
+                                .font(.headline)
+                            if summary.newlyDiscoveredCount > 0 {
+                                FreshPillBadge(
+                                    title: localization.text("worktree.guardian.new_badge", "\(summary.newlyDiscoveredCount)"),
+                                    color: SpaceGuardTheme.brandTeal
+                                )
+                            }
+                        }
+                        Text(
+                            localization.text(
+                                "worktree.guardian.card_summary",
+                                "\(summary.recommendedCount)",
+                                ByteFormatters.formatBytes(summary.recommendedBytes),
+                                "\(summary.idleReviewCount)"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        if let onOpenWorktrees {
+                            onOpenWorktrees()
+                        } else {
+                            onNavigate(.clean)
+                        }
+                    } label: {
+                        Label(localization.text("worktree.guardian.action_review"), systemImage: "arrow.right.circle")
+                    }
+                    .buttonStyle(.fresh(.primary, size: .compact))
+
+                    Button(localization.text("worktree.guardian.action_snooze")) {
+                        monitor.snoozeReminders(days: 7)
                     }
                     .buttonStyle(.fresh(.secondary, size: .compact))
                 }

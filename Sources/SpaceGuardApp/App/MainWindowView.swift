@@ -55,12 +55,14 @@ struct MainWindowView: View {
     var overviewPage: OverviewPage {
         OverviewPage(
             burstRadar: shellState.burstRadar,
+            worktreeMonitor: shellState.worktreeMonitor,
             fdaChecker: shellState.fdaChecker,
             localization: localization,
             capacitySummary: shellState.sentinelState.capacitySummary,
             onUpdateCapacitySummary: { shellState.updateCapacitySummary($0) },
             onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: false) },
-            onNavigate: { shellState.navigate(to: $0) }
+            onNavigate: { shellState.navigate(to: $0) },
+            onOpenWorktrees: { shellState.navigateToWorktrees() }
         )
     }
 
@@ -83,7 +85,9 @@ struct MainWindowView: View {
                         fdaChecker: shellState.fdaChecker,
                         localization: localization,
                         onOpenSettings: { shellState.isShowingSettings = true },
-                        onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) }
+                        onPresentFDAGuide: { shellState.presentFDAGuide(openSettingsImmediately: true) },
+                        worktreeMonitor: shellState.worktreeMonitor,
+                        onOpenWorktrees: { shellState.navigateToWorktrees() }
                     )
                 case .reclaim:
                     SpaceReclaimPage(
@@ -95,7 +99,12 @@ struct MainWindowView: View {
                 case .leftovers:
                     AppLeftoverCleanupPage(localization: localization)
                 case .clean:
-                    DevEnvironmentManagerPage(localization: localization)
+                    DevEnvironmentManagerPage(
+                        localization: localization,
+                        worktreeController: shellState.worktreeMonitor,
+                        externalSection: $shellState.devEnvironmentSection,
+                        onOpenSettings: { shellState.isShowingSettings = true }
+                    )
                 case .menuBar:
                     MenuBarGovernancePage(
                         controller: shellState.menuBarGovernance,
