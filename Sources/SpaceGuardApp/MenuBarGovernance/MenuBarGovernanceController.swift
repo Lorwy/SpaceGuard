@@ -491,19 +491,16 @@ final class MenuBarGovernanceController {
                 guard let desired = targetItem.desiredSection else { continue }
                 self.operationPhase = .batchReconciling(completed: index, total: pending.count)
 
-                let outcome = await self.executeSingleWindowMove(
+                let stepResult = await self.executeSingleWindowMove(
                     windowID: targetItem.windowID,
                     ruleKey: targetItem.ruleKey,
                     to: desired,
                     expectedGeneration: myGeneration,
                     expectedLayoutRevision: myLayoutRevision
                 )
-                switch outcome {
-                case .moved, .alreadyInTargetSection:
+                switch stepResult.outcome {
+                case .moved, .movedUserTookOver, .alreadyInTargetSection:
                     movedCount += 1
-                case .movedUserTookOver:
-                    movedCount += 1
-                    interrupted = true
                 case .mouseReleaseUnconfirmed:
                     self.isAutoMoveLockedDueToUnconfirmedRelease = true
                     releaseUnconfirmed = true
@@ -512,6 +509,10 @@ final class MenuBarGovernanceController {
                     interrupted = true
                 default:
                     failedCount += 1
+                }
+                // 用户接管与落位是否验证成功严格解耦：无论成功、失败或无法验证，只要用户已接管即刻中止余下批次
+                if stepResult.userTookOver {
+                    interrupted = true
                 }
                 if interrupted { break }
             }
@@ -618,14 +619,14 @@ final class MenuBarGovernanceController {
                     overallOutcome = .cancelledByUser
                     break
                 }
-                let singleOutcome = await self.executeSingleWindowMove(
+                let stepResult = await self.executeSingleWindowMove(
                     windowID: windowID,
                     ruleKey: ruleKey,
                     to: targetSection,
                     expectedGeneration: myGeneration,
                     expectedLayoutRevision: myLayoutRevision
                 )
-                switch singleOutcome {
+                switch stepResult.outcome {
                 case .moved:
                     if overallOutcome == .alreadyInTargetSection {
                         overallOutcome = .moved
@@ -638,7 +639,11 @@ final class MenuBarGovernanceController {
                 case .alreadyInTargetSection:
                     break
                 default:
-                    overallOutcome = singleOutcome
+                    overallOutcome = stepResult.outcome
+                    break
+                }
+                // 只要检测到用户接管，无论本次落位成功还是验证失败，均立即终止后续图标移动
+                if stepResult.userTookOver {
                     break
                 }
                 if overallOutcome != .moved && overallOutcome != .alreadyInTargetSection {
@@ -736,17 +741,28 @@ final class MenuBarGovernanceController {
         }
     }
 
+    /// 单窗口移动结果：将「移动与分区验证结果」与「用户是否已接管鼠标」严格拆分为独立字段，绝不折叠丢失。
+    private struct SingleMoveExecutionResult: Sendable {
+        let outcome: MenuBarMoveOutcome
+        let userTookOver: Bool
+
+        init(_ outcome: MenuBarMoveOutcome, userTookOver: Bool = false) {
+            self.outcome = outcome
+            self.userTookOver = userTookOver
+        }
+    }
+
     private func executeSingleWindowMove(
         windowID: CGWindowID,
         ruleKey: String,
         to targetSection: MenuBarSection,
         expectedGeneration: UInt64,
         expectedLayoutRevision: UInt64
-    ) async -> MenuBarMoveOutcome {
+    ) async -> SingleMoveExecutionResult {
         guard !Task.isCancelled,
               operationGeneration == expectedGeneration,
               layoutRevision == expectedLayoutRevision else {
-            return .cancelledByUser
+            return SingleMoveExecutionResult(.cancelledByUser)
         }
 
         let currentSlotHint = items.first(where: { $0.windowID == windowID })
@@ -769,26 +785,26 @@ final class MenuBarGovernanceController {
             expectedLayoutRevision: expectedLayoutRevision
         ) else {
             if Task.isCancelled || operationGeneration != expectedGeneration || layoutRevision != expectedLayoutRevision {
-                return .cancelledByUser
+                return SingleMoveExecutionResult(.cancelledByUser)
             }
             let framesCheck = statusDriver.currentSeparatorFrames()
             if !framesCheck.isCompleteAndValid(
                 isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
                 primaryMenuBarBounds: safeLayout.primaryMenuBarBounds
             ) {
-                return .separatorUnavailable
+                return SingleMoveExecutionResult(.separatorUnavailable)
             }
-            return .itemNotMovable
+            return SingleMoveExecutionResult(.itemNotMovable)
         }
 
         if targetSlot.actualSection == targetSection {
-            return .alreadyInTargetSection
+            return SingleMoveExecutionResult(.alreadyInTargetSection)
         }
 
         // 在进入驱动前再次确认权限
         accessibilityChecker.refresh()
         guard accessibilityChecker.isGranted else {
-            return .permissionRequired
+            return SingleMoveExecutionResult(.permissionRequired)
         }
 
         let liveAuthCheck = accessibilityChecker.makeThreadSafeTrustCheck()
@@ -827,20 +843,24 @@ final class MenuBarGovernanceController {
         )
         let userTookOverAfterRelease = (moveResult == .movedUserTookOver)
         guard moveResult == .moved || userTookOverAfterRelease else {
-            return moveResult
+            return SingleMoveExecutionResult(
+                moveResult,
+                userTookOver: moveResult == .cancelledByUser
+            )
         }
 
-        // 等待 WindowServer 布局稳定后按同一 windowID 复核最终实际分区
+        // 等待 WindowServer 布局稳定后按同一 windowID 复核最终实际分区；
+        // 无论复核成功、失败、窗口丢失或取消，均独立保留 `userTookOverAfterRelease`。
         do {
             try await sleepForLayoutSettle()
             try Task.checkCancellation()
         } catch {
-            return userTookOverAfterRelease ? .movedUserTookOver : .cancelledByUser
+            return SingleMoveExecutionResult(.cancelledByUser, userTookOver: userTookOverAfterRelease)
         }
 
         guard operationGeneration == expectedGeneration,
               layoutRevision == expectedLayoutRevision else {
-            return userTookOverAfterRelease ? .movedUserTookOver : .cancelledByUser
+            return SingleMoveExecutionResult(.cancelledByUser, userTookOver: userTookOverAfterRelease)
         }
 
         let framesAfter = statusDriver.currentSeparatorFrames()
@@ -852,12 +872,21 @@ final class MenuBarGovernanceController {
             safeLayout: safeLayout
         )
         guard let verifiedSlot = snapshotAfter.first(where: { $0.windowID == targetSlot.windowID }) else {
-            return userTookOverAfterRelease ? .movedUserTookOver : .verificationFailed(actualSection: nil)
+            return SingleMoveExecutionResult(
+                .verificationFailed(actualSection: nil),
+                userTookOver: userTookOverAfterRelease
+            )
         }
         if verifiedSlot.actualSection == targetSection {
-            return userTookOverAfterRelease ? .movedUserTookOver : .moved
+            return SingleMoveExecutionResult(
+                userTookOverAfterRelease ? .movedUserTookOver : .moved,
+                userTookOver: userTookOverAfterRelease
+            )
         }
-        return .verificationFailed(actualSection: verifiedSlot.actualSection)
+        return SingleMoveExecutionResult(
+            .verificationFailed(actualSection: verifiedSlot.actualSection),
+            userTookOver: userTookOverAfterRelease
+        )
     }
 
     /// 展开后轮询等待目标窗口在主屏刘海右侧安全区稳定落位（连续两次坐标变化 <= 1pt 即放行）。

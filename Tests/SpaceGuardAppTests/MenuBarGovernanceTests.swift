@@ -160,6 +160,25 @@ final class MenuBarGovernanceTests: XCTestCase {
         XCTAssertEqual(backend.postedEvents.map(\.type), [.mouseMoved], "按下前复核失败不得发送 leftMouseDown")
     }
 
+    func testLiveDragDriverAbortsWithoutMouseDownWhenUserTakesOverDuringAsyncPreflight() async {
+        let backend = ScriptedPointerBackend(initialCursor: CGPoint(x: 500, y: 500))
+        let driver = LiveCGEventMenuBarDragDriver(backend: backend)
+
+        // 模拟在异步 preflight 回调期间用户按下鼠标键并把光标移走，随后 preflight 返回 true
+        let outcome = await driver.performCommandDrag(
+            from: CGPoint(x: 1200, y: 18),
+            to: CGPoint(x: 1080, y: 18),
+            preflightBeforeMouseDown: {
+                backend.simulateUserTakeover(cursor: CGPoint(x: 640, y: 420), buttonPressed: true)
+                return true
+            }
+        )
+
+        XCTAssertEqual(outcome, .interruptedByUser, "异步 preflight 期间用户接管必须优先回报 .interruptedByUser")
+        XCTAssertFalse(backend.postedEvents.contains { $0.type == .leftMouseDown }, "异步 preflight 返回后发现用户接管绝不得发出 leftMouseDown")
+        XCTAssertEqual(backend.warpedPoints.count, 0)
+    }
+
     func testLiveDragDriverDetectsUserMovementDuringPostInterpolation45msWaitAndDoesNotWarp() async {
         let backend = ScriptedPointerBackend(initialCursor: CGPoint(x: 500, y: 500))
         // 在插值完成后的第一个 45ms 等待（mouseUp 尚未发送）期间模拟用户把鼠标移到 (700, 400)
@@ -323,6 +342,52 @@ final class MenuBarGovernanceTests: XCTestCase {
 
         await controller.applyAllPendingRules()
         XCTAssertEqual(dragSpy.recordedDrags.count, 1, "释放后检测到用户接管鼠标，必须立刻停止余下批处理")
+    }
+
+    @MainActor
+    func testBatchReconcileStopsRemainingItemsEvenWhenVerificationFailsAfterUserTookOver() async {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 725, ownerPID: 725, ownerName: "AppA", bundleIdentifier: "com.demo.a", displayName: "AppA", frame: CGRect(x: 1200, y: 0, width: 30, height: 36)),
+            MenuBarWindowRecord(windowID: 726, ownerPID: 726, ownerName: "AppB", bundleIdentifier: "com.demo.b", displayName: "AppB", frame: CGRect(x: 1240, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        // 驱动返回 .completedUserTookOver，但图标实际停在原位未进入目标分区（验证结果为 verificationFailed）
+        let dragSpy = SpyMenuBarDragDriver { _, _ in .completedUserTookOver }
+        let store = InMemoryMenuBarGovernanceStore(
+            initial: MenuBarGovernanceSettings(
+                isEnabled: true,
+                rules: [
+                    "app:com.demo.a": .hidden,
+                    "app:com.demo.b": .hidden
+                ]
+            )
+        )
+
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: dragSpy),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+        controller.toggleRevealAll()
+
+        await controller.applyAllPendingRules()
+        XCTAssertEqual(dragSpy.recordedDrags.count, 1, "即使目标分区验证失败，只要已发生用户接管也必须立即停止余下批处理")
+        XCTAssertEqual(controller.visualState, .allRevealed, "用户接管且未完成时不得擅自收起布局")
     }
 
     @MainActor
@@ -1091,6 +1156,13 @@ final class MenuBarGovernanceTests: XCTestCase {
 
         var postedEvents: [PostedEvent] { state.withLock { $0.posted } }
         var warpedPoints: [CGPoint] { state.withLock { $0.warped } }
+
+        func simulateUserTakeover(cursor: CGPoint, buttonPressed: Bool) {
+            state.withLock { s in
+                s.cursor = cursor
+                s.buttonPressed = buttonPressed
+            }
+        }
 
         func currentCursorLocation() -> CGPoint? {
             state.withLock { $0.cursor }

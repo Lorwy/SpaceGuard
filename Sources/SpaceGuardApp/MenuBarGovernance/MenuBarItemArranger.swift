@@ -154,8 +154,16 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             return .interruptedByUser
         }
 
-        // 2. 实际按下左键前一刻做实时复核（权限 + 目标分隔符布局未漂移 + 源窗口 ID 顶层命中），消除 30ms 空窗
-        guard await preflightBeforeMouseDown() else {
+        // 2. 实际按下左键前一刻执行异步 preflight（先复核目标布局，再同步复核权限与顶层窗口），
+        //    并在 await 返回后的最后同步边界再次复查取消、用户按键与指针位移，彻底消除异步空窗。
+        let preflightOK = await preflightBeforeMouseDown()
+        if Task.isCancelled {
+            return .cancelled
+        }
+        if hasUserMovedCursor(awayFrom: lastPostedPoint) || backend.isAnyMouseButtonPressed() {
+            return .interruptedByUser
+        }
+        guard preflightOK else {
             return .preflightFailed
         }
 
@@ -383,15 +391,19 @@ struct MenuBarItemArranger: Sendable {
             from: sourcePoint,
             to: dropPoint,
             preflightBeforeMouseDown: {
-                guard authorizationCheck(),
-                      Self.verifySourceHitWindow(
-                          at: sourcePoint,
-                          expectedWindowID: windowID,
-                          using: windowListProvider
-                      ) else {
+                // 先完成异步目标布局复核，再在无挂起点的最后同步复核取消、权限与源窗口顶层命中
+                guard await destinationLayoutCheck(dropPoint) else {
                     return false
                 }
-                return await destinationLayoutCheck(dropPoint)
+                guard !Task.isCancelled else {
+                    return false
+                }
+                return authorizationCheck()
+                    && Self.verifySourceHitWindow(
+                        at: sourcePoint,
+                        expectedWindowID: windowID,
+                        using: windowListProvider
+                    )
             }
         )
         switch dragOutcome {
