@@ -362,7 +362,11 @@ struct MenuBarSeparatorFrames: Sendable, Equatable {
         return true
     }
 
+    /// 宽 spacer 占位项的最小宽度阈值（用于区分真实紧凑分隔符与 10,000pt 推挤占位符）。
+    static let spacerWidthThreshold: CGFloat = 500
+
     /// 校验所有已启用的治理分隔符均存在、窗口 ID 唯一、归属主屏菜单栏带且顺序不相交。
+    /// 明确区分紧凑真实分隔符（`width < 500`，必须严格位于主屏水平边界内）与宽 spacer（`width >= 500`）。
     func isCompleteAndValid(
         isAlwaysHiddenEnabled: Bool,
         primaryMenuBarBounds: CGRect? = nil
@@ -401,23 +405,61 @@ struct MenuBarSeparatorFrames: Sendable, Equatable {
             return false
         }
 
-        // 若提供主屏菜单栏边界，核验所有分隔符垂直带归属主屏，且紧凑控制项水平范围不落在他屏
+        // 若提供主屏菜单栏边界，核验所有分隔符垂直带归属主屏，并区分紧凑项与宽 spacer 核验水平归属
         if let primaryMenuBarBounds {
             for frame in framesToCheck {
                 guard abs(frame.minY - primaryMenuBarBounds.minY) <= 4 else {
                     return false
                 }
             }
+
+            func isCompactOnPrimary(_ frame: CGRect) -> Bool {
+                frame.width < Self.spacerWidthThreshold
+                    && frame.minX >= primaryMenuBarBounds.minX - 1
+                    && frame.maxX <= primaryMenuBarBounds.maxX + 1
+            }
+
             if let toggleFrame {
-                guard toggleFrame.minX >= primaryMenuBarBounds.minX - 1,
-                      toggleFrame.maxX <= primaryMenuBarBounds.maxX + 1 else {
+                guard isCompactOnPrimary(toggleFrame) else {
                     return false
                 }
             }
-            // hiddenSeparator 的右边缘必须贴合主屏（不能漂到副屏）
-            guard hiddenFrame.maxX >= primaryMenuBarBounds.minX - 1,
-                  hiddenFrame.maxX <= primaryMenuBarBounds.maxX + 1 else {
-                return false
+
+            // 校验折叠分隔符水平归属
+            let hiddenIsSpacer = hiddenFrame.width >= Self.spacerWidthThreshold
+            if hiddenIsSpacer {
+                guard hiddenFrame.maxX >= primaryMenuBarBounds.minX - 1,
+                      hiddenFrame.maxX <= primaryMenuBarBounds.maxX + 1 else {
+                    return false
+                }
+            } else {
+                guard isCompactOnPrimary(hiddenFrame) else {
+                    return false
+                }
+            }
+
+            // 校验彻底隐藏分隔符水平归属：紧凑分隔符必须严格落在主屏水平范围内，绝不接受左/右副屏镜像
+            if isAlwaysHiddenEnabled, let alwaysFrame = alwaysHiddenSeparatorFrame {
+                let alwaysIsSpacer = alwaysFrame.width >= Self.spacerWidthThreshold
+                if alwaysIsSpacer {
+                    if hiddenIsSpacer {
+                        // 全收起态：彻底隐藏宽 spacer 被推在折叠宽 spacer 左侧之外
+                        guard alwaysFrame.maxX <= hiddenFrame.minX + 1 else {
+                            return false
+                        }
+                    } else {
+                        // 仅展开折叠区态：彻底隐藏宽 spacer 的右边缘须落在主屏范围内且位于折叠分隔符左侧
+                        guard alwaysFrame.maxX >= primaryMenuBarBounds.minX - 1,
+                              alwaysFrame.maxX <= hiddenFrame.minX + 1 else {
+                            return false
+                        }
+                    }
+                } else {
+                    // 紧凑彻底隐藏分隔符（如 width = 20pt）绝不允许落在主屏水平边界之外（如左副屏 x = -120）
+                    guard isCompactOnPrimary(alwaysFrame) else {
+                        return false
+                    }
+                }
             }
         }
 
@@ -492,9 +534,11 @@ struct MenuBarItemSlot: Identifiable, Sendable, Hashable {
     }
 }
 
-/// 拖拽与自动移动执行结果（区分权限、刘海空间不足、窗口不匹配、用户打断等所有真实失败原因）。
+/// 拖拽与自动移动执行结果（区分普通失败、左键释放未确认熔断与释放后用户接管）。
 enum MenuBarMoveOutcome: Sendable, Equatable {
     case moved
+    /// 图标已移动且左键已释放，但在收尾等待期间检测到用户接管鼠标（批处理应立刻停止余下项）。
+    case movedUserTookOver
     case alreadyInTargetSection
     case permissionRequired
     case itemNotMovable
@@ -502,6 +546,8 @@ enum MenuBarMoveOutcome: Sendable, Equatable {
     case insufficientSafeSpace
     case sourceWindowMismatch
     case cancelledByUser
+    /// 左键已按下但所有 mouseUp 尝试均失败，释放状态未知（必须立即熔断并禁止后续自动移动）。
+    case mouseReleaseUnconfirmed
     case eventCreationFailed
     case verificationFailed(actualSection: MenuBarSection?)
 }

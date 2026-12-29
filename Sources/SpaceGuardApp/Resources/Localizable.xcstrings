@@ -5889,6 +5889,22 @@
         }
       }
     },
+    "menubar_gov.feedback.mouse_release_unconfirmed": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动移动时未能确认鼠标左键已释放，已立即停止后续自动移动。请轻点一次鼠标或按 Esc 确认释放后，再点击右上角「刷新」解除保护"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not confirm mouse button release during auto-move; further automatic moves have been paused. Click once or press Esc to ensure release, then click Refresh to unlock"
+          }
+        }
+      }
+    },
     "menubar_gov.feedback.move_cancelled": {
       "localizations": {
         "zh-Hans": {

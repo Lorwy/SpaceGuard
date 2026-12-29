@@ -20,7 +20,7 @@ SpaceGuard 主窗口（最小与默认尺寸 `1180×700`，适配 13 寸 MacBook
 | **软件卸载** | `InstalledAppsUninstallPage` | 固定左右分栏布局；按「应用程序目录 / 便携与其他位置 / 临时与构建产物」三类归属展示；深度扫描关联缓存、日志、偏好、Application Support、容器、组容器与启动项；运行中自保护与同 Bundle ID 共享数据锁定；优雅退出进程后统一移入废纸篓。 |
 | **软件残留清理** | `AppLeftoverCleanupPage` | 交叉比对已安装应用、运行进程与 `~/.Trash`，扫描 `~/Library` 与 `~/.xxx` 隐藏目录孤儿残留；按原应用可折叠分组、高置信/疑似分级、`隐藏目录 (.xxx)` 筛选与持久化忽略名单。 |
 | **开发环境与 CLI** | `DevEnvironmentManagerPage` | 直读 Homebrew Formulae/Casks（支持复制或固定参数 `brew uninstall`）；扫描非 Brew 独立 CLI 并去重 Brew 软链；统一展示主流语言运行时、构建缓存与本地 AI 模型大户（Ollama、LM Studio、Hugging Face）；非 Brew 移除前强制核验物理 `FileIdentity`。 |
-| **状态栏治理** | `MenuBarGovernancePage` + `MenuBarGovernanceController` | 默认关闭、按需开启的顶部状态栏三分区治理（常显 / 折叠 / 彻底隐藏，原应用继续后台运行）；紧挨 SpaceGuard 哨兵左侧提供极简 `‹` 展开箭头（单击展开折叠区、`⌥+单击` 临时全部显露含彻底隐藏区、右键快捷菜单）；零权限支持按住 `⌘` 手动拖过分隔线，授权辅助功能后支持列表一键自动移动与串行可取消整理；内置 `NSScreen.auxiliaryTopRightArea` 刘海安全区守卫（若刘海右侧空间不足或图标被刘海遮挡会安全中止防误拖，此时可点「临时全部显露」手动 `⌘ + 拖动` 到目标分隔线左侧后点击「刷新」同步状态）；关闭治理开关或退出应用立即移除分隔符并恢复全部图标。 |
+| **状态栏治理** | `MenuBarGovernancePage` + `MenuBarGovernanceController` | 默认关闭、按需开启的顶部状态栏三分区治理（常显 / 折叠 / 彻底隐藏，原应用继续后台运行）；紧挨 SpaceGuard 哨兵左侧提供极简 `‹` 展开箭头（单击展开折叠区、`⌥+单击` 展开含彻底隐藏区的分隔线、右键快捷菜单）；零权限支持按住 `⌘` 手动拖过分隔线，授权辅助功能后支持列表一键自动移动与串行可取消整理；内置 `NSScreen.auxiliaryTopRightArea` 刘海安全区守卫（若刘海右侧空间不足或图标被刘海遮挡会安全中止防误拖，此时可点「展开隐藏分隔线」手动 `⌘ + 拖动` 到目标分隔线左侧后点击「刷新」同步状态）；关闭治理开关或退出应用立即移除占位分隔符，不再隐藏状态栏图标（实际可见数量仍受当前屏幕菜单栏及刘海右侧物理宽度限制）。 |
 | **状态栏哨兵** | `MenuBarSentinelView` | 常驻 macOS 顶部菜单栏展示磁盘余量与暴增雷达动态；单实例唤醒主窗口，绝不重复多开。 |
 | **权限与体验** | `FDAFloatingGuidePanel` / `SettingsView` | 置顶拖拽式完全磁盘访问（FDA）授权引导窗（授权后自动感应关闭）；浅色 / 深色 / 跟随系统；应用内秒切简体中文 / English。 |
 

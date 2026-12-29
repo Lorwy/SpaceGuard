@@ -17,6 +17,8 @@ final class MenuBarGovernanceController {
     private(set) var operationPhase: MenuBarOperationPhase = .idle
     private(set) var isSeparatorOrderValid: Bool = true
     private(set) var currentSafeLayout: MenuBarSafeLayout = .defaultFallback
+    /// 当曾发生 `leftMouseUp` 释放未确认时熔断锁定自动移动，直至用户显式刷新恢复。
+    private(set) var isAutoMoveLockedDueToUnconfirmedRelease: Bool = false
     var feedback: MenuBarGovernanceFeedback?
 
     let accessibilityChecker: AccessibilityPermissionChecker
@@ -314,8 +316,11 @@ final class MenuBarGovernanceController {
 
     // MARK: - 盘点与方案 B 串行可取消自动移动
 
-    /// 扫描并更新当前主屏安全区、菜单栏图标列表与真实拆分状态。
-    func refreshItems() {
+    /// 扫描并更新当前主屏安全区、菜单栏图标列表与真实拆分状态；若先前处于释放未确认熔断态，可通过用户手动刷新解除。
+    func refreshItems(clearReleaseSafetyLock: Bool = false) {
+        if clearReleaseSafetyLock {
+            isAutoMoveLockedDueToUnconfirmedRelease = false
+        }
         accessibilityChecker.refresh()
         let safeLayout = safeLayoutProvider()
         currentSafeLayout = safeLayout
@@ -331,7 +336,7 @@ final class MenuBarGovernanceController {
         lastScanDate = Date()
     }
 
-    /// 用户在治理页面为指定图标选择目标分区（应用级稳定规则，严格串行互斥，取消未退出前禁止重入）。
+    /// 用户在治理页面为指定图标选择目标分区（应用级稳定规则，严格串行互斥，取消未退出或熔断锁定时禁止进入驱动）。
     @discardableResult
     func setTargetSection(_ section: MenuBarSection, for item: MenuBarItemSlot) async -> MenuBarMoveOutcome {
         guard item.isGovernable else { return .itemNotMovable }
@@ -341,6 +346,13 @@ final class MenuBarGovernanceController {
                 message: localization.text("menubar_gov.feedback.busy")
             )
             return .cancelledByUser
+        }
+        guard !isAutoMoveLockedDueToUnconfirmedRelease else {
+            feedback = MenuBarGovernanceFeedback(
+                tone: .warning,
+                message: localization.text("menubar_gov.feedback.mouse_release_unconfirmed")
+            )
+            return .mouseReleaseUnconfirmed
         }
 
         if section == .alwaysHidden && !settings.isAlwaysHiddenSectionEnabled {
@@ -412,6 +424,13 @@ final class MenuBarGovernanceController {
     /// 对当前全部未生效的规则执行单一串行、可取消的批量自动整理。
     func applyAllPendingRules() async {
         guard !isReconciling else { return }
+        guard !isAutoMoveLockedDueToUnconfirmedRelease else {
+            feedback = MenuBarGovernanceFeedback(
+                tone: .warning,
+                message: localization.text("menubar_gov.feedback.mouse_release_unconfirmed")
+            )
+            return
+        }
 
         guard settings.isEnabled else {
             feedback = MenuBarGovernanceFeedback(
@@ -462,6 +481,7 @@ final class MenuBarGovernanceController {
             var movedCount = 0
             var failedCount = 0
             var interrupted = false
+            var releaseUnconfirmed = false
 
             for (index, targetItem) in pending.enumerated() {
                 if Task.isCancelled || self.operationGeneration != myGeneration {
@@ -481,6 +501,13 @@ final class MenuBarGovernanceController {
                 switch outcome {
                 case .moved, .alreadyInTargetSection:
                     movedCount += 1
+                case .movedUserTookOver:
+                    movedCount += 1
+                    interrupted = true
+                case .mouseReleaseUnconfirmed:
+                    self.isAutoMoveLockedDueToUnconfirmedRelease = true
+                    releaseUnconfirmed = true
+                    interrupted = true
                 case .cancelledByUser:
                     interrupted = true
                 default:
@@ -494,8 +521,8 @@ final class MenuBarGovernanceController {
 
             guard stillCurrent else { return }
 
-            if self.settings.isEnabled {
-                // 仅在全部或至少部分移动成功且分隔符有效时才收起；全部失败不擅自收起巨宽占位符
+            if self.settings.isEnabled && !releaseUnconfirmed {
+                // 仅在未中断、未熔断、至少移动成功且分隔符有效时才收起；异常/中断不擅自收起巨宽占位符
                 let framesNow = self.statusDriver.currentSeparatorFrames()
                 let separatorsValid = framesNow.isCompleteAndValid(
                     isAlwaysHiddenEnabled: self.settings.isAlwaysHiddenSectionEnabled,
@@ -508,7 +535,12 @@ final class MenuBarGovernanceController {
             }
             self.refreshItems()
 
-            if interrupted {
+            if releaseUnconfirmed {
+                self.feedback = MenuBarGovernanceFeedback(
+                    tone: .warning,
+                    message: self.localization.text("menubar_gov.feedback.mouse_release_unconfirmed")
+                )
+            } else if interrupted {
                 self.feedback = MenuBarGovernanceFeedback(
                     tone: .info,
                     message: self.localization.text("menubar_gov.feedback.move_cancelled")
@@ -598,6 +630,11 @@ final class MenuBarGovernanceController {
                     if overallOutcome == .alreadyInTargetSection {
                         overallOutcome = .moved
                     }
+                case .movedUserTookOver:
+                    overallOutcome = .movedUserTookOver
+                case .mouseReleaseUnconfirmed:
+                    self.isAutoMoveLockedDueToUnconfirmedRelease = true
+                    overallOutcome = .mouseReleaseUnconfirmed
                 case .alreadyInTargetSection:
                     break
                 default:
@@ -616,13 +653,13 @@ final class MenuBarGovernanceController {
             // 已被取消或用户已手动调整布局时，旧事务绝不覆盖当前布局和反馈
             guard stillCurrent else { return }
 
-            if self.settings.isEnabled {
+            if self.settings.isEnabled && overallOutcome != .mouseReleaseUnconfirmed {
                 let framesNow = self.statusDriver.currentSeparatorFrames()
                 let separatorsValid = framesNow.isCompleteAndValid(
                     isAlwaysHiddenEnabled: self.settings.isAlwaysHiddenSectionEnabled,
                     primaryMenuBarBounds: self.safeLayoutProvider().primaryMenuBarBounds
                 )
-                // 仅在真正移动成功且分隔符有效时才自动收起；失败或取消时保持原状不强行收起占位符
+                // 仅在真正移动成功且用户未接管且分隔符有效时才自动收起；失败、用户接管或熔断时不强行收起占位符
                 let restoredState: MenuBarToggleVisualState = (overallOutcome == .moved && separatorsValid)
                     ? .collapsed
                     : previousState
@@ -643,7 +680,7 @@ final class MenuBarGovernanceController {
         targetSection: MenuBarSection
     ) {
         switch outcome {
-        case .moved:
+        case .moved, .movedUserTookOver:
             feedback = MenuBarGovernanceFeedback(
                 tone: .success,
                 message: localization.text(
@@ -651,6 +688,11 @@ final class MenuBarGovernanceController {
                     displayName,
                     localization.text(targetSection.titleKey)
                 )
+            )
+        case .mouseReleaseUnconfirmed:
+            feedback = MenuBarGovernanceFeedback(
+                tone: .warning,
+                message: localization.text("menubar_gov.feedback.mouse_release_unconfirmed")
             )
         case .alreadyInTargetSection:
             feedback = MenuBarGovernanceFeedback(
@@ -750,17 +792,41 @@ final class MenuBarGovernanceController {
         }
 
         let liveAuthCheck = accessibilityChecker.makeThreadSafeTrustCheck()
+        let isAlwaysEnabled = settings.isAlwaysHiddenSectionEnabled
+        let targetItemFrame = targetSlot.frame
         let moveResult = await arranger.moveItem(
             windowID: targetSlot.windowID,
-            itemFrame: targetSlot.frame,
+            itemFrame: targetItemFrame,
             to: targetSection,
             separatorFrames: framesBefore,
-            isAlwaysHiddenEnabled: settings.isAlwaysHiddenSectionEnabled,
+            isAlwaysHiddenEnabled: isAlwaysEnabled,
             safeLayout: safeLayout,
             windowListProvider: scanner.provider,
-            authorizationCheck: liveAuthCheck
+            authorizationCheck: liveAuthCheck,
+            destinationLayoutCheck: { [weak self] expectedDropPoint in
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.operationGeneration == expectedGeneration,
+                          self.layoutRevision == expectedLayoutRevision else {
+                        return false
+                    }
+                    let latestLayout = self.safeLayoutProvider()
+                    let latestFrames = self.statusDriver.currentSeparatorFrames()
+                    guard let latestDrop = MenuBarItemArranger.targetDropPoint(
+                        for: targetSection,
+                        itemFrame: targetItemFrame,
+                        separatorFrames: latestFrames,
+                        isAlwaysHiddenEnabled: self.settings.isAlwaysHiddenSectionEnabled,
+                        safeLayout: latestLayout
+                    ) else {
+                        return false
+                    }
+                    return hypot(latestDrop.x - expectedDropPoint.x, latestDrop.y - expectedDropPoint.y) <= 2.0
+                }
+            }
         )
-        guard moveResult == .moved else {
+        let userTookOverAfterRelease = (moveResult == .movedUserTookOver)
+        guard moveResult == .moved || userTookOverAfterRelease else {
             return moveResult
         }
 
@@ -769,12 +835,12 @@ final class MenuBarGovernanceController {
             try await sleepForLayoutSettle()
             try Task.checkCancellation()
         } catch {
-            return .cancelledByUser
+            return userTookOverAfterRelease ? .movedUserTookOver : .cancelledByUser
         }
 
         guard operationGeneration == expectedGeneration,
               layoutRevision == expectedLayoutRevision else {
-            return .cancelledByUser
+            return userTookOverAfterRelease ? .movedUserTookOver : .cancelledByUser
         }
 
         let framesAfter = statusDriver.currentSeparatorFrames()
@@ -786,10 +852,10 @@ final class MenuBarGovernanceController {
             safeLayout: safeLayout
         )
         guard let verifiedSlot = snapshotAfter.first(where: { $0.windowID == targetSlot.windowID }) else {
-            return .verificationFailed(actualSection: nil)
+            return userTookOverAfterRelease ? .movedUserTookOver : .verificationFailed(actualSection: nil)
         }
         if verifiedSlot.actualSection == targetSection {
-            return .moved
+            return userTookOverAfterRelease ? .movedUserTookOver : .moved
         }
         return .verificationFailed(actualSection: verifiedSlot.actualSection)
     }

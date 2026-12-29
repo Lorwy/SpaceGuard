@@ -5,9 +5,14 @@ import Foundation
 /// 底层 `⌘ + 拖拽` 驱动执行结果。
 enum MenuBarDragOutcome: Sendable, Equatable {
     case completed
+    /// `leftMouseUp` 已明确成功释放，但随后 45ms 等待中检测到用户动鼠标/按键（不再 warp，并通知批处理停止余下项）。
+    case completedUserTookOver
     case cancelled
     case interruptedByUser
     case preflightFailed
+    /// 左键已按下但全部 `leftMouseUp` 尝试均失败，释放状态未知（必须立即熔断停止后续自动移动）。
+    case mouseReleaseUnconfirmed
+    /// 确定未按下左键（或已明确释放）的普通事件发送失败。
     case failed
 }
 
@@ -73,7 +78,7 @@ protocol MenuBarDragDriver: Sendable {
     func performCommandDrag(
         from source: CGPoint,
         to destination: CGPoint,
-        preflightBeforeMouseDown: @escaping @Sendable () -> Bool
+        preflightBeforeMouseDown: @escaping @Sendable () async -> Bool
     ) async -> MenuBarDragOutcome
 }
 
@@ -94,7 +99,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
     func performCommandDrag(
         from source: CGPoint,
         to destination: CGPoint,
-        preflightBeforeMouseDown: @escaping @Sendable () -> Bool
+        preflightBeforeMouseDown: @escaping @Sendable () async -> Bool
     ) async -> MenuBarDragOutcome {
         guard !Task.isCancelled else { return .cancelled }
 
@@ -130,7 +135,7 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
         func abortAfterMouseDown(reason: MenuBarDragOutcome) -> MenuBarDragOutcome {
             let releasePoint = backend.currentCursorLocation() ?? lastPostedPoint
             let released = releaseMouseStrictly(at: releasePoint)
-            return released ? reason : .failed
+            return released ? reason : .mouseReleaseUnconfirmed
         }
 
         // 1. 移动到源图标中心
@@ -149,8 +154,8 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             return .interruptedByUser
         }
 
-        // 2. 实际按下左键前一刻做实时复核（权限 + 布局 + 源窗口 ID 顶层命中），消除 30ms 空窗
-        guard preflightBeforeMouseDown() else {
+        // 2. 实际按下左键前一刻做实时复核（权限 + 目标分隔符布局未漂移 + 源窗口 ID 顶层命中），消除 30ms 空窗
+        guard await preflightBeforeMouseDown() else {
             return .preflightFailed
         }
 
@@ -222,23 +227,26 @@ struct LiveCGEventMenuBarDragDriver: MenuBarDragDriver {
             return abortAfterMouseDown(reason: .interruptedByUser)
         }
 
-        // 4. 在目标点释放鼠标完成落位（释放失败则诚实回报 .failed）
+        // 4. 在目标点释放鼠标完成落位（释放未确认则立即回报 .mouseReleaseUnconfirmed 触发熔断）
         guard releaseMouseStrictly(at: destination) else {
-            return .failed
+            return .mouseReleaseUnconfirmed
         }
         lastPostedPoint = destination
 
-        // 5. 释放后的稳定等待：若期间用户取消、移动鼠标或按下按键，绝不再 warp 抢回光标
+        // 5. 释放后的稳定等待：若期间用户取消、移动鼠标或按下按键，绝不再 warp 抢回光标，并明确回报用户接管以停止余下批处理
         do {
             try await backend.sleep(milliseconds: 45)
         } catch {
-            return .completed
+            return .completedUserTookOver
         }
 
-        if !Task.isCancelled,
-           !backend.isAnyMouseButtonPressed(),
-           !hasUserMovedCursor(awayFrom: lastPostedPoint),
-           let originalLocation {
+        if Task.isCancelled
+            || backend.isAnyMouseButtonPressed()
+            || hasUserMovedCursor(awayFrom: lastPostedPoint) {
+            return .completedUserTookOver
+        }
+
+        if let originalLocation {
             _ = backend.warpCursor(to: originalLocation)
         }
         return .completed
@@ -330,7 +338,7 @@ struct MenuBarItemArranger: Sendable {
         return topmostID == expectedWindowID
     }
 
-    /// 执行单次受安全区、分隔符完整性、实时授权与按下前顶层 `windowID` 复核守卫的图标移动。
+    /// 执行单次受安全区、分隔符完整性、实时授权与按下前顶层 `windowID` 及目标布局复核守卫的图标移动。
     func moveItem(
         windowID: CGWindowID,
         itemFrame: CGRect,
@@ -339,7 +347,8 @@ struct MenuBarItemArranger: Sendable {
         isAlwaysHiddenEnabled: Bool,
         safeLayout: MenuBarSafeLayout,
         windowListProvider: any MenuBarWindowListProvider,
-        authorizationCheck: @escaping @Sendable () -> Bool = { true }
+        authorizationCheck: @escaping @Sendable () -> Bool = { true },
+        destinationLayoutCheck: @escaping @Sendable (CGPoint) async -> Bool = { _ in true }
     ) async -> MenuBarMoveOutcome {
         guard !Task.isCancelled else { return .cancelledByUser }
 
@@ -374,21 +383,28 @@ struct MenuBarItemArranger: Sendable {
             from: sourcePoint,
             to: dropPoint,
             preflightBeforeMouseDown: {
-                authorizationCheck()
-                    && Self.verifySourceHitWindow(
-                        at: sourcePoint,
-                        expectedWindowID: windowID,
-                        using: windowListProvider
-                    )
+                guard authorizationCheck(),
+                      Self.verifySourceHitWindow(
+                          at: sourcePoint,
+                          expectedWindowID: windowID,
+                          using: windowListProvider
+                      ) else {
+                    return false
+                }
+                return await destinationLayoutCheck(dropPoint)
             }
         )
         switch dragOutcome {
         case .completed:
             return .moved
+        case .completedUserTookOver:
+            return .movedUserTookOver
         case .cancelled, .interruptedByUser:
             return .cancelledByUser
         case .preflightFailed:
             return .sourceWindowMismatch
+        case .mouseReleaseUnconfirmed:
+            return .mouseReleaseUnconfirmed
         case .failed:
             return .eventCreationFailed
         }

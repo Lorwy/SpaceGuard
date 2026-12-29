@@ -164,7 +164,7 @@ struct MenuBarGovernancePage: View {
             }
 
             Button {
-                controller.refreshItems()
+                controller.refreshItems(clearReleaseSafetyLock: true)
             } label: {
                 Label(localization.text("menubar_gov.action.refresh"), systemImage: "arrow.clockwise")
             }

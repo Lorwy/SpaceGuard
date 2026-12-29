@@ -200,11 +200,11 @@ final class MenuBarGovernanceTests: XCTestCase {
             preflightBeforeMouseDown: { true }
         )
 
-        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(outcome, .completedUserTookOver, "释放后 45ms 内用户已动鼠标应回报用户接管以终止批处理")
         XCTAssertEqual(backend.warpedPoints.count, 0, "释放后 45ms 内用户已动鼠标，绝不应再 warp 抢回原位")
     }
 
-    func testLiveDragDriverReportsFailureWhenMouseUpPostingFails() async {
+    func testLiveDragDriverReportsUnconfirmedReleaseWhenMouseUpPostingFails() async {
         let backend = ScriptedPointerBackend(initialCursor: CGPoint(x: 500, y: 500), failMouseUp: true)
         let driver = LiveCGEventMenuBarDragDriver(backend: backend)
 
@@ -214,8 +214,200 @@ final class MenuBarGovernanceTests: XCTestCase {
             preflightBeforeMouseDown: { true }
         )
 
-        XCTAssertEqual(outcome, .failed, "mouseUp 事件创建/发送失败绝不能伪装返回 .completed")
+        XCTAssertEqual(outcome, .mouseReleaseUnconfirmed, "左键已按下但 mouseUp 均失败必须回报 .mouseReleaseUnconfirmed 触发熔断")
         XCTAssertEqual(backend.warpedPoints.count, 0)
+    }
+
+    @MainActor
+    func testBatchReconcileStopsImmediatelyAndLocksAutoMoveWhenMouseReleaseUnconfirmed() async {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 711, ownerPID: 711, ownerName: "AppA", bundleIdentifier: "com.demo.a", displayName: "AppA", frame: CGRect(x: 1200, y: 0, width: 30, height: 36)),
+            MenuBarWindowRecord(windowID: 712, ownerPID: 712, ownerName: "AppB", bundleIdentifier: "com.demo.b", displayName: "AppB", frame: CGRect(x: 1240, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        let backend = ScriptedPointerBackend(initialCursor: CGPoint(x: 500, y: 500), failMouseUp: true)
+        let realDriver = LiveCGEventMenuBarDragDriver(backend: backend)
+        let store = InMemoryMenuBarGovernanceStore(
+            initial: MenuBarGovernanceSettings(
+                isEnabled: true,
+                rules: [
+                    "app:com.demo.a": .hidden,
+                    "app:com.demo.b": .hidden
+                ]
+            )
+        )
+
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: realDriver),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+        controller.toggleRevealAll()
+        XCTAssertEqual(controller.visualState, .allRevealed)
+
+        await controller.applyAllPendingRules()
+
+        // 1. 严格只进入一次驱动，绝不继续执行第二项
+        let mouseDownCount = backend.postedEvents.filter { $0.type == .leftMouseDown }.count
+        XCTAssertEqual(mouseDownCount, 1, "左键释放未确认时必须立即停止整批，绝不能继续拖第二项")
+        // 2. 触发熔断锁，且不擅自收起布局
+        XCTAssertTrue(controller.isAutoMoveLockedDueToUnconfirmedRelease)
+        XCTAssertEqual(controller.visualState, .allRevealed, "释放未确认时绝不得擅自收起巨宽占位符")
+
+        // 3. 熔断期间再次点击批处理不会再进入驱动
+        await controller.applyAllPendingRules()
+        XCTAssertEqual(backend.postedEvents.filter { $0.type == .leftMouseDown }.count, 1)
+
+        // 4. 用户手动刷新确认释放后可解除熔断
+        controller.refreshItems(clearReleaseSafetyLock: true)
+        XCTAssertFalse(controller.isAutoMoveLockedDueToUnconfirmedRelease)
+    }
+
+    @MainActor
+    func testBatchReconcileStopsRemainingItemsWhenUserTakesOverAfterMouseUp() async {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 721, ownerPID: 721, ownerName: "AppA", bundleIdentifier: "com.demo.a", displayName: "AppA", frame: CGRect(x: 1200, y: 0, width: 30, height: 36)),
+            MenuBarWindowRecord(windowID: 722, ownerPID: 722, ownerName: "AppB", bundleIdentifier: "com.demo.b", displayName: "AppB", frame: CGRect(x: 1240, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        let dragSpy = SpyMenuBarDragDriver { _, destination in
+            provider.updateFrame(windowID: 721, newFrame: CGRect(x: destination.x - 15, y: 0, width: 30, height: 36))
+            return .completedUserTookOver
+        }
+        let store = InMemoryMenuBarGovernanceStore(
+            initial: MenuBarGovernanceSettings(
+                isEnabled: true,
+                rules: [
+                    "app:com.demo.a": .hidden,
+                    "app:com.demo.b": .hidden
+                ]
+            )
+        )
+
+        let controller = MenuBarGovernanceController(
+            store: store,
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: dragSpy),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+        controller.toggleRevealAll()
+
+        await controller.applyAllPendingRules()
+        XCTAssertEqual(dragSpy.recordedDrags.count, 1, "释放后检测到用户接管鼠标，必须立刻停止余下批处理")
+    }
+
+    @MainActor
+    func testPreflightBeforeMouseDownAbortsWhenTargetSeparatorShiftsDuringMoveToSource() async throws {
+        let provider = MutableWindowListProvider(records: [
+            MenuBarWindowRecord(windowID: 731, ownerPID: 731, ownerName: "AppA", bundleIdentifier: "com.demo.a", displayName: "AppA", frame: CGRect(x: 1200, y: 0, width: 30, height: 36))
+        ])
+        let driver = MockMenuBarStatusItemDriver()
+        driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: 920, y: 0, width: 20, height: 36)
+        )
+        let backend = ScriptedPointerBackend(initialCursor: CGPoint(x: 500, y: 500))
+        let shiftingDriver = ShiftingSeparatorDragDriver(
+            inner: LiveCGEventMenuBarDragDriver(backend: backend),
+            onBeforePreflight: {
+                await MainActor.run {
+                    driver.mockSeparatorFrames = MenuBarSeparatorFrames(
+                        toggleWindowID: 1,
+                        toggleFrame: CGRect(x: 1040, y: 0, width: 22, height: 36),
+                        hiddenSeparatorWindowID: 2,
+                        hiddenSeparatorFrame: CGRect(x: 1020, y: 0, width: 14, height: 36),
+                        alwaysHiddenSeparatorWindowID: 3,
+                        alwaysHiddenSeparatorFrame: CGRect(x: 860, y: 0, width: 20, height: 36)
+                    )
+                }
+            }
+        )
+
+        let controller = MenuBarGovernanceController(
+            store: InMemoryMenuBarGovernanceStore(initial: MenuBarGovernanceSettings(isEnabled: true)),
+            statusDriver: driver,
+            scanner: MenuBarItemScanner(provider: provider, currentPID: 999),
+            arranger: MenuBarItemArranger(dragDriver: shiftingDriver),
+            accessibilityChecker: AccessibilityPermissionChecker(probe: StaticAccessibilityProbe(granted: true)),
+            localization: LocalizationController(store: InMemoryLanguagePreferenceStore(initial: .zhHans)),
+            settleDelayNanoseconds: 0,
+            safeLayoutProvider: { Self.notchLayout },
+            observeSystemNotifications: false
+        )
+        controller.startIfNeeded()
+
+        let appA = try XCTUnwrap(controller.items.first { $0.windowID == 731 })
+        let outcome = await controller.setTargetSection(.hidden, for: appA)
+
+        XCTAssertEqual(outcome, .sourceWindowMismatch, "按下前目标分隔符发生漂移必须安全中止，不得按旧坐标盲拖")
+        XCTAssertFalse(backend.postedEvents.contains { $0.type == .leftMouseDown })
+    }
+
+    // MARK: - P1-2 新回归：同高左副屏紧凑 alwaysHidden 分隔符必须校验失败且实际分区为 nil
+
+    func testCompactAlwaysHiddenSeparatorOnLeftSecondaryDisplayIsRejectedAsInvalidAndUnknown() {
+        let primaryBounds = CGRect(x: 0, y: 0, width: 1470, height: 37)
+        let leftSecondaryCompactAlways = MenuBarSeparatorFrames(
+            toggleWindowID: 1,
+            toggleFrame: CGRect(x: 1120, y: 0, width: 22, height: 36),
+            hiddenSeparatorWindowID: 2,
+            hiddenSeparatorFrame: CGRect(x: 1100, y: 0, width: 14, height: 36),
+            alwaysHiddenSeparatorWindowID: 3,
+            alwaysHiddenSeparatorFrame: CGRect(x: -120, y: 0, width: 20, height: 36)
+        )
+
+        XCTAssertFalse(
+            leftSecondaryCompactAlways.isCompleteAndValid(
+                isAlwaysHiddenEnabled: true,
+                primaryMenuBarBounds: primaryBounds
+            ),
+            "位于左副屏的紧凑彻底隐藏分隔符必须判定为无效"
+        )
+        XCTAssertNil(
+            MenuBarItemScanner.classifyActualSection(
+                for: CGRect(x: 980, y: 0, width: 28, height: 36),
+                separatorFrames: leftSecondaryCompactAlways,
+                isGovernanceEnabled: true,
+                isAlwaysHiddenEnabled: true,
+                isSystemFixed: false,
+                isSpaceGuard: false,
+                primaryMenuBarBounds: primaryBounds
+            ),
+            "紧凑彻底隐藏分隔符归属左副屏时，实际分区必须为 nil（未知），绝不可误判为 .hidden"
+        )
     }
 
     // MARK: - P1-3 回归：同高左侧副屏可见图标绝不误判为主屏隐藏项
@@ -774,13 +966,34 @@ final class MenuBarGovernanceTests: XCTestCase {
         func performCommandDrag(
             from source: CGPoint,
             to destination: CGPoint,
-            preflightBeforeMouseDown: @escaping @Sendable () -> Bool
+            preflightBeforeMouseDown: @escaping @Sendable () async -> Bool
         ) async -> MenuBarDragOutcome {
-            guard preflightBeforeMouseDown() else {
+            guard await preflightBeforeMouseDown() else {
                 return .preflightFailed
             }
             drags.withLock { $0.append((source, destination)) }
             return onDrag(source, destination)
+        }
+    }
+
+    /// 包装真实驱动，在 preflight 执行前一刻触发回调模拟分隔符坐标实时漂移。
+    private struct ShiftingSeparatorDragDriver: MenuBarDragDriver {
+        let inner: LiveCGEventMenuBarDragDriver
+        let onBeforePreflight: @Sendable () async -> Void
+
+        func performCommandDrag(
+            from source: CGPoint,
+            to destination: CGPoint,
+            preflightBeforeMouseDown: @escaping @Sendable () async -> Bool
+        ) async -> MenuBarDragOutcome {
+            await inner.performCommandDrag(
+                from: source,
+                to: destination,
+                preflightBeforeMouseDown: {
+                    await onBeforePreflight()
+                    return await preflightBeforeMouseDown()
+                }
+            )
         }
     }
 
@@ -825,7 +1038,7 @@ final class MenuBarGovernanceTests: XCTestCase {
         func performCommandDrag(
             from source: CGPoint,
             to destination: CGPoint,
-            preflightBeforeMouseDown: @escaping @Sendable () -> Bool
+            preflightBeforeMouseDown: @escaping @Sendable () async -> Bool
         ) async -> MenuBarDragOutcome {
             let enteredWaiter: CheckedContinuation<Void, Never>? = state.withLock { s in
                 s.totalStarts += 1
