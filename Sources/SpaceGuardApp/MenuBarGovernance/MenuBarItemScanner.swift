@@ -42,10 +42,42 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
         var onScreenWindowIDs = Set<CGWindowID>()
         onScreenWindowIDs.reserveCapacity(onScreenList.count)
         for entry in onScreenList {
-            if let num = entry[kCGWindowNumber as String] as? NSNumber {
-                onScreenWindowIDs.insert(CGWindowID(num.uint32Value))
+            if let num = entry[kCGWindowNumber as String] as? NSNumber,
+               let windowID = LiveNSStatusBarDriver.safeCGWindowID(from: num) {
+                onScreenWindowIDs.insert(windowID)
             }
         }
+
+        // 预先为运行中应用按 Bundle ID 建索引，供 macOS 26 控制中心代理窗口还原真实宿主应用
+        var runningAppsByBundleID: [String: ResolvedProcessMeta] = [:]
+        for running in NSWorkspace.shared.runningApplications {
+            guard let bundleID = running.bundleIdentifier,
+                  !bundleID.isEmpty,
+                  bundleID != "com.apple.controlcenter",
+                  runningAppsByBundleID[bundleID] == nil else {
+                continue
+            }
+            runningAppsByBundleID[bundleID] = ResolvedProcessMeta(
+                pid: running.processIdentifier,
+                ownerName: running.localizedName ?? bundleID,
+                bundleID: bundleID,
+                displayName: running.localizedName,
+                bundlePath: running.bundleURL?.path
+            )
+        }
+
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let currentBundleID = Bundle.main.bundleIdentifier
+        let currentDisplayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "SpaceGuard"
+        let currentAppMeta = ResolvedProcessMeta(
+            pid: currentPID,
+            ownerName: currentDisplayName,
+            bundleID: currentBundleID,
+            displayName: currentDisplayName,
+            bundlePath: Bundle.main.bundlePath
+        )
 
         var appMetaCache: [pid_t: (bundleID: String?, displayName: String?, bundlePath: String?)] = [:]
         var records: [MenuBarWindowRecord] = []
@@ -57,6 +89,7 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
             guard layer == Self.statusLayer else { continue }
 
             guard let windowNumber = entry[kCGWindowNumber as String] as? NSNumber,
+                  let windowID = LiveNSStatusBarDriver.safeCGWindowID(from: windowNumber),
                   let pidNumber = entry[kCGWindowOwnerPID as String] as? NSNumber,
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
                 continue
@@ -69,45 +102,56 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
             guard CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds) else { continue }
             guard bounds.width >= 1, bounds.height >= 1, bounds.height <= 64 else { continue }
 
-            let windowID = CGWindowID(windowNumber.uint32Value)
-            let ownerPID = pid_t(pidNumber.int32Value)
-            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+            let rawOwnerPID = pid_t(pidNumber.int32Value)
+            let rawOwnerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+            let windowName = entry[kCGWindowName as String] as? String
             let flagOnScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
             let isOnScreen = flagOnScreen && onScreenWindowIDs.contains(windowID)
 
-            let appMeta: (bundleID: String?, displayName: String?, bundlePath: String?)
-            if let cached = appMetaCache[ownerPID] {
-                appMeta = cached
+            let rawAppMeta: (bundleID: String?, displayName: String?, bundlePath: String?)
+            if let cached = appMetaCache[rawOwnerPID] {
+                rawAppMeta = cached
             } else {
-                let running = NSRunningApplication(processIdentifier: ownerPID)
+                let running = NSRunningApplication(processIdentifier: rawOwnerPID)
                 let resolved = (
                     bundleID: running?.bundleIdentifier,
                     displayName: running?.localizedName,
                     bundlePath: running?.bundleURL?.path
                 )
-                appMetaCache[ownerPID] = resolved
-                appMeta = resolved
+                appMetaCache[rawOwnerPID] = resolved
+                rawAppMeta = resolved
             }
 
+            let effectiveMeta = Self.resolveEffectiveOwnerMeta(
+                rawOwnerPID: rawOwnerPID,
+                rawOwnerName: rawOwnerName,
+                rawBundleID: rawAppMeta.bundleID,
+                rawDisplayName: rawAppMeta.displayName,
+                rawBundlePath: rawAppMeta.bundlePath,
+                windowName: windowName,
+                runningAppsByBundleID: runningAppsByBundleID,
+                currentAppMeta: currentAppMeta
+            )
+
             let resolvedDisplayName: String
-            if let localized = appMeta.displayName, !localized.isEmpty {
+            if let localized = effectiveMeta.displayName, !localized.isEmpty {
                 resolvedDisplayName = localized
-            } else if !ownerName.isEmpty {
-                resolvedDisplayName = ownerName
-            } else if let bundleID = appMeta.bundleID, !bundleID.isEmpty {
+            } else if !effectiveMeta.ownerName.isEmpty {
+                resolvedDisplayName = effectiveMeta.ownerName
+            } else if let bundleID = effectiveMeta.bundleID, !bundleID.isEmpty {
                 resolvedDisplayName = bundleID
             } else {
-                resolvedDisplayName = "PID \(ownerPID)"
+                resolvedDisplayName = "PID \(effectiveMeta.pid)"
             }
 
             records.append(
                 MenuBarWindowRecord(
                     windowID: windowID,
-                    ownerPID: ownerPID,
-                    ownerName: ownerName,
-                    bundleIdentifier: appMeta.bundleID,
+                    ownerPID: effectiveMeta.pid,
+                    ownerName: effectiveMeta.ownerName,
+                    bundleIdentifier: effectiveMeta.bundleID,
                     displayName: resolvedDisplayName,
-                    bundlePath: appMeta.bundlePath,
+                    bundlePath: effectiveMeta.bundlePath,
                     frame: bounds,
                     layer: layer,
                     isOnScreen: isOnScreen,
@@ -117,6 +161,47 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
         }
 
         return records
+    }
+
+    /// 进程归属解析结果（供生产采集与 macOS 26 ControlCenter 代理还原单测复用）。
+    struct ResolvedProcessMeta: Sendable, Equatable {
+        let pid: pid_t
+        let ownerName: String
+        let bundleID: String?
+        let displayName: String?
+        let bundlePath: String?
+    }
+
+    /// 在 macOS 26+ 中，控制中心会统一代理托管状态栏窗口，并在非活跃镜像/特定窗口的 `kCGWindowName` 中写入真实应用 Bundle ID 或治理 `autosaveName`；
+    /// 此函数在不误伤系统原生图标的前提下，将明确命中的代理窗口还原为真实宿主应用。
+    static func resolveEffectiveOwnerMeta(
+        rawOwnerPID: pid_t,
+        rawOwnerName: String,
+        rawBundleID: String?,
+        rawDisplayName: String?,
+        rawBundlePath: String?,
+        windowName: String?,
+        runningAppsByBundleID: [String: ResolvedProcessMeta],
+        currentAppMeta: ResolvedProcessMeta
+    ) -> ResolvedProcessMeta {
+        let isControlCenter = rawBundleID == "com.apple.controlcenter"
+            || rawOwnerName == "Control Center"
+            || rawOwnerName == "控制中心"
+        if isControlCenter, let windowName, !windowName.isEmpty {
+            if LiveNSStatusBarDriver.governanceAutosaveNames.contains(windowName) {
+                return currentAppMeta
+            }
+            if let proxied = runningAppsByBundleID[windowName] {
+                return proxied
+            }
+        }
+        return ResolvedProcessMeta(
+            pid: rawOwnerPID,
+            ownerName: rawOwnerName,
+            bundleID: rawBundleID,
+            displayName: rawDisplayName,
+            bundlePath: rawBundlePath
+        )
     }
 
     /// 直接查询 `.optionOnScreenOnly` 的 Z-order 顶层状态栏窗口，用于拖拽前零延迟实时核验。
@@ -134,6 +219,7 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
             guard alpha > 0.01 else { continue }
 
             guard let windowNumber = entry[kCGWindowNumber as String] as? NSNumber,
+                  let windowID = LiveNSStatusBarDriver.safeCGWindowID(from: windowNumber),
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
                 continue
             }
@@ -145,7 +231,7 @@ struct LiveMenuBarWindowListProvider: MenuBarWindowListProvider {
                 continue
             }
             if bounds.contains(point) {
-                return CGWindowID(windowNumber.uint32Value)
+                return windowID
             }
         }
         return nil
