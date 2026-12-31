@@ -960,6 +960,299 @@ final class MenuBarGovernanceTests: XCTestCase {
         }
     }
 
+    // MARK: - macOS 26+ 64 位合成 windowNumber 防溢出崩溃与 ControlCenter 代理适配回归
+
+    func testSafeCGWindowIDRejectsNonPositiveAnd64BitSyntheticMacOS26WindowNumbers() {
+        // 复现 macOS 26.2 崩溃日志现场：NSStatusBarWindow.windowNumber = 0x1_0000_0000 / 0x2_0000_0000 / 0x3_0000_0000 (12884901888)
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: 0))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: -1))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: Int.min))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: Int(UInt32.max) + 1))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: 0x1_0000_0000))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: 0x2_0000_0000))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: 0x3_0000_0000))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: Int.max))
+
+        XCTAssertEqual(LiveNSStatusBarDriver.safeCGWindowID(from: 1), 1)
+        XCTAssertEqual(LiveNSStatusBarDriver.safeCGWindowID(from: 37_201), 37_201)
+        XCTAssertEqual(LiveNSStatusBarDriver.safeCGWindowID(from: Int(UInt32.max)), UInt32.max)
+
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: NSNumber(value: 0)))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: NSNumber(value: -42)))
+        XCTAssertNil(LiveNSStatusBarDriver.safeCGWindowID(from: NSNumber(value: Int64(0x3_0000_0000))))
+        XCTAssertEqual(LiveNSStatusBarDriver.safeCGWindowID(from: NSNumber(value: 37_205)), 37_205)
+    }
+
+    func testResolveSeparatorFramesFallsBackToAutosaveNameOnMacOS26ExpandedAndCollapsed() {
+        let primaryBounds = CGRect(x: 0, y: 0, width: 1512, height: 33)
+
+        // 1. 展开态（模拟 macOS 26.2 主屏活动且存在刘海挤压导致 isOnScreen == false，三项 rawWindowID 均为 nil）
+        let expandedToggleHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: true,
+            autosaveName: LiveNSStatusBarDriver.toggleAutosaveName,
+            expectedWidth: 38,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+        let expandedHiddenHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: true,
+            autosaveName: LiveNSStatusBarDriver.hiddenSeparatorAutosaveName,
+            expectedWidth: 30,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+        let expandedAlwaysHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: true,
+            autosaveName: LiveNSStatusBarDriver.alwaysHiddenSeparatorAutosaveName,
+            expectedWidth: 36,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+
+        let expandedCandidates: [LiveNSStatusBarDriver.OwnStatusWindowCandidate] = [
+            .init(
+                id: 37_205,
+                quartzFrame: CGRect(x: 453, y: 1, width: 34, height: 31),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.alwaysHiddenSeparatorAutosaveName
+            ),
+            .init(
+                id: 37_203,
+                quartzFrame: CGRect(x: 489, y: 1, width: 28, height: 31),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.hiddenSeparatorAutosaveName
+            ),
+            .init(
+                id: 37_201,
+                quartzFrame: CGRect(x: 518, y: 0, width: 38, height: 33),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.toggleAutosaveName
+            )
+        ]
+
+        let expandedFrames = LiveNSStatusBarDriver.resolveSeparatorFrames(
+            primaryBounds: primaryBounds,
+            isHiddenCollapsed: false,
+            isAlwaysCollapsed: false,
+            toggleHint: expandedToggleHint,
+            hiddenHint: expandedHiddenHint,
+            alwaysHint: expandedAlwaysHint,
+            primaryOwnWindowsProvider: { expandedCandidates }
+        )
+
+        XCTAssertEqual(expandedFrames.toggleWindowID, 37_201)
+        XCTAssertEqual(expandedFrames.hiddenSeparatorWindowID, 37_203)
+        XCTAssertEqual(expandedFrames.alwaysHiddenSeparatorWindowID, 37_205)
+        XCTAssertTrue(
+            expandedFrames.isCompleteAndValid(
+                isAlwaysHiddenEnabled: true,
+                primaryMenuBarBounds: primaryBounds
+            )
+        )
+
+        // 2. 收起态（两个分隔符均被系统撑宽至 5016pt 且 isOnScreen == false）
+        let collapsedCandidates: [LiveNSStatusBarDriver.OwnStatusWindowCandidate] = [
+            .init(
+                id: 37_205,
+                quartzFrame: CGRect(x: -9514, y: 0, width: 5016, height: 33),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.alwaysHiddenSeparatorAutosaveName
+            ),
+            .init(
+                id: 37_203,
+                quartzFrame: CGRect(x: -4498, y: 0, width: 5016, height: 33),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.hiddenSeparatorAutosaveName
+            ),
+            .init(
+                id: 37_201,
+                quartzFrame: CGRect(x: 518, y: 0, width: 38, height: 33),
+                isOnScreen: false,
+                windowName: LiveNSStatusBarDriver.toggleAutosaveName
+            )
+        ]
+
+        let collapsedFrames = LiveNSStatusBarDriver.resolveSeparatorFrames(
+            primaryBounds: primaryBounds,
+            isHiddenCollapsed: true,
+            isAlwaysCollapsed: true,
+            toggleHint: expandedToggleHint,
+            hiddenHint: expandedHiddenHint,
+            alwaysHint: expandedAlwaysHint,
+            primaryOwnWindowsProvider: { collapsedCandidates }
+        )
+
+        XCTAssertEqual(collapsedFrames.toggleWindowID, 37_201)
+        XCTAssertEqual(collapsedFrames.hiddenSeparatorWindowID, 37_203)
+        XCTAssertEqual(collapsedFrames.alwaysHiddenSeparatorWindowID, 37_205)
+        XCTAssertTrue(
+            collapsedFrames.isCompleteAndValid(
+                isAlwaysHiddenEnabled: true,
+                primaryMenuBarBounds: primaryBounds
+            )
+        )
+    }
+
+    func testResolveSeparatorFramesInactivePrimaryFallbackMatchesUniqueWidthAndRejectsAmbiguity() {
+        let primaryBounds = CGRect(x: 0, y: 0, width: 1512, height: 33)
+        let toggleHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: true,
+            autosaveName: LiveNSStatusBarDriver.toggleAutosaveName,
+            expectedWidth: 38,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+        let hiddenHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: true,
+            autosaveName: LiveNSStatusBarDriver.hiddenSeparatorAutosaveName,
+            expectedWidth: 30,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+        let alwaysHint = LiveNSStatusBarDriver.StatusItemLookupHint(
+            isInstalled: false,
+            autosaveName: LiveNSStatusBarDriver.alwaysHiddenSeparatorAutosaveName,
+            expectedWidth: nil,
+            rawWindowID: nil,
+            rawQuartzFrame: nil
+        )
+
+        // 1. 多屏副屏活动时，主屏候选的 windowName 均为 bundleIdentifier，按唯一宽度容差精确命中
+        let uniqueCandidates: [LiveNSStatusBarDriver.OwnStatusWindowCandidate] = [
+            .init(id: 801, quartzFrame: CGRect(x: 1120, y: 0, width: 38, height: 33), isOnScreen: true, windowName: "com.lorwy.spaceguard"),
+            .init(id: 802, quartzFrame: CGRect(x: 1090, y: 0, width: 28, height: 33), isOnScreen: true, windowName: "com.lorwy.spaceguard"),
+            .init(id: 803, quartzFrame: CGRect(x: 1160, y: 0, width: 88, height: 33), isOnScreen: true, windowName: "com.lorwy.spaceguard")
+        ]
+        let resolved = LiveNSStatusBarDriver.resolveSeparatorFrames(
+            primaryBounds: primaryBounds,
+            isHiddenCollapsed: false,
+            isAlwaysCollapsed: false,
+            toggleHint: toggleHint,
+            hiddenHint: hiddenHint,
+            alwaysHint: alwaysHint,
+            primaryOwnWindowsProvider: { uniqueCandidates }
+        )
+        XCTAssertEqual(resolved.toggleWindowID, 801)
+        XCTAssertEqual(resolved.hiddenSeparatorWindowID, 802)
+        XCTAssertNil(resolved.alwaysHiddenSeparatorWindowID)
+        XCTAssertTrue(resolved.isCompleteAndValid(isAlwaysHiddenEnabled: false, primaryMenuBarBounds: primaryBounds))
+
+        // 2. 存在同宽多候选歧义时严格返回 nil，绝不盲猜
+        let ambiguousCandidates: [LiveNSStatusBarDriver.OwnStatusWindowCandidate] = [
+            .init(id: 901, quartzFrame: CGRect(x: 1120, y: 0, width: 38, height: 33), isOnScreen: true, windowName: "com.lorwy.spaceguard"),
+            .init(id: 902, quartzFrame: CGRect(x: 1080, y: 0, width: 38, height: 33), isOnScreen: true, windowName: "com.lorwy.spaceguard")
+        ]
+        let ambiguous = LiveNSStatusBarDriver.resolveSeparatorFrames(
+            primaryBounds: primaryBounds,
+            isHiddenCollapsed: false,
+            isAlwaysCollapsed: false,
+            toggleHint: toggleHint,
+            hiddenHint: hiddenHint,
+            alwaysHint: alwaysHint,
+            primaryOwnWindowsProvider: { ambiguousCandidates }
+        )
+        XCTAssertNil(ambiguous.toggleWindowID)
+        XCTAssertFalse(ambiguous.isCompleteAndValid(isAlwaysHiddenEnabled: false, primaryMenuBarBounds: primaryBounds))
+    }
+
+    func testOwnStatusWindowEntryAndProxiedOwnerMetaSupportMacOS26ControlCenterProxy() {
+        // 1. 自身窗口判定：兼容直属 PID 与 macOS 26 控制中心代理
+        XCTAssertTrue(
+            LiveNSStatusBarDriver.isOwnStatusWindowEntry(
+                ownerPID: 999,
+                ownerName: "SpaceGuard",
+                ownerBundleIdentifier: "com.lorwy.spaceguard",
+                windowName: nil,
+                myPID: 999,
+                myBundleIdentifier: "com.lorwy.spaceguard"
+            )
+        )
+        XCTAssertTrue(
+            LiveNSStatusBarDriver.isOwnStatusWindowEntry(
+                ownerPID: 617,
+                ownerName: "控制中心",
+                ownerBundleIdentifier: "com.apple.controlcenter",
+                windowName: LiveNSStatusBarDriver.toggleAutosaveName,
+                myPID: 999,
+                myBundleIdentifier: "com.lorwy.spaceguard"
+            )
+        )
+        XCTAssertTrue(
+            LiveNSStatusBarDriver.isOwnStatusWindowEntry(
+                ownerPID: 617,
+                ownerName: "Control Center",
+                ownerBundleIdentifier: "com.apple.controlcenter",
+                windowName: "com.lorwy.spaceguard",
+                myPID: 999,
+                myBundleIdentifier: "com.lorwy.spaceguard"
+            )
+        )
+        XCTAssertFalse(
+            LiveNSStatusBarDriver.isOwnStatusWindowEntry(
+                ownerPID: 617,
+                ownerName: "控制中心",
+                ownerBundleIdentifier: "com.apple.controlcenter",
+                windowName: "com.tencent.xinWeChat",
+                myPID: 999,
+                myBundleIdentifier: "com.lorwy.spaceguard"
+            )
+        )
+
+        // 2. 控制中心代理第三方图标还原，且不误伤原生系统组件
+        let wechatMeta = LiveMenuBarWindowListProvider.ResolvedProcessMeta(
+            pid: 4001,
+            ownerName: "微信",
+            bundleID: "com.tencent.xinWeChat",
+            displayName: "微信",
+            bundlePath: "/Applications/WeChat.app"
+        )
+        let currentMeta = LiveMenuBarWindowListProvider.ResolvedProcessMeta(
+            pid: 999,
+            ownerName: "SpaceGuard",
+            bundleID: "com.lorwy.spaceguard",
+            displayName: "SpaceGuard",
+            bundlePath: "/Applications/SpaceGuard.app"
+        )
+        let runningMap = ["com.tencent.xinWeChat": wechatMeta]
+
+        let resolvedWeChat = LiveMenuBarWindowListProvider.resolveEffectiveOwnerMeta(
+            rawOwnerPID: 617,
+            rawOwnerName: "控制中心",
+            rawBundleID: "com.apple.controlcenter",
+            rawDisplayName: "控制中心",
+            rawBundlePath: nil,
+            windowName: "com.tencent.xinWeChat",
+            runningAppsByBundleID: runningMap,
+            currentAppMeta: currentMeta
+        )
+        XCTAssertEqual(resolvedWeChat, wechatMeta)
+
+        let resolvedGovernanceToggle = LiveMenuBarWindowListProvider.resolveEffectiveOwnerMeta(
+            rawOwnerPID: 617,
+            rawOwnerName: "控制中心",
+            rawBundleID: "com.apple.controlcenter",
+            rawDisplayName: "控制中心",
+            rawBundlePath: nil,
+            windowName: LiveNSStatusBarDriver.toggleAutosaveName,
+            runningAppsByBundleID: runningMap,
+            currentAppMeta: currentMeta
+        )
+        XCTAssertEqual(resolvedGovernanceToggle, currentMeta)
+
+        let resolvedSystemWiFi = LiveMenuBarWindowListProvider.resolveEffectiveOwnerMeta(
+            rawOwnerPID: 617,
+            rawOwnerName: "控制中心",
+            rawBundleID: "com.apple.controlcenter",
+            rawDisplayName: "控制中心",
+            rawBundlePath: nil,
+            windowName: "WiFi",
+            runningAppsByBundleID: runningMap,
+            currentAppMeta: currentMeta
+        )
+        XCTAssertEqual(resolvedSystemWiFi.bundleID, "com.apple.controlcenter")
+        XCTAssertEqual(resolvedSystemWiFi.pid, 617)
+    }
+
     // MARK: - 测试替身
 
     private final class MutableWindowListProvider: MenuBarWindowListProvider, @unchecked Sendable {
